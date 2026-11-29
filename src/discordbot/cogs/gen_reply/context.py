@@ -116,6 +116,17 @@ class ReplyContext(BaseModel):
         default_factory=MemoryCredits,
         description="Footer credits for the users whose memory was injected.",
     )
+    history_message_count: int = Field(
+        default=0,
+        description="Actual Discord messages kept in history, excluding header and gap markers.",
+    )
+    anchor_reused: bool | None = Field(
+        default=None,
+        description=(
+            "True when the history prefix-cache anchor was reused, False on a fresh snap, "
+            "or None when raw channel history was empty."
+        ),
+    )
 
     @property
     def message_list(self) -> list[EasyInputMessageParam]:
@@ -629,20 +640,12 @@ class ReplyContextBuilder(BaseModel):
             anchors.set(key=anchor_key, value=new_anchor)
         return kept, processed, shortened, sum(over_budget.values()), len(payload_capped)
 
-    async def render_history(self, hist_messages: list[Message]) -> list[EasyInputMessageParam]:
-        """Returns rendered history blocks with an append-only anchor window for prefix caching.
-
-        Reuses the active `(channel_id, model_name)` `HistoryWindowAnchor` while the anchored slice
-        stays within `HISTORY_ANCHOR_MAX_CHARS`, `MAX_HISTORY_ANCHOR_MEDIA_PARTS` (when more than
-        one active attachment-bearing message is present), and `MAX_HISTORY_INLINE_BYTES`. Otherwise
-        snaps fresh to `HISTORY_CHAR_BUDGET` / `MAX_HISTORY_MEDIA_PARTS` and records the new anchor
-        monotonically so older `regen` or concurrent turns never rewind a newer snap.
-
-        Args:
-            hist_messages (list[Message]): Raw history messages ordered oldest-first.
-        """
+    async def _render_history_with_stats(
+        self, hist_messages: list[Message]
+    ) -> tuple[list[EasyInputMessageParam], int, bool | None]:
+        """Renders history blocks and returns `(blocks, kept_message_count, anchor_reused)`."""
         if not hist_messages:
-            return []
+            return [], 0, None
         input_builder = self._input_builder
         model_name = (
             self.slow_model.name
@@ -706,7 +709,24 @@ class ReplyContextBuilder(BaseModel):
         # Label only (no behavior rules): `REPLY_PROMPT` owns subject selection, and the memory
         # review transcript reuses this header verbatim.
         header = marker_block(text="==== Chat History: earlier messages in this channel. ====")
-        return [header, *blocks]
+        return [header, *blocks], len(kept), anchor_reused
+
+    async def render_history(self, hist_messages: list[Message]) -> list[EasyInputMessageParam]:
+        """Returns rendered history blocks with an append-only anchor window for prefix caching.
+
+        Reuses the active `(channel_id, model_name)` `HistoryWindowAnchor` while the anchored slice
+        stays within `HISTORY_ANCHOR_MAX_CHARS`, `MAX_HISTORY_ANCHOR_MEDIA_PARTS` (when more than
+        one active attachment-bearing message is present), and `MAX_HISTORY_INLINE_BYTES`. Otherwise
+        snaps fresh to `HISTORY_CHAR_BUDGET` / `MAX_HISTORY_MEDIA_PARTS` and records the new anchor
+        monotonically so older `regen` or concurrent turns never rewind a newer snap.
+
+        Args:
+            hist_messages (list[Message]): Raw history messages ordered oldest-first.
+        """
+        blocks, _kept_count, _anchor_reused = await self._render_history_with_stats(
+            hist_messages=hist_messages
+        )
+        return blocks
 
     async def render_reference_message(
         self, text_only: bool = False
@@ -920,8 +940,11 @@ class ReplyContextBuilder(BaseModel):
 
         # Cancelling `build` cancels `parts_task`; safe only while nothing else awaits it.
         with logfire.span("gen_reply context build", message_id=self.message.id):
-            hist_messages, (reference_messages, current_message) = await asyncio.gather(
-                self.render_history(hist_messages=raw_history), parts_task
+            (
+                (hist_messages, history_message_count, anchor_reused),
+                (reference_messages, current_message),
+            ) = await asyncio.gather(
+                self._render_history_with_stats(hist_messages=raw_history), parts_task
             )
         logfire.info(
             "gen_reply context build done",
@@ -955,4 +978,6 @@ class ReplyContextBuilder(BaseModel):
             memory_credits=memory_lookup_credits(memories=memories)
             if memories
             else MemoryCredits(),
+            history_message_count=history_message_count,
+            anchor_reused=anchor_reused,
         )

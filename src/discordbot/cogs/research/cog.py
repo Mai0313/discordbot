@@ -470,11 +470,13 @@ class ResearchCogs(commands.Cog):
         await self._finalize_status(status=status, thread=thread, content=RESEARCH_FAILED_STATUS)
         await self._release(thread_id=thread.id, phase=phase)
 
-    async def _release(self, thread_id: int, phase: db.ResearchPhase) -> None:
+    async def _release(
+        self, thread_id: int, phase: db.ResearchPhase, usage: db.ResearchUsage | None = None
+    ) -> None:
         """Removes `thread_id` from active threads and records its terminal `phase` best-effort."""
         self._active_threads.discard(thread_id)
         try:
-            await db.set_phase(thread_id=thread_id, phase=phase)
+            await db.set_phase(thread_id=thread_id, phase=phase, usage=usage)
         # Broad: whatever the store raised, the row stays `researching` and nothing here can
         # end it, so every failure is the same finding.
         except Exception as exc:
@@ -501,11 +503,12 @@ class ResearchCogs(commands.Cog):
             )
             return
         try:
-            footer, _ = render_usage_footer(
+            footer, cost = render_usage_footer(
                 model_name=agent,
                 label=agent,
                 input_tokens=result.input_tokens,
                 output_tokens=result.output_tokens,
+                cached_tokens=result.cached_tokens,
             )
             await deliver_report(
                 thread=thread,
@@ -527,7 +530,16 @@ class ResearchCogs(commands.Cog):
             )
             await self._fail_run(thread=thread, owner_id=owner_id, status=status, failure=exc)
             return
-        await self._release(thread_id=thread.id, phase="done")
+        await self._release(
+            thread_id=thread.id,
+            phase="done",
+            usage=db.ResearchUsage(
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                cached_tokens=result.cached_tokens,
+                cost_usd=cost,
+            ),
+        )
 
     async def _finalize_status(
         self, status: Message | None, thread: "Thread", content: str

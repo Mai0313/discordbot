@@ -12,7 +12,7 @@ from contextlib import AbstractAsyncContextManager
 from collections.abc import Sequence
 
 from pydantic import Field, BaseModel
-from sqlalchemy import Text, Float, Index, Integer, DateTime, ForeignKey, select
+from sqlalchemy import Text, Float, Index, Boolean, Integer, DateTime, ForeignKey, select
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,12 +61,40 @@ class ReplyTurnRow(Base):
     )
     reply_message_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
     answer_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    requested_model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    streaming: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cached_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cache_write_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    first_reasoning_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    first_token_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reasoning_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    history_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    anchor_reused: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    media_parts: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    link_blocks: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    has_server_memory: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    has_user_memory: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    has_tone: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    memory_users_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    web_search_queries: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    url_fetches: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    url_citations: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inline_voice: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    inline_images: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inline_music: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    inline_video: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    inline_research: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_database_now)
 
     __table_args__ = (
         Index("ix_reply_turn_source_message_id", "source_message_id"),
         Index("ix_reply_turn_model_created_at", "model", "created_at"),
         Index("ix_reply_turn_regen_of_reply_message_id", "regen_of_reply_message_id", unique=True),
+        Index("ix_reply_turn_author_created_at", "author_id", "created_at"),
+        Index("ix_reply_turn_channel_created_at", "channel_id", "created_at"),
     )
 
 
@@ -165,6 +193,89 @@ class RegenChainState(BaseModel):
     )
 
 
+class ReplyTurnTelemetry(BaseModel):
+    """Optional per-turn AI usage, latency, context, tool-use, and inline-media telemetry."""
+
+    requested_model: str | None = Field(
+        default=None, description="Model requested before any proxy fallback."
+    )
+    streaming: bool | None = Field(
+        default=None, description="Whether the reply streamed live preview edits."
+    )
+    input_tokens: int | None = Field(
+        default=None, description="Billed input tokens reported by the model."
+    )
+    output_tokens: int | None = Field(
+        default=None, description="Billed output tokens reported by the model."
+    )
+    cached_tokens: int | None = Field(
+        default=None, description="Cached input read tokens reported by the model."
+    )
+    cache_write_tokens: int | None = Field(
+        default=None, description="Cache-creation input tokens reported by the model."
+    )
+    cost_usd: float | None = Field(
+        default=None, description="Estimated USD cost for this turn's answer call."
+    )
+    first_reasoning_seconds: float | None = Field(
+        default=None, description="Seconds from answer dispatch to the first reasoning delta."
+    )
+    first_token_seconds: float | None = Field(
+        default=None, description="Seconds from answer dispatch to the first content delta."
+    )
+    reasoning_chars: int | None = Field(
+        default=None, description="Character count of accumulated reasoning-summary text."
+    )
+    history_count: int | None = Field(
+        default=None, description="Discord history messages included in the context window."
+    )
+    anchor_reused: bool | None = Field(
+        default=None, description="Whether the history prefix-cache anchor was reused."
+    )
+    media_parts: int | None = Field(
+        default=None, description="Count of input_file and input_image parts in the request."
+    )
+    link_blocks: int | None = Field(
+        default=None, description="Count of rendered linked-post context blocks."
+    )
+    has_server_memory: bool | None = Field(
+        default=None, description="Whether server memory was injected into the turn."
+    )
+    has_user_memory: bool | None = Field(
+        default=None, description="Whether user memory was injected into the turn."
+    )
+    has_tone: bool | None = Field(
+        default=None, description="Whether an author tone block was injected into the turn."
+    )
+    memory_users_count: int | None = Field(
+        default=None, description="Number of users whose memory was credited on this turn."
+    )
+    web_search_queries: int | None = Field(
+        default=None, description="Number of web search queries issued by the model."
+    )
+    url_fetches: int | None = Field(
+        default=None, description="Number of URL fetches issued by the model."
+    )
+    url_citations: int | None = Field(
+        default=None, description="Number of URL citations returned by the model."
+    )
+    inline_voice: bool | None = Field(
+        default=None, description="Whether an inline voice clip was requested."
+    )
+    inline_images: int | None = Field(
+        default=None, description="Count of inline images requested."
+    )
+    inline_music: bool | None = Field(
+        default=None, description="Whether an inline music clip was requested."
+    )
+    inline_video: bool | None = Field(
+        default=None, description="Whether an inline video clip was requested."
+    )
+    inline_research: bool | None = Field(
+        default=None, description="Whether an inline deep-research launch was triggered."
+    )
+
+
 def parse_reply_message_ids(raw: str | None, fallback_id: int) -> list[int]:
     """Returns ordered, deduplicated chunk message ids decoded from `raw`, falling back to `fallback_id`."""
     if not raw:
@@ -209,6 +320,7 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
     reply_message_ids: Sequence[int] | None = None,
     regen_of_reply_message_id: int | None = None,
     answer_seconds: float | None = None,
+    telemetry: ReplyTurnTelemetry | None = None,
 ) -> None:
     """Persists one finalized reply snapshot, updating in place if the reply id already exists.
 
@@ -230,8 +342,10 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
         reply_message_ids (Sequence[int] | None): Ordered Discord chunk message ids for this reply.
         regen_of_reply_message_id (int | None): Parent reply message id replaced by this regen turn.
         answer_seconds (float | None): Total answer/media generation latency in seconds, if measured.
+        telemetry (ReplyTurnTelemetry | None): Optional per-turn usage, latency, and context metrics.
     """
     serialized_ids = json.dumps(obj=list(reply_message_ids)) if reply_message_ids else None
+    metrics = telemetry or ReplyTurnTelemetry()
     async with open_session() as session, session.begin():
         await session.merge(
             instance=ReplyTurnRow(
@@ -252,6 +366,32 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
                 regen_of_reply_message_id=regen_of_reply_message_id,
                 reply_message_ids=serialized_ids,
                 answer_seconds=answer_seconds,
+                requested_model=metrics.requested_model,
+                streaming=metrics.streaming,
+                input_tokens=metrics.input_tokens,
+                output_tokens=metrics.output_tokens,
+                cached_tokens=metrics.cached_tokens,
+                cache_write_tokens=metrics.cache_write_tokens,
+                cost_usd=metrics.cost_usd,
+                first_reasoning_seconds=metrics.first_reasoning_seconds,
+                first_token_seconds=metrics.first_token_seconds,
+                reasoning_chars=metrics.reasoning_chars,
+                history_count=metrics.history_count,
+                anchor_reused=metrics.anchor_reused,
+                media_parts=metrics.media_parts,
+                link_blocks=metrics.link_blocks,
+                has_server_memory=metrics.has_server_memory,
+                has_user_memory=metrics.has_user_memory,
+                has_tone=metrics.has_tone,
+                memory_users_count=metrics.memory_users_count,
+                web_search_queries=metrics.web_search_queries,
+                url_fetches=metrics.url_fetches,
+                url_citations=metrics.url_citations,
+                inline_voice=metrics.inline_voice,
+                inline_images=metrics.inline_images,
+                inline_music=metrics.inline_music,
+                inline_video=metrics.inline_video,
+                inline_research=metrics.inline_research,
             )
         )
 

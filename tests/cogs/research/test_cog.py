@@ -1231,3 +1231,29 @@ async def test_deep_research_starts_under_its_first_line_when_no_proxy_client_ca
         "no proxy key for the deep research thread title; using the brief's first line",
         {},
     ) in infos, "an unset key is an unconfigured-feature skip, so it carries no traceback"
+
+
+async def test_completed_research_persists_token_and_cost_usage_in_reply_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Completing a research run persists input, output, cached tokens, and USD cost onto `research`."""
+    client = _settling_client(status="completed")
+    cog = _running_cog(monkeypatch=monkeypatch, client=client)
+    agent_name = cog.runtime_models.antigravity_model.name
+    rates = {
+        agent_name: ModelPriceEntry(
+            input_cost_per_token=1e-6, output_cost_per_token=2e-6, cache_read_input_token_cost=1e-7
+        )
+    }
+    monkeypatch.setattr("discordbot.utils.model_pricing.load_model_info", lambda: rates)
+
+    await _launch_run(cog=cog, thread=_RunThread())
+
+    async with rdb.open_session() as session:
+        row = await session.get(entity=rdb.ResearchSessionRow, ident=_THREAD_ID)
+    assert row is not None
+    assert row.phase == "done"
+    assert row.input_tokens == 1234
+    assert row.output_tokens == 567
+    assert row.cached_tokens == 0
+    assert row.cost_usd == pytest.approx(1234 * 1e-6 + 567 * 2e-6)

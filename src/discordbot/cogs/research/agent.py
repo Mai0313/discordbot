@@ -99,6 +99,9 @@ class ResearchResult(BaseModel):
     output_tokens: int = Field(
         default=0, description="Reported output tokens for the interaction."
     )
+    cached_tokens: int = Field(
+        default=0, description="Reported cached input tokens for the interaction."
+    )
 
     @property
     def ok(self) -> bool:
@@ -144,6 +147,11 @@ def _to_result(interaction: _ResearchInteraction) -> ResearchResult:
         ),
         output_tokens=(
             int(interaction.usage.total_output_tokens or 0) if interaction.usage is not None else 0
+        ),
+        cached_tokens=(
+            int(getattr(interaction.usage, "total_cached_tokens", None) or 0)
+            if interaction.usage is not None
+            else 0
         ),
     )
 
