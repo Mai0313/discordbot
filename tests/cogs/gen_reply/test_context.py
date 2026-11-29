@@ -14,20 +14,17 @@ from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.input import shorten_earlier_reply
 from discordbot.cogs.gen_reply.context import (
     ReplyContext,
-    ReplyContextBuilder,
     gap_separator,
     latest_reply_ids,
     trim_history_to_budget,
     history_media_over_budget,
 )
-from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
     MAX_HISTORY_MEDIA_PARTS,
     HISTORY_PER_MESSAGE_OVERHEAD,
     HISTORY_EARLIER_REPLY_MAX_CHARS,
 )
-from discordbot.cogs.gen_reply.ask_store import record_ask_turn
 from discordbot.cogs.gen_reply.capabilities import render_capabilities_block
 
 from tests.helpers.casting import as_message, step_dicts
@@ -46,7 +43,6 @@ from tests.helpers.reply_fakes import (
     _context_builder,
     _install_streamer,
 )
-from tests.helpers.ask_interaction import ASKER_ID, CHANNEL_ID, ASK_SNOWFLAKE, _interaction
 from tests.helpers.logfire_capture import capture_logs
 
 BOT_ID = 999
@@ -479,37 +475,6 @@ async def test_every_marker_reaches_the_model_where_it_sits() -> None:
             "==== Current Message that needs to be an",
             "Tester (tester) [id: 1]: 真的嗎",
         ]
-
-
-async def test_an_ask_conversation_gets_the_same_shortening_and_separators() -> None:
-    """Stored `/ask` turns rebuild with real send times, so the window reads the same there."""
-    interaction = _interaction()
-    hour_ago = ASK_SNOWFLAKE - ((60 * 60 * 1000) << 22)
-    two_hours_ago = ASK_SNOWFLAKE - ((2 * 60 * 60 * 1000) << 22)
-    long_answer = "長" * (HISTORY_EARLIER_REPLY_MAX_CHARS + 50)
-    for message_id in (two_hours_ago, hour_ago):
-        await record_ask_turn(
-            channel_id=CHANNEL_ID,
-            user_id=ASKER_ID,
-            message_id=message_id,
-            question="q",
-            answer=long_answer + FOOTER,
-        )
-    builder = ReplyContextBuilder(
-        toolkit=_cog(bot_user_id=BOT_ID).toolkit,
-        surface=TurnSurface.for_interaction(interaction=interaction, question="now"),
-    )
-
-    rendered = await builder.render_history(hist_messages=await builder.fetch_history(limit=50))
-
-    assert [_text(block=block) for block in rendered[1:]] == [
-        "Asker (asker) [id: 4242]: q",
-        shorten_earlier_reply(text=long_answer),
-        "==== 1 hour later ====",
-        "Asker (asker) [id: 4242]: q",
-        long_answer,
-        "==== 1 hour later ====",
-    ]
 
 
 async def test_an_earlier_reply_degraded_to_markers_is_still_shortened(

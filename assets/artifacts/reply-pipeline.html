@@ -642,7 +642,7 @@ footer.end{
       <thead><tr><th>面向</th><th>Gateway 訊息</th><th><code>/ask</code></th></tr></thead>
       <tbody>
         <tr><td class="nowrap"><b>回覆去處</b></td><td>回覆到來源訊息</td><td>編輯互動的原始回應；超出的部分用 follow-up</td></tr>
-        <tr><td class="nowrap"><b>歷史來源</b></td><td>直接走頻道歷史</td><td>bot 不在頻道裡、沒有讀取歷史權限，只能重播<strong>它自己記下的對話</strong>（每個頻道 × 每個人一組）</td></tr>
+        <tr><td class="nowrap"><b>歷史來源</b></td><td>直接走頻道歷史</td><td>無（單輪對話；bot 不在頻道裡、沒有讀取歷史權限，也不另外留存對話紀錄，但個人長期記憶與語氣偏好仍會套用）</td></tr>
         <tr><td class="nowrap"><b>狀態表情</b></td><td>有，一整串</td><td>沒有。合成出來的訊息在 Discord 上不存在，加表情只會 404。改由 Discord 自己的「思考中」狀態和就地串流的回覆來代替</td></tr>
         <tr><td class="nowrap"><b>訊息額度</b></td><td>無上限</td><td>編輯原始回應不限次，但<strong>只能再發 5 則 follow-up</strong>。超過大約一萬二千字的答案會被截斷並註明</td></tr>
         <tr><td class="nowrap"><b>時間額度</b></td><td>無</td><td>互動 token <strong>15 分鐘</strong>後失效，之後連失敗通知都送不出去。所以 IMAGE / VIDEO 生成、QA 答案串流與 QA 回覆的內嵌媒體都被綁在「token 剩餘時間扣掉 60 秒」之內：生成或答案來不及就說明 Discord 視窗關了，內嵌媒體來不及就丟掉並留 ⏱️。IMAGE / VIDEO 交付後的人格回話刻意不綁，它沒有失敗通知需要留這段餘裕；VIDEO 人格回話看片用的 Files 上傳與記憶結果那行的事後編輯也沒綁</td></tr>

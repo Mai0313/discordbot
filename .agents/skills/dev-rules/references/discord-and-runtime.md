@@ -26,4 +26,4 @@
 
 ## SQLAlchemy ORM Modules
 
-- **Omit `from __future__ import annotations` in SQLAlchemy ORM modules**: postponed evaluation causes ruff's `TC` rules to move annotation-only imports such as `datetime` under `TYPE_CHECKING`, breaking `Mapped[datetime]` mapper resolution at import time (`cogs/gen_reply/ask_store.py`, `cogs/gen_reply/feedback_store.py`, `cogs/research/database.py`, `services/memory/database.py`, `utils/server_settings.py`).
+- **Omit `from __future__ import annotations` in SQLAlchemy ORM modules**: postponed evaluation causes ruff's `TC` rules to move annotation-only imports such as `datetime` under `TYPE_CHECKING`, breaking `Mapped[datetime]` mapper resolution at import time (`cogs/gen_reply/feedback_store.py`, `cogs/research/database.py`, `services/memory/database.py`, `utils/server_settings.py`).

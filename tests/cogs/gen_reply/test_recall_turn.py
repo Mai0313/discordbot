@@ -9,7 +9,6 @@ from unittest.mock import MagicMock
 
 import pytest
 import nextcord
-from nextcord import Message
 
 from discordbot.typings.models import RouteClassification, RecallRouteClassification
 from discordbot.cogs.gen_reply.answer import AnswerTurn
@@ -579,13 +578,7 @@ async def test_an_ask_turn_offers_the_route_no_candidates(monkeypatch: pytest.Mo
         del self, kwargs
         contexts.append(context)
 
-    async def no_history(self: object, limit: int) -> list[Message]:
-        """An `/ask` conversation with nothing before this turn, read without the ask store."""
-        del self, limit
-        return []
-
     monkeypatch.setattr(AnswerTurn, "stream_answer", capture_answer)
-    monkeypatch.setattr(TurnSurface, "fetch_history", no_history)
     _recorded(cog).responses.output_parsed = RecallRouteClassification(
         decision="QA", recall_user_ids=["42"]
     )

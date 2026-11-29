@@ -66,7 +66,6 @@ nav:
                       - twitter: Reference/discordbot/cogs/gen_reply/link_sources/twitter.md
                   - answer: Reference/discordbot/cogs/gen_reply/answer.md
                   - ask_message: Reference/discordbot/cogs/gen_reply/ask_message.md
-                  - ask_store: Reference/discordbot/cogs/gen_reply/ask_store.md
                   - capabilities: Reference/discordbot/cogs/gen_reply/capabilities.md
                   - chunking: Reference/discordbot/cogs/gen_reply/chunking.md
                   - cog: Reference/discordbot/cogs/gen_reply/cog.md

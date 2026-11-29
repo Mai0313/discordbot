@@ -1,13 +1,8 @@
 """Tests for the message `/ask` synthesizes from its interaction."""
 
-from discordbot.cogs.gen_reply import ask_store
-from discordbot.cogs.gen_reply.ask_message import rebuild_conversation
-
 from tests.helpers.ask_interaction import (
-    ASKER_ID,
     _CAT_PNG,
     CHANNEL_ID,
-    BOT_USER_ID,
     ASK_SNOWFLAKE,
     _ask_message,
     _interaction,
@@ -42,21 +37,3 @@ def test_an_attached_file_reaches_the_message() -> None:
     message = _ask_message(interaction=interaction)
 
     assert [attachment.filename for attachment in message.attachments] == ["cat.png"]
-
-
-def test_a_rebuilt_conversation_gives_the_bot_its_own_turns() -> None:
-    """The reply half has to carry the bot's id, or it reaches the model as another user line."""
-    interaction = _interaction()
-
-    messages = rebuild_conversation(
-        turns=[
-            ask_store.AskTurn(message_id=ASK_SNOWFLAKE, question="早", answer="早安"),
-            ask_store.AskTurn(message_id=ASK_SNOWFLAKE + 2, question="午安", answer="午安啊"),
-        ],
-        interaction=interaction,
-    )
-
-    assert [m.content for m in messages] == ["早", "早安", "午安", "午安啊"]
-    assert [m.author.id for m in messages] == [ASKER_ID, BOT_USER_ID, ASKER_ID, BOT_USER_ID]
-    # Distinct ids, so one turn's log line and attachment-cache key never answer for another's.
-    assert len({m.id for m in messages}) == len(messages)
