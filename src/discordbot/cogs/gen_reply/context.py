@@ -21,6 +21,7 @@ from openai.types.responses.response_input_param import ResponseInputParam, Easy
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import ModelSettings
+from discordbot.utils.timezone import TAIWAN_TIMEZONE
 from discordbot.cogs.gen_reply.input import MessageInputBuilder, shorten_earlier_reply
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE, marker_block, render_author_identity
 from discordbot.cogs.gen_reply.recall import (
@@ -99,7 +100,14 @@ class ReplyContext(BaseModel):
         default_factory=list,
         description=(
             "Rendered linked-post context blocks in LINK_CONTEXT_SOURCES order, "
-            "injected before the current message."
+            "injected before the current turn context and current message."
+        ),
+    )
+    turn_context_block: SkipValidation[EasyInputMessageParam | None] = Field(
+        default=None,
+        description=(
+            "Per-turn location, current time, and optional trailing history gap marker placed "
+            "right before the current message so the earlier prefix stays cacheable."
         ),
     )
     memory_credits: MemoryCredits = Field(
@@ -113,31 +121,36 @@ class ReplyContext(BaseModel):
         return [*self.hist_messages, *self.reference_messages, *self.current_message]
 
     def answer_input(self, config: LLMConfig) -> ResponseInputParam:
-        """Returns the QA answer's input in the order the answer model reads it.
+        """Returns the QA answer's input in prefix-stability order, current message last.
 
-        Places the byte-static capability reference first for prefix caching, followed by
-        history, memory blocks, the reference message, linked posts, and the current message last.
+        Places the byte-static capability reference first, then server/user/tone memory blocks,
+        followed by channel history, the reference message, linked posts, per-turn context, and
+        the current message last.
 
         Args:
             config (LLMConfig): Deployment switches passed to `render_capabilities_block`.
         """
         memory = (self.server_memory_block, self.memory_block, self.tone_block)
+        turn_context = (self.turn_context_block,) if self.turn_context_block is not None else ()
         return [
             render_capabilities_block(config=config),
-            *self.hist_messages,
             *(block for block in memory if block is not None),
+            *self.hist_messages,
             *self.reference_messages,
             *self.link_blocks,
+            *turn_context,
             *self.current_message,
         ]
 
     def persona_input(self) -> ResponseInputParam:
         """Returns the media persona reply's input, omitting capabilities, server memory, and link blocks."""
         memory = (self.memory_block, self.tone_block)
+        turn_context = (self.turn_context_block,) if self.turn_context_block is not None else ()
         return [
-            *self.hist_messages,
             *(block for block in memory if block is not None),
+            *self.hist_messages,
             *self.reference_messages,
+            *turn_context,
             *self.current_message,
         ]
 
@@ -347,6 +360,37 @@ def reference_header(ref: Message) -> EasyInputMessageParam:
     )
 
 
+def render_turn_context_block(
+    message_created_at: datetime, guild_id: int | None, trailing_gap: str | None = None
+) -> EasyInputMessageParam:
+    """Returns the per-turn location, time, and trailing-gap marker placed before the current message.
+
+    Keeping per-turn location and timestamp out of `instructions` and the trailing gap out of
+    `hist_messages` preserves prefix caching across turns. Location is id-only (never guild name).
+
+    Args:
+        message_created_at (datetime): Creation timestamp of the message being answered.
+        guild_id (int | None): Guild id from the turn surface, or None in a direct message.
+        trailing_gap (str | None): Gap separator from the last history message to this turn, if any.
+    """
+    if guild_id is not None:
+        conversation_location = f"a Discord server (guild id {guild_id})"
+    else:
+        conversation_location = "a Discord direct message (DM)"
+    message_created_at_asia_taipei = message_created_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(
+        timespec="seconds"
+    )
+    lines = [
+        "==== Current Turn Context ====",
+        f"Current conversation location: {conversation_location}",
+        "Treat `message_created_at_asia_taipei` as now for this reply.",
+        f"`message_created_at_asia_taipei`: {message_created_at_asia_taipei}",
+    ]
+    if trailing_gap is not None:
+        lines.append(trailing_gap)
+    return marker_block(text="\n".join(lines))
+
+
 def current_header(message: Message, has_reference: bool) -> EasyInputMessageParam:
     """Returns the marker block that precedes the current message.
 
@@ -427,8 +471,9 @@ class ReplyContextBuilder(BaseModel):
 
         Opts into `allow_dead_cache=True` and degrades messages past `MAX_HISTORY_MEDIA_PARTS` or
         `MAX_HISTORY_INLINE_BYTES` to `text_only=True` markers. Shortens every bot reply but the
-        most recent one, and puts a `gap_separator` block after each message followed by a gap,
-        the last one's measured to the message being answered.
+        most recent one, and puts an internal `gap_separator` block between adjacent history
+        messages separated by at least half an hour (any trailing gap to the current message lives
+        in `turn_context_block`).
 
         Args:
             hist_messages (list[Message]): Trimmed history messages ordered oldest-first.
@@ -481,14 +526,13 @@ class ReplyContextBuilder(BaseModel):
         blocks: list[EasyInputMessageParam] = []
         for index, rendered in enumerate(processed):
             blocks.append(rendered)
-            later = (
-                hist_messages[index + 1].created_at
-                if index + 1 < len(hist_messages)
-                else self.message.created_at
-            )
-            separator = gap_separator(earlier=hist_messages[index].created_at, later=later)
-            if separator is not None:
-                blocks.append(marker_block(text=separator))
+            if index + 1 < len(hist_messages):
+                separator = gap_separator(
+                    earlier=hist_messages[index].created_at,
+                    later=hist_messages[index + 1].created_at,
+                )
+                if separator is not None:
+                    blocks.append(marker_block(text=separator))
         logfire.info(
             "gen_reply history render done",
             elapsed_seconds=time.monotonic() - started,
@@ -725,6 +769,17 @@ class ReplyContextBuilder(BaseModel):
             message_id=self.message.id,
         )
 
+        trailing_gap = (
+            gap_separator(earlier=raw_history[-1].created_at, later=self.message.created_at)
+            if raw_history
+            else None
+        )
+        turn_context_block = render_turn_context_block(
+            message_created_at=self.message.created_at,
+            guild_id=self.surface.guild_id,
+            trailing_gap=trailing_gap,
+        )
+
         picked_ids = await recall_picks
         memories = list(recall.memories)
         if recall.optional_candidates:
@@ -736,6 +791,7 @@ class ReplyContextBuilder(BaseModel):
             server_memory_block=recall.server_memory_block,
             memory_block=render_memory_context_block(memories=memories) if memories else None,
             tone_block=tone_block,
+            turn_context_block=turn_context_block,
             memory_credits=memory_lookup_credits(memories=memories)
             if memories
             else MemoryCredits(),

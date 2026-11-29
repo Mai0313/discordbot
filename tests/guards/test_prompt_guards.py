@@ -54,7 +54,7 @@ def test_the_guard_reaches_the_turn_that_can_receive_quoted_content() -> None:
     """QA is the turn linked-post and fetched content ride on, so it is the one that needs it.
 
     It embeds `COMMON_PROMPT`, which is also what carries the rule onto the native
-    Interactions backend: that path takes the same `build_runtime_instructions` output as its
+    Interactions backend: that path takes the same static QA `system_prompt` as its
     `system_instruction`, so a rule living here needs no second home. A route that grows its
     own system prompt and can be handed external content belongs in this check beside it.
     """

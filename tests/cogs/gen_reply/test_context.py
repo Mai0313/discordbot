@@ -97,6 +97,7 @@ async def test_the_answer_and_the_persona_reply_read_the_context_in_order(
         memory_block=EasyInputMessageParam(role="assistant", content="user memory"),
         tone_block=EasyInputMessageParam(role="assistant", content="tone"),
         link_blocks=[EasyInputMessageParam(role="system", content="linked post")],
+        turn_context_block=EasyInputMessageParam(role="user", content="turn context"),
     )
 
     async def built() -> ReplyContext:
@@ -119,19 +120,21 @@ async def test_the_answer_and_the_persona_reply_read_the_context_in_order(
     qa_input, persona_input = _recorded(cog).responses.create_inputs
     assert [cast("EasyInputMessageParam", item)["content"] for item in qa_input] == [
         render_capabilities_block(config=cog.config)["content"],
-        "history",
         "server memory",
         "user memory",
         "tone",
+        "history",
         "reference",
         "linked post",
+        "turn context",
         "current",
     ]
     assert [cast("EasyInputMessageParam", item)["content"] for item in persona_input[:-1]] == [
-        "history",
         "user memory",
         "tone",
+        "history",
         "reference",
+        "turn context",
         "current",
     ]
 
@@ -401,10 +404,10 @@ def test_a_gap_separator_names_only_the_time_that_passed(
 
 
 async def test_render_history_shortens_earlier_replies_and_marks_where_time_passed() -> None:
-    """Earlier replies render as their opening, the latest whole, and long gaps get a separator.
+    """Earlier replies render as their opening, the latest whole, and internal gaps get a separator.
 
     A newer bot post that is not a reply (a command's output) does not take the latest reply's
-    place, and the last separator measures the gap to the message being answered.
+    place; any trailing gap to the current message lives in `turn_context_block`, not `hist_messages`.
     """
     earlier_reply = "早" * (HISTORY_EARLIER_REPLY_MAX_CHARS + 200)
     latest_reply = "晚" * (HISTORY_EARLIER_REPLY_MAX_CHARS + 200)
@@ -428,7 +431,6 @@ async def test_render_history_shortens_earlier_replies_and_marks_where_time_pass
         "==== 3 hours later ====",
         latest_reply,
         shorten_earlier_reply(text="🎰 " + "x" * HISTORY_EARLIER_REPLY_MAX_CHARS),
-        "==== 44 minutes later ====",
     ]
     assert [block["role"] for block in rendered[1:]] == [
         "assistant",
@@ -436,7 +438,6 @@ async def test_render_history_shortens_earlier_replies_and_marks_where_time_pass
         "user",
         "assistant",
         "assistant",
-        "user",
     ]
     assert shorten_earlier_reply(text=earlier_reply).endswith("[… rest of this reply omitted]")
 

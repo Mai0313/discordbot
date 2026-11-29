@@ -86,17 +86,6 @@ COMMON_PROMPT = f"""
     * Never invent user IDs — only use ids that appear in the conversation context or in a provided memory context block (e.g. the server memory's `## 成員稱呼` table or a user's long-term memory).
 {VOICE_INSTRUCTION}"""
 
-REQUEST_TIME_CONTEXT_PROMPT = """
-Current request time:
-* Treat `message_created_at_asia_taipei` as now for this reply.
-* `message_created_at_asia_taipei`: {message_created_at_asia_taipei}
-"""
-
-REQUEST_LOCATION_CONTEXT_PROMPT = """
-Current conversation location:
-* {conversation_location}
-"""
-
 REPLY_PROMPT = f"""
 {PERSONA_CHOICES}
 * Your response should be clear and focused on what the user actually asked. Keep only what they need to know to answer their question, and leave out what they did not ask for — tangents, extra background, competitor comparisons, unasked tips, or everything else a search happened to turn up. Once the question is answered, stop.

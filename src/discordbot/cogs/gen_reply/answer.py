@@ -24,7 +24,6 @@ from openai.types.responses.response_input_image_param import ResponseInputImage
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.memory import MemoryWriteSummary
 from discordbot.typings.models import ModelSettings, SlowModelSettings
-from discordbot.utils.timezone import TAIWAN_TIMEZONE
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.llm_transcript import (
     USAGE_FOOTER_RE,
@@ -39,8 +38,6 @@ from discordbot.cogs.gen_reply.prompts import (
     VIDEO_INSTRUCTION,
     INLINE_IMAGE_INSTRUCTION,
     DEEP_RESEARCH_INSTRUCTION,
-    REQUEST_TIME_CONTEXT_PROMPT,
-    REQUEST_LOCATION_CONTEXT_PROMPT,
     format_identity_model,
 )
 from discordbot.cogs.gen_reply.surface import TurnSurface
@@ -131,31 +128,6 @@ def max_regens_for(candidates: Sequence[ModelSettings]) -> int:
         if (candidate.weight > 0 if isinstance(candidate, SlowModelSettings) else True)
     )
     return max(1, active_count - 1)
-
-
-def build_runtime_instructions(system_prompt: str, message: Message, guild_id: int | None) -> str:
-    """Returns `system_prompt` with per-request conversation-location and time context appended.
-
-    Appends location then time at the end to keep the static prefix cacheable.
-
-    Args:
-        system_prompt (str): Base developer instructions for the turn.
-        message (Message): Source message whose creation timestamp anchors the request time.
-        guild_id (int | None): Guild id from the turn surface, or None in a direct message.
-    """
-    message_created_at_asia_taipei = message.created_at.astimezone(tz=TAIWAN_TIMEZONE)
-    request_time_context = REQUEST_TIME_CONTEXT_PROMPT.format(
-        message_created_at_asia_taipei=message_created_at_asia_taipei.isoformat(timespec="seconds")
-    ).strip()
-    if guild_id is not None:
-        # Id-only: guild names are owner-controlled and `instructions` has developer authority.
-        conversation_location = f"a Discord server (guild id {guild_id})"
-    else:
-        conversation_location = "a Discord direct message (DM)"
-    request_location_context = REQUEST_LOCATION_CONTEXT_PROMPT.format(
-        conversation_location=conversation_location
-    ).strip()
-    return f"{system_prompt}\n\n{request_location_context}\n\n{request_time_context}"
 
 
 def count_media_parts(answer_input: ResponseInputParam) -> int:
@@ -387,12 +359,8 @@ class AnswerTurn(BaseModel):
                     answer_seconds=answer_seconds,
                 ),
             )
-            instructions = build_runtime_instructions(
-                system_prompt=format_identity_model(
-                    system_prompt=system_prompt, model_label=model.name
-                ),
-                message=self.message,
-                guild_id=self.surface.guild_id,
+            instructions = format_identity_model(
+                system_prompt=system_prompt, model_label=model.name
             )
             with logfire.span(
                 f"gen_reply {media_noun} reply", model=model.name, message_id=self.message.id
@@ -729,9 +697,6 @@ class AnswerTurn(BaseModel):
             # Joined string avoids multi-line list formatting in the console exporter.
             markers=",".join(name for name, _instruction, offered in offered_markers if offered),
         )
-        instructions = build_runtime_instructions(
-            system_prompt=system_prompt, message=self.message, guild_id=self.surface.guild_id
-        )
         with logfire.span(
             "gen_reply answer",
             model=resolved_slow_model.name,
@@ -741,7 +706,7 @@ class AnswerTurn(BaseModel):
             full_reply = await self._deliver_qa_answer(
                 streamer=streamer,
                 slow_model=resolved_slow_model,
-                instructions=instructions,
+                instructions=system_prompt,
                 answer_input=answer_input,
                 yt_url=yt_url if use_interactions else None,
             )
