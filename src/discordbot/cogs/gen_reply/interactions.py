@@ -331,6 +331,9 @@ async def adapt_interactions_stream(
                 SimpleNamespace(
                     input_tokens=usage.total_input_tokens or 0,
                     output_tokens=usage.total_output_tokens or 0,
+                    input_tokens_details=SimpleNamespace(
+                        cached_tokens=getattr(usage, "total_cached_tokens", None) or 0
+                    ),
                 )
                 if usage is not None
                 else None

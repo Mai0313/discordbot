@@ -16,9 +16,11 @@ from discordbot.utils.model_pricing import (
     _write_mirror,
     get_token_rates,
     load_model_info,
+    get_token_pricing,
     refresh_model_info,
     get_supported_modalities,
 )
+from discordbot.utils.llm_transcript import render_usage_footer
 
 from tests.helpers.logfire_capture import capture_logs
 
@@ -429,3 +431,51 @@ def test_a_refresh_before_any_load_is_the_warm_up(monkeypatch: pytest.MonkeyPatc
 
     assert get_token_rates(model_name=_MODEL) == (1.0, 2.0)
     assert calls == [MODEL_INFO_URL]
+
+
+def test_cached_token_pricing_uses_cache_rates_and_falls_back_when_none(
+    monkeypatch: pytest.MonkeyPatch, model_price_mirror_isolated: Path
+) -> None:
+    """Cached reads and writes use their own rates when present and fall back to input rate."""
+    table = {
+        "claude-test": {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 5e-6,
+            "cache_read_input_token_cost": 1e-7,
+            "cache_creation_input_token_cost": 1.25e-6,
+        },
+        "gemini/gemini-test": {
+            "input_cost_per_token": 3e-6,
+            "output_cost_per_token": 1e-5,
+            "cache_read_input_token_cost": 1.5e-7,
+        },
+    }
+    model_price_mirror_isolated.write_text(json.dumps(obj=table), encoding="utf-8")
+
+    claude = get_token_pricing(model_name="claude-test")
+    assert claude is not None
+    # 1000 total input = 100 uncached + 800 read + 100 write; 10 output.
+    line, cost = render_usage_footer(
+        model_name="claude-test",
+        label="claude-test",
+        input_tokens=1000,
+        output_tokens=10,
+        cached_tokens=800,
+        cache_write_tokens=100,
+    )
+    expected_claude = 100 * 1e-6 + 800 * 1e-7 + 100 * 1.25e-6 + 10 * 5e-6
+    assert cost == pytest.approx(expected_claude)
+    assert f"${expected_claude:.8f}" in line
+
+    # Gemini has no cache_creation_input_token_cost -> falls back to input_cost_per_token.
+    gemini = get_token_pricing(model_name="gemini-test")
+    assert gemini is not None
+    assert gemini.cache_creation_input_token_cost is None
+    expected_gemini = 100 * 3e-6 + 800 * 1.5e-7 + 100 * 3e-6 + 10 * 1e-5
+    assert gemini.estimate_cost_usd(
+        input_tokens=1000, output_tokens=10, cached_tokens=800, cache_write_tokens=100
+    ) == pytest.approx(expected_gemini)
+    # Clamps uncached tokens to 0 if cached + write ever exceeds input_tokens.
+    assert gemini.estimate_cost_usd(
+        input_tokens=100, output_tokens=0, cached_tokens=200
+    ) == pytest.approx(200 * 1.5e-7)

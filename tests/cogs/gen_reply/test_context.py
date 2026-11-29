@@ -570,7 +570,11 @@ async def test_anchored_history_keeps_shared_prefix_byte_identical_across_turns(
     """Consecutive turns reuse the anchor past 4000 chars without retroactively shortening or degrading."""
     cog = _cog(bot_user_id=BOT_ID)
     m1 = _said(content="q1 " + "a" * 1200, author_id=1, minutes=0)
-    b1 = _said(content="b1 " + "答" * (HISTORY_EARLIER_REPLY_MAX_CHARS + 900) + FOOTER, author_id=BOT_ID, minutes=1)
+    b1 = _said(
+        content="b1 " + "答" * (HISTORY_EARLIER_REPLY_MAX_CHARS + 900) + FOOTER,
+        author_id=BOT_ID,
+        minutes=1,
+    )
     img1 = _image_post(index=1, count=3)
     img1.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=2)
     t1_current = _said(content="q2", author_id=1, minutes=3)
@@ -588,7 +592,9 @@ async def test_anchored_history_keeps_shared_prefix_byte_identical_across_turns(
 
     rendered_2 = await _context_builder(
         cog=cog, message=as_message(fake=t2_current)
-    ).render_history(hist_messages=[as_message(fake=m) for m in (m1, b1, img1, t1_current, b2, img2)])
+    ).render_history(
+        hist_messages=[as_message(fake=m) for m in (m1, b1, img1, t1_current, b2, img2)]
+    )
 
     # Entire Turn 1 history prefix (header + m1 + b1 whole + img1 with files) is byte-identical!
     assert rendered_2[: len(rendered_1)] == rendered_1

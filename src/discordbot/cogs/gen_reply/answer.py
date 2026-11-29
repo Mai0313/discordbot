@@ -130,6 +130,91 @@ def max_regens_for(candidates: Sequence[ModelSettings]) -> int:
     return max(1, active_count - 1)
 
 
+def _is_non_empty_input_item(item: EasyInputMessageParam) -> bool:
+    """Returns whether `item` carries non-empty text or content parts."""
+    return bool(item.get("content", ""))
+
+
+def _last_non_empty_index(items: ResponseInputParam, start: int, end: int) -> int | None:
+    """Returns the last index in `[start, end)` whose input item carries non-empty content."""
+    for idx in range(min(len(items), end) - 1, start - 1, -1):
+        if _is_non_empty_input_item(item=cast("EasyInputMessageParam", items[idx])):
+            return idx
+    return None
+
+
+def _anthropic_cache_breakpoint_indices(
+    items: ResponseInputParam, context: ReplyContext, include_capabilities: bool
+) -> set[int]:
+    """Returns up to 3 prefix-boundary indices in `items` for Anthropic ephemeral caching."""
+    mark_indices: set[int] = set()
+    offset = 1 if include_capabilities else 0
+    if include_capabilities and items:
+        mark_indices.add(0)
+
+    server_idx: int | None = None
+    if include_capabilities and context.server_memory_block is not None:
+        server_idx = offset
+        offset += 1
+
+    user_mem_count = int(context.memory_block is not None) + int(context.tone_block is not None)
+    user_mem_last_idx = offset + user_mem_count - 1 if user_mem_count else None
+    offset += user_mem_count
+
+    memory_mark = (
+        server_idx if (include_capabilities and server_idx is not None) else user_mem_last_idx
+    )
+    if memory_mark is not None:
+        mark_indices.add(memory_mark)
+
+    hist_mark = _last_non_empty_index(
+        items=items, start=offset, end=offset + len(context.hist_messages)
+    )
+    if hist_mark is not None:
+        mark_indices.add(hist_mark)
+    elif include_capabilities and user_mem_last_idx is not None:
+        mark_indices.add(user_mem_last_idx)
+
+    return mark_indices
+
+
+def apply_anthropic_cache_control(
+    items: ResponseInputParam, context: ReplyContext, include_capabilities: bool = True
+) -> ResponseInputParam:
+    """Returns a shallow-copied input list with up to 3 Anthropic ephemeral cache breakpoints.
+
+    Marks prefix boundaries without mutating `context`'s stored items:
+    - QA (`include_capabilities=True`): (1) `capabilities` (`items[0]`), (2) `server_memory_block`
+      if present else the last of `(memory_block, tone_block)`, and (3) the last non-empty item in
+      `hist_messages` (else the last of `(memory_block, tone_block)` if not yet marked).
+    - Media persona (`include_capabilities=False`): up to 2 marks on the last of
+      `(memory_block, tone_block)` and the last non-empty `hist_messages` item.
+
+    Combined with top-level `extra_body={"cache_control": {"type": "ephemeral"}}`, this stays
+    within Anthropic's 4-breakpoint cap.
+
+    Args:
+        items (ResponseInputParam): Assembled input items from `answer_input` or `persona_input`.
+        context (ReplyContext): Context describing the section counts in `items`.
+        include_capabilities (bool): True for `answer_input`, False for `persona_input`.
+    """
+    mark_indices = _anthropic_cache_breakpoint_indices(
+        items=items, context=context, include_capabilities=include_capabilities
+    )
+    result: list[object] = []
+    for idx, raw_item in enumerate(items):
+        if idx in mark_indices and _is_non_empty_input_item(
+            item=cast("EasyInputMessageParam", raw_item)
+        ):
+            result.append({
+                **cast("dict[str, object]", raw_item),
+                "cache_control": {"type": "ephemeral"},
+            })
+        else:
+            result.append(raw_item)
+    return cast("ResponseInputParam", result)
+
+
 def count_media_parts(answer_input: ResponseInputParam) -> int:
     """Returns the number of `input_file` and `input_image` parts in `answer_input`.
 
@@ -362,6 +447,10 @@ class AnswerTurn(BaseModel):
             instructions = format_identity_model(
                 system_prompt=system_prompt, model_label=model.name
             )
+            if model.is_claude:
+                response_input = apply_anthropic_cache_control(
+                    items=response_input, context=context, include_capabilities=False
+                )
             with logfire.span(
                 f"gen_reply {media_noun} reply", model=model.name, message_id=self.message.id
             ):
@@ -369,14 +458,8 @@ class AnswerTurn(BaseModel):
 
                     async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
                         """Issues the persona-reply request inside the stream helper."""
-                        return await self.toolkit.openai_client.responses.create(
-                            model=model.name,
-                            instructions=instructions,
-                            input=response_input,
-                            reasoning=model.reasoning,
-                            stream=True,
-                            service_tier="auto",
-                            extra_headers={"x-litellm-end-user-id": self.message.author.name},
+                        return await self._create_persona_stream(
+                            model=model, instructions=instructions, response_input=response_input
                         )
 
                     await stream_answer(streamer=streamer, open_stream=open_stream)
@@ -384,14 +467,8 @@ class AnswerTurn(BaseModel):
 
                     async def fetch_response() -> Response:
                         """Issues the non-streaming persona-reply request."""
-                        return await self.toolkit.openai_client.responses.create(
-                            model=model.name,
-                            instructions=instructions,
-                            input=response_input,
-                            reasoning=model.reasoning,
-                            stream=False,
-                            service_tier="auto",
-                            extra_headers={"x-litellm-end-user-id": self.message.author.name},
+                        return await self._create_persona_response(
+                            model=model, instructions=instructions, response_input=response_input
                         )
 
                     await complete_responses_answer(streamer=streamer, fetch=fetch_response)
@@ -500,6 +577,162 @@ class AnswerTurn(BaseModel):
             return "no-gemini-key"
         return None
 
+    async def _create_persona_stream(
+        self, model: ModelSettings, instructions: str, response_input: ResponseInputParam
+    ) -> AsyncIterator[ResponseStreamEvent]:
+        """Issues a streaming media-persona Responses call with provider-gated prompt caching."""
+        headers = {"x-litellm-end-user-id": self.message.author.name}
+        if model.is_claude:
+            return await self.toolkit.openai_client.responses.create(
+                model=model.name,
+                instructions=instructions,
+                input=response_input,
+                reasoning=model.reasoning,
+                stream=True,
+                service_tier="auto",
+                extra_headers=headers,
+                extra_body={"cache_control": {"type": "ephemeral"}},
+            )
+        if model.is_openai:
+            return await self.toolkit.openai_client.responses.create(
+                model=model.name,
+                instructions=instructions,
+                input=response_input,
+                reasoning=model.reasoning,
+                stream=True,
+                service_tier="auto",
+                extra_headers=headers,
+                prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
+            )
+        return await self.toolkit.openai_client.responses.create(
+            model=model.name,
+            instructions=instructions,
+            input=response_input,
+            reasoning=model.reasoning,
+            stream=True,
+            service_tier="auto",
+            extra_headers=headers,
+        )
+
+    async def _create_persona_response(
+        self, model: ModelSettings, instructions: str, response_input: ResponseInputParam
+    ) -> Response:
+        """Issues a non-streaming media-persona Responses call with provider-gated prompt caching."""
+        headers = {"x-litellm-end-user-id": self.message.author.name}
+        if model.is_claude:
+            return await self.toolkit.openai_client.responses.create(
+                model=model.name,
+                instructions=instructions,
+                input=response_input,
+                reasoning=model.reasoning,
+                stream=False,
+                service_tier="auto",
+                extra_headers=headers,
+                extra_body={"cache_control": {"type": "ephemeral"}},
+            )
+        if model.is_openai:
+            return await self.toolkit.openai_client.responses.create(
+                model=model.name,
+                instructions=instructions,
+                input=response_input,
+                reasoning=model.reasoning,
+                stream=False,
+                service_tier="auto",
+                extra_headers=headers,
+                prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
+            )
+        return await self.toolkit.openai_client.responses.create(
+            model=model.name,
+            instructions=instructions,
+            input=response_input,
+            reasoning=model.reasoning,
+            stream=False,
+            service_tier="auto",
+            extra_headers=headers,
+        )
+
+    async def _create_qa_stream(
+        self, model: ModelSettings, instructions: str, answer_input: ResponseInputParam
+    ) -> AsyncIterator[ResponseStreamEvent]:
+        """Issues a streaming QA Responses call with provider-gated prompt caching."""
+        headers = {"x-litellm-end-user-id": self.message.author.name}
+        tools = list(model.tools)
+        if model.is_claude:
+            return await self.toolkit.openai_client.responses.create(
+                model=model.name,
+                instructions=instructions,
+                input=answer_input,
+                reasoning=model.reasoning,
+                tools=tools,
+                stream=True,
+                service_tier="auto",
+                extra_headers=headers,
+                extra_body={"cache_control": {"type": "ephemeral"}},
+            )
+        if model.is_openai:
+            return await self.toolkit.openai_client.responses.create(
+                model=model.name,
+                instructions=instructions,
+                input=answer_input,
+                reasoning=model.reasoning,
+                tools=tools,
+                stream=True,
+                service_tier="auto",
+                extra_headers=headers,
+                prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
+            )
+        return await self.toolkit.openai_client.responses.create(
+            model=model.name,
+            instructions=instructions,
+            input=answer_input,
+            reasoning=model.reasoning,
+            tools=tools,
+            stream=True,
+            service_tier="auto",
+            extra_headers=headers,
+        )
+
+    async def _create_qa_response(
+        self, model: ModelSettings, instructions: str, answer_input: ResponseInputParam
+    ) -> Response:
+        """Issues a non-streaming QA Responses call with provider-gated prompt caching."""
+        headers = {"x-litellm-end-user-id": self.message.author.name}
+        tools = list(model.tools)
+        if model.is_claude:
+            return await self.toolkit.openai_client.responses.create(
+                model=model.name,
+                instructions=instructions,
+                input=answer_input,
+                reasoning=model.reasoning,
+                tools=tools,
+                stream=False,
+                service_tier="auto",
+                extra_headers=headers,
+                extra_body={"cache_control": {"type": "ephemeral"}},
+            )
+        if model.is_openai:
+            return await self.toolkit.openai_client.responses.create(
+                model=model.name,
+                instructions=instructions,
+                input=answer_input,
+                reasoning=model.reasoning,
+                tools=tools,
+                stream=False,
+                service_tier="auto",
+                extra_headers=headers,
+                prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
+            )
+        return await self.toolkit.openai_client.responses.create(
+            model=model.name,
+            instructions=instructions,
+            input=answer_input,
+            reasoning=model.reasoning,
+            tools=tools,
+            stream=False,
+            service_tier="auto",
+            extra_headers=headers,
+        )
+
     async def _deliver_qa_answer(
         self,
         streamer: ResponseStreamer,
@@ -522,15 +755,8 @@ class AnswerTurn(BaseModel):
                         effort=slow_model.effort,
                         tool_use=streamer.tool_use,
                     )
-                return await self.toolkit.openai_client.responses.create(
-                    model=slow_model.name,
-                    instructions=instructions,
-                    input=answer_input,
-                    reasoning=slow_model.reasoning,
-                    tools=list(slow_model.tools),
-                    stream=True,
-                    service_tier="auto",
-                    extra_headers={"x-litellm-end-user-id": self.message.author.name},
+                return await self._create_qa_stream(
+                    model=slow_model, instructions=instructions, answer_input=answer_input
                 )
 
             return await stream_answer(streamer=streamer, open_stream=open_stream)
@@ -550,15 +776,8 @@ class AnswerTurn(BaseModel):
 
         async def fetch_response() -> Response:
             """Issues the non-streaming Responses answer inside the delivery window."""
-            return await self.toolkit.openai_client.responses.create(
-                model=slow_model.name,
-                instructions=instructions,
-                input=answer_input,
-                reasoning=slow_model.reasoning,
-                tools=list(slow_model.tools),
-                stream=False,
-                service_tier="auto",
-                extra_headers={"x-litellm-end-user-id": self.message.author.name},
+            return await self._create_qa_response(
+                model=slow_model, instructions=instructions, answer_input=answer_input
             )
 
         return await complete_responses_answer(streamer=streamer, fetch=fetch_response)
@@ -632,6 +851,10 @@ class AnswerTurn(BaseModel):
             else None
         )
         use_interactions = yt_url is not None and decline_reason is None
+        if resolved_slow_model.is_claude and not use_interactions:
+            answer_input = apply_anthropic_cache_control(
+                items=answer_input, context=context, include_capabilities=True
+            )
         backend: Literal["responses", "interactions"] = (
             "interactions" if use_interactions else "responses"
         )

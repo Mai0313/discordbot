@@ -15,9 +15,13 @@ from openai.types.responses.response_input_text_param import ResponseInputTextPa
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
+from discordbot.typings.models import ModelSettings, SlowModelSettings, RuntimeModelCatalog
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
-from discordbot.cogs.gen_reply.answer import AnswerTurn, count_media_parts
+from discordbot.cogs.gen_reply.answer import (
+    AnswerTurn,
+    count_media_parts,
+    apply_anthropic_cache_control,
+)
 from discordbot.services.memory.store import user_scope, server_scope
 from discordbot.cogs.gen_reply.context import ReplyContext, render_turn_context_block
 from discordbot.cogs.gen_reply.surface import TurnSurface
@@ -486,3 +490,149 @@ async def test_media_persona_reply_drops_forbidden_trace_and_keeps_not_found_tra
     assert fields["error_type"] == type(failure).__name__
     assert "code" in fields
     assert ("_exc_info" in fields) is expected_trace
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected"),
+    [
+        ("gpt-5.4", True),
+        ("openai/gpt-5.4", True),
+        ("o1", True),
+        ("o1-mini", True),
+        ("o3", True),
+        ("o3-mini", True),
+        ("o4-mini", True),
+        ("grok-4", False),
+        ("gemini-4-neon", False),
+        ("claude-sonnet-5-5", False),
+        ("o365-custom", False),
+    ],
+)
+def test_model_settings_is_openai(model_name: str, expected: bool) -> None:
+    """`is_openai` matches OpenAI GPT / o-series models and never matches Grok/Gemini/Claude."""
+    assert ModelSettings(name=model_name).is_openai is expected
+
+
+def test_apply_anthropic_cache_control_marks_prefix_without_mutating_context() -> None:
+    """Marks at most 3 QA boundaries (skipping empty history items) without mutating context."""
+    hist_non_empty = EasyInputMessageParam(role="assistant", content="earlier reply")
+    hist_empty = EasyInputMessageParam(role="user", content="")
+    server_mem = EasyInputMessageParam(role="user", content="server mem")
+    user_mem = EasyInputMessageParam(role="user", content="user mem")
+    tone = EasyInputMessageParam(role="user", content="tone")
+    context = ReplyContext(
+        server_memory_block=server_mem,
+        memory_block=user_mem,
+        tone_block=tone,
+        hist_messages=[hist_non_empty, hist_empty],
+        current_message=[EasyInputMessageParam(role="user", content="now")],
+    )
+    raw_items = context.answer_input(config=_config_stub())
+
+    marked = apply_anthropic_cache_control(
+        items=raw_items, context=context, include_capabilities=True
+    )
+    marked_indices = [
+        i for i, item in enumerate(marked) if "cache_control" in cast("dict[str, object]", item)
+    ]
+    # Index 0 = capabilities, 1 = server_memory_block, 4 = hist_non_empty (skipping empty idx 5).
+    assert marked_indices == [0, 1, 4]
+    # Original context dicts must stay unmutated (used later by memory review).
+    assert "cache_control" not in cast("dict[str, object]", server_mem)
+    assert "cache_control" not in cast("dict[str, object]", hist_non_empty)
+
+    # Media persona marks at most 2 items: last of (memory_block, tone_block) + last non-empty hist.
+    persona_raw = context.persona_input()
+    persona_marked = apply_anthropic_cache_control(
+        items=persona_raw, context=context, include_capabilities=False
+    )
+    persona_marked_indices = [
+        i
+        for i, item in enumerate(persona_marked)
+        if "cache_control" in cast("dict[str, object]", item)
+    ]
+    # Index 1 = tone_block, 2 = hist_non_empty (skipping empty idx 3).
+    assert persona_marked_indices == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expect_extra_body", "expect_cache_key", "expect_item_marks"),
+    [
+        ("claude-sonnet-5-5", {"cache_control": {"type": "ephemeral"}}, None, True),
+        ("gpt-5.4", None, "discordbot:ch:456", False),
+        ("gemini-4-neon", None, None, False),
+        ("grok-4", None, None, False),
+    ],
+    ids=["claude", "openai", "gemini", "grok"],
+)
+@pytest.mark.usefixtures("no_memory_review")
+async def test_provider_gated_prompt_caching_on_qa_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    expect_extra_body: dict[str, object] | None,
+    expect_cache_key: str | None,
+    expect_item_marks: bool,
+) -> None:
+    """QA dispatches Anthropic cache_control, OpenAI prompt_cache_key, and nothing for Gemini/Grok."""
+    cog = _cog()
+    cog.config = _config_stub()
+    _install_streamer(monkeypatch=monkeypatch)
+    message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
+    message.channel.id = 456
+    context = ReplyContext(
+        hist_messages=[EasyInputMessageParam(role="user", content="prev")],
+        current_message=[EasyInputMessageParam(role="user", content="now")],
+    )
+
+    await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+        system_prompt="SYS",
+        context=context,
+        slow_model=SlowModelSettings(name=model_name, effort="medium"),
+    )
+
+    rec = _recorded(cog).responses
+    assert rec.create_extra_bodies == [expect_extra_body]
+    assert rec.create_prompt_cache_keys == [expect_cache_key]
+    has_marks = any(
+        "cache_control" in cast("dict[str, object]", item) for item in rec.create_inputs[0]
+    )
+    assert has_marks is expect_item_marks
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_cached_token_usage_is_captured_and_logged_on_finalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ResponseStreamer captures cached_tokens and cache_write_tokens and logs them on finalize."""
+    cog = _cog()
+    cog.config = _config_stub()
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="cached ok"),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(
+                    model="claude-haiku-5-5",
+                    usage=SimpleNamespace(
+                        input_tokens=1000,
+                        output_tokens=20,
+                        output_tokens_details=None,
+                        input_tokens_details=SimpleNamespace(
+                            cached_tokens=800, cache_write_tokens=100
+                        ),
+                    ),
+                    output=[],
+                ),
+            ),
+        ]
+    ]
+    message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
+    await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+        system_prompt="SYS", context=ReplyContext()
+    )
+
+    finalized = next(fields for text, fields in logged if text == "gen_reply reply finalized")
+    assert finalized["input_tokens"] == 1000
+    assert finalized["cached_tokens"] == 800
+    assert finalized["cache_write_tokens"] == 100

@@ -38,7 +38,8 @@ class HistoryWindowAnchor(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     anchor_message_id: int = Field(
-        ..., description="Oldest Discord message id pinned at the start of the active history window."
+        ...,
+        description="Oldest Discord message id pinned at the start of the active history window.",
     )
     shortened_ids: frozenset[int] = Field(
         default_factory=frozenset,

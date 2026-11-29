@@ -349,6 +349,8 @@ class FakeResponses:
         self.create_inputs: list[ResponseInputParam | str] = []
         self.create_tools: list[list[object] | None] = []
         self.create_reasonings: list[dict[str, str]] = []
+        self.create_extra_bodies: list[dict[str, object] | None] = []
+        self.create_prompt_cache_keys: list[str | None] = []
         self.parse_models: list[str] = []
         self.parse_instructions: list[str] = []
         self.parse_inputs: list[ResponseInputParam] = []
@@ -376,6 +378,8 @@ class FakeResponses:
         extra_headers: dict[str, str],
         stream: bool = False,
         tools: list[object] | None = None,
+        extra_body: dict[str, object] | None = None,
+        prompt_cache_key: str | None = None,
     ) -> object:
         """Records the call; returns a streamed event iterator or non-stream output."""
         del service_tier, extra_headers
@@ -385,6 +389,8 @@ class FakeResponses:
         self.create_inputs.append(input)
         self.create_streams.append(stream)
         self.create_tools.append(tools)
+        self.create_extra_bodies.append(extra_body)
+        self.create_prompt_cache_keys.append(prompt_cache_key)
         if stream:
             events = (
                 self.stream_queue.pop(0) if self.stream_queue else list(_default_turn_events())

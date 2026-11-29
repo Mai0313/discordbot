@@ -214,6 +214,12 @@ class ResponseStreamer(BaseModel):
     )
     input_tokens: int = Field(default=0, description="Input tokens reported by the stream.")
     output_tokens: int = Field(default=0, description="Output tokens reported by the stream.")
+    cached_tokens: int = Field(
+        default=0, description="Cached input read tokens reported by the stream."
+    )
+    cache_write_tokens: int = Field(
+        default=0, description="Cache-creation input tokens reported by the stream."
+    )
     memory_lookups: MemoryCredits = Field(
         default_factory=MemoryCredits,
         description="Credits for the users whose stored memory was injected, for the footer.",
@@ -285,13 +291,15 @@ class ResponseStreamer(BaseModel):
         """Returns elapsed seconds from streamer creation through stream completion."""
         return self._answer_seconds
 
-    def populate_answer(
+    def populate_answer(  # noqa: PLR0913 -- mirrors completed response fields and token counters
         self,
         text: str,
         reasoning: str = "",
         model_name: str = "",
         input_tokens: int = 0,
         output_tokens: int = 0,
+        cached_tokens: int = 0,
+        cache_write_tokens: int = 0,
     ) -> None:
         """Populates completed non-streaming answer state and stamps elapsed answer latency.
 
@@ -301,11 +309,15 @@ class ResponseStreamer(BaseModel):
             model_name (str): Model name reported by the completed response.
             input_tokens (int): Billed input tokens reported by the response.
             output_tokens (int): Billed output tokens reported by the response.
+            cached_tokens (int): Cached input read tokens reported by the response.
+            cache_write_tokens (int): Cache-creation input tokens reported by the response.
         """
         if model_name:
             self.model_name = model_name
         self.input_tokens += input_tokens
         self.output_tokens += output_tokens
+        self.cached_tokens += cached_tokens
+        self.cache_write_tokens += cache_write_tokens
         cleaned_reasoning = reasoning.lstrip("\n")
         if cleaned_reasoning:
             self.reasoning_content = cleaned_reasoning
@@ -491,10 +503,13 @@ class ResponseStreamer(BaseModel):
         return True
 
     def _record_usage(self, usage: ResponseUsage | None) -> None:
-        """Accumulates billed token counts from a terminal response event."""
+        """Accumulates billed token counts (including prompt-cache counters) from a terminal event."""
         if usage is not None:
             self.input_tokens += usage.input_tokens
             self.output_tokens += usage.output_tokens
+            details = getattr(usage, "input_tokens_details", None)
+            self.cached_tokens += getattr(details, "cached_tokens", None) or 0
+            self.cache_write_tokens += getattr(details, "cache_write_tokens", None) or 0
 
     def _raise_failed_response(self, response: Response) -> NoReturn:
         """Records model and usage from a failed response event and raises `AnswerStreamError`."""
@@ -561,6 +576,8 @@ class ResponseStreamer(BaseModel):
             label=label,
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
+            cached_tokens=self.cached_tokens,
+            cache_write_tokens=self.cache_write_tokens,
         )
 
         self.stored_content = CODED_MENTION_RE.sub(r"\1", self.stored_content)
@@ -622,6 +639,8 @@ class ResponseStreamer(BaseModel):
             answer_seconds=self._answer_seconds,
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
+            cached_tokens=self.cached_tokens,
+            cache_write_tokens=self.cache_write_tokens,
             cost=cost,
             web_search_queries=self.tool_use.web_search_queries,
             url_fetches=self.tool_use.url_fetches,

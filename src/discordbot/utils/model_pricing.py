@@ -41,10 +41,65 @@ class ModelPriceEntry(BaseModel):
     output_cost_per_token: float = Field(
         default=0.0, description="Per-token output price in USD; 0.0 when the entry lists none."
     )
+    cache_read_input_token_cost: float | None = Field(
+        default=None,
+        description="Per-token cached input read price in USD; None falls back to input rate.",
+    )
+    cache_creation_input_token_cost: float | None = Field(
+        default=None,
+        description="Per-token cache write input price in USD; None falls back to input rate.",
+    )
     supported_modalities: list[str] | None = Field(
         default=None,
         description="Input modalities the model accepts; None when the entry lists none.",
     )
+
+
+class TokenPricing(BaseModel):
+    """Per-token USD rates for one model, including prompt-cache read and write rates."""
+
+    model_config = ConfigDict(frozen=True)
+
+    input_cost_per_token: float = Field(..., description="Per-token uncached input price in USD.")
+    output_cost_per_token: float = Field(..., description="Per-token output price in USD.")
+    cache_read_input_token_cost: float | None = Field(
+        default=None,
+        description="Per-token cached input read price in USD, or None to fall back to input rate.",
+    )
+    cache_creation_input_token_cost: float | None = Field(
+        default=None,
+        description="Per-token cache write input price in USD, or None to fall back to input rate.",
+    )
+
+    def estimate_cost_usd(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        cached_tokens: int = 0,
+        cache_write_tokens: int = 0,
+    ) -> float:
+        """Returns estimated USD cost, pricing cached and cache-write tokens at their own rates.
+
+        Assumes `input_tokens` includes `cached_tokens` and `cache_write_tokens` (matching
+        LiteLLM Responses API and Google Interactions usage accounting).
+        """
+        uncached_input = max(0, input_tokens - cached_tokens - cache_write_tokens)
+        cache_read_rate = (
+            self.cache_read_input_token_cost
+            if self.cache_read_input_token_cost is not None
+            else self.input_cost_per_token
+        )
+        cache_write_rate = (
+            self.cache_creation_input_token_cost
+            if self.cache_creation_input_token_cost is not None
+            else self.input_cost_per_token
+        )
+        return (
+            self.input_cost_per_token * uncached_input
+            + cache_read_rate * cached_tokens
+            + cache_write_rate * cache_write_tokens
+            + self.output_cost_per_token * output_tokens
+        )
 
 
 class _LoadedTable(BaseModel):
@@ -272,6 +327,23 @@ def get_token_rates(model_name: str) -> tuple[float, float] | None:
     if info is None:
         return None
     return info.input_cost_per_token, info.output_cost_per_token
+
+
+def get_token_pricing(model_name: str) -> TokenPricing | None:
+    """Returns full `TokenPricing` (including cache rates) for `model_name`, or None if unknown.
+
+    Args:
+        model_name (str): Model identifier to look up in the cached price table.
+    """
+    info = _price_entry(model_name=model_name)
+    if info is None:
+        return None
+    return TokenPricing(
+        input_cost_per_token=info.input_cost_per_token,
+        output_cost_per_token=info.output_cost_per_token,
+        cache_read_input_token_cost=info.cache_read_input_token_cost,
+        cache_creation_input_token_cost=info.cache_creation_input_token_cost,
+    )
 
 
 def get_supported_modalities(model_name: str) -> set[str]:

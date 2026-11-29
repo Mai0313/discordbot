@@ -27,11 +27,7 @@ from google.antigravity.types import Text, Thought, ToolCall
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.timezone import TAIWAN_TIMEZONE
-from discordbot.cogs.gen_reply.prompts import (
-    COMMON_PROMPT,
-    PERSONA_CHOICES,
-    format_identity_model,
-)
+from discordbot.cogs.gen_reply.prompts import COMMON_PROMPT, PERSONA_CHOICES, format_identity_model
 
 console = Console()
 config = LLMConfig()

@@ -5,7 +5,7 @@ import re
 from openai.types.responses.response_input_param import EasyInputMessageParam
 from openai.types.responses.response_input_text_param import ResponseInputTextParam
 
-from discordbot.utils.model_pricing import get_token_rates
+from discordbot.utils.model_pricing import get_token_pricing
 
 # Strips bot usage footers (plus optional leading ✏️/🩹 memory notes from
 # `cogs/gen_reply/status_marks.py` and trailing subtext lines such as owner credit and feedback
@@ -22,8 +22,13 @@ _ID_PREFIX_LOOKALIKE_RE = re.compile(r"\[\s*id\s*:", flags=re.IGNORECASE)
 FORWARDED_MESSAGE_MARKER = "[forwarded message]"
 
 
-def render_usage_footer(
-    model_name: str, label: str, input_tokens: int, output_tokens: int
+def render_usage_footer(  # noqa: PLR0913 -- carries total, cached, and cache-write token counters
+    model_name: str,
+    label: str,
+    input_tokens: int,
+    output_tokens: int,
+    cached_tokens: int = 0,
+    cache_write_tokens: int = 0,
 ) -> tuple[str, float | None]:
     """Returns the usage footer line and its USD cost, or None when `model_name` has no rate.
 
@@ -33,15 +38,21 @@ def render_usage_footer(
     Args:
         model_name (str): Model identifier used to look up token rates.
         label (str): Display model label shown in the footer line.
-        input_tokens (int): Input tokens reported by the request.
+        input_tokens (int): Total input tokens reported by the request (including cached/write).
         output_tokens (int): Output tokens reported by the request.
+        cached_tokens (int): Cached input tokens billed at the cache-read rate.
+        cache_write_tokens (int): Cache-creation input tokens billed at the cache-write rate.
     """
     line = f"-# {label} · ⬆ {input_tokens:,} ⬇ {output_tokens:,}"
-    rates = get_token_rates(model_name=model_name)
-    if rates is None:
+    pricing = get_token_pricing(model_name=model_name)
+    if pricing is None:
         return line, None
-    input_rate, output_rate = rates
-    cost = input_rate * input_tokens + output_rate * output_tokens
+    cost = pricing.estimate_cost_usd(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
+        cache_write_tokens=cache_write_tokens,
+    )
     return f"{line} · ${cost:.8f}", cost
 
 
