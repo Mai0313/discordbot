@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Literal
 import asyncio
 from datetime import UTC, datetime, timedelta
 from mimetypes import guess_type
+from urllib.parse import urlsplit
 
 import logfire
 from nextcord import Embed, Message, Attachment, StickerItem, MessageSnapshot
@@ -22,6 +23,7 @@ from discordbot.typings.media import (
 from discordbot.typings.models import RuntimeModelCatalog
 from discordbot.utils.mentions import bot_mention_pattern
 from discordbot.utils.model_pricing import get_supported_modalities
+from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, embed_spacer_url
 from discordbot.utils.llm_transcript import (
     USAGE_FOOTER_RE,
     FORWARDED_MESSAGE_MARKER,
@@ -47,6 +49,14 @@ if TYPE_CHECKING:
 type AttachmentCache = BoundedLRU[
     tuple[int, datetime | None, tuple[int | str, ...]], tuple[datetime, list[RenderedPart]]
 ]
+
+
+def _is_embed_spacer_url(url: str) -> bool:
+    """Returns True when `url` points to the bot's transparent embed width spacer."""
+    return (
+        url == embed_spacer_url()
+        or urlsplit(url=url).path.rsplit("/", 1)[-1] == DEFAULT_EMBED_SPACER_FILENAME
+    )
 
 
 def shorten_earlier_reply(text: str) -> str:
@@ -205,16 +215,16 @@ class MessageInputBuilder(BaseModel):
             attachments=list(message.attachments),
             stickers=list(message.stickers),
             embeds=list(message.embeds),
-            drop_own_voice=is_own_message,
+            is_own_message=is_own_message,
         )
-        # Snapshots carry no author, so drop_own_voice stays False; stickers live on sticker_items.
+        # Snapshots carry no author, so is_own_message stays False; stickers live on sticker_items.
         for snapshot in message.snapshots:
             sources.extend(
                 self._sources_from_parts(
                     attachments=list(snapshot.attachments),
                     stickers=list(snapshot.sticker_items),
                     embeds=list(snapshot.embeds),
-                    drop_own_voice=False,
+                    is_own_message=False,
                 )
             )
         return sources
@@ -224,13 +234,16 @@ class MessageInputBuilder(BaseModel):
         attachments: list[Attachment],
         stickers: list[StickerItem],
         embeds: list[Embed],
-        drop_own_voice: bool,
+        is_own_message: bool,
     ) -> list[AttachmentSource]:
         """Classifies one message or snapshot's attachments, stickers, and embeds into sources."""
         sources: list[AttachmentSource] = []
         for attachment in attachments:
-            # Skip the bot's own voice clip; its text is already in the transcript.
-            if drop_own_voice and attachment.filename == VOICE_REPLY_FILENAME:
+            # Skip the bot's own voice clip (already in transcript) and transparent embed spacer.
+            if is_own_message and attachment.filename in {
+                VOICE_REPLY_FILENAME,
+                DEFAULT_EMBED_SPACER_FILENAME,
+            }:
                 continue
             content_type = attachment_mime(attachment=attachment)
             sources.append(
@@ -257,6 +270,12 @@ class MessageInputBuilder(BaseModel):
         for embed in embeds:
             for media in (embed.image, embed.thumbnail):
                 if media and (url := media.proxy_url or media.url):
+                    if is_own_message and any(
+                        _is_embed_spacer_url(url=candidate)
+                        for candidate in (media.proxy_url, media.url)
+                        if candidate
+                    ):
+                        continue
                     sources.append(
                         AttachmentSource(
                             handle=url,

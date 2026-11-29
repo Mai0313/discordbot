@@ -15,6 +15,7 @@ from discordbot.typings.llm import LLMConfig
 from discordbot.typings.media import LoadedMedia, RenderedPart, RenderedAttachment
 from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
+from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, embed_spacer_url
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE, FORWARDED_MESSAGE_MARKER
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.typings.context_budgets import MAX_INLINE_ATTACHMENT_BYTES
@@ -107,6 +108,99 @@ def test_collect_sources_keeps_bot_own_music_clip() -> None:
     assert [
         s.cache_key for s in builder.collect_attachment_sources(message=as_message(fake=bot_msg))
     ] == [1]
+
+
+def test_collect_sources_skips_bot_own_embed_spacer() -> None:
+    """The bot's own transparent embed spacer is skipped in attachments and embeds; others survive."""
+    builder = _media_builder()  # bot user id 999
+
+    attachment_url_embed = Embed(description="aligned")
+    attachment_url_embed.set_image(url=embed_spacer_url())
+    cdn_spacer_embed = Embed.from_dict(
+        data={
+            "description": "cdn spacer",
+            "image": {
+                "url": f"https://cdn.discordapp.com/attachments/1/2/{DEFAULT_EMBED_SPACER_FILENAME}?ex=abc",
+                "proxy_url": f"https://media.discordapp.net/attachments/1/2/{DEFAULT_EMBED_SPACER_FILENAME}?ex=abc&format=webp",
+            },
+            "thumbnail": {
+                "url": f"https://cdn.discordapp.com/attachments/1/2/{DEFAULT_EMBED_SPACER_FILENAME}#frag"
+            },
+        }
+    )
+    real_image_url = "https://cdn.discordapp.com/attachments/1/2/card_image_1.png?ex=abc"
+    real_image_embed = Embed(description="card")
+    real_image_embed.set_image(url=real_image_url)
+
+    bot_msg = FakeMessage(author=FakeAuthor(bot=True, user_id=999))
+    bot_msg.attachments = [
+        FakeAttachment(
+            filename=DEFAULT_EMBED_SPACER_FILENAME, content_type="image/png", attachment_id=1
+        ),
+        FakeAttachment(
+            filename="balance_leaderboard.png", content_type="image/png", attachment_id=2
+        ),
+    ]
+    bot_msg.embeds = [attachment_url_embed, cdn_spacer_embed, real_image_embed]
+
+    # Only the real attachment and real embed image survive; all spacer forms are skipped.
+    assert [
+        s.cache_key for s in builder.collect_attachment_sources(message=as_message(fake=bot_msg))
+    ] == [2, real_image_url]
+
+    # A human message carrying the same filename or CDN URL is NOT skipped.
+    user_embed = Embed()
+    user_spacer_url = (
+        f"https://cdn.discordapp.com/attachments/1/2/{DEFAULT_EMBED_SPACER_FILENAME}?ex=abc"
+    )
+    user_embed.set_image(url=user_spacer_url)
+    user_msg = FakeMessage(author=FakeAuthor(user_id=1))
+    user_msg.attachments = [
+        FakeAttachment(
+            filename=DEFAULT_EMBED_SPACER_FILENAME, content_type="image/png", attachment_id=3
+        )
+    ]
+    user_msg.embeds = [user_embed]
+    assert [
+        s.cache_key for s in builder.collect_attachment_sources(message=as_message(fake=user_msg))
+    ] == [3, user_spacer_url]
+
+
+async def test_bot_error_embed_with_only_spacer_keeps_assistant_role_and_zero_media_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bot error embed carrying only `embed_spacer.png` stays `role=assistant` with 0 media slots."""
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image"},
+    )
+    builder = _media_builder()  # bot user id 999
+
+    error_embed = Embed(title="Error", description="Something went wrong")
+    error_embed.set_image(url=embed_spacer_url())
+    bot_msg = FakeMessage(content="", author=FakeAuthor(bot=True, user_id=999))
+    bot_msg.embeds = [error_embed]
+    bot_msg.attachments = [
+        FakeAttachment(
+            filename=DEFAULT_EMBED_SPACER_FILENAME,
+            content_type="image/png",
+            payload=_png_bytes(),
+            attachment_id=1,
+        )
+    ]
+
+    discord_msg = as_message(fake=bot_msg)
+    assert builder.count_supported_sources(message=discord_msg) == 0
+    assert await builder.get_image_sources_with_mime(message=discord_msg) == []
+
+    processed = await builder.process_single_message(message=discord_msg)
+    text_only = await builder.process_single_message(message=discord_msg, text_only=True)
+
+    assert processed["role"] == "assistant"
+    assert isinstance(processed["content"], str)
+    assert "Something went wrong" in processed["content"]
+    assert text_only["role"] == "assistant"
+    assert isinstance(text_only["content"], str)
 
 
 def test_collect_sources_includes_forwarded_snapshot_media() -> None:
