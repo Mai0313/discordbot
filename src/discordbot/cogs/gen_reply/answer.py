@@ -411,7 +411,7 @@ class AnswerTurn(BaseModel):
                             extra_headers={"x-litellm-end-user-id": self.message.author.name},
                         )
 
-                    persona_reply = await stream_answer(streamer=streamer, open_stream=open_stream)
+                    await stream_answer(streamer=streamer, open_stream=open_stream)
                 else:
 
                     async def fetch_response() -> Response:
@@ -426,11 +426,7 @@ class AnswerTurn(BaseModel):
                             extra_headers={"x-litellm-end-user-id": self.message.author.name},
                         )
 
-                    persona_reply = await complete_responses_answer(
-                        streamer=streamer, fetch=fetch_response
-                    )
-            # Record the persona reply so `/ask` history retains evidence the media was delivered.
-            await self.surface.record_turn(answer=persona_reply)
+                    await complete_responses_answer(streamer=streamer, fetch=fetch_response)
         except Exception as exc:
             report_discord_failure(
                 error=exc,
@@ -758,8 +754,6 @@ class AnswerTurn(BaseModel):
                 anchor=streamer.reply,
                 brief=streamer.markers.research_brief,
             )
-        # Persist the `/ask` turn before scheduling fire-and-forget memory review.
-        await self.surface.record_turn(answer=full_reply)
         self._schedule_memory_updates(context=context, full_reply=full_reply, streamer=streamer)
         return streamer.last_reply.id if streamer.last_reply is not None else None
 

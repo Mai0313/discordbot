@@ -18,7 +18,6 @@ _SECTION_METADATA: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "games": (("discordbot.cogs.games.database", "Base", False),),
     "reply": (
         ("discordbot.cogs.research.database", "Base", True),
-        ("discordbot.cogs.gen_reply.ask_store", "Base", True),
         ("discordbot.cogs.gen_reply.feedback_store", "Base", True),
         ("discordbot.utils.expansion_placeholder", "Base", False),
         ("discordbot.services.memory.database", "Base", False),

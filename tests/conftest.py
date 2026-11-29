@@ -185,7 +185,7 @@ def reply_isolated_db(
 ) -> None:
     """Points the shared `reply.db` engine at a throwaway copy for every store using it.
 
-    Autouse because expansion placeholders, `/ask` turns, finalized reply snapshots, research
+    Autouse because expansion placeholders, finalized reply snapshots, research
     sessions, and staged memory turns write best-effort to `reply.db`, so a test missing the swap
     would pass green while polluting the live database.
     """

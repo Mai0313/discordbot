@@ -17,7 +17,7 @@ from discordbot.utils import sqlite_config, message_cleanup, server_settings, ex
 from discordbot.cogs.games import database as games_database
 from discordbot.cogs.log_msg import cog as log_msg
 from discordbot.cogs.research import database as research_database
-from discordbot.cogs.gen_reply import ask_store, feedback_store
+from discordbot.cogs.gen_reply import feedback_store
 from discordbot.services.memory import database as memory_database
 from discordbot.services.economy import database as economy_database
 from discordbot.utils.sqlite_config import (
@@ -114,13 +114,7 @@ def test_every_database_engine_points_at_its_expected_sqlite_file() -> None:
         "reply": "sqlite+aiosqlite:///data/database/reply.db",
         "settings": "sqlite+aiosqlite:///data/database/settings.db",
     }
-    for module in (
-        ask_store,
-        feedback_store,
-        research_database,
-        expansion_placeholder,
-        memory_database,
-    ):
+    for module in (feedback_store, research_database, expansion_placeholder, memory_database):
         assert not hasattr(module, "_engine")
 
 

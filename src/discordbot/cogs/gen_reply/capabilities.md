@@ -8,7 +8,7 @@ Somewhere I am not a member — a server I was never added to, a group DM, or yo
 
 - `/ask` — say something to me there anyway, with a file attached if you want
 
-It is the same conversation as anywhere else, and it remembers what we have already said to each other in that channel, so you can pick up where you left off. What is missing there cannot be added: I cannot read what anyone else typed, I keep no memory of that server's community, and my usual reactions have nowhere to sit, so anything I had to drop is written under my reply instead. A very long answer can also run out of room, and says so when it does.
+Each `/ask` is a single turn — it does not keep prior conversation history in that channel, though my personal memory of you and how you like me to sound still apply. What is missing there cannot be added: I cannot read what anyone else typed, I keep no memory of that server's community, and my usual reactions have nowhere to sit, so anything I had to drop is written under my reply instead. A very long answer can also run out of room, and says so when it does.
 
 I can also produce media as part of a reply when the moment calls for it: speak a line aloud, draw one or more images, write and record a short song, or generate a short video from a description or from attached images. Attach an image or a video (or reply to a message carrying one) and I can edit that instead of making something new. All of this is asked for in plain language; none of it has a command.
 

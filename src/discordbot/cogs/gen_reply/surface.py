@@ -29,8 +29,7 @@ from nextcord.utils import utcnow
 from discordbot.utils.reactions import ReactionStatusChain, update_reaction
 from discordbot.typings.timeouts import INTERACTION_DELIVERY_MARGIN_SECONDS
 from discordbot.utils.discord_errors import is_reply_target_gone
-from discordbot.cogs.gen_reply.ask_store import load_ask_turns, record_ask_turn
-from discordbot.cogs.gen_reply.ask_message import build_ask_message, rebuild_conversation
+from discordbot.cogs.gen_reply.ask_message import build_ask_message
 
 # Discord caps user-installed app follow-up POSTs at 5 per interaction outside bot guilds;
 # editing the original response or existing follow-ups is uncapped.
@@ -310,23 +309,17 @@ class TurnSurface(BaseModel):
     async def fetch_history(self, limit: int) -> list[Message]:
         """Returns up to `limit` conversation messages before this turn, oldest first.
 
-        Reads channel history on the gateway path, and reconstructs stored `/ask` turns for the
-        current `(channel_id, user_id)` pair on the interaction path.
+        Reads channel history on the gateway path, and returns an empty list on `/ask`.
 
         Args:
             limit (int): Maximum number of historical messages to return.
         """
-        if self.interaction is None:
-            # Fetch newest first and reverse: oldest_first=True reverses each 100-message page.
-            history = [
-                m async for m in self.message.channel.history(limit=limit, before=self.message)
-            ]
-            history.reverse()
-            return history
-        turns = await load_ask_turns(
-            channel_id=self.message.channel.id, user_id=self.message.author.id, limit=limit // 2
-        )
-        return rebuild_conversation(turns=turns, interaction=self.interaction)
+        if self.interaction is not None:
+            return []
+        # Fetch newest first and reverse: oldest_first=True reverses each 100-message page.
+        history = [m async for m in self.message.channel.history(limit=limit, before=self.message)]
+        history.reverse()
+        return history
 
     def status_chain(self, bot_user: ClientUser | None) -> ReactionStatusChain:
         """Returns the turn's status-reaction chain, disabled when running on `/ask`.
@@ -369,30 +362,3 @@ class TurnSurface(BaseModel):
         hints = list(self._hints)
         self._hints.clear()
         return hints
-
-    async def record_turn(self, answer: str) -> None:
-        """Persists the question and `answer` to the `/ask` store, or no-ops on the gateway path.
-
-        Best-effort: logs and swallows database errors.
-
-        Args:
-            answer (str): Finalized reply text to store for future `/ask` turns.
-        """
-        if self.interaction is None:
-            return
-        try:
-            await record_ask_turn(
-                channel_id=self.message.channel.id,
-                user_id=self.message.author.id,
-                message_id=self.message.id,
-                question=self.message.content,
-                answer=answer,
-            )
-        except Exception as exc:
-            # Broad: best-effort history write must never fail a delivered /ask reply.
-            logfire.warn(
-                "Failed to record the /ask turn; the next one starts without it",
-                message_id=self.message.id,
-                error_type=type(exc).__name__,
-                _exc_info=exc,
-            )

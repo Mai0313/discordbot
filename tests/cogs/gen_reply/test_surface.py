@@ -15,18 +15,10 @@ from nextcord.iterators import history_iterator
 
 from discordbot.typings.timeouts import INTERACTION_DELIVERY_MARGIN_SECONDS
 from discordbot.cogs.gen_reply.surface import INTERACTION_FOLLOWUP_LIMIT, TurnSurface
-from discordbot.cogs.gen_reply.ask_store import load_ask_turns
 
 from tests.helpers.casting import as_message, make_server_error, make_invalid_form_body
 from tests.helpers.reply_fakes import FakeAuthor, FakeChannel, FakeMessage
-from tests.helpers.ask_interaction import (
-    ASKER_ID,
-    GUILD_ID,
-    CHANNEL_ID,
-    BOT_USER_ID,
-    _ask_message,
-    _interaction,
-)
+from tests.helpers.ask_interaction import GUILD_ID, _ask_message, _interaction
 
 
 async def test_channel_history_ends_at_the_message_just_before_past_one_page() -> None:
@@ -149,28 +141,12 @@ async def test_a_dropped_clip_is_written_where_it_cannot_be_reacted() -> None:
     assert surface.take_hints() == []
 
 
-async def test_the_surface_records_a_turn_and_replays_it_next_time() -> None:
-    """One turn's answer is the next turn's history, since Discord keeps none of it for us."""
+async def test_ask_surface_fetch_history_returns_empty() -> None:
+    """`/ask` is single-turn: `fetch_history` returns `[]` without reading channel history."""
     interaction = _interaction()
-    first = TurnSurface.for_interaction(interaction=interaction, question="你叫什麼")
-    assert await first.fetch_history(limit=500) == []
+    surface = TurnSurface.for_interaction(interaction=interaction, question="你叫什麼")
 
-    await first.record_turn(answer="我叫破貓")
-
-    later = TurnSurface.for_interaction(interaction=interaction, question="剛剛說了什麼")
-    history = await later.fetch_history(limit=500)
-    assert [message.content for message in history] == ["你叫什麼", "我叫破貓"]
-    assert [message.author.id for message in history] == [ASKER_ID, BOT_USER_ID]
-
-
-async def test_a_gateway_turn_records_nothing() -> None:
-    """Discord's own channel history is the record there, so the store must stay empty."""
-    interaction = _interaction()
-    surface = TurnSurface.for_message(message=_ask_message(interaction=interaction))
-
-    await surface.record_turn(answer="ignored")
-
-    assert await load_ask_turns(channel_id=CHANNEL_ID, user_id=ASKER_ID, limit=10) == []
+    assert await surface.fetch_history(limit=500) == []
 
 
 async def test_a_gateway_surface_still_reacts_instead_of_collecting() -> None:
