@@ -66,7 +66,106 @@ class TurnRecord(BaseModel):
         default=None,
         description="Recorded answer or media generation duration in seconds, or None.",
     )
+    requested_model: str | None = Field(
+        default=None, description="Model requested before any proxy fallback, or None."
+    )
+    streaming: bool | None = Field(
+        default=None, description="Whether the reply streamed live preview edits, or None."
+    )
+    input_tokens: int | None = Field(
+        default=None, description="Billed input tokens reported by the model, or None."
+    )
+    output_tokens: int | None = Field(
+        default=None, description="Billed output tokens reported by the model, or None."
+    )
+    cached_tokens: int | None = Field(
+        default=None, description="Cached input read tokens reported by the model, or None."
+    )
+    cache_write_tokens: int | None = Field(
+        default=None, description="Cache-creation input tokens reported by the model, or None."
+    )
+    cost_usd: float | None = Field(
+        default=None, description="Estimated USD cost for the turn, or None."
+    )
+    first_reasoning_seconds: float | None = Field(
+        default=None, description="Seconds to first reasoning delta, or None."
+    )
+    first_token_seconds: float | None = Field(
+        default=None, description="Seconds to first content delta, or None."
+    )
+    reasoning_chars: int | None = Field(
+        default=None, description="Character count of reasoning-summary text, or None."
+    )
+    history_count: int | None = Field(
+        default=None, description="Discord history messages included in context, or None."
+    )
+    anchor_reused: bool | None = Field(
+        default=None, description="Whether the history prefix-cache anchor was reused, or None."
+    )
+    media_parts: int | None = Field(
+        default=None, description="Count of input_file/input_image parts, or None."
+    )
+    link_blocks: int | None = Field(
+        default=None, description="Count of linked-post context blocks, or None."
+    )
+    has_server_memory: bool | None = Field(
+        default=None, description="Whether server memory was injected, or None."
+    )
+    has_user_memory: bool | None = Field(
+        default=None, description="Whether user memory was injected, or None."
+    )
+    has_tone: bool | None = Field(
+        default=None, description="Whether author tone instructions were injected, or None."
+    )
+    memory_users_count: int | None = Field(
+        default=None, description="Number of users whose memory was credited, or None."
+    )
+    web_search_queries: int | None = Field(
+        default=None, description="Web search queries issued by the model, or None."
+    )
+    url_fetches: int | None = Field(
+        default=None, description="URL fetches issued by the model, or None."
+    )
+    url_citations: int | None = Field(
+        default=None, description="URL citations returned by the model, or None."
+    )
+    inline_voice: bool | None = Field(
+        default=None, description="Whether inline voice was requested, or None."
+    )
+    inline_images: int | None = Field(
+        default=None, description="Count of inline images requested, or None."
+    )
+    inline_music: bool | None = Field(
+        default=None, description="Whether inline music was requested, or None."
+    )
+    inline_video: bool | None = Field(
+        default=None, description="Whether inline video was requested, or None."
+    )
+    inline_research: bool | None = Field(
+        default=None, description="Whether inline deep research was launched, or None."
+    )
     created_at: str = Field(..., description="ISO timestamp written to `reply_turn`.")
+
+
+class ResearchRecord(BaseModel):
+    """One completed `research` row read from `reply.db`."""
+
+    thread_id: int = Field(..., description="Discord thread id of the research session.")
+    owner_id: int = Field(..., description="Discord user id who launched the research.")
+    agent: str = Field(..., description="Gemini agent identifier that ran the research.")
+    input_tokens: int | None = Field(
+        default=None, description="Reported input tokens for the research run."
+    )
+    output_tokens: int | None = Field(
+        default=None, description="Reported output tokens for the research run."
+    )
+    cached_tokens: int | None = Field(
+        default=None, description="Reported cached input tokens for the research run."
+    )
+    cost_usd: float | None = Field(
+        default=None, description="Estimated USD cost for the research run."
+    )
+    created_at: str = Field(..., description="ISO timestamp when the research row was created.")
 
 
 class FeedbackRecord(BaseModel):
@@ -179,32 +278,62 @@ def _validate_since(value: str | None) -> str | None:
     return value
 
 
+_TURN_COLUMNS = (
+    "reply_message_id, source_message_id, guild_id, channel_id, author_id, "
+    "author_name, author_display_name, surface, route, model, effort, backend, question, "
+    "answer, regen_of_reply_message_id, answer_seconds, requested_model, streaming, "
+    "input_tokens, output_tokens, cached_tokens, cache_write_tokens, cost_usd, "
+    "first_reasoning_seconds, first_token_seconds, reasoning_chars, history_count, "
+    "anchor_reused, media_parts, link_blocks, has_server_memory, has_user_memory, "
+    "has_tone, memory_users_count, web_search_queries, url_fetches, url_citations, "
+    "inline_voice, inline_images, inline_music, inline_video, inline_research, created_at"
+)
+
+
+def _author_filter_parts(author: str | None) -> tuple[str | None, int | None]:
+    """Splits `--author` into `(normalized_text, numeric_id_or_none)` for SQL filtering."""
+    if author is None:
+        return None, None
+    cleaned = author.strip()
+    if not cleaned:
+        return None, None
+    numeric_id = int(cleaned) if cleaned.isascii() and cleaned.isdigit() else None
+    return cleaned, numeric_id
+
+
 def _load_turns(
-    conn: sqlite3.Connection, route: str | None, model: str | None, since: str | None
+    conn: sqlite3.Connection,
+    route: str | None,
+    model: str | None,
+    since: str | None,
+    author: str | None = None,
 ) -> list[TurnRecord]:
-    """Returns `reply_turn` rows matching optional `route`, `model`, and `since` filters."""
+    """Returns `reply_turn` rows matching optional `route`, `model`, `since`, and `author` filters."""
+    author_text, author_id = _author_filter_parts(author=author)
     rows = conn.execute(
-        "SELECT reply_message_id, source_message_id, guild_id, channel_id, author_id, "
-        "author_name, author_display_name, surface, route, model, effort, backend, question, "
-        "answer, regen_of_reply_message_id, answer_seconds, created_at "
+        f"SELECT {_TURN_COLUMNS} "  # noqa: S608 -- fixed column list constant
         "FROM reply_turn "
         "WHERE (? IS NULL OR route = ?) "
         "AND (? IS NULL OR model = ?) "
         "AND (? IS NULL OR created_at >= ?) "
+        "AND (? IS NULL OR LOWER(COALESCE(author_name, '')) = LOWER(?) "
+        "     OR (? IS NOT NULL AND author_id = ?)) "
         "ORDER BY created_at ASC",
-        (route, route, model, model, since, since),
+        (route, route, model, model, since, since, author_text, author_text, author_id, author_id),
     ).fetchall()
     return [TurnRecord(**dict(row)) for row in rows]
 
 
-def _load_feedback(
+def _load_feedback(  # noqa: PLR0913 -- mirrors CLI filter dimensions
     conn: sqlite3.Connection,
     route: str | None,
     model: str | None,
     asker_only: bool,
     since: str | None,
+    author: str | None = None,
 ) -> list[FeedbackRecord]:
     """Returns joined feedback rows matching filters, newest first."""
+    author_text, author_id = _author_filter_parts(author=author)
     rows = conn.execute(
         "SELECT f.reply_message_id, t.source_message_id, t.author_id, t.route, t.model, "
         "t.effort, t.question, t.answer, f.user_id, f.user_name, f.user_display_name, f.vote, "
@@ -215,10 +344,68 @@ def _load_feedback(
         "AND (? IS NULL OR t.model = ?) "
         "AND (? = 0 OR f.user_id = t.author_id) "
         "AND (? IS NULL OR t.created_at >= ?) "
+        "AND (? IS NULL OR LOWER(COALESCE(t.author_name, '')) = LOWER(?) "
+        "     OR (? IS NOT NULL AND t.author_id = ?)) "
         "ORDER BY f.updated_at DESC",
-        (route, route, model, model, 1 if asker_only else 0, since, since),
+        (
+            route,
+            route,
+            model,
+            model,
+            1 if asker_only else 0,
+            since,
+            since,
+            author_text,
+            author_text,
+            author_id,
+            author_id,
+        ),
     ).fetchall()
     return [FeedbackRecord(**dict(row)) for row in rows]
+
+
+def _resolve_author_ids(conn: sqlite3.Connection, author: str | None) -> set[int]:
+    """Resolves `--author` (username or numeric id) to all matching `reply_turn.author_id` values."""
+    author_text, author_id = _author_filter_parts(author=author)
+    if author_text is None:
+        return set()
+    ids: set[int] = set()
+    if author_id is not None:
+        ids.add(author_id)
+    rows = conn.execute(
+        "SELECT DISTINCT author_id FROM reply_turn WHERE LOWER(COALESCE(author_name, '')) = LOWER(?)",
+        (author_text,),
+    ).fetchall()
+    ids.update(int(row["author_id"]) for row in rows)
+    return ids
+
+
+def _load_research(
+    conn: sqlite3.Connection,
+    since: str | None,
+    author: str | None = None,
+    model: str | None = None,
+) -> list[ResearchRecord]:
+    """Returns completed `research` rows matching `--since`, `--author`, and `--model`."""
+    author_text, _ = _author_filter_parts(author=author)
+    try:
+        rows = conn.execute(
+            "SELECT thread_id, owner_id, agent, input_tokens, output_tokens, "
+            "cached_tokens, cost_usd, created_at "
+            "FROM research "
+            "WHERE phase = 'done' "
+            "AND (? IS NULL OR created_at >= ?) "
+            "AND (? IS NULL OR agent = ?) "
+            "ORDER BY created_at ASC",
+            (since, since, model, model),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    records = [ResearchRecord(**dict(row)) for row in rows]
+    if author_text is None:
+        return records
+    allowed_ids = _resolve_author_ids(conn=conn, author=author)
+    return [record for record in records if record.owner_id in allowed_ids]
 
 
 def _filter_feedback(
@@ -361,10 +548,36 @@ def _format_media_markers(attachments: str, stickers: str) -> str:
     return " ".join(markers)
 
 
+def _format_tokens(count: int) -> str:
+    """Formats a token count compactly (`1.2M`, `12.3k`, or exact integer below 1,000)."""
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}k"
+    return str(count)
+
+
+def _format_usd(amount: float | None) -> str:
+    """Formats a USD cost with 4 decimals below $1 and 2 decimals at or above $1, or `-`."""
+    if amount is None:
+        return "-"
+    if abs(amount) < 1.0:
+        return f"${amount:.4f}"
+    return f"${amount:.2f}"
+
+
+def _format_cache_pct(cached: int, input_tokens: int) -> str:
+    """Returns formatted cache-read percentage over total input tokens, or `-` when zero."""
+    if input_tokens <= 0:
+        return "-"
+    return f"{cached / input_tokens * 100:.1f}%"
+
+
 def _render_overview(
     turns: list[TurnRecord],
     feedback: list[FeedbackRecord],
     regenerated_parent_ids: set[int] | frozenset[int] = frozenset(),
+    research: list[ResearchRecord] | None = None,
 ) -> Table:
     """Returns the top-level summary grid."""
     explicit = [item for item in feedback if item.reason_tag != "regen"]
@@ -378,6 +591,28 @@ def _render_overview(
         if turns
         else "no turns recorded"
     )
+    token_turns = [turn for turn in turns if turn.input_tokens is not None]
+    total_in = sum(turn.input_tokens or 0 for turn in token_turns)
+    total_out = sum(turn.output_tokens or 0 for turn in token_turns)
+    total_cached = sum(turn.cached_tokens or 0 for turn in token_turns)
+    cache_label = (
+        _format_cache_pct(cached=total_cached, input_tokens=total_in) if token_turns else "-"
+    )
+    avg_io_label = (
+        f"{_format_tokens(count=round(total_in / len(token_turns)))} / "
+        f"{_format_tokens(count=round(total_out / len(token_turns)))}"
+        if token_turns
+        else "-"
+    )
+    turn_costs = [turn.cost_usd for turn in turns if turn.cost_usd is not None]
+    total_turn_cost = sum(turn_costs) if turn_costs else None
+    avg_turn_cost = (total_turn_cost / len(turn_costs)) if total_turn_cost is not None else None
+    spend_label = (
+        f"{_format_usd(amount=total_turn_cost)} (avg {_format_usd(amount=avg_turn_cost)}/turn)"
+        if total_turn_cost is not None
+        else "-"
+    )
+
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="bold cyan")
     grid.add_column()
@@ -385,6 +620,12 @@ def _render_overview(
     grid.add_row("turns", str(len(turns)))
     grid.add_row("votes", f"{len(explicit)}  (👍 {up} / 👎 {down}, {voters} voter(s))")
     grid.add_row("regens", regen_label)
+    grid.add_row("avg in/out", f"{avg_io_label}  (cache {cache_label})")
+    grid.add_row("spend", spend_label)
+    if research:
+        research_costs = [item.cost_usd for item in research if item.cost_usd is not None]
+        research_cost_label = _format_usd(amount=sum(research_costs)) if research_costs else "-"
+        grid.add_row("research", f"{len(research)} completed (total {research_cost_label})")
     return grid
 
 
@@ -399,12 +640,38 @@ def _latency_summary(durations: list[float]) -> tuple[str, str]:
     return f"{p50:.1f}s", f"{avg:.1f}s"
 
 
+def _model_telemetry_cells(group: list[TurnRecord]) -> tuple[str, str, str, str]:
+    """Returns `(cache_pct, avg_in_out, avg_usd, total_usd)` formatted strings for one model group."""
+    token_turns = [turn for turn in group if turn.input_tokens is not None]
+    if token_turns:
+        group_in = sum(turn.input_tokens or 0 for turn in token_turns)
+        group_out = sum(turn.output_tokens or 0 for turn in token_turns)
+        group_cached = sum(turn.cached_tokens or 0 for turn in token_turns)
+        cache_label = _format_cache_pct(cached=group_cached, input_tokens=group_in)
+        avg_io_label = (
+            f"{_format_tokens(count=round(group_in / len(token_turns)))} / "
+            f"{_format_tokens(count=round(group_out / len(token_turns)))}"
+        )
+    else:
+        cache_label = "-"
+        avg_io_label = "-"
+    costs = [turn.cost_usd for turn in group if turn.cost_usd is not None]
+    if costs:
+        return (
+            cache_label,
+            avg_io_label,
+            _format_usd(amount=sum(costs) / len(costs)),
+            _format_usd(amount=sum(costs)),
+        )
+    return cache_label, avg_io_label, "-", "-"
+
+
 def _render_model_summary(
     turns: list[TurnRecord],
     feedback: list[FeedbackRecord],
     regenerated_parent_ids: set[int] | frozenset[int] = frozenset(),
 ) -> Table:
-    """Returns one row per `(route, model)` summarizing turns, votes, approval, regens, latency, and reasons."""
+    """Returns one row per `(route, model)` summarizing turns, votes, latency, tokens, cost, and reasons."""
     turn_counts: Counter[tuple[str, str]] = Counter((turn.route, turn.model) for turn in turns)
     regen_counts: Counter[tuple[str, str]] = Counter(
         (turn.route, turn.model)
@@ -412,9 +679,12 @@ def _render_model_summary(
         if turn.reply_message_id in regenerated_parent_ids
     )
     latencies: dict[tuple[str, str], list[float]] = defaultdict(list)
+    turns_by_key: dict[tuple[str, str], list[TurnRecord]] = defaultdict(list)
     for turn in turns:
+        key = (turn.route, turn.model)
+        turns_by_key[key].append(turn)
         if turn.answer_seconds is not None:
-            latencies[(turn.route, turn.model)].append(turn.answer_seconds)
+            latencies[key].append(turn.answer_seconds)
     up_counts: Counter[tuple[str, str]] = Counter()
     down_counts: Counter[tuple[str, str]] = Counter()
     reason_counts: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
@@ -434,37 +704,194 @@ def _render_model_summary(
         key=lambda k: (k[0], -(up_counts[k] + down_counts[k]), -turn_counts[k], k[1]),
     )
     table = Table(title="By Model", box=box.SIMPLE_HEAVY, show_edge=False)
-    table.add_column("Route", no_wrap=True)
-    table.add_column("Model", style="bold", no_wrap=True)
-    table.add_column("Turns", justify="right", no_wrap=True)
-    table.add_column("👍", justify="right", style="green", no_wrap=True)
-    table.add_column("👎", justify="right", style="red", no_wrap=True)
-    table.add_column("Appr", justify="right", no_wrap=True)
-    table.add_column("Regen", justify="right", no_wrap=True)
-    table.add_column("P50", justify="right", no_wrap=True)
-    table.add_column("Avg", justify="right", no_wrap=True)
+    for header, style, justify in (
+        ("Route", None, "left"),
+        ("Model", "bold", "left"),
+        ("Turns", None, "right"),
+        ("👍", "green", "right"),
+        ("👎", "red", "right"),
+        ("Appr", None, "right"),
+        ("Regen", None, "right"),
+        ("P50", None, "right"),
+        ("Avg", None, "right"),
+        ("Cache%", None, "right"),
+        ("Avg In/Out", None, "right"),
+        ("Avg $", None, "right"),
+        ("Total $", None, "right"),
+    ):
+        table.add_column(header, style=style, justify=justify, no_wrap=True)
     table.add_column("Reasons")
 
     for key in keys:
-        up = up_counts[key]
-        down = down_counts[key]
+        up, down = up_counts[key], down_counts[key]
         total = up + down
-        approval = f"{up / total * 100:.1f}%" if total else "-"
         total_turns = turn_counts[key]
         regens = regen_counts[key]
-        regen_label = f"{regens} ({regens / total_turns * 100:.1f}%)" if total_turns else "-"
         p50_label, avg_label = _latency_summary(durations=latencies[key])
+        cache_label, avg_io_label, avg_cost_label, total_cost_label = _model_telemetry_cells(
+            group=turns_by_key[key]
+        )
         table.add_row(
             Text(text=key[0]),
             Text(text=key[1]),
             str(total_turns),
             str(up),
             str(down),
-            approval,
-            regen_label,
+            f"{up / total * 100:.1f}%" if total else "-",
+            f"{regens} ({regens / total_turns * 100:.1f}%)" if total_turns else "-",
             p50_label,
             avg_label,
+            cache_label,
+            avg_io_label,
+            avg_cost_label,
+            total_cost_label,
             Text(text=_format_model_reasons(reasons=reason_counts[key])),
+        )
+    return table
+
+
+class _UserUsageBucket(BaseModel):
+    """Per-user aggregated turn, token, tool, media, and USD spend counters."""
+
+    user_id: int = Field(..., description="Discord user id.")
+    username: str | None = Field(default=None, description="Latest seen Discord username.")
+    display_name: str | None = Field(default=None, description="Latest seen Discord display name.")
+    qa_turns: int = Field(default=0, description="Count of QA turns.")
+    img_turns: int = Field(default=0, description="Count of IMAGE turns.")
+    vid_turns: int = Field(default=0, description="Count of VIDEO turns.")
+    input_tokens: int = Field(
+        default=0, description="Total input tokens across turns and research."
+    )
+    output_tokens: int = Field(
+        default=0, description="Total output tokens across turns and research."
+    )
+    cached_tokens: int = Field(
+        default=0, description="Total cached tokens across turns and research."
+    )
+    has_tokens: bool = Field(default=False, description="Whether any row recorded token counts.")
+    search_queries: int = Field(default=0, description="Total web search queries.")
+    has_search: bool = Field(default=False, description="Whether any turn recorded search count.")
+    media_count: int = Field(
+        default=0, description="Total generated media items (routes, inline media, research)."
+    )
+    total_cost_usd: float = Field(default=0.0, description="Combined QA and research USD spend.")
+    has_cost: bool = Field(default=False, description="Whether any row recorded USD cost.")
+
+    @property
+    def total_turns(self) -> int:
+        """Returns total reply turns across QA, IMAGE, and VIDEO."""
+        return self.qa_turns + self.img_turns + self.vid_turns
+
+    def add_turn(self, turn: TurnRecord) -> None:
+        """Accumulates one `reply_turn` row into this user's bucket."""
+        if turn.author_name:
+            self.username = turn.author_name
+        if turn.author_display_name:
+            self.display_name = turn.author_display_name
+        if turn.route == "QA":
+            self.qa_turns += 1
+        elif turn.route == "IMAGE":
+            self.img_turns += 1
+            self.media_count += 1
+        elif turn.route == "VIDEO":
+            self.vid_turns += 1
+            self.media_count += 1
+        self._add_tokens_and_cost(
+            input_tokens=turn.input_tokens,
+            output_tokens=turn.output_tokens,
+            cached_tokens=turn.cached_tokens,
+            cost_usd=turn.cost_usd,
+        )
+        if turn.web_search_queries is not None:
+            self.has_search = True
+            self.search_queries += turn.web_search_queries
+        self.media_count += (
+            int(bool(turn.inline_voice))
+            + (turn.inline_images or 0)
+            + int(bool(turn.inline_music))
+            + int(bool(turn.inline_video))
+        )
+
+    def add_research(self, item: ResearchRecord) -> None:
+        """Accumulates one completed `research` row into this user's bucket."""
+        self.media_count += 1
+        self._add_tokens_and_cost(
+            input_tokens=item.input_tokens,
+            output_tokens=item.output_tokens,
+            cached_tokens=item.cached_tokens,
+            cost_usd=item.cost_usd,
+        )
+
+    def _add_tokens_and_cost(
+        self,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        cached_tokens: int | None,
+        cost_usd: float | None,
+    ) -> None:
+        """Accumulates optional token counts and USD spend."""
+        if input_tokens is not None:
+            self.has_tokens = True
+            self.input_tokens += input_tokens
+            self.output_tokens += output_tokens or 0
+            self.cached_tokens += cached_tokens or 0
+        if cost_usd is not None:
+            self.has_cost = True
+            self.total_cost_usd += cost_usd
+
+
+def _render_user_summary(
+    turns: list[TurnRecord], research: list[ResearchRecord] | None = None, limit: int = 20
+) -> Table | None:
+    """Returns top `limit` users ordered by total USD spend desc, then turns desc, or None if empty."""
+    buckets: dict[int, _UserUsageBucket] = {}
+    for turn in turns:
+        bucket = buckets.setdefault(turn.author_id, _UserUsageBucket(user_id=turn.author_id))
+        bucket.add_turn(turn=turn)
+    for item in research or ():
+        bucket = buckets.setdefault(item.owner_id, _UserUsageBucket(user_id=item.owner_id))
+        bucket.add_research(item=item)
+    if not buckets:
+        return None
+
+    ordered = sorted(
+        buckets.values(),
+        key=lambda b: (
+            -(b.total_cost_usd if b.has_cost else -1.0),
+            -b.total_turns,
+            -b.media_count,
+            b.user_id,
+        ),
+    )[:limit]
+
+    table = Table(title="User Usage & Spend", box=box.SIMPLE_HEAVY, show_edge=False)
+    table.add_column("User", style="bold")
+    for header in ("Turns (QA/IMG/VID)", "In / Out Tok", "Cache%", "Search", "Media", "Total $"):
+        table.add_column(header, justify="right", no_wrap=True)
+
+    for bucket in ordered:
+        identity = _format_identity(
+            user_id=bucket.user_id, username=bucket.username, display_name=bucket.display_name
+        )
+        io_label = (
+            f"{_format_tokens(count=bucket.input_tokens)} / "
+            f"{_format_tokens(count=bucket.output_tokens)}"
+            if bucket.has_tokens
+            else "-"
+        )
+        cache_label = (
+            _format_cache_pct(cached=bucket.cached_tokens, input_tokens=bucket.input_tokens)
+            if bucket.has_tokens
+            else "-"
+        )
+        table.add_row(
+            Text(text=identity),
+            f"{bucket.total_turns} ({bucket.qa_turns}/{bucket.img_turns}/{bucket.vid_turns})",
+            io_label,
+            cache_label,
+            str(bucket.search_queries) if bucket.has_search else "-",
+            str(bucket.media_count),
+            _format_usd(amount=bucket.total_cost_usd) if bucket.has_cost else "-",
         )
     return table
 
@@ -588,6 +1015,134 @@ def _render_context_panel(messages: list[ContextMessage]) -> Panel:
     return Panel(renderable=body, title=f"Context (preceding {len(messages)})", border_style="dim")
 
 
+def _format_tokens_summary(turn: TurnRecord) -> str | None:
+    """Formats token, cache, and cost telemetry for `--show`, or None when unrecorded."""
+    if turn.input_tokens is None and turn.cost_usd is None:
+        return None
+    parts: list[str] = []
+    if turn.input_tokens is not None:
+        cache_bits: list[str] = []
+        if turn.cached_tokens:
+            cache_pct = _format_cache_pct(
+                cached=turn.cached_tokens, input_tokens=turn.input_tokens
+            )
+            cache_bits.append(f"cached {turn.cached_tokens:,} ({cache_pct})")
+        if turn.cache_write_tokens:
+            cache_bits.append(f"write {turn.cache_write_tokens:,}")
+        cache_suffix = f" [{', '.join(cache_bits)}]" if cache_bits else ""
+        parts.append(f"in {turn.input_tokens:,}{cache_suffix} / out {(turn.output_tokens or 0):,}")
+    if turn.cost_usd is not None:
+        parts.append(_format_usd(amount=turn.cost_usd))
+    return " · ".join(parts)
+
+
+def _format_context_summary(turn: TurnRecord) -> str | None:
+    """Formats history, media, link, and memory context flags for `--show`, or None."""
+    parts: list[str] = []
+    if turn.history_count is not None:
+        anchor_notes = {True: " (anchor reused)", False: " (anchor fresh)"}
+        parts.append(f"hist {turn.history_count}{anchor_notes.get(turn.anchor_reused, '')}")
+    if turn.media_parts is not None:
+        parts.append(f"media {turn.media_parts}")
+    if turn.link_blocks is not None:
+        parts.append(f"links {turn.link_blocks}")
+    mem_inputs = (turn.has_server_memory, turn.has_user_memory, turn.has_tone)
+    if any(flag is not None for flag in mem_inputs) or turn.memory_users_count is not None:
+        flags = [name for name, on in zip(("srv", "usr", "tone"), mem_inputs, strict=True) if on]
+        mem_label = "/".join(flags) if flags else "none"
+        if turn.memory_users_count is not None:
+            mem_label = f"{mem_label} ({turn.memory_users_count}u)"
+        parts.append(f"mem {mem_label}")
+    return " · ".join(parts) if parts else None
+
+
+def _format_inline_media_summary(turn: TurnRecord) -> str | None:
+    """Formats inline media side-effects for `--show`, or None when all columns are NULL."""
+    fields = (
+        turn.inline_voice,
+        turn.inline_images,
+        turn.inline_music,
+        turn.inline_video,
+        turn.inline_research,
+    )
+    if all(value is None for value in fields):
+        return None
+    tags = [
+        label
+        for label, active in (
+            ("voice", bool(turn.inline_voice)),
+            (f"images x{turn.inline_images}", bool(turn.inline_images)),
+            ("music", bool(turn.inline_music)),
+            ("video", bool(turn.inline_video)),
+            ("research", bool(turn.inline_research)),
+        )
+        if active
+    ]
+    return ", ".join(tags) if tags else "none"
+
+
+def _append_telemetry_rows(meta: Table, turn: TurnRecord) -> None:
+    """Appends concise telemetry metadata rows to `meta` for `--show` when recorded."""
+    dispatch_parts = [
+        part
+        for part in (
+            (
+                f"requested {turn.requested_model}"
+                f"{' (fallback)' if turn.requested_model != turn.model else ''}"
+                if turn.requested_model is not None
+                else None
+            ),
+            (
+                ("stream" if turn.streaming else "non-stream")
+                if turn.streaming is not None
+                else None
+            ),
+        )
+        if part is not None
+    ]
+    if dispatch_parts:
+        meta.add_row("dispatch", Text(text=" · ".join(dispatch_parts)))
+
+    latency_parts = [
+        part
+        for part in (
+            f"TTFR {turn.first_reasoning_seconds:.2f}s"
+            if turn.first_reasoning_seconds is not None
+            else None,
+            f"TTFT {turn.first_token_seconds:.2f}s"
+            if turn.first_token_seconds is not None
+            else None,
+            f"reasoning {turn.reasoning_chars:,} chars"
+            if turn.reasoning_chars is not None
+            else None,
+        )
+        if part is not None
+    ]
+    if latency_parts:
+        meta.add_row("timing / thinking", Text(text=" · ".join(latency_parts)))
+
+    for label, summary in (
+        ("tokens / cost", _format_tokens_summary(turn=turn)),
+        ("context", _format_context_summary(turn=turn)),
+        (
+            "tools",
+            (
+                f"search {'-' if turn.web_search_queries is None else turn.web_search_queries} · "
+                f"fetch {'-' if turn.url_fetches is None else turn.url_fetches} · "
+                f"cite {'-' if turn.url_citations is None else turn.url_citations}"
+            )
+            if any(
+                val is not None
+                for val in (turn.web_search_queries, turn.url_fetches, turn.url_citations)
+            )
+            else None,
+        ),
+        ("inline_media", _format_inline_media_summary(turn=turn)),
+    ):
+        if summary is not None:
+            meta.add_row(label, Text(text=summary))
+
+
 def _show_turn(  # noqa: PLR0913 -- scene rendering reads both DBs, cache, context cap, and console
     conn: sqlite3.Connection,
     messages_conn: sqlite3.Connection | None,
@@ -598,10 +1153,7 @@ def _show_turn(  # noqa: PLR0913 -- scene rendering reads both DBs, cache, conte
 ) -> None:
     """Prints full metadata, preceding context, Q&A, and every vote on `reply_message_id`."""
     row = conn.execute(
-        "SELECT reply_message_id, source_message_id, guild_id, channel_id, author_id, "
-        "author_name, author_display_name, surface, route, model, effort, backend, question, "
-        "answer, regen_of_reply_message_id, answer_seconds, created_at "
-        "FROM reply_turn WHERE reply_message_id = ?",
+        f"SELECT {_TURN_COLUMNS} FROM reply_turn WHERE reply_message_id = ?",  # noqa: S608 -- fixed column list constant
         (reply_message_id,),
     ).fetchone()
     if row is None:
@@ -648,6 +1200,7 @@ def _show_turn(  # noqa: PLR0913 -- scene rendering reads both DBs, cache, conte
     meta.add_row(
         "answer_seconds", f"{turn.answer_seconds:.1f}s" if turn.answer_seconds is not None else "-"
     )
+    _append_telemetry_rows(meta=meta, turn=turn)
     meta.add_row("asker", Text(text=asker_identity))
     meta.add_row("guild / channel", Text(text=location))
     meta.add_row("created_at", Text(text=turn.created_at))
@@ -746,6 +1299,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model", default=None, help="Filter by exact recorded model name.")
     parser.add_argument(
+        "--author",
+        default=None,
+        help="Filter by prompt author username (case-insensitive) or numeric author_id.",
+    )
+    parser.add_argument(
         "--down-only", action="store_true", help="Show only thumbs-down rows in details / inspect."
     )
     parser.add_argument(
@@ -820,9 +1378,21 @@ def run_report(argv: list[str] | None = None, out: Console | None = None) -> Non
                     out=target,
                 )
                 return
-            scope_turns = _load_turns(conn=conn, route=args.route, model=None, since=since)
+            scope_turns = _load_turns(
+                conn=conn, route=args.route, model=None, since=since, author=args.author
+            )
             scope_feedback = _load_feedback(
-                conn=conn, route=args.route, model=None, asker_only=args.asker_only, since=since
+                conn=conn,
+                route=args.route,
+                model=None,
+                asker_only=args.asker_only,
+                since=since,
+                author=args.author,
+            )
+            research = (
+                []
+                if args.route is not None
+                else _load_research(conn=conn, since=since, author=args.author, model=args.model)
             )
         except sqlite3.OperationalError as exc:
             raise SystemExit(
@@ -862,7 +1432,10 @@ def run_report(argv: list[str] | None = None, out: Console | None = None) -> Non
     }
     target.print(
         _render_overview(
-            turns=turns, feedback=feedback, regenerated_parent_ids=regenerated_parent_ids
+            turns=turns,
+            feedback=feedback,
+            regenerated_parent_ids=regenerated_parent_ids,
+            research=research,
         )
     )
     target.print()
@@ -871,6 +1444,10 @@ def run_report(argv: list[str] | None = None, out: Console | None = None) -> Non
             turns=turns, feedback=feedback, regenerated_parent_ids=regenerated_parent_ids
         )
     )
+    user_summary = _render_user_summary(turns=turns, research=research)
+    if user_summary is not None:
+        target.print()
+        target.print(user_summary)
     pairwise = _render_pairwise(
         scope_turns=scope_turns, scope_feedback=scope_feedback, model_filter=args.model
     )
