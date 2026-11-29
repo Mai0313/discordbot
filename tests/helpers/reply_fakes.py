@@ -51,7 +51,7 @@ from tests.helpers.gen_reply import FakeGeminiFiles, FakeGeminiClient, event_str
 from tests.helpers.link_sources import hosting_off_planner
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Awaitable, AsyncIterator
+    from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
     import pytest
     from nextcord import Attachment
@@ -349,6 +349,8 @@ class FakeResponses:
         self.create_inputs: list[ResponseInputParam | str] = []
         self.create_tools: list[list[object] | None] = []
         self.create_reasonings: list[dict[str, str]] = []
+        self.create_extra_bodies: list[dict[str, object] | None] = []
+        self.create_prompt_cache_keys: list[str | None] = []
         self.parse_models: list[str] = []
         self.parse_instructions: list[str] = []
         self.parse_inputs: list[ResponseInputParam] = []
@@ -376,6 +378,8 @@ class FakeResponses:
         extra_headers: dict[str, str],
         stream: bool = False,
         tools: list[object] | None = None,
+        extra_body: dict[str, object] | None = None,
+        prompt_cache_key: str | None = None,
     ) -> object:
         """Records the call; returns a streamed event iterator or non-stream output."""
         del service_tier, extra_headers
@@ -385,6 +389,8 @@ class FakeResponses:
         self.create_inputs.append(input)
         self.create_streams.append(stream)
         self.create_tools.append(tools)
+        self.create_extra_bodies.append(extra_body)
+        self.create_prompt_cache_keys.append(prompt_cache_key)
         if stream:
             events = (
                 self.stream_queue.pop(0) if self.stream_queue else list(_default_turn_events())
@@ -931,10 +937,32 @@ def _build_stub(context: ReplyContext) -> Callable[..., Awaitable[ReplyContext]]
     return build
 
 
-def _assert_runtime_time_context(instructions: str, system_prompt: str) -> None:
-    """Verifies that per-request time context follows the base instructions, last."""
+def _assert_runtime_time_context(
+    instructions: str, system_prompt: str, request_input: Sequence[object] | None = None
+) -> None:
+    """Verifies `instructions` is static (no timestamp or guild id) and time rides in `input`."""
     assert instructions.startswith(system_prompt)
-    assert instructions.endswith("2026-06-10T11:04:05+08:00")
+    assert "2026-06-10T11:04:05+08:00" not in instructions
+    assert "guild id" not in instructions
+    if request_input is not None:
+        texts: list[str] = []
+        for item in request_input:
+            content = cast("EasyInputMessageParam", item)["content"]
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "input_text":
+                    texts.append(str(part.get("text", "")))
+        turn_idx = next(
+            (i for i, text in enumerate(texts) if "==== Current Turn Context ====" in text), None
+        )
+        current_idx = next(
+            (i for i, text in enumerate(texts) if "==== Current Message" in text), None
+        )
+        assert turn_idx is not None
+        assert "2026-06-10T11:04:05+08:00" in texts[turn_idx]
+        if current_idx is not None:
+            assert turn_idx < current_idx
 
 
 def _stream_events() -> AsyncIterator[ResponseStreamEvent]:

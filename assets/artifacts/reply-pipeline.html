@@ -764,15 +764,16 @@ footer.end{
     <h3>送進答案模型的東西，順序是固定的</h3>
     <ol class="flow">
       <li><span class="st">能力說明文件</span><span class="sd">放最前面。同一個部署的每則回覆它都完全一樣，擺前面對前綴快取最划算。它照部署的開關與金鑰改寫：沒有直連金鑰時省略音樂、影片、YouTube、深度研究，關閉 <code>global.reply.file_api_enabled</code> 或缺金鑰時改寫抖音與 Bilibili 為純文字，關閉 <code>global.reply.feedback_enabled</code> 時拿掉回饋按鈕說明；全部就緒時就是原文。這份英文文件是唯一描述「這隻 bot 會什麼」的地方，取代了被刪掉的 <code>/help</code>。只有 QA 帶它——交付一張生成圖時不是在回答「你會什麼」。</span></li>
-      <li><span class="st">頻道歷史</span><span class="sd">三個軸同時限制，誰先撞到算誰：最多 50 則、4000 字、每則額外算 40 字的開銷。從最新往回留，切在訊息邊界上。附件另有第三軸，最多 5 個真實檔案，超出的訊息退回純標記——一旦有一則被拒，比它更舊的全部一起拒，模型看到的檔案永遠是一段連到現在為止不中斷的區間。附件以內嵌送出時再多一道位元組預算（約 24 MB），超過的較舊訊息同樣退回標記；單一附件超過 20 MiB 則在模態閘就不內嵌。</span></li>
-      <li><span class="st">伺服器記憶</span><span class="sd">每個公會一份，直接讀檔沒有選取階段。私訊和 <code>/ask</code> 沒有。</span></li>
+      <li><span class="st">伺服器記憶</span><span class="sd">排在頻道歷史前面，讓整個公會的連續回合共享同一段靜態前綴。每個公會一份，直接讀檔沒有選取階段。私訊和 <code>/ask</code> 沒有。</span></li>
       <li><span class="st">使用者記憶</span><span class="sd">程式端固定解析：發話者、被回覆訊息的作者、當前訊息裡明確提及的人，再加上公開頻道裡分類挑中的第三人。目標 8 人：程式端確定的人不受限，挑中的人只補剩下的名額。</span></li>
       <li><span class="st">語氣偏好</span><span class="sd">只讀發話者一個人的，每一則回覆都無條件帶上，不做選取。它會覆蓋預設的嘴賤人格——但只管「怎麼講」，不管「講什麼」。</span></li>
-      <li><span class="st">被回覆的訊息</span><span class="sd">緊貼在當前訊息上方，附一段分隔說明：當前訊息指涉不明的東西就在這裡，包含它的附件。只會有一則，Discord 不會巢狀傳遞更上層的父訊息。</span></li>
+      <li><span class="st">頻道歷史（錨定追加視窗）</span><span class="sd">每個 <code>(channel_id, model_name)</code> 維護一個只往後追加的視窗錨點（<code>HistoryWindowAnchor</code>），避免連續回合因為滑動裁切、回溯縮短舊回覆或回溯降級舊附件而破壞前綴快取。全新切齊時受三個軸限制：最多 50 則、4000 字（每則額外算 40 字開銷）、最多 5 個真實附件（以及內嵌約 24 MB 上限）；後續回合沿用同一個起點與縮短/降級集合持續往後追加，直到超過高水位（8000 字、8 個有效附件且超過 1 則帶附件訊息、或內嵌溢位）才往前重新切齊。<code>/ask</code> 空歷史不改動錨點，舊訊息的 <code>🔄</code> 重新生成也不會倒退較新的錨點。</span></li>
+      <li><span class="st">被回覆的訊息</span><span class="sd">緊貼在歷史之後，附一段分隔說明：當前訊息指涉不明的東西就在這裡，包含它的附件。只會有一則，Discord 不會巢狀傳遞更上層的父訊息。</span></li>
       <li><span class="st">連結貼文區塊</span><span class="sd">被路由選中的來源才有，按註冊順序排。</span></li>
+      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記，以及距離最後一則歷史超過 30 分鐘的間隔標記。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 維持 100% 靜態。</span></li>
       <li><span class="st">當前訊息</span><span class="sd">永遠放最後，模型答的就是它。</span></li>
     </ol>
-    <p class="mut">另外，時間與地點（公會 id 或「私訊」）以 developer 權限放在頂層指令裡。地點只放 id 不放公會名稱——公會名是擁有者可控的文字，放進 developer 權限的區塊等於送人一個注入面。</p>
+    <p class="mut">前綴快取按供應商分流：Claude 在 <code>capabilities</code>、記憶區段與最後一則非空歷史加上最多 3 個項目級 <code>cache_control: ephemeral</code> 斷點並搭配頂層自動快取（共不超過 4 個）；OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
 
     <h3>答案的兩個後端</h3>
     <div class="branch">

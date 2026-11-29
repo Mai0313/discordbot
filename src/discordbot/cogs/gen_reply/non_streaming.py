@@ -147,11 +147,16 @@ async def complete_responses_answer(
     responses = await _run_within_delivery_window(streamer=streamer, fetch=fetch)
     input_tokens = responses.usage.input_tokens if responses.usage is not None else 0
     output_tokens = responses.usage.output_tokens if responses.usage is not None else 0
+    input_details = getattr(responses.usage, "input_tokens_details", None)
+    cached_tokens = getattr(input_details, "cached_tokens", None) or 0
+    cache_write_tokens = getattr(input_details, "cache_write_tokens", None) or 0
     if responses.status == "failed":
         if responses.model:
             streamer.model_name = responses.model
         streamer.input_tokens += input_tokens
         streamer.output_tokens += output_tokens
+        streamer.cached_tokens += cached_tokens
+        streamer.cache_write_tokens += cache_write_tokens
         error = responses.error
         code = error.code if error is not None else None
         message = (
@@ -167,6 +172,8 @@ async def complete_responses_answer(
             streamer.model_name = responses.model
         streamer.input_tokens += input_tokens
         streamer.output_tokens += output_tokens
+        streamer.cached_tokens += cached_tokens
+        streamer.cache_write_tokens += cache_write_tokens
         details = responses.incomplete_details
         reason = (
             details.reason
@@ -190,6 +197,8 @@ async def complete_responses_answer(
         model_name=responses.model or "",
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
+        cache_write_tokens=cache_write_tokens,
     )
     return await streamer.finalize_reply()
 
@@ -246,6 +255,7 @@ async def complete_interactions_answer(
     usage = interaction.usage
     input_tokens = (usage.total_input_tokens or 0) if usage is not None else 0
     output_tokens = (usage.total_output_tokens or 0) if usage is not None else 0
+    cached_tokens = (getattr(usage, "total_cached_tokens", None) or 0) if usage is not None else 0
     steps = interaction.steps or []
     text = _interactions_text(interaction=interaction)
     reasoning = _interactions_reasoning_summary(steps=steps)
@@ -254,6 +264,7 @@ async def complete_interactions_answer(
             streamer.model_name = interaction.model
         streamer.input_tokens += input_tokens
         streamer.output_tokens += output_tokens
+        streamer.cached_tokens += cached_tokens
         if interaction.errors:
             raise interactions_api_error(
                 failure=interaction.errors[0],
@@ -277,5 +288,6 @@ async def complete_interactions_answer(
         model_name=interaction.model or "",
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
     )
     return await streamer.finalize_reply()

@@ -195,13 +195,14 @@ async def test_handle_message_reply_answers_with_builtins_and_deterministic_memo
     assert _recorded(cog).responses.create_tools[answer_idx] == list(
         cog.toolkit.runtime_models.slow_model.tools
     )
+    answer = request_input(responses=_recorded(cog).responses)
     _assert_runtime_time_context(
         instructions=_recorded(cog).responses.create_instructions[answer_idx],
         system_prompt=format_identity_model(
             system_prompt=REPLY_PROMPT, model_label=cog.toolkit.runtime_models.slow_model.name
         ),
+        request_input=answer,
     )
-    answer = request_input(responses=_recorded(cog).responses)
     assert "喜歡簡短回覆" in (extract_user_memory_blocks(request=answer).get(1) or "")
     assert 42 not in extract_user_memory_blocks(request=answer)
 
@@ -242,6 +243,7 @@ async def test_handle_message_reply_without_stored_memory_keeps_instructions(
         system_prompt=format_identity_model(
             system_prompt=REPLY_PROMPT, model_label=cog.toolkit.runtime_models.slow_model.name
         ),
+        request_input=request_input(responses=_recorded(cog).responses),
     )
     assert Counter(scheduled) == Counter((user_scope(user_id=1), server_scope(server_id=1)))
 

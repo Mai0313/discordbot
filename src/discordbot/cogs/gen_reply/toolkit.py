@@ -32,6 +32,25 @@ from discordbot.cogs.gen_reply.attachment.select import build_attachment_handler
 type AttachmentBucketKey = Literal["gemini", "claude", "inline"]
 
 
+class HistoryWindowAnchor(BaseModel):
+    """Append-only history window state kept per `(channel_id, model_name)` for prefix caching."""
+
+    model_config = ConfigDict(frozen=True)
+
+    anchor_message_id: int = Field(
+        ...,
+        description="Oldest Discord message id pinned at the start of the active history window.",
+    )
+    shortened_ids: frozenset[int] = Field(
+        default_factory=frozenset,
+        description="Earlier bot reply message ids rendered in shortened form in this window.",
+    )
+    degraded_media_ids: frozenset[int] = Field(
+        default_factory=frozenset,
+        description="History message ids rendered as text-only attachment markers in this window.",
+    )
+
+
 class ReplyToolkit(BaseModel):
     """The clients, generators and caches every reply is composed with."""
 
@@ -55,6 +74,14 @@ class ReplyToolkit(BaseModel):
         PrivateAttr(default_factory=dict)
     )
     _input_builders: dict[str, MessageInputBuilder] = PrivateAttr(default_factory=dict)
+    _history_anchors: BoundedLRU[tuple[int, str], HistoryWindowAnchor] = PrivateAttr(
+        default_factory=BoundedLRU
+    )
+
+    @property
+    def history_anchors(self) -> BoundedLRU[tuple[int, str], HistoryWindowAnchor]:
+        """Returns the per-`(channel_id, model_name)` append-only history window anchor cache."""
+        return self._history_anchors
 
     @cached_property
     def runtime_models(self) -> RuntimeModelCatalog:

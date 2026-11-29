@@ -23,8 +23,11 @@ from typing import Final
 # Max channel history messages per reply; `HISTORY_CHAR_BUDGET` usually binds first.
 HISTORY_MESSAGE_LIMIT: Final[int] = 50
 
-# Max rendered history chars per reply; the bot's most recent reply is kept whole past it.
+# Max rendered history chars on a fresh window snap; the bot's most recent reply is kept whole past it.
 HISTORY_CHAR_BUDGET: Final[int] = 4000
+
+# High-water char ceiling for an anchored append-only history window before snapping forward.
+HISTORY_ANCHOR_MAX_CHARS: Final[int] = 8000
 
 # Per-message char floor covering author headers and attachment-only markers.
 HISTORY_PER_MESSAGE_OVERHEAD: Final[int] = 40
@@ -32,8 +35,11 @@ HISTORY_PER_MESSAGE_OVERHEAD: Final[int] = 40
 # Chars kept from each earlier bot reply (the most recent bot reply stays whole).
 HISTORY_EARLIER_REPLY_MAX_CHARS: Final[int] = 300
 
-# Max history attachments uploaded as media parts; older ones degrade to text markers.
+# Max history attachments uploaded as media parts on a fresh snap; older ones degrade to text markers.
 MAX_HISTORY_MEDIA_PARTS: Final[int] = 5
+
+# High-water active media part ceiling for an anchored history window before snapping forward.
+MAX_HISTORY_ANCHOR_MEDIA_PARTS: Final[int] = 8
 
 # --------------------------------------------------------------------------------------
 # Inlined attachment bytes (`InlineRenderer`; Gemini rejects base64 payloads ~77-97 MB)

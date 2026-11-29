@@ -44,6 +44,14 @@ class ModelSettings(BaseModel):
         return "claude" in self.name
 
     @property
+    def is_openai(self) -> bool:
+        """Returns whether `name` identifies an OpenAI GPT or o-series model."""
+        bare = self.name.rsplit("/", maxsplit=1)[-1]
+        return bare.startswith(("gpt-", "o1", "o3", "o4")) and (
+            bare.startswith("gpt-") or len(bare) == 2 or bare[2] in ("-", ".")
+        )
+
+    @property
     def tools(self) -> list[ToolParam]:
         """Returns the built-in search and URL-grounding tool payloads for this model's provider.
 

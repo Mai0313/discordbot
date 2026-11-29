@@ -156,7 +156,7 @@ async def test_the_answer_is_told_only_what_the_deployment_can_run(has_key: bool
         formatted_reply_prompt = format_identity_model(
             system_prompt=REPLY_PROMPT, model_label=RuntimeModelCatalog().slow_model.name
         )
-        assert instructions.startswith("\n".join((formatted_reply_prompt, *appended)))
+        assert instructions == "\n".join((formatted_reply_prompt, *appended))
         assert reference.endswith(CAPABILITIES_DOC)
     else:
         assert VOICE_OPEN in instructions

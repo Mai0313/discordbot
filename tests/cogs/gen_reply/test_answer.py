@@ -15,15 +15,15 @@ from openai.types.responses.response_input_text_param import ResponseInputTextPa
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
+from discordbot.typings.models import ModelSettings, SlowModelSettings, RuntimeModelCatalog
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.cogs.gen_reply.answer import (
     AnswerTurn,
     count_media_parts,
-    build_runtime_instructions,
+    apply_anthropic_cache_control,
 )
 from discordbot.services.memory.store import user_scope, server_scope
-from discordbot.cogs.gen_reply.context import ReplyContext
+from discordbot.cogs.gen_reply.context import ReplyContext, render_turn_context_block
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.services.memory.writer import RawMemoryDraft
 from discordbot.services.memory.prompts import PHASE1_EVALUATOR_PROMPT
@@ -61,55 +61,53 @@ if TYPE_CHECKING:
     from openai.types.responses.response_input_param import ResponseInputParam
 
 
-def test_build_runtime_instructions_adds_request_time_context() -> None:
-    """Request time context uses Discord's message creation timestamp."""
+def test_render_turn_context_block_carries_time_location_and_trailing_gap() -> None:
+    """Turn context carries Discord's message timestamp, id-only location, and optional gap.
+
+    Deliberately id-only: the guild NAME is owner-controlled text so it must never appear.
+    """
     message = FakeMessage(content="hi")
 
-    instructions = build_runtime_instructions(
-        system_prompt="SYS", message=as_message(fake=message), guild_id=1
+    guild_block = render_turn_context_block(
+        message_created_at=message.created_at,
+        guild_id=424242,
+        trailing_gap="==== 2 hours later ====",
     )
+    guild_text = cast("list[dict[str, str]]", guild_block["content"])[0]["text"]
+    assert guild_block["role"] == "user"
+    assert "2026-06-10T11:04:05+08:00" in guild_text
+    assert "Treat `message_created_at_asia_taipei` as now for this reply." in guild_text
+    assert "guild id 424242" in guild_text
+    assert "Test Guild" not in guild_text
+    assert "==== 2 hours later ====" in guild_text
 
-    _assert_runtime_time_context(instructions=instructions, system_prompt="SYS")
-
-
-def test_build_runtime_instructions_names_conversation_location() -> None:
-    """Instructions carry the guild id for a guild message and the DM marker otherwise.
-
-    Deliberately id-only: the guild NAME is owner-controlled text and this block rides
-    the developer-authority instructions, so it must never appear there.
-    """
-    guild_message = FakeMessage(content="hi")
-    instructions = build_runtime_instructions(
-        system_prompt="SYS", message=as_message(fake=guild_message), guild_id=424242
-    )
-    assert "424242" in instructions
-    assert "Test Guild" not in instructions
-
-    dm_message = FakeMessage(content="hi")
-    dm_message.guild = None
-    dm_instructions = build_runtime_instructions(
-        system_prompt="SYS", message=as_message(fake=dm_message), guild_id=None
-    )
-    assert "424242" not in dm_instructions
-    assert dm_instructions != instructions
+    dm_block = render_turn_context_block(message_created_at=message.created_at, guild_id=None)
+    dm_text = cast("list[dict[str, str]]", dm_block["content"])[0]["text"]
+    assert "424242" not in dm_text
+    assert "direct message (DM)" in dm_text
+    assert "later ====" not in dm_text
 
 
 @pytest.mark.parametrize(argnames="guild_id", argvalues=[424242, None], ids=["guild", "dm"])
 @pytest.mark.usefixtures("no_memory_review")
 async def test_the_answer_is_told_where_its_turn_happens(guild_id: int | None) -> None:
-    """The QA answer's instructions name the turn's own server off the surface, or a DM."""
+    """Per-turn location and time ride in `input` while `instructions` stays 100% static."""
     cog = _cog()
     message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
     message.guild = None
     typed_message = as_message(fake=message)
     surface = TurnSurface(message=typed_message, guild_id=guild_id)
 
-    await _answer(cog=cog, message=typed_message, surface=surface).stream_answer(
-        system_prompt="SYS", context=ReplyContext()
-    )
+    await _run_pipeline(cog=cog, message=message, surface=surface)
 
     (instructions,) = _recorded(cog).responses.create_instructions
-    assert ("424242" in instructions) is (guild_id is not None)
+    (answer_input,) = _recorded(cog).responses.create_inputs
+    assert "424242" not in instructions
+    assert "2026-06-10T11:04:05+08:00" not in instructions
+    input_text = str(answer_input)
+    assert ("guild id 424242" in input_text) is (guild_id is not None)
+    assert ("direct message (DM)" in input_text) is (guild_id is None)
+    assert "2026-06-10T11:04:05+08:00" in input_text
 
 
 @pytest.mark.parametrize("has_key", [True, False], ids=["with-key", "keyless"])
@@ -189,8 +187,14 @@ async def test_youtube_qa_uses_interactions_backend(monkeypatch: pytest.MonkeyPa
     message = FakeMessage(content=f"<@999> 總結這影片 {url}", author=FakeAuthor(user_id=1))
     assert message.guild is not None
     message.guild.id = 424242
+    turn_context = render_turn_context_block(
+        message_created_at=message.created_at, guild_id=424242
+    )
     await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
-        system_prompt="SYS", context=ReplyContext(), effort="medium", yt_url=url
+        system_prompt="SYS",
+        context=ReplyContext(turn_context_block=turn_context),
+        effort="medium",
+        yt_url=url,
     )
 
     # The Responses answer stream was never used; the Interactions one was, with the video part.
@@ -199,11 +203,12 @@ async def test_youtube_qa_uses_interactions_backend(monkeypatch: pytest.MonkeyPa
     assert interactions.calls[0].generation_config["thinking_level"] == "medium"
     last_step_parts = interactions.calls[0].input[-1]["content"]
     assert {"type": "video", "uri": url, "processing": "agentic"} in last_step_parts
-    # The video turn is told the request's time and place, exactly as a Responses one is.
+    # System instructions stay static; per-turn time and guild id coalesce into the user input.
     _assert_runtime_time_context(
         instructions=interactions.calls[0].system_instruction, system_prompt="SYS"
     )
-    assert "424242" in interactions.calls[0].system_instruction
+    assert "424242" in str(last_step_parts)
+    assert "2026-06-10T11:04:05+08:00" in str(last_step_parts)
     # The shared streamer rendered the reply and a footer from the Interactions usage.
     reply_content = message.replies[0].content or ""
     assert "Hello world" in reply_content
@@ -485,3 +490,149 @@ async def test_media_persona_reply_drops_forbidden_trace_and_keeps_not_found_tra
     assert fields["error_type"] == type(failure).__name__
     assert "code" in fields
     assert ("_exc_info" in fields) is expected_trace
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected"),
+    [
+        ("gpt-5.4", True),
+        ("openai/gpt-5.4", True),
+        ("o1", True),
+        ("o1-mini", True),
+        ("o3", True),
+        ("o3-mini", True),
+        ("o4-mini", True),
+        ("grok-4", False),
+        ("gemini-4-neon", False),
+        ("claude-sonnet-5-5", False),
+        ("o365-custom", False),
+    ],
+)
+def test_model_settings_is_openai(model_name: str, expected: bool) -> None:
+    """`is_openai` matches OpenAI GPT / o-series models and never matches Grok/Gemini/Claude."""
+    assert ModelSettings(name=model_name).is_openai is expected
+
+
+def test_apply_anthropic_cache_control_marks_prefix_without_mutating_context() -> None:
+    """Marks at most 3 QA boundaries (skipping empty history items) without mutating context."""
+    hist_non_empty = EasyInputMessageParam(role="assistant", content="earlier reply")
+    hist_empty = EasyInputMessageParam(role="user", content="")
+    server_mem = EasyInputMessageParam(role="user", content="server mem")
+    user_mem = EasyInputMessageParam(role="user", content="user mem")
+    tone = EasyInputMessageParam(role="user", content="tone")
+    context = ReplyContext(
+        server_memory_block=server_mem,
+        memory_block=user_mem,
+        tone_block=tone,
+        hist_messages=[hist_non_empty, hist_empty],
+        current_message=[EasyInputMessageParam(role="user", content="now")],
+    )
+    raw_items = context.answer_input(config=_config_stub())
+
+    marked = apply_anthropic_cache_control(
+        items=raw_items, context=context, include_capabilities=True
+    )
+    marked_indices = [
+        i for i, item in enumerate(marked) if "cache_control" in cast("dict[str, object]", item)
+    ]
+    # Index 0 = capabilities, 1 = server_memory_block, 4 = hist_non_empty (skipping empty idx 5).
+    assert marked_indices == [0, 1, 4]
+    # Original context dicts must stay unmutated (used later by memory review).
+    assert "cache_control" not in cast("dict[str, object]", server_mem)
+    assert "cache_control" not in cast("dict[str, object]", hist_non_empty)
+
+    # Media persona marks at most 2 items: last of (memory_block, tone_block) + last non-empty hist.
+    persona_raw = context.persona_input()
+    persona_marked = apply_anthropic_cache_control(
+        items=persona_raw, context=context, include_capabilities=False
+    )
+    persona_marked_indices = [
+        i
+        for i, item in enumerate(persona_marked)
+        if "cache_control" in cast("dict[str, object]", item)
+    ]
+    # Index 1 = tone_block, 2 = hist_non_empty (skipping empty idx 3).
+    assert persona_marked_indices == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expect_extra_body", "expect_cache_key", "expect_item_marks"),
+    [
+        ("claude-sonnet-5-5", {"cache_control": {"type": "ephemeral"}}, None, True),
+        ("gpt-5.4", None, "discordbot:ch:456", False),
+        ("gemini-4-neon", None, None, False),
+        ("grok-4", None, None, False),
+    ],
+    ids=["claude", "openai", "gemini", "grok"],
+)
+@pytest.mark.usefixtures("no_memory_review")
+async def test_provider_gated_prompt_caching_on_qa_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    expect_extra_body: dict[str, object] | None,
+    expect_cache_key: str | None,
+    expect_item_marks: bool,
+) -> None:
+    """QA dispatches Anthropic cache_control, OpenAI prompt_cache_key, and nothing for Gemini/Grok."""
+    cog = _cog()
+    cog.config = _config_stub()
+    _install_streamer(monkeypatch=monkeypatch)
+    message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
+    message.channel.id = 456
+    context = ReplyContext(
+        hist_messages=[EasyInputMessageParam(role="user", content="prev")],
+        current_message=[EasyInputMessageParam(role="user", content="now")],
+    )
+
+    await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+        system_prompt="SYS",
+        context=context,
+        slow_model=SlowModelSettings(name=model_name, effort="medium"),
+    )
+
+    rec = _recorded(cog).responses
+    assert rec.create_extra_bodies == [expect_extra_body]
+    assert rec.create_prompt_cache_keys == [expect_cache_key]
+    has_marks = any(
+        "cache_control" in cast("dict[str, object]", item) for item in rec.create_inputs[0]
+    )
+    assert has_marks is expect_item_marks
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_cached_token_usage_is_captured_and_logged_on_finalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ResponseStreamer captures cached_tokens and cache_write_tokens and logs them on finalize."""
+    cog = _cog()
+    cog.config = _config_stub()
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="cached ok"),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(
+                    model="claude-haiku-5-5",
+                    usage=SimpleNamespace(
+                        input_tokens=1000,
+                        output_tokens=20,
+                        output_tokens_details=None,
+                        input_tokens_details=SimpleNamespace(
+                            cached_tokens=800, cache_write_tokens=100
+                        ),
+                    ),
+                    output=[],
+                ),
+            ),
+        ]
+    ]
+    message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
+    await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+        system_prompt="SYS", context=ReplyContext()
+    )
+
+    finalized = next(fields for text, fields in logged if text == "gen_reply reply finalized")
+    assert finalized["input_tokens"] == 1000
+    assert finalized["cached_tokens"] == 800
+    assert finalized["cache_write_tokens"] == 100

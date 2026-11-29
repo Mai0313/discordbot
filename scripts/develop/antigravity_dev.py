@@ -27,12 +27,7 @@ from google.antigravity.types import Text, Thought, ToolCall
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.timezone import TAIWAN_TIMEZONE
-from discordbot.cogs.gen_reply.prompts import (
-    COMMON_PROMPT,
-    PERSONA_CHOICES,
-    REQUEST_TIME_CONTEXT_PROMPT,
-    format_identity_model,
-)
+from discordbot.cogs.gen_reply.prompts import COMMON_PROMPT, PERSONA_CHOICES, format_identity_model
 
 console = Console()
 config = LLMConfig()
@@ -79,11 +74,12 @@ def build_agent_config(response_schema: type[BaseModel] | None = None) -> LocalA
     Returns:
         LocalAgentConfig: Config for a single local harness agent.
     """
-    request_time = REQUEST_TIME_CONTEXT_PROMPT.format(
-        message_created_at_asia_taipei=datetime.now(tz=TAIWAN_TIMEZONE).isoformat(
-            timespec="seconds"
-        )
-    ).strip()
+    now_taipei = datetime.now(tz=TAIWAN_TIMEZONE).isoformat(timespec="seconds")
+    request_time = (
+        "Current request time:\n"
+        "* Treat `message_created_at_asia_taipei` as now for this reply.\n"
+        f"* `message_created_at_asia_taipei`: {now_taipei}"
+    )
     # `TemplatedSystemInstructions` APPENDS. The harness keeps its own system prompt (tool
     # protocols, safety mandates) and `identity` replaces only the line saying who the agent
     # is, so the persona and the reply rules ride on top of it as named sections. A bare
