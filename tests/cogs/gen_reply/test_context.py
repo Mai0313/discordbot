@@ -22,7 +22,9 @@ from discordbot.cogs.gen_reply.context import (
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
     MAX_HISTORY_MEDIA_PARTS,
+    HISTORY_ANCHOR_MAX_CHARS,
     HISTORY_PER_MESSAGE_OVERHEAD,
+    MAX_HISTORY_ANCHOR_MEDIA_PARTS,
     HISTORY_EARLIER_REPLY_MAX_CHARS,
 )
 from discordbot.cogs.gen_reply.capabilities import render_capabilities_block
@@ -562,3 +564,183 @@ async def test_render_parts_logs_distinct_turn_attachment_render_done_record(
     assert [text for text, _ in logged if "attachment render done" in text] == [
         "gen_reply turn attachment render done"
     ]
+
+
+async def test_anchored_history_keeps_shared_prefix_byte_identical_across_turns() -> None:
+    """Consecutive turns reuse the anchor past 4000 chars without retroactively shortening or degrading."""
+    cog = _cog(bot_user_id=BOT_ID)
+    m1 = _said(content="q1 " + "a" * 1200, author_id=1, minutes=0)
+    b1 = _said(content="b1 " + "答" * (HISTORY_EARLIER_REPLY_MAX_CHARS + 900) + FOOTER, author_id=BOT_ID, minutes=1)
+    img1 = _image_post(index=1, count=3)
+    img1.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=2)
+    t1_current = _said(content="q2", author_id=1, minutes=3)
+
+    rendered_1 = await _context_builder(
+        cog=cog, message=as_message(fake=t1_current)
+    ).render_history(hist_messages=[as_message(fake=m) for m in (m1, b1, img1)])
+
+    # Turn 2 appends a new bot reply and another 3 images (total 6 > 5, <= 8) and pushes total
+    # chars past HISTORY_CHAR_BUDGET (4000) while staying under HISTORY_ANCHOR_MAX_CHARS (8000).
+    b2 = _said(content="b2 " + "回" * 1600 + FOOTER, author_id=BOT_ID, minutes=4)
+    img2 = _image_post(index=2, count=3)
+    img2.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=5)
+    t2_current = _said(content="q3", author_id=1, minutes=6)
+
+    rendered_2 = await _context_builder(
+        cog=cog, message=as_message(fake=t2_current)
+    ).render_history(hist_messages=[as_message(fake=m) for m in (m1, b1, img1, t1_current, b2, img2)])
+
+    # Entire Turn 1 history prefix (header + m1 + b1 whole + img1 with files) is byte-identical!
+    assert rendered_2[: len(rendered_1)] == rendered_1
+    assert len(rendered_2) == len(rendered_1) + 3
+
+
+async def test_anchored_history_snaps_forward_past_char_and_media_high_water_marks() -> None:
+    """Exceeding HISTORY_ANCHOR_MAX_CHARS or MAX_HISTORY_ANCHOR_MEDIA_PARTS snaps to a fresh window."""
+    cog = _cog(bot_user_id=BOT_ID)
+    old = _said(content="old " + "x" * 1500, author_id=1, minutes=0)
+    mid = _said(content="mid " + "y" * 1500, author_id=1, minutes=1)
+    t1_cur = _said(content="cur1", author_id=1, minutes=2)
+    await _context_builder(cog=cog, message=as_message(fake=t1_cur)).render_history(
+        hist_messages=[as_message(fake=m) for m in (old, mid)]
+    )
+    model_name = cog.toolkit.runtime_models.slow_model.name
+    anchor_key = (t1_cur.channel.id, model_name)
+    first_anchor = cog.toolkit.history_anchors.peek(key=anchor_key)
+    assert first_anchor is not None
+    assert first_anchor.anchor_message_id == old.id
+
+    # Push total chars past HISTORY_ANCHOR_MAX_CHARS -> snaps forward, dropping `old`.
+    big = _said(content="z" * (HISTORY_ANCHOR_MAX_CHARS - 2000), author_id=1, minutes=3)
+    t2_cur = _said(content="cur2", author_id=1, minutes=4)
+    rendered_char_snap = await _context_builder(
+        cog=cog, message=as_message(fake=t2_cur)
+    ).render_history(hist_messages=[as_message(fake=m) for m in (old, mid, big)])
+    second_anchor = cog.toolkit.history_anchors.peek(key=anchor_key)
+    assert second_anchor is not None
+    assert second_anchor.anchor_message_id > old.id
+    assert all("old " not in _text(block=b) for b in rendered_char_snap)
+
+    # Media high-water: two active image posts exceeding MAX_HISTORY_ANCHOR_MEDIA_PARTS snap forward.
+    cog2 = _cog(bot_user_id=BOT_ID)
+    p1 = _image_post(index=1, count=4)
+    p2 = _image_post(index=2, count=MAX_HISTORY_ANCHOR_MEDIA_PARTS - 3)
+    c1 = _said(content="c1", author_id=1, minutes=1)
+    c2 = _said(content="c2", author_id=1, minutes=2)
+    await _context_builder(cog=cog2, message=as_message(fake=c1)).render_history(
+        hist_messages=[as_message(fake=p1)]
+    )
+    rendered_media_snap = await _context_builder(
+        cog=cog2, message=as_message(fake=c2)
+    ).render_history(hist_messages=[as_message(fake=p1), as_message(fake=p2)])
+    # On fresh snap, p1 + p2 exceeds MAX_HISTORY_MEDIA_PARTS (5) so p1 degrades to marker.
+    assert "[attachment: image]" in _text(block=rendered_media_snap[1])
+
+
+async def test_anchored_history_single_large_media_post_does_not_infinite_snap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One post with > MAX_HISTORY_ANCHOR_MEDIA_PARTS images is exempt and reuses anchor next turn."""
+    cog = _cog(bot_user_id=BOT_ID)
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+    heavy = _image_post(index=0, count=MAX_HISTORY_ANCHOR_MEDIA_PARTS + 2)
+    c1 = _said(content="turn 1", author_id=1, minutes=1)
+    c2 = _said(content="turn 2", author_id=1, minutes=2)
+
+    await _context_builder(cog=cog, message=as_message(fake=c1)).render_history(
+        hist_messages=[as_message(fake=heavy)]
+    )
+    await _context_builder(cog=cog, message=as_message(fake=c2)).render_history(
+        hist_messages=[as_message(fake=heavy), as_message(fake=c1)]
+    )
+
+    reused_flags = [
+        fields["anchor_reused"]
+        for text, fields in logged
+        if text == "gen_reply history render done"
+    ]
+    assert reused_flags == [False, True]
+
+
+async def test_anchored_history_persists_payload_capped_ids_and_snaps_on_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Payload-capped ids stay degraded on reuse; a later inline overflow triggers a fresh snap."""
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-test", effort="high"),)),
+    )
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image"},
+    )
+    monkeypatch.setattr("discordbot.cogs.gen_reply.context.MAX_HISTORY_INLINE_BYTES", 5_000)
+    cog = _cog(bot_user_id=BOT_ID, file_api_enabled=False)
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+
+    p1 = _said(content="p1", author_id=1, minutes=0)
+    p1.attachments = [FakeAttachment(filename="1.txt", payload=b"a" * 3_000, attachment_id=1)]
+    p2 = _said(content="p2", author_id=1, minutes=1)
+    p2.attachments = [FakeAttachment(filename="2.txt", payload=b"b" * 3_000, attachment_id=2)]
+    c1 = _said(content="c1", author_id=1, minutes=2)
+    c2 = _said(content="c2", author_id=1, minutes=3)
+
+    # Turn 1 snaps fresh and payload-caps p1; Turn 2 adds text-only c1 -> reuses anchor cleanly!
+    await _context_builder(cog=cog, message=as_message(fake=c1)).render_history(
+        hist_messages=[as_message(fake=p1), as_message(fake=p2)]
+    )
+    await _context_builder(cog=cog, message=as_message(fake=c2)).render_history(
+        hist_messages=[as_message(fake=p1), as_message(fake=p2), as_message(fake=c1)]
+    )
+
+    # Turn 3 adds p3 (3_000 bytes) which overflows inline bytes with p2 -> snaps fresh!
+    p3 = _said(content="p3", author_id=1, minutes=4)
+    p3.attachments = [FakeAttachment(filename="3.txt", payload=b"c" * 3_000, attachment_id=3)]
+    c3 = _said(content="c3", author_id=1, minutes=5)
+    await _context_builder(cog=cog, message=as_message(fake=c3)).render_history(
+        hist_messages=[
+            as_message(fake=p1),
+            as_message(fake=p2),
+            as_message(fake=c1),
+            as_message(fake=p3),
+        ]
+    )
+
+    reused_flags = [
+        fields["anchor_reused"]
+        for text, fields in logged
+        if text == "gen_reply history render done"
+    ]
+    assert reused_flags == [False, True, False]
+
+
+async def test_empty_history_and_older_regen_do_not_clobber_or_rewind_anchor() -> None:
+    """`/ask` empty history leaves the channel anchor intact and older `regen` never rewinds it."""
+    cog = _cog(bot_user_id=BOT_ID)
+    older = _said(content="older", author_id=1, minutes=0)
+    newer = _said(content="newer", author_id=1, minutes=1)
+    cur = _said(content="cur", author_id=1, minutes=2)
+
+    await _context_builder(cog=cog, message=as_message(fake=cur)).render_history(
+        hist_messages=[as_message(fake=newer)]
+    )
+    anchor_key = (cur.channel.id, cog.toolkit.runtime_models.slow_model.name)
+    pinned = cog.toolkit.history_anchors.peek(key=anchor_key)
+    assert pinned is not None
+    assert pinned.anchor_message_id == newer.id
+
+    # Empty history (e.g. /ask) returns [] without clearing or modifying the anchor.
+    assert (
+        await _context_builder(cog=cog, message=as_message(fake=cur)).render_history(
+            hist_messages=[]
+        )
+        == []
+    )
+    assert cog.toolkit.history_anchors.peek(key=anchor_key) == pinned
+
+    # Regen fetching an older slice whose kept[0].id < pinned.anchor_message_id must not rewind it.
+    await _context_builder(cog=cog, message=as_message(fake=newer)).render_history(
+        hist_messages=[as_message(fake=older)]
+    )
+    assert cog.toolkit.history_anchors.peek(key=anchor_key) == pinned

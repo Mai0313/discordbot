@@ -47,13 +47,15 @@ from discordbot.services.memory.store import (
     read_memory_document,
 )
 from discordbot.cogs.gen_reply.surface import TurnSurface
-from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
+from discordbot.cogs.gen_reply.toolkit import ReplyToolkit, HistoryWindowAnchor
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
     MAX_HISTORY_MEDIA_PARTS,
+    HISTORY_ANCHOR_MAX_CHARS,
     MAX_HISTORY_INLINE_BYTES,
     MEMORY_CONTEXT_TARGET_USERS,
     HISTORY_PER_MESSAGE_OVERHEAD,
+    MAX_HISTORY_ANCHOR_MEDIA_PARTS,
 )
 from discordbot.utils.channel_visibility import channel_is_public
 from discordbot.cogs.gen_reply.references import replied_to_message
@@ -455,34 +457,26 @@ class ReplyContextBuilder(BaseModel):
         return bot_user.id if bot_user is not None else None
 
     async def fetch_history(self, limit: int) -> list[Message]:
-        """Returns up to `limit` history messages from `self.surface`, trimmed to `HISTORY_CHAR_BUDGET`.
+        """Returns up to `limit` raw history messages from `self.surface`, oldest-first.
+
+        Leaves trimming to `render_history` so an active `HistoryWindowAnchor` can grow past
+        `HISTORY_CHAR_BUDGET` up to `HISTORY_ANCHOR_MAX_CHARS` without losing its anchor message.
 
         Args:
             limit (int): Maximum number of history messages to request from the surface.
         """
-        return trim_history_to_budget(
-            messages=await self.surface.fetch_history(limit=limit),
-            bot_user_id=self.bot_user_id,
-            current_at=self.message.created_at,
-        )
+        return await self.surface.fetch_history(limit=limit)
 
-    async def render_history(self, hist_messages: list[Message]) -> list[EasyInputMessageParam]:
-        """Returns rendered history blocks with uploaded attachment parts, capped by the media budgets.
-
-        Opts into `allow_dead_cache=True` and degrades messages past `MAX_HISTORY_MEDIA_PARTS` or
-        `MAX_HISTORY_INLINE_BYTES` to `text_only=True` markers. Shortens every bot reply but the
-        most recent one, and puts an internal `gap_separator` block between adjacent history
-        messages separated by at least half an hour (any trailing gap to the current message lives
-        in `turn_context_block`).
-
-        Args:
-            hist_messages (list[Message]): Trimmed history messages ordered oldest-first.
-        """
-        if not hist_messages:
-            return []
-        input_builder = self._input_builder
-        supported_by_id: dict[int, list[AttachmentSource]] = {}
-        for m in hist_messages:
+    @staticmethod
+    def _classify_supported_sources(
+        input_builder: MessageInputBuilder,
+        messages: list[Message],
+        supported_by_id: dict[int, list[AttachmentSource]],
+    ) -> None:
+        """Populates `supported_by_id` in place for messages not yet classified."""
+        for m in messages:
+            if m.id in supported_by_id:
+                continue
             try:
                 supported_by_id[m.id] = input_builder.supported_sources(message=m)
             except Exception:  # noqa: S112
@@ -490,57 +484,199 @@ class ReplyContextBuilder(BaseModel):
                 # shape must not abort the reply. Silent (S112) because omitting `m.id` lets
                 # `process_single_message` re-fail and log it once with id and traceback.
                 continue
-        over_budget = history_media_over_budget(
-            builder=input_builder, hist_messages=hist_messages, supported_by_id=supported_by_id
-        )
-        latest = latest_reply_ids(messages=hist_messages, bot_user_id=self.bot_user_id)
-        shortened = {
-            m.id for m in hist_messages if m.author.id == self.bot_user_id and m.id not in latest
-        }
+
+    def _anchored_history_chars(
+        self, messages: list[Message], shortened_ids: frozenset[int]
+    ) -> int:
+        """Returns the estimated rendered character count of `messages` under `shortened_ids`."""
+        spent = 0
+        for index, candidate in enumerate(messages):
+            text = candidate.content or ""
+            if candidate.author.id == self.bot_user_id and candidate.id in shortened_ids:
+                text = shorten_earlier_reply(text=text)
+            separator = (
+                gap_separator(earlier=candidate.created_at, later=messages[index + 1].created_at)
+                or ""
+                if index + 1 < len(messages)
+                else ""
+            )
+            spent += len(text) + len(separator) + HISTORY_PER_MESSAGE_OVERHEAD
+        return spent
+
+    @staticmethod
+    async def _render_history_messages(
+        input_builder: MessageInputBuilder,
+        messages: list[Message],
+        shortened_ids: frozenset[int],
+        degraded_media_ids: frozenset[int],
+        supported_by_id: dict[int, list[AttachmentSource]],
+    ) -> list[EasyInputMessageParam]:
+        """Renders `messages` concurrently with fixed shortening and media-degradation sets."""
         tasks: list[Awaitable[EasyInputMessageParam]] = []
-        for m in hist_messages:
+        for m in messages:
             tasks.append(
                 input_builder.process_single_message(
                     message=m,
-                    text_only=m.id in over_budget,
+                    text_only=m.id in degraded_media_ids,
                     allow_dead_cache=True,
-                    shorten=m.id in shortened,
+                    shorten=m.id in shortened_ids,
                     supported_sources=supported_by_id.get(m.id),
                 )
             )
+        return await asyncio.gather(*tasks)
+
+    async def render_history(self, hist_messages: list[Message]) -> list[EasyInputMessageParam]:
+        """Returns rendered history blocks with an append-only anchor window for prefix caching.
+
+        Reuses the active `(channel_id, model_name)` `HistoryWindowAnchor` while the anchored slice
+        stays within `HISTORY_ANCHOR_MAX_CHARS`, `MAX_HISTORY_ANCHOR_MEDIA_PARTS` (when more than
+        one active attachment-bearing message is present), and `MAX_HISTORY_INLINE_BYTES`. Otherwise
+        snaps fresh to `HISTORY_CHAR_BUDGET` / `MAX_HISTORY_MEDIA_PARTS` and records the new anchor
+        monotonically so older `regen` or concurrent turns never rewind a newer snap.
+
+        Args:
+            hist_messages (list[Message]): Raw history messages ordered oldest-first.
+        """
+        if not hist_messages:
+            return []
+        input_builder = self._input_builder
+        model_name = (
+            self.slow_model.name
+            if self.slow_model is not None
+            else self.toolkit.runtime_models.slow_model.name
+        )
+        anchor_key = (self.message.channel.id, model_name)
+        anchors = self.toolkit.history_anchors
+        existing = anchors.get(key=anchor_key)
+        supported_by_id: dict[int, list[AttachmentSource]] = {}
         started = time.monotonic()
-        processed = await asyncio.gather(*tasks)
-        payload_capped = [
-            index
-            for index in range(history_payload_overflow(rendered=processed))
-            if hist_messages[index].id not in over_budget
-            and isinstance(processed[index]["content"], list)
-        ]
-        for index in payload_capped:
-            processed[index] = await input_builder.process_single_message(
-                message=hist_messages[index],
-                text_only=True,
-                shorten=hist_messages[index].id in shortened,
-                supported_sources=supported_by_id.get(hist_messages[index].id),
+
+        kept: list[Message] | None = None
+        processed: list[EasyInputMessageParam] | None = None
+        shortened: frozenset[int] = frozenset()
+        media_capped = 0
+        payload_capped_count = 0
+        anchor_reused = False
+
+        if existing is not None:
+            anchor_idx = next(
+                (i for i, m in enumerate(hist_messages) if m.id == existing.anchor_message_id),
+                None,
             )
+            if anchor_idx is not None:
+                anchored = hist_messages[anchor_idx:]
+                if (
+                    self._anchored_history_chars(
+                        messages=anchored, shortened_ids=existing.shortened_ids
+                    )
+                    <= HISTORY_ANCHOR_MAX_CHARS
+                ):
+                    self._classify_supported_sources(
+                        input_builder=input_builder,
+                        messages=anchored,
+                        supported_by_id=supported_by_id,
+                    )
+                    active_media_parts = 0
+                    active_media_msg_count = 0
+                    for m in anchored:
+                        if m.id in existing.degraded_media_ids:
+                            continue
+                        count = len(supported_by_id.get(m.id, ()))
+                        if count > 0:
+                            active_media_parts += count
+                            active_media_msg_count += 1
+                    media_ok = not (
+                        active_media_parts > MAX_HISTORY_ANCHOR_MEDIA_PARTS
+                        and active_media_msg_count > 1
+                    )
+                    if media_ok:
+                        candidate_processed = await self._render_history_messages(
+                            input_builder=input_builder,
+                            messages=anchored,
+                            shortened_ids=existing.shortened_ids,
+                            degraded_media_ids=existing.degraded_media_ids,
+                            supported_by_id=supported_by_id,
+                        )
+                        if history_payload_overflow(rendered=candidate_processed) == 0:
+                            kept = anchored
+                            processed = candidate_processed
+                            shortened = existing.shortened_ids
+                            media_capped = sum(
+                                len(supported_by_id.get(m.id, ()))
+                                for m in anchored
+                                if m.id in existing.degraded_media_ids
+                            )
+                            anchor_reused = True
+
+        if kept is None or processed is None:
+            kept = trim_history_to_budget(
+                messages=hist_messages,
+                bot_user_id=self.bot_user_id,
+                current_at=self.message.created_at,
+            )
+            self._classify_supported_sources(
+                input_builder=input_builder, messages=kept, supported_by_id=supported_by_id
+            )
+            over_budget = history_media_over_budget(
+                builder=input_builder, hist_messages=kept, supported_by_id=supported_by_id
+            )
+            latest = latest_reply_ids(messages=kept, bot_user_id=self.bot_user_id)
+            shortened = frozenset(
+                m.id for m in kept if m.author.id == self.bot_user_id and m.id not in latest
+            )
+            processed = await self._render_history_messages(
+                input_builder=input_builder,
+                messages=kept,
+                shortened_ids=shortened,
+                degraded_media_ids=frozenset(over_budget),
+                supported_by_id=supported_by_id,
+            )
+            payload_capped = [
+                index
+                for index in range(history_payload_overflow(rendered=processed))
+                if kept[index].id not in over_budget
+                and isinstance(processed[index]["content"], list)
+            ]
+            for index in payload_capped:
+                processed[index] = await input_builder.process_single_message(
+                    message=kept[index],
+                    text_only=True,
+                    shorten=kept[index].id in shortened,
+                    supported_sources=supported_by_id.get(kept[index].id),
+                )
+            media_capped = sum(over_budget.values())
+            payload_capped_count = len(payload_capped)
+            new_anchor = HistoryWindowAnchor(
+                anchor_message_id=kept[0].id,
+                shortened_ids=shortened,
+                degraded_media_ids=frozenset(over_budget)
+                | {kept[index].id for index in payload_capped},
+            )
+            current_anchor = anchors.peek(key=anchor_key)
+            if (
+                current_anchor is None
+                or new_anchor.anchor_message_id >= current_anchor.anchor_message_id
+            ):
+                anchors.set(key=anchor_key, value=new_anchor)
+
         blocks: list[EasyInputMessageParam] = []
         for index, rendered in enumerate(processed):
             blocks.append(rendered)
-            if index + 1 < len(hist_messages):
+            if index + 1 < len(kept):
                 separator = gap_separator(
-                    earlier=hist_messages[index].created_at,
-                    later=hist_messages[index + 1].created_at,
+                    earlier=kept[index].created_at, later=kept[index + 1].created_at
                 )
                 if separator is not None:
                     blocks.append(marker_block(text=separator))
         logfire.info(
             "gen_reply history render done",
             elapsed_seconds=time.monotonic() - started,
-            message_count=len(hist_messages),
-            media_capped=sum(over_budget.values()),
-            payload_capped_messages=len(payload_capped),
+            message_count=len(kept),
+            media_capped=media_capped,
+            payload_capped_messages=payload_capped_count,
             shortened_replies=len(shortened),
             gap_separators=len(blocks) - len(processed),
+            anchor_reused=anchor_reused,
             message_id=self.message.id,
         )
         # Label only (no behavior rules): `REPLY_PROMPT` owns subject selection, and the memory
