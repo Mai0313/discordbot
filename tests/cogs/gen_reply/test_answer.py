@@ -812,3 +812,47 @@ async def test_media_persona_turn_persists_non_contaminating_telemetry() -> None
     assert img_row.cost_usd is None
     assert img_row.web_search_queries is None
     assert img_row.inline_images is None
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_non_streaming_qa_persists_cost_and_null_ttfr_ttft(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-streaming QA persists `streaming=False`, `cost_usd`, and `None` for TTFR/TTFT."""
+    cog = _cog()
+    cog.config = _config_stub(answer_streaming_enabled=False, feedback_enabled=True)
+    monkeypatch.setattr(
+        "discordbot.utils.llm_transcript.get_token_pricing",
+        lambda **_kwargs: TokenPricing(input_cost_per_token=1e-6, output_cost_per_token=2e-6),
+    )
+    _recorded(cog).responses.response_queue = [
+        SimpleNamespace(
+            status="completed",
+            model="gemini-4-neon",
+            output_text="Non-stream answer",
+            output=[],
+            usage=SimpleNamespace(
+                input_tokens=1500,
+                output_tokens=200,
+                input_tokens_details=SimpleNamespace(cached_tokens=500, cache_write_tokens=0),
+            ),
+        )
+    ]
+    msg = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=30))
+    reply_id = await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(history_message_count=2, anchor_reused=False),
+        question="hi",
+        slow_model=SlowModelSettings(name="gemini-4-neon", effort="low"),
+    )
+    assert reply_id is not None
+    row = await load_reply_turn(reply_message_id=reply_id)
+    assert row is not None
+    assert row.streaming is False
+    assert row.first_reasoning_seconds is None
+    assert row.first_token_seconds is None
+    assert row.input_tokens == 1500
+    assert row.output_tokens == 200
+    assert row.cached_tokens == 500
+    assert row.cost_usd is not None
+    assert row.cost_usd > 0
