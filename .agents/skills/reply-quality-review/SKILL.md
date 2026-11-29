@@ -1,7 +1,7 @@
 ---
 name: reply-quality-review
 description: >-
-  Diagnose Discord bot reply quality from data/database/reply.db feedback, data/database/messages.db conversation scenes, user/server memory files, and ./data/logs before proposing prompt, memory, or model changes. Use when reviewing thumbs-up/down feedback, investigating downvotes or verbosity complaints, evaluating blind-test cohorts, or deciding whether src/discordbot/cogs/gen_reply/prompts.py should change.
+  Diagnose Discord bot reply quality, spend, and prompt-cache behavior from data/database/reply.db feedback and telemetry, data/database/messages.db conversation scenes, user/server memory files, and ./data/logs before proposing prompt, memory, or model changes. Use when reviewing thumbs-up/down feedback, investigating downvotes, verbosity, cache hits, proxy fallbacks, or per-user spend, evaluating blind-test cohorts, or deciding whether src/discordbot/cogs/gen_reply/prompts.py should change.
 ---
 
 # Reply Quality Review
@@ -31,7 +31,7 @@ uv run feedback-report --down-only
 uv run feedback-report --inspect --down-only --context 5
 ```
 
-Add `--since YYYY-MM-DD`, `--model <name>`, `--route QA`, or `--reason <tag>` (`off_topic`, `inaccurate`, `tone`, `verbose`, `other`) when narrowing to a deployment window, model, or complaint category. `--inspect` and `--show <reply_message_id>` automatically pull preceding messages from `data/database/messages.db` (degrading cleanly when absent or for `/ask` turns) and display `regen_of` / `regenerated_to` chain links when present.
+Add `--since YYYY-MM-DD`, `--model <name>`, `--author <name_or_id>`, `--route QA`, or `--reason <tag>` (`off_topic`, `inaccurate`, `tone`, `verbose`, `other`) when narrowing to a deployment window, model, user, or complaint category. `By Model` includes cache hit rates, average tokens, and spend alongside ratings and latency; `User Usage & Spend` ranks top users across QA replies and completed `research` runs; and `--inspect` and `--show <reply_message_id>` automatically pull preceding messages from `data/database/messages.db` (degrading cleanly when absent or for `/ask` turns), display `regen_of` / `regenerated_to` chain links when present, and show per-turn telemetry (`requested_model` vs `model`, latency, tokens/cache%/cost, `anchor_reused`, context/memory flags, tool counts, and inline media).
 
 Gateway and DM QA replies also carry a `🔄` regeneration button (`cogs/gen_reply/regen.py::ReplyRegenerator`): when the original asker (or bot owner) regenerates a reply and the replacement lands, the superseded turn receives an implicit downvote with `reason_tag='regen'` (preserving any earlier explicit `👎`) and the replacement records `regen_of_reply_message_id`. `uv run feedback-report` surfaces this through the overview `regens` row, the `Regen` rate column in `By Model`, and the `Pairwise` head-to-head table (`From -> To`, `Pairs`, `Explicit Win`, `Soft Accept`, `Both Failed`, `Accept Rate`). Note that `reason_tag='regen'` rows are excluded from `By Model` vote counts and approval rates (so regenerations are not double-counted beside `Regen`), yet they ARE included in `Recent Feedback`, `--down-only`, and `--inspect` outputs, and `--reason` accepts only the five explicit tags above so `regen` cannot be filtered via `--reason`.
 
@@ -52,11 +52,10 @@ Add `AND created_at >= 'YYYY-MM-DD'` when scoped to a window. Comparing `avg_cha
 
 A reply that matches a user's `tone.md` or server banter norms is a memory/tone issue first, not a `prompts.py` bug.
 
-4. **Correlate runtime execution in `./data/logs/`** using `source_message_id` from the scene card:
+4. **Inspect `reply_turn` telemetry first, then `./data/logs/` when deeper traces are needed**:
 
-- Search `./data/logs/` for `message_id=<source_message_id>` (or the raw numeric id).
-- Compare `gen_reply answer dispatch` (`model`, `effort`, `backend`, `history`, `reference`, `link_blocks`, `media_parts`, `user_memory`, `server_memory`, `tone`) against `gen_reply reply finalized` (`model`, `cost`, `web_search_queries`, `url_citations`, `reply_chars`). A different `model` on `finalized` than on `dispatch` indicates a LiteLLM proxy fallback.
-- For attachment or link issues, check whether media parts or link blocks actually reached the answer turn before blaming the model.
+- On turns recorded after migration `b8f2d4e61a90`, `reply_turn` (and `--show` / `--inspect`) already stores `requested_model` vs `model` (a mismatch indicates a LiteLLM proxy fallback), `input_tokens`, `output_tokens`, `cached_tokens`, `cache_write_tokens`, `cost_usd`, `first_reasoning_seconds`, `first_token_seconds`, `answer_seconds`, `reasoning_chars`, `history_count`, `anchor_reused`, `media_parts`, `link_blocks`, memory/tone flags, `web_search_queries`, `url_fetches`, `url_citations`, and inline media triggers.
+- Search `./data/logs/` for `message_id=<source_message_id>` (or the raw numeric id) when diagnosing legacy turns with `NULL` telemetry, attachment upload errors, link-fetch failures, or proxy error details before blaming the model.
 
 ## Filtering Noise Before Classifying
 
@@ -66,7 +65,7 @@ Do not treat every thumbs-down as a defect. Separate out:
 - **Playful or meta downvotes**: read the preceding `messages.db` context and the voter's relationship to the conversation; users sometimes downvote a roast they invited or click buttons to test the UI.
 - **Unreasoned one-offs**: a single thumbs-down with no reason tag on an otherwise accurate, well-scoped reply is low-confidence unless it fits a broader pattern.
 - **Implicit regeneration downvotes (`reason_tag='regen'`)**: `--down-only` and `--inspect` include these rows; follow `regenerated_to` via `--show <child_id>` to compare the original and replacement answers and see whether the retry resolved the complaint (`Explicit Win` / `Soft Accept`) or whether both failed (`Both Failed`).
-- **Transient upstream errors / fallbacks**: check proxy fallbacks in `./data/logs/` before attributing an outage hiccup to the primary model or prompt.
+- **Transient upstream errors / fallbacks**: check `requested_model != model` on `reply_turn` (or `./data/logs/` for legacy turns) before attributing an outage hiccup to the primary model or prompt.
 
 ## Root-Cause Classification
 
