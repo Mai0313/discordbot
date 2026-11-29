@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 import asyncio
 from datetime import timedelta
 
@@ -46,6 +46,9 @@ from tests.helpers.reply_fakes import (
     _install_streamer,
 )
 from tests.helpers.logfire_capture import capture_logs
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 BOT_ID = 999
 # What every finished reply ends with on Discord, and what marks a bot post as a reply at all.
@@ -750,3 +753,46 @@ async def test_empty_history_and_older_regen_do_not_clobber_or_rewind_anchor() -
         hist_messages=[as_message(fake=older)]
     )
     assert cog.toolkit.history_anchors.peek(key=anchor_key) == pinned
+
+
+async def test_context_build_tracks_history_message_count_and_anchor_reuse() -> None:
+    """`ReplyContextBuilder.build` records `history_message_count` and `anchor_reused` (`None`/`False`/`True`)."""
+    cog = _cog()
+    t0 = FAKE_MESSAGE_CREATED_AT
+    m1 = FakeMessage(content="first")
+    m1.created_at = t0
+    m2 = FakeMessage(content="second")
+    m2.created_at = t0 + timedelta(hours=2)
+
+    async def _build_with(raw: list[FakeMessage], current: FakeMessage) -> ReplyContext:
+        async def _iter_history(**_kwargs: object) -> AsyncIterator[FakeMessage]:
+            for item in reversed(raw):
+                yield item
+
+        current.channel.history = _iter_history
+        builder = _context_builder(cog=cog, message=as_message(fake=current))
+        parts_task = asyncio.create_task(coro=builder.render_parts())
+        picks: asyncio.Future[list[str]] = asyncio.get_running_loop().create_future()
+        picks.set_result([])
+        return await builder.build(
+            history_limit=20,
+            parts_task=parts_task,
+            recall=builder.plan_recall(),
+            recall_picks=picks,
+        )
+
+    empty_ctx = await _build_with(raw=[], current=FakeMessage(content="ask"))
+    assert empty_ctx.history_message_count == 0
+    assert empty_ctx.anchor_reused is None
+
+    turn1 = FakeMessage(content="turn1")
+    turn1.created_at = t0 + timedelta(hours=2, minutes=1)
+    fresh_ctx = await _build_with(raw=[m1, m2], current=turn1)
+    assert fresh_ctx.history_message_count == 2
+    assert fresh_ctx.anchor_reused is False
+
+    turn2 = FakeMessage(content="turn2")
+    turn2.created_at = t0 + timedelta(hours=2, minutes=2)
+    reused_ctx = await _build_with(raw=[m1, m2], current=turn2)
+    assert reused_ctx.history_message_count == 2
+    assert reused_ctx.anchor_reused is True

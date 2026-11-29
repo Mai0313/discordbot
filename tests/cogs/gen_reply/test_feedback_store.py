@@ -7,7 +7,9 @@ from sqlalchemy.exc import IntegrityError
 from discordbot.cogs.gen_reply.feedback_store import (
     ReplyTurnRow,
     ReplyFeedbackRow,
+    ReplyTurnTelemetry,
     open_session,
+    load_reply_turn,
     record_reply_turn,
     clear_feedback_vote,
     set_feedback_reason,
@@ -361,3 +363,74 @@ def test_parse_reply_message_ids_handles_legacy_malformed_and_missing_fallback()
     assert parse_reply_message_ids(raw="[]", fallback_id=50) == [50]
     assert parse_reply_message_ids(raw="[10, 10, 20]", fallback_id=20) == [10, 20]
     assert parse_reply_message_ids(raw="[10, 11]", fallback_id=12) == [10, 11, 12]
+
+
+async def test_record_reply_turn_persists_all_telemetry_fields_and_defaults_none() -> None:
+    """`ReplyTurnTelemetry` round-trips all 26 telemetry columns, while omitted telemetry stores NULLs."""
+    telemetry = ReplyTurnTelemetry(
+        requested_model="gemini-4-carbon",
+        streaming=True,
+        input_tokens=12000,
+        output_tokens=450,
+        cached_tokens=8000,
+        cache_write_tokens=1500,
+        cost_usd=0.0123,
+        first_reasoning_seconds=0.85,
+        first_token_seconds=2.4,
+        reasoning_chars=320,
+        history_count=7,
+        anchor_reused=True,
+        media_parts=2,
+        link_blocks=1,
+        has_server_memory=True,
+        has_user_memory=True,
+        has_tone=False,
+        memory_users_count=3,
+        web_search_queries=2,
+        url_fetches=1,
+        url_citations=4,
+        inline_voice=True,
+        inline_images=2,
+        inline_music=False,
+        inline_video=True,
+        inline_research=True,
+    )
+    await record_reply_turn(
+        reply_message_id=9501,
+        source_message_id=8501,
+        guild_id=500,
+        channel_id=600,
+        author_id=100,
+        surface="gateway",
+        route="QA",
+        model="gemini-4-neon",
+        effort="high",
+        backend="responses",
+        question="Summarize this",
+        answer="Summary here",
+        answer_seconds=5.5,
+        telemetry=telemetry,
+    )
+    row = await load_reply_turn(reply_message_id=9501)
+    assert row is not None
+    for field_name, expected in telemetry.model_dump().items():
+        assert getattr(row, field_name) == expected
+
+    await record_reply_turn(
+        reply_message_id=9502,
+        source_message_id=8502,
+        guild_id=500,
+        channel_id=600,
+        author_id=100,
+        surface="gateway",
+        route="QA",
+        model="gemini-4-neon",
+        effort="low",
+        backend="responses",
+        question="Legacy call",
+        answer="No telemetry",
+    )
+    legacy = await load_reply_turn(reply_message_id=9502)
+    assert legacy is not None
+    for field_name in ReplyTurnTelemetry.model_fields:
+        assert getattr(legacy, field_name) is None

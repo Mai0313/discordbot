@@ -12,7 +12,7 @@ from datetime import datetime
 from contextlib import AbstractAsyncContextManager
 
 from pydantic import Field, BaseModel, ConfigDict
-from sqlalchemy import String, Integer, DateTime, insert, select, update
+from sqlalchemy import Float, String, Integer, DateTime, insert, select, update
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,6 +43,10 @@ class ResearchSessionRow(Base):
         interaction_id (Mapped[str | None]): Running interaction ID, or `None` before creation.
         brief (Mapped[str]): Research brief.
         phase (Mapped[str]): Lifecycle phase (`ResearchPhase`).
+        input_tokens (Mapped[int | None]): Reported input tokens for a completed run.
+        output_tokens (Mapped[int | None]): Reported output tokens for a completed run.
+        cached_tokens (Mapped[int | None]): Reported cached input tokens for a completed run.
+        cost_usd (Mapped[float | None]): Estimated USD cost for a completed run.
         created_at (Mapped[datetime]): First-write timestamp.
         updated_at (Mapped[datetime]): Latest-write timestamp.
     """
@@ -58,9 +62,26 @@ class ResearchSessionRow(Base):
     interaction_id: Mapped[str | None] = mapped_column(String(length=256), nullable=True)
     brief: Mapped[str] = mapped_column(String(length=16384), default="", nullable=False)
     phase: Mapped[str] = mapped_column(String(length=16), default="researching", nullable=False)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cached_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_database_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_database_now, onupdate=_database_now
+    )
+
+
+class ResearchUsage(BaseModel):
+    """Token and cost telemetry recorded when a deep-research session completes."""
+
+    input_tokens: int = Field(..., description="Reported input tokens for the research run.")
+    output_tokens: int = Field(..., description="Reported output tokens for the research run.")
+    cached_tokens: int = Field(
+        default=0, description="Reported cached input tokens for the research run."
+    )
+    cost_usd: float | None = Field(
+        default=None, description="Estimated USD cost for the research run, or None when unpriced."
     )
 
 
@@ -139,19 +160,30 @@ async def set_interaction(thread_id: int, interaction_id: str) -> None:
         await session.commit()
 
 
-async def set_phase(thread_id: int, phase: ResearchPhase) -> None:
-    """Transitions `thread_id`'s session to `phase`.
+async def set_phase(
+    thread_id: int, phase: ResearchPhase, usage: ResearchUsage | None = None
+) -> None:
+    """Transitions `thread_id`'s session to `phase`, optionally persisting token and cost usage.
 
     Args:
         thread_id (int): Discord thread ID of the session.
         phase (ResearchPhase): New lifecycle phase.
+        usage (ResearchUsage | None): Optional completed-run token and cost telemetry.
     """
     now = _database_now()
+    values: dict[str, object] = {"phase": phase, "updated_at": now}
+    if usage is not None:
+        values.update({
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cached_tokens": usage.cached_tokens,
+            "cost_usd": usage.cost_usd,
+        })
     async with open_session() as session:
         await session.execute(
             statement=update(ResearchSessionRow)
             .where(ResearchSessionRow.thread_id == thread_id)
-            .values(phase=phase, updated_at=now)
+            .values(**values)
         )
         await session.commit()
 

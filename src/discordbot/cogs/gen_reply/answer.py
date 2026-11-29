@@ -67,6 +67,7 @@ from discordbot.cogs.gen_reply.non_streaming import (
 )
 from discordbot.cogs.gen_reply.feedback_store import (
     ReplyRoute,
+    ReplyTurnTelemetry,
     record_reply_turn,
     update_reply_message_ids,
 )
@@ -295,6 +296,7 @@ class AnswerTurn(BaseModel):
         question: str,
         regen_of_reply_message_id: int | None = None,
         answer_seconds: float | None = None,
+        telemetry: ReplyTurnTelemetry | None = None,
     ) -> None:
         """Persists a best-effort `reply_turn` snapshot for feedback buttons when enabled."""
         if not self.config.feedback_enabled or streamer.last_reply is None:
@@ -323,6 +325,7 @@ class AnswerTurn(BaseModel):
                 reply_message_ids=chunk_ids,
                 regen_of_reply_message_id=regen_of_reply_message_id,
                 answer_seconds=answer_seconds,
+                telemetry=telemetry,
             )
         except Exception as exc:
             # Broad on purpose: best-effort feedback snapshot must never fail a delivered reply.
@@ -345,6 +348,7 @@ class AnswerTurn(BaseModel):
         model_override: str | None = None,
         regen_of_reply_message_id: int | None = None,
         answer_seconds: float | None = None,
+        build_telemetry: Callable[[ResponseStreamer], ReplyTurnTelemetry] | None = None,
     ) -> Callable[[ResponseStreamer], Awaitable[None]] | None:
         """Returns the `on_final_message` hook when feedback is enabled, else None."""
         if not self.config.feedback_enabled:
@@ -365,6 +369,7 @@ class AnswerTurn(BaseModel):
                 question=question,
                 regen_of_reply_message_id=regen_of_reply_message_id,
                 answer_seconds=resolved_seconds,
+                telemetry=build_telemetry(active) if build_telemetry is not None else None,
             )
 
         return record
@@ -442,6 +447,14 @@ class AnswerTurn(BaseModel):
                     question=question,
                     model_override=media_model or None,
                     answer_seconds=answer_seconds,
+                    build_telemetry=lambda active: ReplyTurnTelemetry(
+                        requested_model=media_model or None,
+                        streaming=active.streaming,
+                        history_count=context.history_message_count,
+                        anchor_reused=context.anchor_reused,
+                        has_user_memory=context.memory_block is not None,
+                        has_tone=context.tone_block is not None,
+                    ),
                 ),
             )
             instructions = format_identity_model(
@@ -874,6 +887,7 @@ class AnswerTurn(BaseModel):
             candidates=toolkit.runtime_models.slow_candidates
         )
         streaming = self.config.answer_streaming_enabled
+        media_parts_count = count_media_parts(answer_input=answer_input)
         streamer = ResponseStreamer(
             message=self.message,
             surface=self.surface,
@@ -900,6 +914,34 @@ class AnswerTurn(BaseModel):
                 backend=backend,
                 question=question,
                 regen_of_reply_message_id=regen_of_reply_message_id,
+                build_telemetry=lambda active: ReplyTurnTelemetry(
+                    requested_model=resolved_slow_model.name,
+                    streaming=active.streaming,
+                    input_tokens=active.input_tokens,
+                    output_tokens=active.output_tokens,
+                    cached_tokens=active.cached_tokens,
+                    cache_write_tokens=active.cache_write_tokens,
+                    cost_usd=active.cost_usd,
+                    first_reasoning_seconds=active.first_reasoning_seconds,
+                    first_token_seconds=active.first_token_seconds,
+                    reasoning_chars=len(active.reasoning_content),
+                    history_count=context.history_message_count,
+                    anchor_reused=context.anchor_reused,
+                    media_parts=media_parts_count,
+                    link_blocks=len(context.link_blocks),
+                    has_server_memory=context.server_memory_block is not None,
+                    has_user_memory=context.memory_block is not None,
+                    has_tone=context.tone_block is not None,
+                    memory_users_count=context.memory_credits.total,
+                    web_search_queries=active.tool_use.web_search_queries,
+                    url_fetches=active.tool_use.url_fetches,
+                    url_citations=active.tool_use.url_citations,
+                    inline_voice=active.markers.voice_requested,
+                    inline_images=active.markers.image_requests,
+                    inline_music=bool(active.markers.music_prompt),
+                    inline_video=bool(active.markers.video_prompt),
+                    inline_research=bool(research_offered and active.markers.research_brief),
+                ),
             ),
         )
         logfire.info(
@@ -913,7 +955,7 @@ class AnswerTurn(BaseModel):
             history=len(context.hist_messages),
             reference=len(context.reference_messages),
             link_blocks=len(context.link_blocks),
-            media_parts=count_media_parts(answer_input=answer_input),
+            media_parts=media_parts_count,
             server_memory=context.server_memory_block is not None,
             user_memory=context.memory_block is not None,
             tone=context.tone_block is not None,

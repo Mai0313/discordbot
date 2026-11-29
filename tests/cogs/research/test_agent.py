@@ -71,6 +71,19 @@ async def test_stream_antigravity_persists_id_streams_and_returns_terminal_resul
     assert result.report_text.startswith("# Report")
     assert result.input_tokens == 10
     assert result.output_tokens == 5
+    assert result.cached_tokens == 0
+
+    cached_interaction = SimpleNamespace(
+        id="int_cached",
+        status="completed",
+        output_text="# Cached",
+        usage=SimpleNamespace(
+            total_input_tokens=100, total_output_tokens=20, total_cached_tokens=60
+        ),
+        steps=[],
+    )
+    cached_result = agent._to_result(interaction=cached_interaction)
+    assert cached_result.cached_tokens == 60
 
 
 async def test_stream_antigravity_honors_explicit_reasoning_model_override() -> None:

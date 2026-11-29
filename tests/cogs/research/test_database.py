@@ -117,3 +117,31 @@ async def test_a_legacy_planning_row_no_longer_blocks_its_owner() -> None:
         await session.commit()
     assert await rdb.active_thread_for_owner(owner_id=61) is None
     assert await rdb.list_resumable(created_before=database_now()) == []
+
+
+async def test_set_phase_persists_research_usage_when_provided() -> None:
+    """`set_phase` writes token and cost telemetry when `usage` is supplied."""
+    await rdb.insert_session(
+        thread_id=70,
+        owner_id=71,
+        channel_id=1,
+        guild_id=1,
+        source_message_id=1,
+        agent="antigravity-preview-09-2026",
+        brief="research cost test",
+    )
+    await rdb.set_phase(
+        thread_id=70,
+        phase="done",
+        usage=rdb.ResearchUsage(
+            input_tokens=50000, output_tokens=4000, cached_tokens=20000, cost_usd=0.42
+        ),
+    )
+    async with rdb.open_session() as session:
+        row = await session.get(entity=rdb.ResearchSessionRow, ident=70)
+    assert row is not None
+    assert row.phase == "done"
+    assert row.input_tokens == 50000
+    assert row.output_tokens == 4000
+    assert row.cached_tokens == 20000
+    assert row.cost_usd == 0.42

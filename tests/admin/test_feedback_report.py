@@ -191,15 +191,31 @@ def test_feedback_report_no_wrap_and_non_terminal_widening(
     """Key summary/detail columns disable wrapping and non-terminal consoles widen to at least 160."""
     table = _render_model_summary(turns=[], feedback=[])
     no_wrap_headers = {col.header: col.no_wrap for col in table.columns}
-    for header in ("Route", "Model", "Turns", "👍", "👎", "Appr", "Regen", "P50", "Avg"):
+    for header in (
+        "Route",
+        "Model",
+        "Turns",
+        "👍",
+        "👎",
+        "Appr",
+        "Regen",
+        "P50",
+        "Avg",
+        "Cache%",
+        "Avg In/Out",
+        "Avg $",
+        "Total $",
+    ):
         assert no_wrap_headers[header] is True
     justify_by_header = {col.header: col.justify for col in table.columns}
     assert justify_by_header["P50"] == "right"
     assert justify_by_header["Avg"] == "right"
+    assert justify_by_header["Cache%"] == "right"
+    assert justify_by_header["Total $"] == "right"
 
     db_path = _copy_reply_db(tmp_path=tmp_path, migrated_databases=migrated_databases)
     narrow = _capture(
-        argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db")], width=80
+        argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db")], width=130
     )
     assert "gemini-nano-banana-2.1" in narrow
     assert "gemini-4-carbon" in narrow
@@ -608,3 +624,196 @@ def test_feedback_report_renders_latency_summary_and_show_metadata(
     assert "answer_seconds" in show_null
     null_line = next(line for line in show_null.splitlines() if "answer_seconds" in line)
     assert "-" in null_line
+
+
+def test_feedback_report_telemetry_user_spend_research_and_author_filter(
+    tmp_path: Path, migrated_databases: dict[str, Path]
+) -> None:
+    """Surfaces cache/cost in Overview & By Model, combines QA+research in User Usage & Spend, filters `--author`, and renders `--show` telemetry."""
+    db_path = tmp_path / "telemetry_reply.db"
+    db_path.write_bytes(migrated_databases["reply"].read_bytes())
+    conn = sqlite3.connect(database=db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO reply_turn (
+                reply_message_id, source_message_id, guild_id, channel_id, author_id,
+                author_name, author_display_name, surface, route, model, effort, backend,
+                question, answer, answer_seconds, requested_model, streaming,
+                input_tokens, output_tokens, cached_tokens, cache_write_tokens, cost_usd,
+                first_reasoning_seconds, first_token_seconds, reasoning_chars,
+                history_count, anchor_reused, media_parts, link_blocks,
+                has_server_memory, has_user_memory, has_tone, memory_users_count,
+                web_search_queries, url_fetches, url_citations,
+                inline_voice, inline_images, inline_music, inline_video, inline_research,
+                created_at
+            ) VALUES
+                (501, 5001, 1, 10, 500, 'mai9999', '麥麥', 'gateway', 'QA', 'gemini-4-neon',
+                 'high', 'responses', 'Q1', 'A1', 8.5, 'gemini-4-carbon', 1,
+                 10000, 500, 6000, 1000, 0.0500,
+                 0.90, 2.30, 420,
+                 6, 1, 2, 1,
+                 1, 1, 1, 2,
+                 3, 1, 4,
+                 1, 2, 0, 1, 1,
+                 '2026-11-25T10:00:00+08:00'),
+                (502, 5002, 1, 10, 600, 'HeavyUser', 'Heavy', 'gateway', 'QA', 'gemini-4-neon',
+                 'medium', 'responses', 'Q2', 'A2', 4.0, 'gemini-4-neon', 0,
+                 20000, 1000, 10000, 0, 0.2500,
+                 NULL, NULL, 0,
+                 2, 0, 0, 0,
+                 0, 1, 0, 1,
+                 1, 0, 0,
+                 0, 0, 0, 0, 0,
+                 '2026-11-25T11:00:00+08:00'),
+                (503, 5003, 1, 10, 600, 'HeavyUser', 'Heavy', 'gateway', 'IMAGE',
+                 'gemini-nano-banana-2.1', '', 'responses', 'Draw', 'Done', 5.0,
+                 'gemini-nano-banana-2.1', 1,
+                 NULL, NULL, NULL, NULL, NULL,
+                 NULL, NULL, NULL,
+                 1, 1, NULL, NULL,
+                 NULL, 1, 0, NULL,
+                 NULL, NULL, NULL,
+                 NULL, NULL, NULL, NULL, NULL,
+                 '2026-11-25T11:05:00+08:00')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO research (
+                thread_id, owner_id, channel_id, guild_id, source_message_id, agent,
+                interaction_id, brief, phase, input_tokens, output_tokens, cached_tokens,
+                cost_usd, created_at, updated_at
+            ) VALUES
+                (901, 500, 10, 1, 5001, 'antigravity-preview-09-2026', 'int_1', 'brief 1',
+                 'done', 40000, 2000, 10000, 0.3000,
+                 '2026-11-25T10:10:00+08:00', '2026-11-25T10:20:00+08:00'),
+                (902, 600, 10, 1, 5002, 'antigravity-preview-09-2026', 'int_2', 'brief 2',
+                 'failed', 5000, 100, 0, 0.9900,
+                 '2026-11-25T11:10:00+08:00', '2026-11-25T11:11:00+08:00')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    full = _capture(argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db")])
+    # Overview shows completed research count + cost (excluding failed row 902).
+    assert "1 completed (total $0.3000)" in full
+    assert "$0.3000" in full
+    # By Model shows Cache%, Avg In/Out, Avg $, Total $ for neon, and '-' for IMAGE.
+    assert "Cache%" in full
+    assert "Avg In/Out" in full
+    assert "Total $" in full
+    neon_line = next(line for line in full.splitlines() if "gemini-4-neon" in line)
+    assert "53.3%" in neon_line
+    assert "15.0k / 750" in neon_line
+    assert "$0.1500" in neon_line
+    # User Usage & Spend combines mai9999's QA ($0.05) + completed research ($0.30) = $0.3500,
+    # ranking mai9999 ahead of HeavyUser ($0.2500).
+    assert "User Usage & Spend" in full
+    assert full.index("麥麥 (@mai9999, 500)") < full.index("Heavy (@HeavyUser, 600)")
+    assert "$0.3500" in full
+    assert "$0.2500" in full
+
+    # --author filters case-insensitively by username and by numeric id.
+    by_name = _capture(
+        argv=[
+            "--db",
+            str(db_path),
+            "--messages-db",
+            str(tmp_path / "none.db"),
+            "--author",
+            "heavyuser",
+        ]
+    )
+    assert "Heavy (@HeavyUser, 600)" in by_name
+    assert "mai9999" not in by_name
+    assert "research" not in by_name
+
+    by_id = _capture(
+        argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db"), "--author", "500"]
+    )
+    assert "麥麥 (@mai9999, 500)" in by_id
+    assert "HeavyUser" not in by_id
+    assert "1 completed (total $0.3000)" in by_id
+
+    # --show prints full telemetry card including fallback, TTFR/TTFT, cache, context, tools, media.
+    scene = _capture(
+        argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db"), "--show", "501"]
+    )
+    assert "requested gemini-4-carbon (fallback) · stream" in scene
+    assert "TTFR 0.90s · TTFT 2.30s · reasoning 420 chars" in scene
+    assert "in 10,000 [cached 6,000 (60.0%), write 1,000] / out 500 · $0.0500" in scene
+    assert "hist 6 (anchor reused) · media 2 · links 1 · mem srv/usr/tone (2u)" in scene
+    assert "search 3 · fetch 1 · cite 4" in scene
+    assert "voice, images x2, video, research" in scene
+
+
+def test_feedback_report_telemetry_edge_cases(
+    tmp_path: Path, migrated_databases: dict[str, Path]
+) -> None:
+    """Preserves `-` for unreported tool counts, resolves `--author --since` research, and survives missing `research` table."""
+    db_path = tmp_path / "edge_reply.db"
+    db_path.write_bytes(migrated_databases["reply"].read_bytes())
+    conn = sqlite3.connect(database=db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO reply_turn (
+                reply_message_id, source_message_id, guild_id, channel_id, author_id,
+                author_name, author_display_name, surface, route, model, effort, backend,
+                question, answer, web_search_queries, url_fetches, url_citations, created_at
+            ) VALUES (
+                601, 6001, 1, 10, 500, 'mai9999', '麥麥', 'gateway', 'QA', 'gemini-4-neon',
+                'medium', 'responses', 'Q', 'A', 1, NULL, 0, '2026-11-25T10:00:00+08:00'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO research (
+                thread_id, owner_id, channel_id, guild_id, source_message_id, agent,
+                interaction_id, brief, phase, input_tokens, output_tokens, cached_tokens,
+                cost_usd, created_at, updated_at
+            ) VALUES (
+                903, 500, 10, 1, 6001, 'antigravity-preview-09-2026', 'int_3', 'newer brief',
+                'done', 10000, 1000, 2000, 0.4500,
+                '2026-11-28T10:00:00+08:00', '2026-11-28T10:10:00+08:00'
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    scene_unreported = _capture(
+        argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db"), "--show", "601"]
+    )
+    assert "search 1 · fetch - · cite 0" in scene_unreported
+
+    since_author = _capture(
+        argv=[
+            "--db",
+            str(db_path),
+            "--messages-db",
+            str(tmp_path / "none.db"),
+            "--author",
+            "MAI9999",
+            "--since",
+            "2026-11-27",
+        ]
+    )
+    assert "1 completed (total $0.4500)" in since_author
+
+    conn = sqlite3.connect(database=db_path)
+    try:
+        conn.execute("DROP TABLE research")
+        conn.commit()
+    finally:
+        conn.close()
+    no_research_table = _capture(
+        argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db")]
+    )
+    assert "gemini-4-neon" in no_research_table
+    assert "completed" not in no_research_table

@@ -15,7 +15,9 @@ from openai.types.responses.response_input_text_param import ResponseInputTextPa
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import ModelSettings, SlowModelSettings, RuntimeModelCatalog
+from discordbot.utils.model_pricing import TokenPricing
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.cogs.gen_reply.answer import (
     AnswerTurn,
@@ -30,6 +32,7 @@ from discordbot.services.memory.prompts import PHASE1_EVALUATOR_PROMPT
 from discordbot.cogs.gen_reply.streaming import ResponseStreamer, IncompleteAnswerError
 from discordbot.cogs.gen_reply.generation import ImageGenerator, VoiceGenerator
 from discordbot.cogs.gen_reply.status_marks import YOUTUBE_EMOJI
+from discordbot.cogs.gen_reply.feedback_store import load_reply_turn
 from discordbot.services.memory.server_prompts import SERVER_PHASE1_EVALUATOR_PROMPT
 
 from tests.helpers.memory import drain_memory_turns, wait_for_persisted_writes
@@ -636,3 +639,220 @@ async def test_cached_token_usage_is_captured_and_logged_on_finalization(
     assert finalized["input_tokens"] == 1000
     assert finalized["cached_tokens"] == 800
     assert finalized["cache_write_tokens"] == 100
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_qa_and_media_turns_persist_expected_telemetry_on_reply_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA persists all 26 telemetry fields (including TTFR/TTFT/cost/fallback); IMAGE keeps QA fields NULL."""
+    cog = _cog()
+    cog.config = _config_stub(gemini_api_key="test-key", feedback_enabled=True)
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.answer.maybe_launch_research",
+        lambda **_kwargs: asyncio.sleep(0),
+    )
+    monkeypatch.setattr(
+        "discordbot.utils.llm_transcript.get_token_pricing",
+        lambda **_kwargs: TokenPricing(
+            input_cost_per_token=1e-6,
+            output_cost_per_token=2e-6,
+            cache_read_input_token_cost=1e-7,
+            cache_creation_input_token_cost=1.25e-6,
+        ),
+    )
+    _recorded(cog).responses.stream_queue = [
+        [
+            SimpleNamespace(type="response.reasoning_summary_text.delta", delta="\n\n"),
+            SimpleNamespace(type="response.reasoning_summary_text.delta", delta="thinking step"),
+            SimpleNamespace(type="response.output_text.delta", delta="\n"),
+            _text_event(delta="Hello! <deep-research>topic X</deep-research>"),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(
+                    model="gemini-4-neon",
+                    usage=SimpleNamespace(
+                        input_tokens=2000,
+                        output_tokens=150,
+                        output_tokens_details=None,
+                        input_tokens_details=SimpleNamespace(
+                            cached_tokens=1000, cache_write_tokens=200
+                        ),
+                    ),
+                    output=[
+                        SimpleNamespace(
+                            type="web_search_call", action=SimpleNamespace(type="search")
+                        )
+                    ],
+                ),
+            ),
+        ]
+    ]
+    qa_context = ReplyContext(
+        history_message_count=5,
+        anchor_reused=True,
+        server_memory_block=EasyInputMessageParam(role="user", content="srv"),
+        memory_block=EasyInputMessageParam(role="user", content="usr"),
+        tone_block=EasyInputMessageParam(role="user", content="tone"),
+        link_blocks=[EasyInputMessageParam(role="user", content="link")],
+        memory_credits=MemoryCredits(named=("alice", "bob"), unnamed=1),
+        current_message=[
+            EasyInputMessageParam(
+                role="user",
+                content=[
+                    ResponseInputTextParam(type="input_text", text="look"),
+                    ResponseInputImageParam(type="input_image", detail="auto", image_url="data:"),
+                ],
+            )
+        ],
+    )
+    qa_msg = FakeMessage(content="<@999> check this", author=FakeAuthor(user_id=10))
+    reply_id = await _answer(cog=cog, message=as_message(fake=qa_msg)).stream_answer(
+        system_prompt="SYS",
+        context=qa_context,
+        allow_research=True,
+        question="check this",
+        slow_model=SlowModelSettings(name="gemini-4-carbon", effort="high"),
+    )
+    assert reply_id is not None
+    qa_row = await load_reply_turn(reply_message_id=reply_id)
+    assert qa_row is not None
+    assert qa_row.requested_model == "gemini-4-carbon"
+    assert qa_row.model == "gemini-4-neon"
+    assert qa_row.streaming is True
+    assert qa_row.input_tokens == 2000
+    assert qa_row.output_tokens == 150
+    assert qa_row.cached_tokens == 1000
+    assert qa_row.cache_write_tokens == 200
+    assert qa_row.cost_usd is not None
+    assert qa_row.cost_usd > 0
+    assert qa_row.first_reasoning_seconds is not None
+    assert qa_row.first_reasoning_seconds >= 0
+    assert qa_row.first_token_seconds is not None
+    assert qa_row.first_token_seconds >= 0
+    assert qa_row.reasoning_chars == len("thinking step")
+    assert qa_row.history_count == 5
+    assert qa_row.anchor_reused is True
+    assert qa_row.media_parts == 1
+    assert qa_row.link_blocks == 1
+    assert qa_row.has_server_memory is True
+    assert qa_row.has_user_memory is True
+    assert qa_row.has_tone is True
+    assert qa_row.memory_users_count == 3
+    assert qa_row.web_search_queries == 1
+    assert qa_row.url_fetches is None
+    assert qa_row.url_citations == 0
+    assert qa_row.inline_voice is False
+    assert qa_row.inline_images == 0
+    assert qa_row.inline_music is False
+    assert qa_row.inline_video is False
+    assert qa_row.inline_research is True
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_media_persona_turn_persists_non_contaminating_telemetry() -> None:
+    """IMAGE persona turn persists context metadata while keeping QA token/cost/tool fields NULL."""
+    cog = _cog()
+    cog.config = _config_stub(gemini_api_key="test-key", feedback_enabled=True)
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="Here is your cat!"),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(
+                    model="gemini-4-hydrogen",
+                    usage=SimpleNamespace(
+                        input_tokens=500,
+                        output_tokens=50,
+                        output_tokens_details=None,
+                        input_tokens_details=None,
+                    ),
+                    output=[],
+                ),
+            ),
+        ]
+    ]
+    img_msg = FakeMessage(content="<@999> draw a cat", author=FakeAuthor(user_id=20))
+    img_context = ReplyContext(
+        history_message_count=3,
+        anchor_reused=False,
+        memory_block=EasyInputMessageParam(role="user", content="usr"),
+        tone_block=None,
+    )
+
+    async def _ctx() -> ReplyContext:
+        return img_context
+
+    await _answer(cog=cog, message=as_message(fake=img_msg)).stream_media_persona_reply(
+        reply=None,
+        context_task=asyncio.create_task(coro=_ctx()),
+        system_prompt="SYS",
+        focus_part=ResponseInputImageParam(
+            detail="auto", image_url="https://example.test/cat.png", type="input_image"
+        ),
+        media_noun="image",
+        media_model="gemini-nano-banana-2.1",
+        question="draw a cat",
+        answer_seconds=4.2,
+    )
+    assert img_msg.replies
+    img_row = await load_reply_turn(reply_message_id=img_msg.replies[-1].id)
+    assert img_row is not None
+    assert img_row.route == "IMAGE"
+    assert img_row.model == "gemini-nano-banana-2.1"
+    assert img_row.requested_model == "gemini-nano-banana-2.1"
+    assert img_row.streaming is True
+    assert img_row.history_count == 3
+    assert img_row.anchor_reused is False
+    assert img_row.has_user_memory is True
+    assert img_row.has_tone is False
+    assert img_row.input_tokens is None
+    assert img_row.output_tokens is None
+    assert img_row.cached_tokens is None
+    assert img_row.cost_usd is None
+    assert img_row.web_search_queries is None
+    assert img_row.inline_images is None
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_non_streaming_qa_persists_cost_and_null_ttfr_ttft(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-streaming QA persists `streaming=False`, `cost_usd`, and `None` for TTFR/TTFT."""
+    cog = _cog()
+    cog.config = _config_stub(answer_streaming_enabled=False, feedback_enabled=True)
+    monkeypatch.setattr(
+        "discordbot.utils.llm_transcript.get_token_pricing",
+        lambda **_kwargs: TokenPricing(input_cost_per_token=1e-6, output_cost_per_token=2e-6),
+    )
+    _recorded(cog).responses.response_queue = [
+        SimpleNamespace(
+            status="completed",
+            model="gemini-4-neon",
+            output_text="Non-stream answer",
+            output=[],
+            usage=SimpleNamespace(
+                input_tokens=1500,
+                output_tokens=200,
+                input_tokens_details=SimpleNamespace(cached_tokens=500, cache_write_tokens=0),
+            ),
+        )
+    ]
+    msg = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=30))
+    reply_id = await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(history_message_count=2, anchor_reused=False),
+        question="hi",
+        slow_model=SlowModelSettings(name="gemini-4-neon", effort="low"),
+    )
+    assert reply_id is not None
+    row = await load_reply_turn(reply_message_id=reply_id)
+    assert row is not None
+    assert row.streaming is False
+    assert row.first_reasoning_seconds is None
+    assert row.first_token_seconds is None
+    assert row.input_tokens == 1500
+    assert row.output_tokens == 200
+    assert row.cached_tokens == 500
+    assert row.cost_usd is not None
+    assert row.cost_usd > 0

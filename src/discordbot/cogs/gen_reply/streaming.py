@@ -220,6 +220,18 @@ class ResponseStreamer(BaseModel):
     cache_write_tokens: int = Field(
         default=0, description="Cache-creation input tokens reported by the stream."
     )
+    cost_usd: float | None = Field(
+        default=None,
+        description="Estimated USD cost computed during finalization, or None when unpriced.",
+    )
+    first_reasoning_seconds: float | None = Field(
+        default=None,
+        description="Elapsed seconds from streamer creation to the first non-empty reasoning delta.",
+    )
+    first_token_seconds: float | None = Field(
+        default=None,
+        description="Elapsed seconds from streamer creation to the first non-empty content delta.",
+    )
     memory_lookups: MemoryCredits = Field(
         default_factory=MemoryCredits,
         description="Credits for the users whose stored memory was injected, for the footer.",
@@ -431,9 +443,11 @@ class ResponseStreamer(BaseModel):
             delta = delta.lstrip("\n")
             if not delta:
                 return
+            elapsed = time.monotonic() - self.created_at
+            self.first_reasoning_seconds = elapsed
             logfire.info(
                 "gen_reply first reasoning delta",
-                elapsed_seconds=time.monotonic() - self.created_at,
+                elapsed_seconds=elapsed,
                 model=self.model_name,
                 message_id=self.message.id,
             )
@@ -447,9 +461,11 @@ class ResponseStreamer(BaseModel):
             if not delta:
                 return
             self.content_started = True
+            elapsed = time.monotonic() - self.created_at
+            self.first_token_seconds = elapsed
             logfire.info(
                 "gen_reply first content delta",
-                elapsed_seconds=time.monotonic() - self.created_at,
+                elapsed_seconds=elapsed,
                 model=self.model_name,
                 message_id=self.message.id,
             )
@@ -579,6 +595,7 @@ class ResponseStreamer(BaseModel):
             cached_tokens=self.cached_tokens,
             cache_write_tokens=self.cache_write_tokens,
         )
+        self.cost_usd = cost
 
         self.stored_content = CODED_MENTION_RE.sub(r"\1", self.stored_content)
         self.markers = extract_inline_markers(text=self.stored_content)
