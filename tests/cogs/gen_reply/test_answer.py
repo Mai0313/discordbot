@@ -539,19 +539,19 @@ def test_apply_anthropic_cache_control_marks_prefix_without_mutating_context() -
     marked_indices = [
         i for i, item in enumerate(marked) if "cache_control" in cast("dict[str, object]", item)
     ]
-    # Index 0 = capabilities (1h TTL), 1 = server_memory_block (5m), 4 = hist_non_empty (5m, skipping empty idx 5).
-    assert marked_indices == [0, 1, 4]
+    # Index 0 = capabilities (1h TTL), 1 = server_memory_block (5m), 2 = hist_non_empty (5m, skipping empty idx 3).
+    assert marked_indices == [0, 1, 2]
     assert cast("dict[str, object]", marked[0])["cache_control"] == {
         "type": "ephemeral",
         "ttl": "1h",
     }
     assert cast("dict[str, object]", marked[1])["cache_control"] == {"type": "ephemeral"}
-    assert cast("dict[str, object]", marked[4])["cache_control"] == {"type": "ephemeral"}
+    assert cast("dict[str, object]", marked[2])["cache_control"] == {"type": "ephemeral"}
     # Original context dicts must stay unmutated (used later by memory review).
     assert "cache_control" not in cast("dict[str, object]", server_mem)
     assert "cache_control" not in cast("dict[str, object]", hist_non_empty)
 
-    # Media persona marks at most 2 items (5m TTL only): last of (memory_block, tone_block) + last non-empty hist.
+    # Media persona marks at most 2 items (5m TTL only): last non-empty hist + last of (memory_block, tone_block).
     persona_raw = context.persona_input()
     persona_marked = apply_anthropic_cache_control(
         items=persona_raw, context=context, include_capabilities=False
@@ -561,10 +561,59 @@ def test_apply_anthropic_cache_control_marks_prefix_without_mutating_context() -
         for i, item in enumerate(persona_marked)
         if "cache_control" in cast("dict[str, object]", item)
     ]
-    # Index 1 = tone_block, 2 = hist_non_empty (skipping empty idx 3).
-    assert persona_marked_indices == [1, 2]
-    assert cast("dict[str, object]", persona_marked[1])["cache_control"] == {"type": "ephemeral"}
-    assert cast("dict[str, object]", persona_marked[2])["cache_control"] == {"type": "ephemeral"}
+    # Index 0 = hist_non_empty (skipping empty idx 1), 3 = tone_block.
+    assert persona_marked_indices == [0, 3]
+    assert cast("dict[str, object]", persona_marked[0])["cache_control"] == {"type": "ephemeral"}
+    assert cast("dict[str, object]", persona_marked[3])["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.parametrize(
+    ("has_server", "has_hist", "has_user_or_tone", "expected_indices"),
+    [
+        (True, True, True, [0, 1, 2]),
+        (True, True, False, [0, 1, 2]),
+        (True, False, True, [0, 1, 3]),
+        (True, False, False, [0, 1]),
+        (False, True, True, [0, 1, 3]),
+        (False, True, False, [0, 1]),
+        (False, False, True, [0, 2]),
+        (False, False, False, [0]),
+    ],
+)
+def test_apply_anthropic_cache_control_qa_combinations_stay_within_three_marks(
+    has_server: bool, has_hist: bool, has_user_or_tone: bool, expected_indices: list[int]
+) -> None:
+    """Every `(has_server, has_hist, has_user_or_tone)` QA shape keeps `<= 3` marks and 1h-before-5m."""
+    context = ReplyContext(
+        server_memory_block=(
+            EasyInputMessageParam(role="assistant", content="server") if has_server else None
+        ),
+        hist_messages=[EasyInputMessageParam(role="user", content="hist")] if has_hist else [],
+        memory_block=(
+            EasyInputMessageParam(role="assistant", content="user") if has_user_or_tone else None
+        ),
+        tone_block=(
+            EasyInputMessageParam(role="assistant", content="tone") if has_user_or_tone else None
+        ),
+        current_message=[EasyInputMessageParam(role="user", content="now")],
+    )
+    raw_items = context.answer_input(config=_config_stub())
+
+    marked = apply_anthropic_cache_control(
+        items=raw_items, context=context, include_capabilities=True
+    )
+    marked_indices = [
+        i for i, item in enumerate(marked) if "cache_control" in cast("dict[str, object]", item)
+    ]
+
+    assert marked_indices == expected_indices
+    assert len(marked_indices) <= 3
+    assert cast("dict[str, object]", marked[0])["cache_control"] == {
+        "type": "ephemeral",
+        "ttl": "1h",
+    }
+    for idx in marked_indices[1:]:
+        assert cast("dict[str, object]", marked[idx])["cache_control"] == {"type": "ephemeral"}
 
 
 @pytest.mark.parametrize(

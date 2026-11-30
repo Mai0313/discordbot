@@ -763,17 +763,17 @@ footer.end{
 
     <h3>送進答案模型的東西，順序是固定的</h3>
     <ol class="flow">
-      <li><span class="st">能力說明文件</span><span class="sd">放最前面。同一個部署的每則回覆它都完全一樣，擺前面對前綴快取最划算。它照部署的開關與金鑰改寫：沒有直連金鑰時省略音樂、影片、YouTube、深度研究，關閉 <code>global.reply.file_api_enabled</code> 或缺金鑰時改寫抖音與 Bilibili 為純文字，關閉 <code>global.reply.feedback_enabled</code> 時拿掉回饋按鈕說明；全部就緒時就是原文。這份英文文件是唯一描述「這隻 bot 會什麼」的地方，取代了被刪掉的 <code>/help</code>。只有 QA 帶它——交付一張生成圖時不是在回答「你會什麼」。</span></li>
+      <li><span class="st">能力說明文件</span><span class="sd">放最前面，以 <code>role="system"</code> 送出（Gemini 由 LiteLLM 併入 <code>system_instruction</code> 擴大跨頻道隱式快取，Anthropic 則映成 1 小時 TTL 系統快取區塊，內文前言明示僅作參考而非規則）。同一個部署的每則回覆它都完全一樣，擺前面對前綴快取最划算。它照部署的開關與金鑰改寫：沒有直連金鑰時省略音樂、影片、YouTube、深度研究，關閉 <code>global.reply.file_api_enabled</code> 或缺金鑰時改寫抖音與 Bilibili 為純文字，關閉 <code>global.reply.feedback_enabled</code> 時拿掉回饋按鈕說明；全部就緒時就是原文。這份英文文件是唯一描述「這隻 bot 會什麼」的地方，取代了被刪掉的 <code>/help</code>。只有 QA 帶它——交付一張生成圖時不是在回答「你會什麼」。</span></li>
       <li><span class="st">伺服器記憶</span><span class="sd">排在頻道歷史前面，讓整個公會的連續回合共享同一段靜態前綴。每個公會一份，直接讀檔沒有選取階段。私訊和 <code>/ask</code> 沒有。</span></li>
-      <li><span class="st">使用者記憶</span><span class="sd">程式端固定解析：發話者、被回覆訊息的作者、當前訊息裡明確提及的人，再加上公開頻道裡分類挑中的第三人。目標 8 人：程式端確定的人不受限，挑中的人只補剩下的名額。</span></li>
+      <li><span class="st">頻道歷史（錨定追加視窗）</span><span class="sd">排在使用者記憶與語氣偏好前面，讓同頻道不同發話者都能共享 <code>能力說明 ＋ 伺服器記憶 ＋ 頻道歷史</code> 的前綴快取。每個 <code>(channel_id, model_name)</code> 維護一個只往後追加的視窗錨點（<code>HistoryWindowAnchor</code>），避免連續回合因為滑動裁切、回溯縮短舊回覆或回溯降級舊附件而破壞前綴快取。單次向 Discord 抓取最多 100 則歷史（不增加 API 呼叫）；全新切齊時受三個軸限制：最多 50 則、4000 字（每則額外算 40 字開銷）、最多 5 個真實附件（以及內嵌約 24 MB 上限）；後續回合沿用同一個起點與縮短/降級集合在 100 則緩衝內持續往後追加，直到超過高水位（16000 字、12 個有效附件且超過 1 則帶附件訊息、或內嵌溢位）才往前重新切齊。<code>/ask</code> 空歷史不改動錨點，舊訊息的 <code>🔄</code> 重新生成也不會倒退較新的錨點。</span></li>
+      <li><span class="st">使用者記憶</span><span class="sd">排在頻道歷史之後，避免換人發話、提及對象變動或記憶更新就整段打掉歷史快取。程式端固定解析：發話者、被回覆訊息的作者、當前訊息裡明確提及的人，再加上公開頻道裡分類挑中的第三人。目標 8 人：程式端確定的人不受限，挑中的人只補剩下的名額。</span></li>
       <li><span class="st">語氣偏好</span><span class="sd">只讀發話者一個人的，每一則回覆都無條件帶上，不做選取。它會覆蓋預設的嘴賤人格——但只管「怎麼講」，不管「講什麼」。</span></li>
-      <li><span class="st">頻道歷史（錨定追加視窗）</span><span class="sd">每個 <code>(channel_id, model_name)</code> 維護一個只往後追加的視窗錨點（<code>HistoryWindowAnchor</code>），避免連續回合因為滑動裁切、回溯縮短舊回覆或回溯降級舊附件而破壞前綴快取。全新切齊時受三個軸限制：最多 50 則、4000 字（每則額外算 40 字開銷）、最多 5 個真實附件（以及內嵌約 24 MB 上限）；後續回合沿用同一個起點與縮短/降級集合持續往後追加，直到超過高水位（8000 字、8 個有效附件且超過 1 則帶附件訊息、或內嵌溢位）才往前重新切齊。<code>/ask</code> 空歷史不改動錨點，舊訊息的 <code>🔄</code> 重新生成也不會倒退較新的錨點。</span></li>
-      <li><span class="st">被回覆的訊息</span><span class="sd">緊貼在歷史之後，附一段分隔說明：當前訊息指涉不明的東西就在這裡，包含它的附件。只會有一則，Discord 不會巢狀傳遞更上層的父訊息。</span></li>
+      <li><span class="st">被回覆的訊息</span><span class="sd">緊貼在記憶之後，附一段分隔說明：當前訊息指涉不明的東西就在這裡，包含它的附件。只會有一則，Discord 不會巢狀傳遞更上層的父訊息。</span></li>
       <li><span class="st">連結貼文區塊</span><span class="sd">被路由選中的來源才有，按註冊順序排。</span></li>
       <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、距離最後一則歷史超過 30 分鐘的間隔標記，以及當輪是否可發動深度研究的可用狀態。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、<code>/ask</code>、討論串與伺服器頻道維持 100% 部署靜態。</span></li>
       <li><span class="st">當前訊息</span><span class="sd">永遠放最後，模型答的就是它。</span></li>
     </ol>
-    <p class="mut">前綴快取按供應商分流：Claude 在 QA 的全域靜態 <code>capabilities</code> 加上 1 小時 TTL（<code>{"type": "ephemeral", "ttl": "1h"}</code>），在記憶區段與最後一則非空歷史加上 5 分鐘 <code>cache_control: ephemeral</code>（項目級最多 3 個）並搭配頂層 5 分鐘自動快取（共不超過 4 個）；OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
+    <p class="mut">前綴快取按供應商分流：Claude 在 QA 的全域靜態 <code>capabilities</code>（<code>role="system"</code>）加上 1 小時 TTL（<code>{"type": "ephemeral", "ttl": "1h"}</code>），在 <code>server_memory_block</code>（若有）與最後一則非空 <code>hist_messages</code>（若有）加上 5 分鐘 <code>cache_control: ephemeral</code>，並在缺少伺服器記憶（私訊 / <code>/ask</code>）或無歷史而未滿 3 個項目級斷點時補給使用者記憶／語氣偏好尾端（項目級最多 3 個），搭配頂層 5 分鐘自動快取（共不超過 4 個）；媒體人格回話則最多在最後一則非空歷史與使用者記憶／語氣偏好尾端各加 1 個 5 分鐘斷點。OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
 
     <h3>答案的兩個後端</h3>
     <div class="branch">

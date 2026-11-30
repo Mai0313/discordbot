@@ -21,6 +21,7 @@ from discordbot.cogs.gen_reply.context import (
 )
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
+    HISTORY_MESSAGE_LIMIT,
     MAX_HISTORY_MEDIA_PARTS,
     HISTORY_ANCHOR_MAX_CHARS,
     HISTORY_PER_MESSAGE_OVERHEAD,
@@ -126,18 +127,18 @@ async def test_the_answer_and_the_persona_reply_read_the_context_in_order(
     assert [cast("EasyInputMessageParam", item)["content"] for item in qa_input] == [
         render_capabilities_block(config=cog.config)["content"],
         "server memory",
+        "history",
         "user memory",
         "tone",
-        "history",
         "reference",
         "linked post",
         "turn context",
         "current",
     ]
     assert [cast("EasyInputMessageParam", item)["content"] for item in persona_input[:-1]] == [
+        "history",
         "user memory",
         "tone",
-        "history",
         "reference",
         "turn context",
         "current",
@@ -586,8 +587,8 @@ async def test_anchored_history_keeps_shared_prefix_byte_identical_across_turns(
         cog=cog, message=as_message(fake=t1_current)
     ).render_history(hist_messages=[as_message(fake=m) for m in (m1, b1, img1)])
 
-    # Turn 2 appends a new bot reply and another 3 images (total 6 > 5, <= 8) and pushes total
-    # chars past HISTORY_CHAR_BUDGET (4000) while staying under HISTORY_ANCHOR_MAX_CHARS (8000).
+    # Turn 2 appends a new bot reply and another 3 images (total 6 > 5, <= 12) and pushes total
+    # chars past HISTORY_CHAR_BUDGET (4000) while staying under HISTORY_ANCHOR_MAX_CHARS (16000).
     b2 = _said(content="b2 " + "回" * 1600 + FOOTER, author_id=BOT_ID, minutes=4)
     img2 = _image_post(index=2, count=3)
     img2.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=5)
@@ -796,3 +797,47 @@ async def test_context_build_tracks_history_message_count_and_anchor_reuse() -> 
     reused_ctx = await _build_with(raw=[m1, m2], current=turn2)
     assert reused_ctx.history_message_count == 2
     assert reused_ctx.anchor_reused is True
+
+
+def test_trim_history_caps_fresh_snap_at_history_message_limit() -> None:
+    """Fresh snaps cap at `HISTORY_MESSAGE_LIMIT` even when more short messages fit chars."""
+    short = [
+        _said(content="ok", author_id=1, minutes=i) for i in range(HISTORY_MESSAGE_LIMIT + 25)
+    ]
+
+    kept = _trim(messages=short)
+
+    assert len(kept) == HISTORY_MESSAGE_LIMIT
+    assert [m.id for m in kept] == [m.id for m in short[-HISTORY_MESSAGE_LIMIT:]]
+
+
+async def test_anchored_history_reuses_anchor_past_fresh_message_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An active anchor grows past `HISTORY_MESSAGE_LIMIT` when fetched with 100-message headroom."""
+    cog = _cog(bot_user_id=BOT_ID)
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+    initial = [_said(content=f"m{i}", author_id=1, minutes=i) for i in range(60)]
+    turn1 = _said(content="turn1", author_id=1, minutes=60)
+
+    rendered_1 = await _context_builder(cog=cog, message=as_message(fake=turn1)).render_history(
+        hist_messages=[as_message(fake=m) for m in initial]
+    )
+    # Fresh snap keeps only the newest HISTORY_MESSAGE_LIMIT (50) messages + header.
+    assert len(rendered_1) == HISTORY_MESSAGE_LIMIT + 1
+
+    # Next turn appends 15 new short messages inside the 100-message fetch buffer (65 total anchored).
+    newer = [_said(content=f"n{i}", author_id=1, minutes=61 + i) for i in range(15)]
+    turn2 = _said(content="turn2", author_id=1, minutes=80)
+    rendered_2 = await _context_builder(cog=cog, message=as_message(fake=turn2)).render_history(
+        hist_messages=[as_message(fake=m) for m in (*initial, *newer)]
+    )
+
+    assert rendered_2[: len(rendered_1)] == rendered_1
+    assert len(rendered_2) == len(rendered_1) + len(newer)
+    reused_flags = [
+        fields["anchor_reused"]
+        for text, fields in logged
+        if text == "gen_reply history render done"
+    ]
+    assert reused_flags == [False, True]

@@ -20,14 +20,18 @@ from typing import Final
 # Channel history in one reply (whichever axis binds first wins)
 # --------------------------------------------------------------------------------------
 
-# Max channel history messages per reply; `HISTORY_CHAR_BUDGET` usually binds first.
+# Max channel history messages kept on a fresh window snap; `HISTORY_CHAR_BUDGET` usually binds first.
 HISTORY_MESSAGE_LIMIT: Final[int] = 50
+
+# Max channel history messages fetched from Discord in one request, giving active anchored windows
+# append-only headroom past `HISTORY_MESSAGE_LIMIT`.
+HISTORY_ANCHOR_MESSAGE_LIMIT: Final[int] = 100
 
 # Max rendered history chars on a fresh window snap; the bot's most recent reply is kept whole past it.
 HISTORY_CHAR_BUDGET: Final[int] = 4000
 
 # High-water char ceiling for an anchored append-only history window before snapping forward.
-HISTORY_ANCHOR_MAX_CHARS: Final[int] = 8000
+HISTORY_ANCHOR_MAX_CHARS: Final[int] = 16000
 
 # Per-message char floor covering author headers and attachment-only markers.
 HISTORY_PER_MESSAGE_OVERHEAD: Final[int] = 40
@@ -39,7 +43,7 @@ HISTORY_EARLIER_REPLY_MAX_CHARS: Final[int] = 300
 MAX_HISTORY_MEDIA_PARTS: Final[int] = 5
 
 # High-water active media part ceiling for an anchored history window before snapping forward.
-MAX_HISTORY_ANCHOR_MEDIA_PARTS: Final[int] = 8
+MAX_HISTORY_ANCHOR_MEDIA_PARTS: Final[int] = 12
 
 # --------------------------------------------------------------------------------------
 # Inlined attachment bytes (`InlineRenderer`; Gemini rejects base64 payloads ~77-97 MB)
