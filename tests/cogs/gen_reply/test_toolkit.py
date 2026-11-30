@@ -9,7 +9,7 @@ import httpx2
 from google.genai import _api_client as genai_api_client
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
+from discordbot.typings.models import ModelSettings, SlowModelSettings, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.cogs.gen_reply.attachment.inline import InlineRenderer
 from discordbot.cogs.gen_reply.attachment.gemini_file_api import GeminiFileUploader
@@ -138,3 +138,46 @@ async def test_gemini_client_pins_v1beta_api_version(monkeypatch: pytest.MonkeyP
     )
     await toolkit.gemini_client.aio.files.get(name="files/abc")
     assert paths == ["/v1beta/files/abc"]
+
+
+def test_attachment_bucket_key_isolates_providers_and_honors_keys_and_switch() -> None:
+    """`attachment_bucket_key` maps each model to its active upload bucket or `"inline"`."""
+    bot = stub_bot()
+    gemini = ModelSettings(name="gemini-4-hydrogen", effort="low")
+    claude = ModelSettings(name="claude-sonnet-test", effort="high")
+    openai_model = ModelSettings(name="openai/gpt-5.4", effort="low")
+
+    both_keys = ReplyToolkit(
+        bot=bot,
+        openai_client=FakeClient(),
+        config=LLMConfig.model_construct(
+            gemini_api_key="test-gemini-key",
+            anthropic_api_key="test-anthropic-key",
+            file_api_enabled=True,
+        ),
+    )
+    assert both_keys.attachment_bucket_key(model=gemini) == "gemini"
+    assert both_keys.attachment_bucket_key(model=claude) == "claude"
+    assert both_keys.attachment_bucket_key(model=openai_model) == "inline"
+
+    keyless = ReplyToolkit(
+        bot=bot,
+        openai_client=FakeClient(),
+        config=LLMConfig.model_construct(
+            gemini_api_key="", anthropic_api_key="", file_api_enabled=True
+        ),
+    )
+    assert keyless.attachment_bucket_key(model=gemini) == "inline"
+    assert keyless.attachment_bucket_key(model=claude) == "inline"
+
+    disabled = ReplyToolkit(
+        bot=bot,
+        openai_client=FakeClient(),
+        config=LLMConfig.model_construct(
+            gemini_api_key="test-gemini-key",
+            anthropic_api_key="test-anthropic-key",
+            file_api_enabled=False,
+        ),
+    )
+    assert disabled.attachment_bucket_key(model=gemini) == "inline"
+    assert disabled.attachment_bucket_key(model=claude) == "inline"

@@ -48,6 +48,7 @@ from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
 if TYPE_CHECKING:
     from discordbot.typings.models import RouteClassification
+    from discordbot.cogs.gen_reply.context import RecallPlan
 
 # Recorded as a reply's route when the pipeline failed before the router returned one.
 UNROUTED_REPLY = "unrouted"
@@ -211,6 +212,52 @@ class ReplyPipeline(BaseModel):
             )
         return link_blocks
 
+    async def _prepare_media_context(
+        self,
+        chosen_slow_model: SlowModelSettings,
+        speculative: tuple[asyncio.Task[ReplyContext], asyncio.Task[MessageParts]],
+        recall: "RecallPlan",
+        recall_picks: asyncio.Future[list[str]],
+    ) -> tuple[asyncio.Task[ReplyContext], asyncio.Task[MessageParts]]:
+        """Returns `(context_task, parts_task)` aligned to `fast_model`'s attachment bucket.
+
+        Reuses `speculative` when `chosen_slow_model` and `fast_model` share a bucket; otherwise
+        discards both speculative tasks and rebuilds under `fast_model` so another provider's
+        Files API handles never reach the media persona reply.
+        """
+        prep_task, parts_task = speculative
+        fast_model = self.toolkit.runtime_models.fast_model
+        slow_bucket = self.toolkit.attachment_bucket_key(model=chosen_slow_model)
+        media_bucket = self.toolkit.attachment_bucket_key(model=fast_model)
+        if slow_bucket == media_bucket:
+            return prep_task, parts_task
+
+        logfire.info(
+            "gen_reply rebuilding media persona context for provider bucket mismatch",
+            slow_bucket=slow_bucket,
+            media_bucket=media_bucket,
+            slow_model=chosen_slow_model.name,
+            media_model=fast_model.name,
+            message_id=self.message.id,
+        )
+        try:
+            await discard_task(task=prep_task, label="prep", message_id=self.message.id)
+        finally:
+            await discard_task(task=parts_task, label="parts", message_id=self.message.id)
+        media_builder = ReplyContextBuilder(
+            toolkit=self.toolkit, surface=self.surface, slow_model=fast_model
+        )
+        media_parts_task = asyncio.create_task(coro=media_builder.render_parts())
+        media_context_task = asyncio.create_task(
+            coro=media_builder.build(
+                history_limit=HISTORY_ANCHOR_MESSAGE_LIMIT,
+                parts_task=media_parts_task,
+                recall=recall,
+                recall_picks=recall_picks,
+            )
+        )
+        return media_context_task, media_parts_task
+
     async def _dispatch_media(
         self, decision: Literal["IMAGE", "VIDEO"], context_task: asyncio.Task[ReplyContext]
     ) -> None:
@@ -322,9 +369,15 @@ class ReplyPipeline(BaseModel):
                     self.reactions.advance(
                         emoji=IMAGE_EMOJI if route.decision == "IMAGE" else VIDEO_EMOJI
                     )
-                    # Keep parts_task for finally: a discarded media prep may not have awaited it.
-                    media_context_task = prep_task
-                    prep_task = None
+                    # Transfer prep ownership to the media handler; keep active parts_task for
+                    # finally in case a discarded media prep never awaits it.
+                    speculative, prep_task, parts_task = (prep_task, parts_task), None, None
+                    media_context_task, parts_task = await self._prepare_media_context(
+                        chosen_slow_model=chosen_slow_model,
+                        speculative=speculative,
+                        recall=recall,
+                        recall_picks=recall_picks,
+                    )
                     await self._dispatch_media(
                         decision=route.decision, context_task=media_context_task
                     )

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 import asyncio
+from datetime import UTC, datetime
 from collections import Counter
 
 import pytest
@@ -24,6 +26,7 @@ from discordbot.cogs.gen_reply.context import ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.routing import RouteClassifier
 from discordbot.cogs.gen_reply.pipeline import UNROUTED_REPLY
 from discordbot.typings.context_budgets import HISTORY_ANCHOR_MESSAGE_LIMIT
+from discordbot.cogs.gen_reply.generation import ImageGenerator
 from discordbot.cogs.gen_reply.media_reply import MediaReplyRoutes
 from discordbot.cogs.gen_reply.speculation import (
     discard_link_tasks,
@@ -51,8 +54,10 @@ from tests.helpers.reply_fakes import (
     FakeAuthor,
     FakeMessage,
     FakeReference,
+    FakeAttachment,
     _cog,
     _recorded,
+    _png_bytes,
     _build_stub,
     _config_stub,
     _run_pipeline,
@@ -64,12 +69,13 @@ from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from collections.abc import Callable, Awaitable
+    from collections.abc import Callable, Awaitable, AsyncIterator
 
     from openai.types.responses.response_input_param import EasyInputMessageParam
 
     from discordbot.typings.llm import LLMConfig
     from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
+    from discordbot.cogs.gen_reply.context import RecallPlan, MessageParts
 
 
 @pytest.fixture
@@ -1180,3 +1186,280 @@ async def test_on_message_drains_link_tasks_if_marking_raises(
     )
 
     assert builder.cancellations == 1
+
+
+def _media_bucket_cog(
+    monkeypatch: pytest.MonkeyPatch,
+    route: Literal["IMAGE", "VIDEO"],
+    slow_model_name: str,
+    file_api_enabled: bool = True,
+) -> ReplyGeneratorCogs:
+    """Returns a cog configured with both provider keys, `slow_model_name`, and `route`."""
+    cog = _cog(file_api_enabled=file_api_enabled)
+    cog.config = _config_stub(
+        file_api_enabled=file_api_enabled,
+        gemini_api_key="test-gemini-key",
+        anthropic_api_key="sk-ant-test",
+    )
+    cog.toolkit.config = cog.config
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name=slow_model_name, effort="high"),)),
+    )
+    _recorded(cog).responses.output_parsed = RouteClassification(decision=route, effort="low")
+    return cog
+
+
+async def _hold_until_cancelled(started: asyncio.Event, cancelled: asyncio.Event) -> None:
+    """Marks `started`, waits forever, and marks `cancelled` when cancellation arrives."""
+    started.set()
+    try:
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
+
+
+def _extract_input_file_ids(request: object) -> list[str]:
+    """Returns every `input_file` `file_id` found across a Responses API `input` list."""
+    assert isinstance(request, list)
+    file_ids: list[str] = []
+    for item in request:
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "input_file":
+                file_id = part.get("file_id")
+                if isinstance(file_id, str):
+                    file_ids.append(file_id)
+    return file_ids
+
+
+@pytest.mark.parametrize("route", ["IMAGE", "VIDEO"])
+@pytest.mark.usefixtures("quiet_turn")
+async def test_media_route_rebuilds_persona_context_on_attachment_bucket_mismatch(
+    monkeypatch: pytest.MonkeyPatch, route: Literal["IMAGE", "VIDEO"]
+) -> None:
+    """A Claude slow model's Anthropic file handles never reach Gemini's media persona reply."""
+    cog = _media_bucket_cog(
+        monkeypatch=monkeypatch, route=route, slow_model_name="claude-sonnet-test"
+    )
+    anthropic_uploads = 0
+    claude_uploaded = asyncio.Event()
+
+    class _FakeAnthropicFiles:
+        async def upload(self, **kwargs: object) -> SimpleNamespace:
+            nonlocal anthropic_uploads
+            del kwargs
+            anthropic_uploads += 1
+            claude_uploaded.set()
+            return SimpleNamespace(
+                id="file_011anthropic", expires_at=datetime(2099, 1, 1, tzinfo=UTC)
+            )
+
+    cog.toolkit.__dict__["anthropic_client"] = SimpleNamespace(files=_FakeAnthropicFiles())
+
+    png = _png_bytes()
+    history_msg = FakeMessage(content="earlier photo", author=FakeAuthor(user_id=2))
+    history_msg.attachments = [
+        FakeAttachment(
+            filename="hist.png", content_type="image/png", payload=png, attachment_id=101
+        )
+    ]
+    message = FakeMessage(content="<@999> make it dramatic", author=FakeAuthor(user_id=1))
+    message.attachments = [
+        FakeAttachment(
+            filename="cur.png", content_type="image/png", payload=png, attachment_id=102
+        )
+    ]
+
+    async def fake_history(limit: int, before: FakeMessage) -> AsyncIterator[FakeMessage]:
+        del limit, before
+        yield history_msg
+
+    message.channel.history = fake_history
+
+    real_plan_recall = ReplyContextBuilder.plan_recall
+    plan_recall_count = 0
+
+    def spy_plan_recall(self: ReplyContextBuilder) -> RecallPlan:
+        nonlocal plan_recall_count
+        plan_recall_count += 1
+        return real_plan_recall(self)
+
+    real_build = ReplyContextBuilder.build
+    build_models: list[str] = []
+    claude_build_started = asyncio.Event()
+
+    async def spy_build(
+        self: ReplyContextBuilder,
+        **kwargs: Any,  # noqa: ANN401 -- forwarded untouched to the real build
+    ) -> ReplyContext:
+        assert self.slow_model is not None
+        build_models.append(self.slow_model.name)
+        if self.slow_model.name == "claude-sonnet-test":
+            claude_build_started.set()
+        return await real_build(self, **kwargs)
+
+    real_classify = RouteClassifier.classify
+
+    async def waiting_classify(
+        self: RouteClassifier,
+        **kwargs: Any,  # noqa: ANN401 -- forwarded untouched to the real classifier
+    ) -> RouteClassification:
+        # Hold routing until Claude's speculative upload and build have actually started, matching
+        # production where the speculative Claude prep runs while the route HTTP call is in flight.
+        await asyncio.wait_for(fut=claude_build_started.wait(), timeout=5)
+        await asyncio.wait_for(fut=claude_uploaded.wait(), timeout=5)
+        return await real_classify(self, **kwargs)
+
+    monkeypatch.setattr(ReplyContextBuilder, "plan_recall", spy_plan_recall)
+    monkeypatch.setattr(ReplyContextBuilder, "build", spy_build)
+    monkeypatch.setattr(RouteClassifier, "classify", waiting_classify)
+
+    await cog.on_message(message=as_message(fake=message))
+
+    fast_model_name = cog.toolkit.runtime_models.fast_model.name
+    assert anthropic_uploads >= 1
+    assert plan_recall_count == 1
+    assert Counter(build_models) == Counter(["claude-sonnet-test", fast_model_name])
+
+    # The final streaming Responses call is the media persona reply on `fast_model`.
+    assert _recorded(cog).responses.create_models[-1] == fast_model_name
+    assert _recorded(cog).responses.create_streams[-1] is True
+    file_ids = _extract_input_file_ids(request=_recorded(cog).responses.create_inputs[-1])
+    # History + current attachments (plus the uploaded video focus part on VIDEO).
+    assert len(file_ids) >= (3 if route == "VIDEO" else 2)
+    assert all(file_id.startswith("https://files.test/") for file_id in file_ids)
+    assert not any(file_id.startswith("file_") for file_id in file_ids)
+
+
+@pytest.mark.usefixtures("quiet_turn")
+async def test_media_route_discards_mismatched_speculative_tasks_and_drains_rebuilt_parts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bucket mismatch cancels old prep/parts and keeps active media parts drained on failure."""
+    cog = _media_bucket_cog(
+        monkeypatch=monkeypatch, route="IMAGE", slow_model_name="claude-sonnet-test"
+    )
+    started = {key: asyncio.Event() for key in ("old_prep", "old_parts", "new_prep", "new_parts")}
+    cancelled = {key: asyncio.Event() for key in started}
+    seen_recalls: list[tuple[RecallPlan, asyncio.Future[list[str]]]] = []
+    real_render_parts = ReplyContextBuilder.render_parts
+
+    async def holding_render_parts(
+        self: ReplyContextBuilder, text_only: bool = False
+    ) -> MessageParts:
+        if text_only:
+            return await real_render_parts(self, text_only=True)
+        assert self.slow_model is not None
+        slot = "old_parts" if self.slow_model.name == "claude-sonnet-test" else "new_parts"
+        await _hold_until_cancelled(started=started[slot], cancelled=cancelled[slot])
+        return ([], [])
+
+    async def holding_build(
+        self: ReplyContextBuilder,
+        history_limit: int,
+        parts_task: asyncio.Task[MessageParts],
+        recall: RecallPlan,
+        recall_picks: asyncio.Future[list[str]],
+    ) -> ReplyContext:
+        del history_limit, parts_task
+        seen_recalls.append((recall, recall_picks))
+        assert self.slow_model is not None
+        slot = "old_prep" if self.slow_model.name == "claude-sonnet-test" else "new_prep"
+        await _hold_until_cancelled(started=started[slot], cancelled=cancelled[slot])
+        return ReplyContext()
+
+    real_classify = RouteClassifier.classify
+
+    async def waiting_classify(
+        self: RouteClassifier,
+        **kwargs: Any,  # noqa: ANN401 -- forwarded untouched to the real classifier
+    ) -> RouteClassification:
+        await asyncio.wait_for(fut=started["old_prep"].wait(), timeout=5)
+        await asyncio.wait_for(fut=started["old_parts"].wait(), timeout=5)
+        return await real_classify(self, **kwargs)
+
+    async def failing_image_render(self: ImageGenerator, **kwargs: object) -> bytes:
+        del self, kwargs
+        await asyncio.wait_for(fut=started["new_prep"].wait(), timeout=5)
+        await asyncio.wait_for(fut=started["new_parts"].wait(), timeout=5)
+        raise RuntimeError("image backend failed")
+
+    monkeypatch.setattr(ReplyContextBuilder, "render_parts", holding_render_parts)
+    monkeypatch.setattr(ReplyContextBuilder, "build", holding_build)
+    monkeypatch.setattr(RouteClassifier, "classify", waiting_classify)
+    monkeypatch.setattr(ImageGenerator, "render", failing_image_render)
+
+    message = FakeMessage(content="<@999> draw a cat", author=FakeAuthor(user_id=1))
+    await asyncio.wait_for(fut=cog.on_message(message=as_message(fake=message)), timeout=5)
+
+    assert all(event.is_set() for event in cancelled.values())
+    assert len(seen_recalls) == 2
+    assert seen_recalls[0][0] is seen_recalls[1][0]
+    assert seen_recalls[0][1] is seen_recalls[1][1]
+
+
+@pytest.mark.parametrize(
+    ("route", "slow_model_name", "file_api_enabled"),
+    [
+        ("IMAGE", "gemini-4-neon", True),
+        ("VIDEO", "gemini-4-neon", True),
+        ("IMAGE", "claude-sonnet-test", False),
+    ],
+)
+@pytest.mark.usefixtures("quiet_turn")
+async def test_media_route_reuses_speculative_context_when_attachment_buckets_match(
+    monkeypatch: pytest.MonkeyPatch,
+    route: Literal["IMAGE", "VIDEO"],
+    slow_model_name: str,
+    file_api_enabled: bool,
+) -> None:
+    """Matching slow and fast attachment buckets reuse the speculative context without rebuilding."""
+    cog = _media_bucket_cog(
+        monkeypatch=monkeypatch,
+        route=route,
+        slow_model_name=slow_model_name,
+        file_api_enabled=file_api_enabled,
+    )
+
+    prepared_context = ReplyContext()
+    build_models: list[str] = []
+    full_render_calls = 0
+    received_contexts: list[ReplyContext] = []
+    real_render_parts = ReplyContextBuilder.render_parts
+
+    async def spy_render_parts(self: ReplyContextBuilder, text_only: bool = False) -> MessageParts:
+        nonlocal full_render_calls
+        if not text_only:
+            full_render_calls += 1
+        return await real_render_parts(self, text_only=text_only)
+
+    async def spy_build(self: ReplyContextBuilder, **kwargs: object) -> ReplyContext:
+        del kwargs
+        assert self.slow_model is not None
+        build_models.append(self.slow_model.name)
+        return prepared_context
+
+    async def capture_media(
+        self: MediaReplyRoutes, user_prompt: str, context_task: asyncio.Task[ReplyContext]
+    ) -> None:
+        del self, user_prompt
+        received_contexts.append(await context_task)
+
+    monkeypatch.setattr(ReplyContextBuilder, "render_parts", spy_render_parts)
+    monkeypatch.setattr(ReplyContextBuilder, "build", spy_build)
+    monkeypatch.setattr(
+        MediaReplyRoutes, "handle_image" if route == "IMAGE" else "handle_video", capture_media
+    )
+
+    message = FakeMessage(content="<@999> draw a cat", author=FakeAuthor(user_id=1))
+    await cog.on_message(message=as_message(fake=message))
+
+    assert build_models == [slow_model_name]
+    assert full_render_calls == 1
+    assert len(received_contexts) == 1
+    assert received_contexts[0] is prepared_context
