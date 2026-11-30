@@ -158,8 +158,12 @@ class ReplyToolkit(BaseModel):
             client=self.gemini_client, music_model=self.runtime_models.music_model
         )
 
-    def _attachment_bucket_key(self, model: ModelSettings) -> AttachmentBucketKey:
-        """Returns the provider bucket key isolating rendered attachment caches across providers."""
+    def attachment_bucket_key(self, model: ModelSettings) -> AttachmentBucketKey:
+        """Returns the provider bucket key isolating rendered attachment caches across providers.
+
+        Args:
+            model (ModelSettings): Model whose attachment renderer bucket is resolved.
+        """
         if not self.config.file_api_enabled:
             return "inline"
         if model.is_gemini and self.config.gemini_key_configured:
@@ -181,7 +185,7 @@ class ReplyToolkit(BaseModel):
         builder = self._input_builders.get(model.name)
         if builder is not None:
             return builder
-        bucket_key = self._attachment_bucket_key(model=model)
+        bucket_key = self.attachment_bucket_key(model=model)
         bucket = self._attachment_buckets.get(bucket_key)
         if bucket is None:
             handler = build_attachment_handler(
