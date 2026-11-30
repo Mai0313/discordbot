@@ -27,6 +27,7 @@ from discordbot.typings.models import ModelSettings, SlowModelSettings
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.llm_transcript import (
     USAGE_FOOTER_RE,
+    marker_block,
     render_author_identity,
     render_server_identity,
 )
@@ -185,14 +186,16 @@ def apply_anthropic_cache_control(
     """Returns a shallow-copied input list with up to 3 Anthropic ephemeral cache breakpoints.
 
     Marks prefix boundaries without mutating `context`'s stored items:
-    - QA (`include_capabilities=True`): (1) `capabilities` (`items[0]`), (2) `server_memory_block`
-      if present else the last of `(memory_block, tone_block)`, and (3) the last non-empty item in
-      `hist_messages` (else the last of `(memory_block, tone_block)` if not yet marked).
-    - Media persona (`include_capabilities=False`): up to 2 marks on the last of
+    - QA (`include_capabilities=True`): (1) `capabilities` (`items[0]`) with a 1-hour TTL
+      (`{"type": "ephemeral", "ttl": "1h"}`) because the global static prefix is shared across all
+      channels and users, (2) `server_memory_block` if present else the last of
+      `(memory_block, tone_block)` (5-minute TTL), and (3) the last non-empty item in
+      `hist_messages` (else the last of `(memory_block, tone_block)` if not yet marked, 5-minute TTL).
+    - Media persona (`include_capabilities=False`): up to 2 5-minute marks on the last of
       `(memory_block, tone_block)` and the last non-empty `hist_messages` item.
 
     Combined with top-level `extra_body={"cache_control": {"type": "ephemeral"}}`, this stays
-    within Anthropic's 4-breakpoint cap.
+    within Anthropic's 4-breakpoint cap and satisfies longer-TTL-before-shorter-TTL ordering.
 
     Args:
         items (ResponseInputParam): Assembled input items from `answer_input` or `persona_input`.
@@ -207,13 +210,44 @@ def apply_anthropic_cache_control(
         if idx in mark_indices and _is_non_empty_input_item(
             item=cast("EasyInputMessageParam", raw_item)
         ):
-            result.append({
-                **cast("dict[str, object]", raw_item),
-                "cache_control": {"type": "ephemeral"},
-            })
+            cache_control: dict[str, str] = (
+                {"type": "ephemeral", "ttl": "1h"}
+                if include_capabilities and idx == 0
+                else {"type": "ephemeral"}
+            )
+            result.append({**cast("dict[str, object]", raw_item), "cache_control": cache_control})
         else:
             result.append(raw_item)
     return cast("ResponseInputParam", result)
+
+
+def _turn_context_with_research(
+    turn_context_block: EasyInputMessageParam | None, allow_research: bool
+) -> EasyInputMessageParam:
+    """Returns a non-mutating turn-context block carrying per-turn deep-research availability."""
+    status_line = (
+        "Deep research: available"
+        if allow_research
+        else "Deep research: unavailable in this channel"
+    )
+    if turn_context_block is None:
+        return marker_block(text=f"==== Current Turn Context ====\n{status_line}")
+    content = turn_context_block.get("content", "")
+    if isinstance(content, str):
+        return EasyInputMessageParam(
+            role=turn_context_block["role"], content=f"{content}\n{status_line}"
+        )
+    parts = list(content)
+    if parts and parts[-1]["type"] == "input_text":
+        last = parts[-1]
+        parts[-1] = ResponseInputTextParam(
+            text=f"{last['text']}\n{status_line}", type="input_text"
+        )
+        return EasyInputMessageParam(role=turn_context_block["role"], content=parts)
+    return EasyInputMessageParam(
+        role=turn_context_block["role"],
+        content=[*parts, ResponseInputTextParam(text=status_line, type="input_text")],
+    )
 
 
 def count_media_parts(answer_input: ResponseInputParam) -> int:
@@ -833,17 +867,24 @@ class AnswerTurn(BaseModel):
         music_generator = toolkit.music_generator if self.config.gemini_key_configured else None
         video_generator = toolkit.video_generator if self.config.gemini_key_configured else None
         research_offered = allow_research and self.config.gemini_key_configured
+        # Keep `instructions` 100% deployment-static across DM, `/ask`, threads, and guild
+        # channels for prefix caching; per-turn research eligibility rides in `turn_context_block`.
         offered_markers = (
-            ("voice", None, True),
-            ("image", INLINE_IMAGE_INSTRUCTION, True),
-            ("music", MUSIC_INSTRUCTION, music_generator is not None),
-            ("video", VIDEO_INSTRUCTION, video_generator is not None),
-            ("research", DEEP_RESEARCH_INSTRUCTION, research_offered),
+            ("voice", None, True, True),
+            ("image", INLINE_IMAGE_INSTRUCTION, True, True),
+            ("music", MUSIC_INSTRUCTION, music_generator is not None, music_generator is not None),
+            ("video", VIDEO_INSTRUCTION, video_generator is not None, video_generator is not None),
+            (
+                "research",
+                DEEP_RESEARCH_INSTRUCTION,
+                self.config.gemini_key_configured,
+                research_offered,
+            ),
         )
         # Disabled renderers still strip tags silently; optional media instructions are appended
         # only when their backend is configured.
-        for _name, instruction, offered in offered_markers:
-            if offered and instruction is not None:
+        for _name, instruction, in_prompt, _offered in offered_markers:
+            if in_prompt and instruction is not None:
                 system_prompt = f"{system_prompt}\n{instruction}"
         regen_count = regen.regen_count if regen is not None else 0
         regen_of_reply_message_id = regen.regen_of_reply_message_id if regen is not None else None
@@ -856,7 +897,19 @@ class AnswerTurn(BaseModel):
         )
         resolved_effort = resolved_slow_model.effort
         dispatched_model.set(resolved_slow_model.name)
-        answer_input = context.answer_input(config=self.config)
+        answer_context = (
+            context.model_copy(
+                update={
+                    "turn_context_block": _turn_context_with_research(
+                        turn_context_block=context.turn_context_block,
+                        allow_research=allow_research,
+                    )
+                }
+            )
+            if self.config.gemini_key_configured
+            else context
+        )
+        answer_input = answer_context.answer_input(config=self.config)
 
         decline_reason = (
             self._interactions_decline_reason(slow_model=resolved_slow_model)
@@ -960,7 +1013,9 @@ class AnswerTurn(BaseModel):
             user_memory=context.memory_block is not None,
             tone=context.tone_block is not None,
             # Joined string avoids multi-line list formatting in the console exporter.
-            markers=",".join(name for name, _instruction, offered in offered_markers if offered),
+            markers=",".join(
+                name for name, _instruction, _in_prompt, offered in offered_markers if offered
+            ),
         )
         with logfire.span(
             "gen_reply answer",

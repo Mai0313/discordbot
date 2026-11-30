@@ -817,3 +817,44 @@ def test_feedback_report_telemetry_edge_cases(
     )
     assert "gemini-4-neon" in no_research_table
     assert "completed" not in no_research_table
+
+
+def test_feedback_report_clamps_multistep_cached_tokens_to_100_percent(
+    tmp_path: Path, migrated_databases: dict[str, Path]
+) -> None:
+    """Clamps per-turn `cached_tokens` to `input_tokens` so multi-step Gemini search Cache% stays <= 100.0%."""
+    db_path = tmp_path / "clamped_cache_reply.db"
+    db_path.write_bytes(migrated_databases["reply"].read_bytes())
+    conn = sqlite3.connect(database=db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO reply_turn (
+                reply_message_id, source_message_id, guild_id, channel_id, author_id,
+                author_name, author_display_name, surface, route, model, effort, backend,
+                question, answer, input_tokens, output_tokens, cached_tokens, cost_usd,
+                created_at
+            ) VALUES (
+                701, 7001, 1, 10, 500, 'mai9999', '麥麥', 'gateway', 'QA', 'gemini-4-neon',
+                'medium', 'responses', 'search Q', 'search A', 10000, 400, 22000, 0.0100,
+                '2026-11-29T10:00:00+08:00'
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    summary = _capture(argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db")])
+    assert "220.0%" not in summary
+    assert "cache 100.0%" in summary
+    model_line = next(line for line in summary.splitlines() if "gemini-4-neon" in line)
+    assert "100.0%" in model_line
+    user_line = next(line for line in summary.splitlines() if "mai9999" in line)
+    assert "100.0%" in user_line
+
+    show = _capture(
+        argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db"), "--show", "701"]
+    )
+    assert "220.0%" not in show
+    assert "cached 22,000 (100.0%)" in show

@@ -142,9 +142,10 @@ VIDEO_INSTRUCTION = f"""
     * Never mention the tags and never wrap them in backticks or a code block.
 """
 
-# Appended to the QA system prompt only while deep research can run from this message.
+# Appended to the QA system prompt whenever GEMINI_API_KEY is configured; per-turn channel eligibility rides in Current Turn Context.
 DEEP_RESEARCH_INSTRUCTION = f"""
 * Deep research: when the user clearly wants a thorough, multi-source, cited investigation that is worth several minutes and real cost (market or competitive analysis, due diligence, a literature review, "深入研究 X", "幫我好好查一下 X"), you may launch a long-running research agent by wrapping a clean, self-contained research brief in `{DEEP_RESEARCH_OPEN}...{DEEP_RESEARCH_CLOSE}`. That block is removed from your written reply, so the brief never shows in chat; a separate agent then researches it in a dedicated thread and posts a cited report, mentioning the user when it is done.
+    * Check the `Current Turn Context` block: you may ONLY emit `{DEEP_RESEARCH_OPEN}...{DEEP_RESEARCH_CLOSE}` when it states `Deep research: available`. When it states `Deep research: unavailable in this channel`, NEVER emit the tag and never promise to start research — briefly explain that deep research only works in a server text channel where the bot can open a thread.
     * Use this VERY sparingly — only for genuinely research-worthy requests. A normal question you can just answer now gets a normal reply, never a research thread.
     * In your visible reply, briefly confirm in persona that you are kicking off the research and that it takes a few minutes (never promise an instant answer).
     * The brief is researched on its own with no access to this chat, so make it stand alone: state the topic, the angle, and any specifics the user gave, written in the user's language.

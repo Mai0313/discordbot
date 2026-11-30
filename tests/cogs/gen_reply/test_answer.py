@@ -47,6 +47,7 @@ from tests.helpers.reply_fakes import (
     _text_event,
     _config_stub,
     _run_pipeline,
+    _completed_event,
     _incomplete_event,
     _install_streamer,
     _stream_events_from,
@@ -538,13 +539,19 @@ def test_apply_anthropic_cache_control_marks_prefix_without_mutating_context() -
     marked_indices = [
         i for i, item in enumerate(marked) if "cache_control" in cast("dict[str, object]", item)
     ]
-    # Index 0 = capabilities, 1 = server_memory_block, 4 = hist_non_empty (skipping empty idx 5).
+    # Index 0 = capabilities (1h TTL), 1 = server_memory_block (5m), 4 = hist_non_empty (5m, skipping empty idx 5).
     assert marked_indices == [0, 1, 4]
+    assert cast("dict[str, object]", marked[0])["cache_control"] == {
+        "type": "ephemeral",
+        "ttl": "1h",
+    }
+    assert cast("dict[str, object]", marked[1])["cache_control"] == {"type": "ephemeral"}
+    assert cast("dict[str, object]", marked[4])["cache_control"] == {"type": "ephemeral"}
     # Original context dicts must stay unmutated (used later by memory review).
     assert "cache_control" not in cast("dict[str, object]", server_mem)
     assert "cache_control" not in cast("dict[str, object]", hist_non_empty)
 
-    # Media persona marks at most 2 items: last of (memory_block, tone_block) + last non-empty hist.
+    # Media persona marks at most 2 items (5m TTL only): last of (memory_block, tone_block) + last non-empty hist.
     persona_raw = context.persona_input()
     persona_marked = apply_anthropic_cache_control(
         items=persona_raw, context=context, include_capabilities=False
@@ -556,6 +563,8 @@ def test_apply_anthropic_cache_control_marks_prefix_without_mutating_context() -
     ]
     # Index 1 = tone_block, 2 = hist_non_empty (skipping empty idx 3).
     assert persona_marked_indices == [1, 2]
+    assert cast("dict[str, object]", persona_marked[1])["cache_control"] == {"type": "ephemeral"}
+    assert cast("dict[str, object]", persona_marked[2])["cache_control"] == {"type": "ephemeral"}
 
 
 @pytest.mark.parametrize(
@@ -856,3 +865,88 @@ async def test_non_streaming_qa_persists_cost_and_null_ttfr_ttft(
     assert row.cached_tokens == 500
     assert row.cost_usd is not None
     assert row.cost_usd > 0
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_deep_research_instructions_stay_static_while_turn_context_signals_availability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`instructions` stays byte-identical across DM/guild while `turn_context_block` signals eligibility."""
+    cog = _cog()
+    cog.config = _config_stub(gemini_api_key="test-key")
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+    launched: list[str] = []
+
+    async def fake_launch(**kwargs: object) -> None:
+        launched.append(str(kwargs["brief"]))
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.answer.maybe_launch_research", fake_launch)
+
+    msg = FakeMessage(content="<@999> research this", author=FakeAuthor(user_id=1))
+    turn_context = render_turn_context_block(message_created_at=msg.created_at, guild_id=123)
+    original_turn_context_text = cast("list[dict[str, str]]", turn_context["content"])[0]["text"]
+    current_msg = EasyInputMessageParam(role="user", content="research this")
+    model = SlowModelSettings(name="gemini-4-neon", effort="medium")
+
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="ok <deep-research>topic A</deep-research>"),
+            _completed_event(input_tokens=10, output_tokens=5),
+        ],
+        [
+            _text_event(delta="ok <deep-research>topic B</deep-research>"),
+            _completed_event(input_tokens=10, output_tokens=5),
+        ],
+        [_text_event(delta="ok"), _completed_event(input_tokens=10, output_tokens=5)],
+    ]
+
+    await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(turn_context_block=turn_context, current_message=[current_msg]),
+        allow_research=True,
+        slow_model=model,
+    )
+    await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(turn_context_block=turn_context, current_message=[current_msg]),
+        allow_research=False,
+        slow_model=model,
+    )
+    # Also verify direct `stream_answer` with `turn_context_block=None` still injects the marker.
+    await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(current_message=[current_msg]),
+        allow_research=False,
+        slow_model=model,
+    )
+
+    rec = _recorded(cog).responses
+    assert rec.create_instructions[0] == rec.create_instructions[1]
+    assert "Deep research: available" in rec.create_instructions[0]
+    # Original `turn_context_block` dict must not be mutated.
+    assert cast("list[dict[str, str]]", turn_context["content"])[0]["text"] == (
+        original_turn_context_text
+    )
+
+    # Tail `turn_context_block` sits immediately before `current_message` with per-turn availability.
+    avail_parts = cast(
+        "list[dict[str, str]]", cast("EasyInputMessageParam", rec.create_inputs[0][-2])["content"]
+    )
+    unavail_parts = cast(
+        "list[dict[str, str]]", cast("EasyInputMessageParam", rec.create_inputs[1][-2])["content"]
+    )
+    none_parts = cast(
+        "list[dict[str, str]]", cast("EasyInputMessageParam", rec.create_inputs[2][-2])["content"]
+    )
+    assert len(avail_parts) == 1
+    assert len(unavail_parts) == 1
+    assert len(none_parts) == 1
+    assert "Deep research: available" in avail_parts[0]["text"]
+    assert "Deep research: unavailable in this channel" in unavail_parts[0]["text"]
+    assert "Deep research: unavailable in this channel" in none_parts[0]["text"]
+
+    # Code-side launch gate and `markers` dispatch log still honor `allow_research`.
+    assert launched == ["topic A"]
+    dispatches = [fields for text, fields in logged if text == "gen_reply answer dispatch"]
+    assert "research" in str(dispatches[0]["markers"]).split(",")
+    assert "research" not in str(dispatches[1]["markers"]).split(",")
