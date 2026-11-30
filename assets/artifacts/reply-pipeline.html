@@ -770,10 +770,10 @@ footer.end{
       <li><span class="st">頻道歷史（錨定追加視窗）</span><span class="sd">每個 <code>(channel_id, model_name)</code> 維護一個只往後追加的視窗錨點（<code>HistoryWindowAnchor</code>），避免連續回合因為滑動裁切、回溯縮短舊回覆或回溯降級舊附件而破壞前綴快取。全新切齊時受三個軸限制：最多 50 則、4000 字（每則額外算 40 字開銷）、最多 5 個真實附件（以及內嵌約 24 MB 上限）；後續回合沿用同一個起點與縮短/降級集合持續往後追加，直到超過高水位（8000 字、8 個有效附件且超過 1 則帶附件訊息、或內嵌溢位）才往前重新切齊。<code>/ask</code> 空歷史不改動錨點，舊訊息的 <code>🔄</code> 重新生成也不會倒退較新的錨點。</span></li>
       <li><span class="st">被回覆的訊息</span><span class="sd">緊貼在歷史之後，附一段分隔說明：當前訊息指涉不明的東西就在這裡，包含它的附件。只會有一則，Discord 不會巢狀傳遞更上層的父訊息。</span></li>
       <li><span class="st">連結貼文區塊</span><span class="sd">被路由選中的來源才有，按註冊順序排。</span></li>
-      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記，以及距離最後一則歷史超過 30 分鐘的間隔標記。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 維持 100% 靜態。</span></li>
+      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、距離最後一則歷史超過 30 分鐘的間隔標記，以及當輪是否可發動深度研究的可用狀態。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、<code>/ask</code>、討論串與伺服器頻道維持 100% 部署靜態。</span></li>
       <li><span class="st">當前訊息</span><span class="sd">永遠放最後，模型答的就是它。</span></li>
     </ol>
-    <p class="mut">前綴快取按供應商分流：Claude 在 <code>capabilities</code>、記憶區段與最後一則非空歷史加上最多 3 個項目級 <code>cache_control: ephemeral</code> 斷點並搭配頂層自動快取（共不超過 4 個）；OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
+    <p class="mut">前綴快取按供應商分流：Claude 在 QA 的全域靜態 <code>capabilities</code> 加上 1 小時 TTL（<code>{"type": "ephemeral", "ttl": "1h"}</code>），在記憶區段與最後一則非空歷史加上 5 分鐘 <code>cache_control: ephemeral</code>（項目級最多 3 個）並搭配頂層 5 分鐘自動快取（共不超過 4 個）；OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
 
     <h3>答案的兩個後端</h3>
     <div class="branch">
@@ -828,7 +828,7 @@ footer.end{
         <tr><td class="nowrap"><code>generate-image</code></td><td>生成圖片並附上</td><td>整段刪掉</td><td><span class="chip proxy">Proxy</span> 圖像模型</td><td>每則最多 9 張；使用者有傳圖時會變成編輯那些圖</td></tr>
         <tr><td class="nowrap"><code>generate-music</code></td><td>生成一段音樂</td><td>整段刪掉</td><td><span class="chip direct">直連</span> Lyria</td><td>每則 1 首，取第一個非空的</td></tr>
         <tr><td class="nowrap"><code>generate-video</code></td><td>生成一段短片</td><td>整段刪掉</td><td><span class="chip direct">直連</span> omni</td><td>每則 1 支；使用者傳的圖會當參考影格</td></tr>
-        <tr><td class="nowrap"><code>deep-research</code></td><td>開一條研究討論串</td><td>整段刪掉</td><td><span class="chip direct">直連</span> agent</td><td>只在公會的一般文字頻道、而且 bot 在那裡開得了討論串並寫得進去時，才提供這個標記</td></tr>
+        <tr><td class="nowrap"><code>deep-research</code></td><td>開一條研究討論串</td><td>整段刪掉</td><td><span class="chip direct">直連</span> agent</td><td>有 <code>GEMINI_API_KEY</code> 時規則固定留在靜態提示詞，由尾端 <code>Current Turn Context</code> 標示頻道可用性並由程式端雙重把關</td></tr>
         <tr><td class="nowrap"><code>write-memory</code></td><td>記一件關於對話者的事</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>每則最多 5 條</td></tr>
         <tr><td class="nowrap"><code>forget-memory</code></td><td>指出哪件事該不算了</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>寫成「遺忘請求」的證據，不是直接刪除</td></tr>
         <tr><td class="nowrap"><code>write-server-memory</code></td><td>記一件關於這個社群的事</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>私訊與非公開頻道會被丟棄，模型不知情</td></tr>
@@ -837,7 +837,7 @@ footer.end{
 
     <div class="kv">
       <dt>時機</dt><dd>全部在文字上畫面之後才跑，所以對文字的延遲是零。所有附件用<strong>一次</strong>編輯掛上去（Discord 的編輯會整組取代附件清單）。</dd>
-      <dt>不可用的直連功能</dt><dd>未設定 <code>GEMINI_API_KEY</code> 時（或研究頻道不支援時），提示詞裡<strong>不會提到</strong>對應標記（音樂、影片、深度研究），能力文件也不會寫成做得到。否則模型會照寫，然後標記被剝掉、什麼也沒產出，需求就這樣默默消失。</dd>
+      <dt>不可用的直連功能</dt><dd>未設定 <code>GEMINI_API_KEY</code> 時，提示詞裡<strong>不會提到</strong>對應標記（音樂、影片、深度研究），能力文件也不會寫成做得到。已設定金鑰但在私訊、討論串、<code>/ask</code> 或缺權限頻道時，深度研究規則仍留在靜態提示詞以維持跨頻道前綴快取，並由尾端 <code>Current Turn Context</code> 明確告知本頻道不可用、同時在程式端拒絕啟動。</dd>
       <dt>失敗</dt><dd>語音、圖、音樂、影片任一失敗，主要交付物照留，只在來源訊息加一個 ⏱️（語音逾時）或 ⚠️（其他，含圖、音樂、影片逾時）。<code>/ask</code> 上四種共用 token 剩下的時間：到點前做好的照樣掛上，還在算的放掉並留 ⏱️。</dd>
       <dt>太大</dt><dd>先試著上傳到外部靜態站變成連結貼出來；連這個都做不到才丟棄加 ⚠️。</dd>
       <dt>記憶標記的歸屬</dt><dd>由<strong>訊息的作者與公會</strong>決定，標記內容永遠沒有發言權。這是隔間邊界能維持結構性的關鍵。</dd>
@@ -924,7 +924,7 @@ footer.end{
       <div class="branch-col">
         <header><b>答案模型自己發動</b><span class="chip proxy">QA 標記</span></header>
         <div class="bc-body">
-          <p>QA 回覆裡出現 <code>deep-research</code> 標記時。這個標記<strong>只在公會的一般文字頻道</strong>才會出現在提示詞裡——私訊或已經在討論串裡開不了新的 thread，不能讓模型承諾一件做不到的事。同樣的理由，bot 在這個頻道缺發言、附檔、開討論串或在討論串裡發言任一項權限時，標記也不提供（讀的是 bot 自己成員身分的頻道權限快取）。</p>
+          <p>QA 回覆裡出現 <code>deep-research</code> 標記時。只要部署有 <code>GEMINI_API_KEY</code>，標記說明固定留在靜態提示詞以共享私訊與伺服器前綴快取；每輪是否處於公會一般文字頻道且具發言、附檔、開討論串與討論串發言四項權限（讀 bot 自己成員身分的頻道權限快取），會寫進尾端 <code>Current Turn Context</code>，程式端也會在啟動前再次檢查。</p>
           <p class="mut">提示詞要求它極度節制：一般問題就直接回答，不要開研究串。發動時要在可見回覆裡用人格語氣說一聲「要花幾分鐘」，不能承諾即時。</p>
         </div>
       </div>
