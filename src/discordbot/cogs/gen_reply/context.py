@@ -50,6 +50,7 @@ from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit, HistoryWindowAnchor
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
+    HISTORY_MESSAGE_LIMIT,
     MAX_HISTORY_MEDIA_PARTS,
     HISTORY_ANCHOR_MAX_CHARS,
     MAX_HISTORY_INLINE_BYTES,
@@ -136,19 +137,21 @@ class ReplyContext(BaseModel):
     def answer_input(self, config: LLMConfig) -> ResponseInputParam:
         """Returns the QA answer's input in prefix-stability order, current message last.
 
-        Places the byte-static capability reference first, then server/user/tone memory blocks,
-        followed by channel history, the reference message, linked posts, per-turn context, and
-        the current message last.
+        Places the byte-static capability reference first, then server memory and channel history
+        (shared across speakers in a channel), followed by per-turn user/tone memory, the reference
+        message, linked posts, per-turn context, and the current message last.
 
         Args:
             config (LLMConfig): Deployment switches passed to `render_capabilities_block`.
         """
-        memory = (self.server_memory_block, self.memory_block, self.tone_block)
+        server_memory = (self.server_memory_block,) if self.server_memory_block is not None else ()
+        user_memory = (self.memory_block, self.tone_block)
         turn_context = (self.turn_context_block,) if self.turn_context_block is not None else ()
         return [
             render_capabilities_block(config=config),
-            *(block for block in memory if block is not None),
+            *server_memory,
             *self.hist_messages,
+            *(block for block in user_memory if block is not None),
             *self.reference_messages,
             *self.link_blocks,
             *turn_context,
@@ -157,11 +160,11 @@ class ReplyContext(BaseModel):
 
     def persona_input(self) -> ResponseInputParam:
         """Returns the media persona reply's input, omitting capabilities, server memory, and link blocks."""
-        memory = (self.memory_block, self.tone_block)
+        user_memory = (self.memory_block, self.tone_block)
         turn_context = (self.turn_context_block,) if self.turn_context_block is not None else ()
         return [
-            *(block for block in memory if block is not None),
             *self.hist_messages,
+            *(block for block in user_memory if block is not None),
             *self.reference_messages,
             *turn_context,
             *self.current_message,
@@ -248,19 +251,23 @@ def gap_separator(earlier: datetime, later: datetime) -> str | None:
 
 
 def trim_history_to_budget(
-    messages: list[Message], bot_user_id: int | None, current_at: datetime
+    messages: list[Message],
+    bot_user_id: int | None,
+    current_at: datetime,
+    max_messages: int = HISTORY_MESSAGE_LIMIT,
 ) -> list[Message]:
-    """Returns the newest history messages that fit `HISTORY_CHAR_BUDGET`, cut on a message boundary.
+    """Returns the newest history messages that fit `HISTORY_CHAR_BUDGET` and `max_messages`.
 
     Counts what `ReplyContextBuilder.render_history` renders: an earlier bot reply at its shortened
     length, and the gap separator after a message. Always keeps the newest message even when it
     alone exceeds the budget, and never cuts into the bot's most recent reply once part of it is
-    kept, so that reply can overshoot it too.
+    kept, so that reply can overshoot either cap.
 
     Args:
         messages (list[Message]): Candidate history messages ordered oldest-first.
         bot_user_id (int | None): The bot's user id, or None before it has logged in.
         current_at (datetime): When the message being answered was sent.
+        max_messages (int): Maximum number of messages kept on a fresh snap.
     """
     latest = latest_reply_ids(messages=messages, bot_user_id=bot_user_id)
     kept: list[Message] = []
@@ -273,7 +280,7 @@ def trim_history_to_budget(
         separator = gap_separator(earlier=candidate.created_at, later=later) or ""
         spent += len(text) + len(separator) + HISTORY_PER_MESSAGE_OVERHEAD
         if (
-            spent > HISTORY_CHAR_BUDGET
+            (spent > HISTORY_CHAR_BUDGET or len(kept) >= max_messages)
             and kept
             and not (candidate.id in latest and kept[-1].id in latest)
         ):

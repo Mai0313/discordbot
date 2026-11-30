@@ -40,14 +40,14 @@ if TYPE_CHECKING:
 _ALL_ON = LLMConfig.model_construct(gemini_api_key="test-key")
 
 
-def test_capabilities_block_is_a_low_authority_assistant_note() -> None:
-    """The reference rides as the bot's own note, never as a rule that could outrank the user.
+def test_capabilities_block_is_a_system_reference_block() -> None:
+    """The reference rides as a `system` block so Gemini and Anthropic cache it across channels.
 
     With every switch on and a key the document goes out verbatim, so the block keeps the bytes
     a prefix cache has already seen.
     """
     block = render_capabilities_block(config=_ALL_ON)
-    assert block["role"] == "assistant"
+    assert block["role"] == "system"
     content = block["content"]
     assert isinstance(content, str)
     assert content.partition("\n\n")[2] == CAPABILITIES_DOC
@@ -188,5 +188,5 @@ async def test_handle_message_reply_leads_with_the_capability_reference() -> Non
     blocks = list(iter_text_blocks(request=request_input(responses=_recorded(cog).responses)))
     carried = [index for index, (_role, text) in enumerate(blocks) if text.startswith(header)]
     assert carried == [0]
-    assert blocks[0][0] == "assistant"
+    assert blocks[0][0] == "system"
     assert blocks[0][1] == str(render_capabilities_block(config=cog.config)["content"])

@@ -190,7 +190,7 @@ class ReplyToolkit(BaseModel):
                 anthropic_client=lambda: self.anthropic_client_if_configured,
                 file_api_enabled=self.config.file_api_enabled,
             )
-            cache: AttachmentCache = BoundedLRU()
+            cache: AttachmentCache = BoundedLRU(max_entries=512)
             bucket = (handler, cache)
             self._attachment_buckets[bucket_key] = bucket
         handler, cache = bucket

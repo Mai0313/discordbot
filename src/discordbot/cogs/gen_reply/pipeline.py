@@ -27,7 +27,7 @@ from discordbot.cogs.gen_reply.prompts import REPLY_PROMPT
 from discordbot.cogs.gen_reply.routing import RouteClassifier
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
-from discordbot.typings.context_budgets import HISTORY_MESSAGE_LIMIT
+from discordbot.typings.context_budgets import HISTORY_ANCHOR_MESSAGE_LIMIT
 from discordbot.cogs.gen_reply.references import find_youtube_url, link_url_for_source
 from discordbot.cogs.gen_reply.media_reply import MediaReplyRoutes
 from discordbot.cogs.gen_reply.speculation import (
@@ -298,7 +298,7 @@ class ReplyPipeline(BaseModel):
                 )
                 prep_task = asyncio.create_task(
                     coro=context_builder.build(
-                        history_limit=HISTORY_MESSAGE_LIMIT,
+                        history_limit=HISTORY_ANCHOR_MESSAGE_LIMIT,
                         parts_task=parts_task,
                         recall=recall,
                         recall_picks=recall_picks,

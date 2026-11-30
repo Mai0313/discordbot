@@ -23,7 +23,7 @@ from discordbot.cogs.gen_reply.answer import AnswerTurn
 from discordbot.cogs.gen_reply.context import ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.routing import RouteClassifier
 from discordbot.cogs.gen_reply.pipeline import UNROUTED_REPLY
-from discordbot.typings.context_budgets import HISTORY_MESSAGE_LIMIT
+from discordbot.typings.context_budgets import HISTORY_ANCHOR_MESSAGE_LIMIT
 from discordbot.cogs.gen_reply.media_reply import MediaReplyRoutes
 from discordbot.cogs.gen_reply.speculation import (
     discard_link_tasks,
@@ -230,7 +230,7 @@ async def test_gen_reply_on_message_dispatches_routes(  # noqa: PLR0915 -- orche
     assert calls[-1] == f"reaction:{DONE_EMOJI}"
     # Every route consumes the one speculative context, IMAGE/VIDEO once their media is on
     # screen, so each issues exactly one prep request and receives that very context instance.
-    assert Counter(prep_requests) == Counter([HISTORY_MESSAGE_LIMIT])
+    assert Counter(prep_requests) == Counter([HISTORY_ANCHOR_MESSAGE_LIMIT])
     assert len(contexts) == 1
     assert contexts[0] is prepared_context
     if route in {"IMAGE", "VIDEO"}:

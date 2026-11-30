@@ -27,10 +27,11 @@ _MEDIA_LIST = (
 
 
 def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
-    """Returns the feature reference rendered as an `assistant` message for `config`.
+    """Returns the feature reference rendered as a `system` message for `config`.
 
-    Rendered as `role="assistant"` so feature descriptions remain reference material below
-    developer instructions and the user's current message.
+    Rendered as `role="system"` so LiteLLM's Gemini transform lifts it into `system_instruction`
+    (extending cross-channel implicit caching to cover the reference) and Anthropic maps it to a
+    cached system block. `_FRAMING` keeps it reference material rather than rules.
 
     Args:
         config (LLMConfig): The deployment's switches, which decide what the reference may promise.
@@ -89,4 +90,4 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
     ):
         if not kept:
             document = document.replace(passage, instead)
-    return EasyInputMessageParam(role="assistant", content=f"{_FRAMING}\n\n{document}")
+    return EasyInputMessageParam(role="system", content=f"{_FRAMING}\n\n{document}")

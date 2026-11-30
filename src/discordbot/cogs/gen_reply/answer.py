@@ -150,32 +150,29 @@ def _anthropic_cache_breakpoint_indices(
 ) -> set[int]:
     """Returns up to 3 prefix-boundary indices in `items` for Anthropic ephemeral caching."""
     mark_indices: set[int] = set()
-    offset = 1 if include_capabilities else 0
-    if include_capabilities and items:
-        mark_indices.add(0)
+    offset = 0
+    if include_capabilities:
+        cap_mark = _last_non_empty_index(items=items, start=0, end=1)
+        if cap_mark is not None:
+            mark_indices.add(cap_mark)
+        offset = 1
 
-    server_idx: int | None = None
-    if include_capabilities and context.server_memory_block is not None:
-        server_idx = offset
-        offset += 1
+        if context.server_memory_block is not None:
+            server_mark = _last_non_empty_index(items=items, start=offset, end=offset + 1)
+            if server_mark is not None:
+                mark_indices.add(server_mark)
+            offset += 1
 
-    user_mem_count = int(context.memory_block is not None) + int(context.tone_block is not None)
-    user_mem_last_idx = offset + user_mem_count - 1 if user_mem_count else None
-    offset += user_mem_count
-
-    memory_mark = (
-        server_idx if (include_capabilities and server_idx is not None) else user_mem_last_idx
-    )
-    if memory_mark is not None:
-        mark_indices.add(memory_mark)
-
-    hist_mark = _last_non_empty_index(
-        items=items, start=offset, end=offset + len(context.hist_messages)
-    )
+    hist_end = offset + len(context.hist_messages)
+    hist_mark = _last_non_empty_index(items=items, start=offset, end=hist_end)
     if hist_mark is not None:
         mark_indices.add(hist_mark)
-    elif include_capabilities and user_mem_last_idx is not None:
-        mark_indices.add(user_mem_last_idx)
+    offset = hist_end
+
+    user_mem_count = int(context.memory_block is not None) + int(context.tone_block is not None)
+    user_mem_mark = _last_non_empty_index(items=items, start=offset, end=offset + user_mem_count)
+    if user_mem_mark is not None and len(mark_indices) < 3:
+        mark_indices.add(user_mem_mark)
 
     return mark_indices
 
@@ -188,11 +185,12 @@ def apply_anthropic_cache_control(
     Marks prefix boundaries without mutating `context`'s stored items:
     - QA (`include_capabilities=True`): (1) `capabilities` (`items[0]`) with a 1-hour TTL
       (`{"type": "ephemeral", "ttl": "1h"}`) because the global static prefix is shared across all
-      channels and users, (2) `server_memory_block` if present else the last of
-      `(memory_block, tone_block)` (5-minute TTL), and (3) the last non-empty item in
-      `hist_messages` (else the last of `(memory_block, tone_block)` if not yet marked, 5-minute TTL).
-    - Media persona (`include_capabilities=False`): up to 2 5-minute marks on the last of
-      `(memory_block, tone_block)` and the last non-empty `hist_messages` item.
+      channels and users, (2) `server_memory_block` if present (5-minute TTL), (3) the last
+      non-empty item in `hist_messages` if present (5-minute TTL), and (4) when fewer than 3
+      marks were placed (no server memory or empty history), the last non-empty item of
+      `(memory_block, tone_block)` (5-minute TTL).
+    - Media persona (`include_capabilities=False`): up to 2 5-minute marks on the last non-empty
+      `hist_messages` item and the last non-empty item of `(memory_block, tone_block)`.
 
     Combined with top-level `extra_body={"cache_control": {"type": "ephemeral"}}`, this stays
     within Anthropic's 4-breakpoint cap and satisfies longer-TTL-before-shorter-TTL ordering.
