@@ -566,6 +566,13 @@ def _format_usd(amount: float | None) -> str:
     return f"${amount:.2f}"
 
 
+def _effective_cached_tokens(cached_tokens: int | None, input_tokens: int | None) -> int:
+    """Clamps one row's cached token count to `input_tokens` so multi-step search Cache% stays <= 100%."""
+    if cached_tokens is None or cached_tokens <= 0 or input_tokens is None or input_tokens <= 0:
+        return 0
+    return min(cached_tokens, input_tokens)
+
+
 def _format_cache_pct(cached: int, input_tokens: int) -> str:
     """Returns formatted cache-read percentage over total input tokens, or `-` when zero."""
     if input_tokens <= 0:
@@ -594,7 +601,10 @@ def _render_overview(
     token_turns = [turn for turn in turns if turn.input_tokens is not None]
     total_in = sum(turn.input_tokens or 0 for turn in token_turns)
     total_out = sum(turn.output_tokens or 0 for turn in token_turns)
-    total_cached = sum(turn.cached_tokens or 0 for turn in token_turns)
+    total_cached = sum(
+        _effective_cached_tokens(cached_tokens=turn.cached_tokens, input_tokens=turn.input_tokens)
+        for turn in token_turns
+    )
     cache_label = (
         _format_cache_pct(cached=total_cached, input_tokens=total_in) if token_turns else "-"
     )
@@ -646,7 +656,12 @@ def _model_telemetry_cells(group: list[TurnRecord]) -> tuple[str, str, str, str]
     if token_turns:
         group_in = sum(turn.input_tokens or 0 for turn in token_turns)
         group_out = sum(turn.output_tokens or 0 for turn in token_turns)
-        group_cached = sum(turn.cached_tokens or 0 for turn in token_turns)
+        group_cached = sum(
+            _effective_cached_tokens(
+                cached_tokens=turn.cached_tokens, input_tokens=turn.input_tokens
+            )
+            for turn in token_turns
+        )
         cache_label = _format_cache_pct(cached=group_cached, input_tokens=group_in)
         avg_io_label = (
             f"{_format_tokens(count=round(group_in / len(token_turns)))} / "
@@ -834,7 +849,9 @@ class _UserUsageBucket(BaseModel):
             self.has_tokens = True
             self.input_tokens += input_tokens
             self.output_tokens += output_tokens or 0
-            self.cached_tokens += cached_tokens or 0
+            self.cached_tokens += _effective_cached_tokens(
+                cached_tokens=cached_tokens, input_tokens=input_tokens
+            )
         if cost_usd is not None:
             self.has_cost = True
             self.total_cost_usd += cost_usd
@@ -1024,7 +1041,10 @@ def _format_tokens_summary(turn: TurnRecord) -> str | None:
         cache_bits: list[str] = []
         if turn.cached_tokens:
             cache_pct = _format_cache_pct(
-                cached=turn.cached_tokens, input_tokens=turn.input_tokens
+                cached=_effective_cached_tokens(
+                    cached_tokens=turn.cached_tokens, input_tokens=turn.input_tokens
+                ),
+                input_tokens=turn.input_tokens,
             )
             cache_bits.append(f"cached {turn.cached_tokens:,} ({cache_pct})")
         if turn.cache_write_tokens:
