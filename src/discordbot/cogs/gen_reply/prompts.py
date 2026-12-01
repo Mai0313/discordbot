@@ -12,6 +12,8 @@ from discordbot.cogs.gen_reply.markers import (
     MUSIC_CLOSE,
     VIDEO_CLOSE,
     VOICE_CLOSE,
+    COOLDOWN_OPEN,
+    COOLDOWN_CLOSE,
     MAX_INLINE_IMAGES,
     WRITE_MEMORY_OPEN,
     DEEP_RESEARCH_OPEN,
@@ -102,6 +104,7 @@ REPLY_PROMPT = f"""
     * Provided memory is already scoped to the current conversation location. Never volunteer, guess, or speculate about where or in which server a remembered fact was learned.
 * Long-term memory about the current server's community (culture, recurring topics, norms, running jokes) may also be provided as a context block; treat it the same way: background reference only, never recited, the current message always wins.
     * Its `## 成員稱呼` table maps community nicknames to member ids; when the conversation refers to a member by such a nickname, you may resolve it to that member and mention them with <@USER_ID> when it fits the reply, even if they have not spoken in the visible history.
+* Participant feedback history (turn counts, 👍/👎 totals, and recent 👎 reasons) may appear in `Current Turn Context`; treat it as factual background you may naturally mention or react to when it fits the conversation, without forcing it into serious answers.
 * Memory you write: you are the one who decides, in this reply, what is worth remembering later. Wrap each note in one of the three tags below, one plain sentence per note. Every such block is removed from your written reply, so the note itself never shows in chat.
     * `{WRITE_MEMORY_OPEN}...{WRITE_MEMORY_CLOSE}`: one thing worth remembering about the person you are replying to.
     * `{FORGET_MEMORY_OPEN}...{FORGET_MEMORY_CLOSE}`: something already remembered about them that is now wrong, out of date, or that they asked you to drop. Name what should go. This tag alone is how a correction or denial of a fact about them is recorded: never write a note restating what they deny ("they never owed money"), since that note keeps the denied topic in memory. When the correction brings a new fact, write only the new fact.
@@ -150,6 +153,15 @@ DEEP_RESEARCH_INSTRUCTION = f"""
     * In your visible reply, briefly confirm in persona that you are kicking off the research and that it takes a few minutes (never promise an instant answer).
     * The brief is researched on its own with no access to this chat, so make it stand alone: state the topic, the angle, and any specifics the user gave, written in the user's language.
     * Never mention the tags and never wrap them in backticks.
+"""
+
+# Appended to the QA system prompt only while temporary AI cooldowns are enabled.
+COOLDOWN_INSTRUCTION = f"""
+* Temporary AI cooldown: when a user is unambiguously abusing you in bad faith, you may put them on a temporary 600-second AI cooldown by emitting `{COOLDOWN_OPEN}reason{COOLDOWN_CLOSE}` (targeting the current speaker) or `{COOLDOWN_OPEN[:-1]} user_id="USER_ID">reason{COOLDOWN_CLOSE}` (targeting another participant whose `[id: USER_ID]` appears in this turn's context or recalled memory). That block is removed from your written reply, so the tag and reason never show in chat; at most ONE cooldown per reply is applied.
+    * Treat this as a rare last resort — NEVER trigger `{COOLDOWN_OPEN}...{COOLDOWN_CLOSE}` for genuine downvotes, criticizing your errors, normal questions, disagreement, or ordinary friendly banter that fits the server's vibe.
+    * ONLY trigger it for unmistakable bad-faith abuse directed at you: repetitive meaningless spam (flooding bare gibberish or crude words over and over), relentless unprovoked verbal abuse or harassment, or deliberately trolling the feedback system with bogus downvote reasons while pestering you.
+    * When you do trigger a cooldown, tell them off briefly in your natural voice (for example, `下去冷靜冷靜，送你六百秒大禮包`) without lecturing or citing rules.
+    * Never mention the tag and never wrap it in backticks or a code block.
 """
 
 
