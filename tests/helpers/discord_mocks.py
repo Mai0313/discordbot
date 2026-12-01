@@ -353,6 +353,7 @@ class FakeInteraction:
         administrator: bool = False,
         custom_id: str | None = None,
         slash_command: bool = False,
+        interaction_id: int = 9001,
     ) -> None:
         """Initializes user, origin, guild upload limit, response, followup, and edit records.
 
@@ -360,6 +361,7 @@ class FakeInteraction:
         `interaction_check` reads off `data`; a slash command carries no component payload.
         `slash_command` gives a defer the placeholder only a slash command's posts.
         """
+        self.id = interaction_id
         self.user = user or FakeUser()
         self.message = message
         self.channel = channel

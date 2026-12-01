@@ -10,12 +10,14 @@ from openai import OpenAIError
 import pytest
 from nextcord import Embed, TextChannel
 from pydantic import BaseModel
+from sqlalchemy import select
 from nextcord.utils import utcnow
 
-from discordbot.utils.ai_ban import record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
 from discordbot.typings.colors import DISCORD_RED, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.typings.models import ModelSettings
 from discordbot.cogs.memory.cog import MemoryCogs, _catchup_tasks
+from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.services.memory.store import server_scope, count_raw_entries
 from discordbot.cogs.gen_reply.markers import MAX_MEMORY_NOTES
 from discordbot.services.memory.writer import (
@@ -442,6 +444,15 @@ async def test_catchup_blocks_banned_user_before_history_cooldown_or_llm(
     assert second.response.sent[0]["content"] == "blocked from catchup"
     assert second.response.sent[0]["ephemeral"] is True
     assert client.responses.parse_bodies == []
+
+    async with open_reply_session() as session:
+        denials = list(
+            (await session.execute(select(AccessDenialRow).order_by(AccessDenialRow.id))).scalars()
+        )
+    assert [(row.surface, row.restriction, row.notice_sent, row.content) for row in denials] == [
+        ("memory_catchup", "ban", "public", None),
+        ("memory_catchup", "ban", "ephemeral", None),
+    ]
 
 
 async def test_catchup_blocks_cooled_down_user_before_history_cooldown_or_llm(

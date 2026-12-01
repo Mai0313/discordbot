@@ -1,6 +1,7 @@
 """Tests for `🔄` reply regeneration: permissions, locks, blind-test exclusion, deletion, rollback."""
 
 from types import SimpleNamespace
+from typing import Unpack
 import asyncio
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
@@ -12,7 +13,7 @@ from sqlalchemy import select
 from nextcord.ui import Button
 from openai.types.responses import ResponseStreamEvent
 
-from discordbot.utils.ai_ban import record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings, RouteClassification
 from discordbot.cogs.gen_reply.turn_state import current_answer_streamer
@@ -40,7 +41,12 @@ from tests.helpers.reply_fakes import (
     _stream_events_from,
     _stream_events_then_raise,
 )
-from tests.helpers.discord_mocks import FakeUser, FakeInteraction, FakeDiscordMessage
+from tests.helpers.discord_mocks import (
+    FakeUser,
+    FakeInteraction,
+    FakeDiscordMessage,
+    OriginalEditPayload,
+)
 
 
 class _FakePartialMessage:
@@ -813,6 +819,16 @@ async def test_regen_rejects_banned_user_before_db_lock_or_llm(
     assert [edit["content"] for edit in click.edits] == ["banned from regen"]
     assert _recorded(cog).responses.create_models == []
 
+    async with open_session() as session:
+        denials = list((await session.execute(select(AccessDenialRow))).scalars())
+    assert len(denials) == 1
+    assert denials[0].restriction == "ban"
+    assert denials[0].surface == "regen_button"
+    assert denials[0].source_message_id == 3101
+    assert denials[0].content == "regen"
+    assert denials[0].notice_sent == "ephemeral"
+    assert denials[0].remaining_seconds is None
+
 
 async def test_regen_rejects_cooled_down_user_ephemerally_without_db_lock_or_llm(
     monkeypatch: pytest.MonkeyPatch,
@@ -849,3 +865,42 @@ async def test_regen_rejects_cooled_down_user_ephemerally_without_db_lock_or_llm
     assert len(click.edits) == 1
     assert "冷靜一下" in click.edits[0]["content"]
     assert _recorded(cog).responses.create_models == []
+
+    async with open_session() as session:
+        denials = list((await session.execute(select(AccessDenialRow))).scalars())
+    assert len(denials) == 1
+    assert denials[0].restriction == "cooldown"
+    assert denials[0].surface == "regen_button"
+    assert denials[0].source_message_id == 3102
+    assert denials[0].content == "regen"
+    assert denials[0].notice_sent == "ephemeral"
+    assert denials[0].remaining_seconds is not None
+    assert denials[0].remaining_seconds > 0
+
+
+async def test_regen_denial_edits_ephemeral_notice_before_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocked regen clicks finish editing the ephemeral notice before writing `access_denial`."""
+    cog = _cog()
+    cog.config.banned_user_ids = frozenset({100})
+    cog.config.banned_user_notice = "banned from regen"
+    events: list[str] = []
+
+    async def _record_spy(**_kwargs: object) -> int:
+        events.append("record")
+        return 1
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.regen.record_access_denial", _record_spy)
+    click = _regen_interaction(reply_message_id=3103, user_id=100)
+    original_edit = click.edit_original_message
+
+    async def _edit_spy(**kwargs: Unpack[OriginalEditPayload]) -> None:
+        events.append("edit")
+        await original_edit(**kwargs)
+
+    monkeypatch.setattr(click, "edit_original_message", _edit_spy)
+
+    await cog.regenerator.handle(interaction=as_interaction(fake=click))
+    # order-contract: ephemeral refusal edit must precede SQLite audit write.
+    assert events == ["edit", "record"]

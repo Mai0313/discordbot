@@ -10,14 +10,16 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx2
 import pytest
 from nextcord import Embed, Thread, Permissions, AllowedMentions, PartialMessageable
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
 from discordbot.cogs.research import cog as research_cog
 from discordbot.cogs.research import database as rdb
 from discordbot.utils.timezone import database_now
 from discordbot.utils.model_pricing import ModelPriceEntry
+from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.utils.llm_transcript import render_usage_footer
 from discordbot.cogs.research.streaming import RESEARCHING_PREFIX
 
@@ -1304,6 +1306,16 @@ async def test_deep_research_blocks_banned_user_before_defer_with_public_then_ep
     await cog.deep_research(as_interaction(fake=third), topic="after cooldown")
     assert third.response.deferred is False
     assert third.response.sent[0]["ephemeral"] is False
+
+    async with open_reply_session() as session:
+        denials = list(
+            (await session.execute(select(AccessDenialRow).order_by(AccessDenialRow.id))).scalars()
+        )
+    assert [(row.surface, row.restriction, row.notice_sent, row.content) for row in denials] == [
+        ("deep_research", "ban", "public", "AI safety"),
+        ("deep_research", "ban", "ephemeral", "spam topic"),
+        ("deep_research", "ban", "public", "after cooldown"),
+    ]
 
 
 async def test_deep_research_blocks_cooled_down_user_before_defer_with_anti_flood(

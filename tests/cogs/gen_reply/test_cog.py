@@ -10,12 +10,14 @@ import contextlib
 
 import pytest
 from nextcord import Attachment
+from sqlalchemy import select
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
 from discordbot.cogs.gen_reply import cog as gen_reply_cog
 from discordbot.typings.models import SlowModelSettings, RouteClassification, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
+from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.cogs.gen_reply.context import ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.routing import RouteClassifier
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
@@ -495,6 +497,23 @@ async def test_on_message_blocks_banned_user_with_anti_flood_and_zero_llm_calls(
     assert [reply.content for reply in later.replies] == ["banned line 1\nbanned line 2"]
     assert "toolkit" not in cog.__dict__
 
+    async with open_reply_session() as session:
+        denials = list(
+            (await session.execute(select(AccessDenialRow).order_by(AccessDenialRow.id))).scalars()
+        )
+    assert [(row.surface, row.restriction, row.notice_sent, row.content) for row in denials] == [
+        ("gateway", "ban", "public", "<@999> hi"),
+        ("gateway", "ban", "suppressed", "<@999> spam"),
+        ("gateway", "ban", "public", "<@999> other"),
+        ("gateway", "ban", "public", "<@999> again"),
+    ]
+    assert [row.source_message_id for row in denials] == [
+        first.id,
+        second.id,
+        other_channel.id,
+        later.id,
+    ]
+
 
 @pytest.mark.parametrize(
     ("error", "expected_level", "expect_exc_info"),
@@ -529,6 +548,14 @@ async def test_on_message_ban_notice_handles_discord_errors_without_crashing(
     assert matching[0]["user_id"] == 777
     assert matching[0]["message_id"] == message.id
     assert ("_exc_info" in matching[0]) is expect_exc_info
+
+    async with open_reply_session() as session:
+        denials = list((await session.execute(select(AccessDenialRow))).scalars())
+    assert len(denials) == 1
+    assert denials[0].surface == "gateway"
+    assert denials[0].restriction == "ban"
+    assert denials[0].notice_sent == "suppressed"
+    assert denials[0].content == "<@999> hi"
 
 
 async def test_ask_blocks_banned_user_before_defer_with_public_then_ephemeral_anti_flood(
@@ -580,6 +607,23 @@ async def test_ask_blocks_banned_user_before_defer_with_public_then_ephemeral_an
     follow_up_msg.channel.id = first.channel_id
     await cog.on_message(message=as_message(fake=follow_up_msg))
     assert follow_up_msg.replies == []
+
+    async with open_reply_session() as session:
+        denials = list(
+            (await session.execute(select(AccessDenialRow).order_by(AccessDenialRow.id))).scalars()
+        )
+    assert [(row.surface, row.notice_sent, row.content) for row in denials] == [
+        ("ask", "public", "hi"),
+        ("ask", "ephemeral", "spam"),
+        ("ask", "public", "later"),
+        ("gateway", "suppressed", "<@999> follow-up"),
+    ]
+    assert [row.source_message_id for row in denials] == [
+        first.id,
+        second.id,
+        third.id,
+        follow_up_msg.id,
+    ]
 
 
 async def test_gateway_and_ask_block_cooled_down_user_with_shared_anti_flood_and_zero_llm_calls(
