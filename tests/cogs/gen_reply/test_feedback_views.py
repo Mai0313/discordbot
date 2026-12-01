@@ -3,6 +3,7 @@
 from typing import cast
 import asyncio
 from pathlib import Path
+from datetime import UTC, datetime, timedelta
 import contextlib
 from collections.abc import AsyncIterator
 
@@ -13,6 +14,7 @@ from nextcord.ui import Button
 from openai.types.responses import ResponseStreamEvent
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import record_user_cooldown
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings
 from discordbot.cogs.gen_reply.answer import AnswerTurn, RegenOptions
@@ -34,7 +36,9 @@ from discordbot.cogs.gen_reply.feedback_views import (
     ReplyFeedbackView,
     UpvoteConfirmView,
     DownvoteReasonView,
+    DownvoteConfirmView,
     DownvoteReasonModal,
+    MandatoryDownvoteModal,
     _ReasonButton,
     _CancelVoteButton,
 )
@@ -705,6 +709,143 @@ async def test_feedback_buttons_always_reject_banned_user_ephemerally_without_db
             assert len(click.response.sent) == 1
             assert click.response.sent[0]["content"] == expected_notice
             assert click.response.sent[0]["ephemeral"] is True
+
+    async with open_session() as session:
+        rows = list((await session.execute(select(ReplyFeedbackRow))).scalars())
+    assert rows == []
+
+
+async def test_bystander_downvote_opens_mandatory_modal_without_writing_until_valid_submit() -> (
+    None
+):
+    """Non-asker `👎` opens neutral modal with 0 DB writes on cancel and validates >=4 chars."""
+    await _seed_turn(reply_message_id=7030, author_id=100)
+    view = ReplyFeedbackView()
+    up_btn = _button_by_id(view=view, custom_id=FEEDBACK_UP_CUSTOM_ID)
+    down_btn = _button_by_id(view=view, custom_id=FEEDBACK_DOWN_CUSTOM_ID)
+
+    # Missing turn -> ephemeral expiry notice without opening modal.
+    missing = _feedback_interaction(reply_message_id=799999, user_id=200)
+    await down_btn.callback(as_interaction(fake=missing))
+    assert missing.response.opened_modal is None
+    assert missing.response.sent[0]["content"] == "這則回覆已超過可評分範圍"
+    assert missing.response.sent[0]["ephemeral"] is True
+
+    # Bystander (200) first casts an upvote so we verify cancelling modal preserves prior vote.
+    prior_up = _feedback_interaction(reply_message_id=7030, user_id=200, display_name="Bob")
+    await up_btn.callback(as_interaction(fake=prior_up))
+
+    # Bystander clicks `👎`: immediately opens modal with exact neutral copy, ZERO DB write.
+    click_down = _feedback_interaction(reply_message_id=7030, user_id=200, display_name="Bob")
+    await down_btn.callback(as_interaction(fake=click_down))
+    assert click_down.response.deferred is False
+    modal = click_down.response.opened_modal
+    assert isinstance(modal, MandatoryDownvoteModal)
+    assert modal.title == "補充倒讚原因"
+    assert modal.reason_input.label == "哪裡覺得不好?"
+    assert modal.reason_input.min_length == 4
+    assert modal.reason_input.max_length == 300
+    assert modal.reason_input.required is True
+
+    # Submitting < 4 non-whitespace chars rejects ephemerally with ZERO DB write (prior up intact).
+    modal.reason_input._inputed_value = "  abc  "
+    too_short = _feedback_interaction(reply_message_id=7030, user_id=200, display_name="Bob")
+    await modal.callback(as_interaction(fake=too_short))
+    assert too_short.response.deferred is False
+    assert too_short.response.sent[0]["content"] == "請至少填寫 4 個字的具體原因"
+    assert too_short.response.sent[0]["ephemeral"] is True
+    async with open_session() as session:
+        still_up = await session.get(entity=ReplyFeedbackRow, ident=(7030, 200))
+    assert still_up is not None
+    assert still_up.vote == "up"
+
+
+async def test_bystander_downvote_modal_submit_persists_logs_and_toggles_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid modal submit upserts downvote + reason, logs both events, and re-click toggles off."""
+    await _seed_turn(reply_message_id=7031, author_id=100)
+    logged: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.feedback_views.logfire.info",
+        lambda msg, **kwargs: logged.append((msg, kwargs)),
+    )
+    view = ReplyFeedbackView()
+    down_btn = _button_by_id(view=view, custom_id=FEEDBACK_DOWN_CUSTOM_ID)
+
+    click_down = _feedback_interaction(reply_message_id=7031, user_id=200, display_name="Bob")
+    await down_btn.callback(as_interaction(fake=click_down))
+    modal = click_down.response.opened_modal
+    assert isinstance(modal, MandatoryDownvoteModal)
+
+    modal.reason_input._inputed_value = "  程式碼有錯而且漏看圖片  "
+    valid_submit = _feedback_interaction(reply_message_id=7031, user_id=200, display_name="Bob")
+    await modal.callback(as_interaction(fake=valid_submit))
+    assert valid_submit.response.deferred is True
+    assert valid_submit.response.deferred_ephemeral is True
+    assert valid_submit.edits[-1]["content"] == (
+        f"已記錄 👎（原因：程式碼有錯而且漏看圖片）\n{FEEDBACK_POLICY_NOTE}"
+    )
+    confirm_view = valid_submit.edits[-1].get("view")
+    assert isinstance(confirm_view, DownvoteConfirmView)
+    assert any(isinstance(c, _CancelVoteButton) for c in confirm_view.children)
+    async with open_session() as session:
+        down_row = await session.get(entity=ReplyFeedbackRow, ident=(7031, 200))
+    assert down_row is not None
+    assert down_row.vote == "down"
+    assert down_row.reason_tag == "other"
+    assert down_row.reason_text == "程式碼有錯而且漏看圖片"
+    logged_names = [name for name, _fields in logged]
+    assert "gen_reply feedback" in logged_names
+    assert "gen_reply feedback reason" in logged_names
+
+    # Clicking `👎` again while already holding vote="down" clears it without reopening modal.
+    toggle_off = _feedback_interaction(reply_message_id=7031, user_id=200, display_name="Bob")
+    await down_btn.callback(as_interaction(fake=toggle_off))
+    assert toggle_off.response.opened_modal is None
+    assert toggle_off.response.deferred is True
+    assert toggle_off.edits[-1]["content"] == "已取消評分"
+    async with open_session() as session:
+        assert await session.get(entity=ReplyFeedbackRow, ident=(7031, 200)) is None
+
+
+async def test_feedback_buttons_reject_cooled_down_user_ephemerally_without_db_writes() -> None:
+    """Active cooldown refuses `👍`/`👎` (and modal submits) ephemerally with zero DB writes."""
+    await _seed_turn(reply_message_id=7040, author_id=100)
+    now = datetime.now(tz=UTC)
+    await record_user_cooldown(
+        target_user_id=200,
+        triggered_by_user_id=200,
+        guild_id=10,
+        channel_id=20,
+        source_message_id=6001,
+        reply_message_id=7040,
+        model="gemini-4-neon",
+        reason="troll",
+        expires_at=now + timedelta(seconds=300),
+        created_at=now,
+    )
+    cfg = LLMConfig.model_construct(
+        cooldown_enabled=True, cooldown_notice="下去冷靜\n-# 還剩 {remaining}"
+    )
+    view = ReplyFeedbackView(config=cfg)
+
+    for custom_id in (FEEDBACK_UP_CUSTOM_ID, FEEDBACK_DOWN_CUSTOM_ID):
+        click = _feedback_interaction(reply_message_id=7040, user_id=200)
+        await _button_by_id(view=view, custom_id=custom_id).callback(as_interaction(fake=click))
+        assert click.response.deferred is False
+        assert click.response.opened_modal is None
+        assert click.response.sent[0]["ephemeral"] is True
+        assert "下去冷靜" in (click.response.sent[0]["content"] or "")
+
+    # Submitting an already-open modal after being placed on cooldown also refuses with 0 DB writes.
+    modal = MandatoryDownvoteModal(reply_message_id=7040, config=cfg)
+    modal.reason_input._inputed_value = "這是一段超過四個字的理由"
+    submit = _feedback_interaction(reply_message_id=7040, user_id=200)
+    await modal.callback(as_interaction(fake=submit))
+    assert submit.response.deferred is False
+    assert submit.response.sent[0]["ephemeral"] is True
+    assert "下去冷靜" in (submit.response.sent[0]["content"] or "")
 
     async with open_session() as session:
         rows = list((await session.execute(select(ReplyFeedbackRow))).scalars())

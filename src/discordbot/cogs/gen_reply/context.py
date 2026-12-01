@@ -23,7 +23,12 @@ from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import ModelSettings
 from discordbot.utils.timezone import TAIWAN_TIMEZONE
 from discordbot.cogs.gen_reply.input import MessageInputBuilder, shorten_earlier_reply
-from discordbot.utils.llm_transcript import USAGE_FOOTER_RE, marker_block, render_author_identity
+from discordbot.utils.llm_transcript import (
+    USAGE_FOOTER_RE,
+    marker_block,
+    render_author_identity,
+    defuse_separator_fences,
+)
 from discordbot.cogs.gen_reply.recall import (
     NO_STORED_MEMORY,
     UserMemory,
@@ -61,10 +66,15 @@ from discordbot.typings.context_budgets import (
 from discordbot.utils.channel_visibility import channel_is_public
 from discordbot.cogs.gen_reply.references import replied_to_message
 from discordbot.cogs.gen_reply.capabilities import render_capabilities_block
+from discordbot.cogs.gen_reply.link_sources import defuse_markers
+from discordbot.cogs.gen_reply.feedback_store import (
+    ParticipantFeedbackSummary,
+    load_participant_feedback_summaries,
+)
 from discordbot.cogs.gen_reply.attachment.base import AttachmentSource
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Sequence, Awaitable
 
 type MessageParts = tuple[list[EasyInputMessageParam], list[EasyInputMessageParam]]
 
@@ -126,6 +136,13 @@ class ReplyContext(BaseModel):
         description=(
             "True when the history prefix-cache anchor was reused, False on a fresh snap, "
             "or None when raw channel history was empty."
+        ),
+    )
+    scoped_user_ids: frozenset[int] = Field(
+        default_factory=frozenset,
+        description=(
+            "Unified participant whitelist for this turn: current speaker plus recalled-memory "
+            "users, excluding the bot and permanently banned users."
         ),
     )
 
@@ -380,18 +397,72 @@ def reference_header(ref: Message) -> EasyInputMessageParam:
     )
 
 
-def render_turn_context_block(
-    message_created_at: datetime, guild_id: int | None, trailing_gap: str | None = None
-) -> EasyInputMessageParam:
-    """Returns the per-turn location, time, and trailing-gap marker placed before the current message.
+def _sanitize_feedback_snippet(text: str, max_chars: int) -> str:
+    """Flattens whitespace, defuses markers and separator fences, and truncates to `max_chars`."""
+    collapsed = " ".join(text.split())
+    defused = defuse_separator_fences(text=defuse_markers(text=collapsed))
+    if len(defused) > max_chars:
+        return f"{defused[: max_chars - 1]}…"
+    return defused
 
-    Keeping per-turn location and timestamp out of `instructions` and the trailing gap out of
-    `hist_messages` preserves prefix caching across turns. Location is id-only (never guild name).
+
+def format_participant_feedback_lines(
+    summaries: "Sequence[ParticipantFeedbackSummary]", guild_id: int | None
+) -> list[str]:
+    """Formats sanitized per-participant feedback history lines for `Current Turn Context`.
+
+    Args:
+        summaries (Sequence[ParticipantFeedbackSummary]): Scoped participant summaries from `reply.db`.
+        guild_id (int | None): Current Discord guild id, or None in a direct message.
+    """
+    if not summaries:
+        return []
+    scope_label = "this server" if guild_id is not None else "this DM"
+    lines = [f"Participant feedback history ({scope_label}):"]
+    for summary in summaries:
+        safe_name = (
+            _sanitize_feedback_snippet(text=summary.display_name, max_chars=80)
+            or f"user-{summary.user_id}"
+        )
+        role_suffix = " (current speaker)" if summary.is_speaker else ""
+        line = (
+            f"- {safe_name} [id: {summary.user_id}]{role_suffix}: "
+            f"{summary.turns_count} turns, {summary.upvotes} 👍, {summary.downvotes} 👎"
+        )
+        reasons: list[str] = []
+        for reason in summary.recent_downvote_reasons:
+            safe_text = (
+                _sanitize_feedback_snippet(text=reason.text, max_chars=100) if reason.text else ""
+            )
+            if reason.tag and safe_text:
+                reasons.append(f"[{reason.tag}] {safe_text}")
+            elif reason.tag:
+                reasons.append(f"[{reason.tag}]")
+            elif safe_text:
+                reasons.append(safe_text)
+        if reasons:
+            line = f"{line}; recent 👎 reasons: {', '.join(reasons)}"
+        lines.append(line)
+    return lines
+
+
+def render_turn_context_block(
+    message_created_at: datetime,
+    guild_id: int | None,
+    trailing_gap: str | None = None,
+    feedback_lines: "Sequence[str]" = (),
+) -> EasyInputMessageParam:
+    """Returns the per-turn location, time, trailing-gap, and optional feedback marker block.
+
+    Keeping per-turn location, timestamp, trailing gap, and participant feedback history out of
+    `instructions` and `hist_messages` preserves prefix caching across turns. Location is id-only
+    (never guild name).
 
     Args:
         message_created_at (datetime): Creation timestamp of the message being answered.
         guild_id (int | None): Guild id from the turn surface, or None in a direct message.
         trailing_gap (str | None): Gap separator from the last history message to this turn, if any.
+        feedback_lines (Sequence[str]): Optional sanitized per-participant feedback history lines.
     """
     if guild_id is not None:
         conversation_location = f"a Discord server (guild id {guild_id})"
@@ -406,6 +477,8 @@ def render_turn_context_block(
         "Treat `message_created_at_asia_taipei` as now for this reply.",
         f"`message_created_at_asia_taipei`: {message_created_at_asia_taipei}",
     ]
+    if feedback_lines:
+        lines.extend(feedback_lines)
     if trailing_gap is not None:
         lines.append(trailing_gap)
     return marker_block(text="\n".join(lines))
@@ -964,16 +1037,59 @@ class ReplyContextBuilder(BaseModel):
             if raw_history
             else None
         )
-        turn_context_block = render_turn_context_block(
-            message_created_at=self.message.created_at,
-            guild_id=self.surface.guild_id,
-            trailing_gap=trailing_gap,
-        )
 
         picked_ids = await recall_picks
         memories = list(recall.memories)
         if recall.optional_candidates:
             memories.extend(self._resolve_picks(recall=recall, picked_ids=picked_ids))
+
+        excluded_ids = set(self.toolkit.config.banned_user_ids)
+        if self.bot_user_id is not None:
+            excluded_ids.add(self.bot_user_id)
+        raw_scoped: set[int] = {self.message.author.id}
+        display_names: dict[int, str] = {self.message.author.id: self.message.author.display_name}
+        for memory in memories:
+            if memory.user_id.isdigit():
+                uid = int(memory.user_id)
+                raw_scoped.add(uid)
+                if uid not in display_names:
+                    label = (memory.credit_label or memory.prompt_label or "").strip()
+                    if label:
+                        display_names[uid] = label
+        scoped_user_ids = frozenset(uid for uid in raw_scoped if uid not in excluded_ids)
+
+        feedback_lines: list[str] = []
+        if (
+            self.toolkit.config.feedback_enabled
+            and self.toolkit.config.feedback_context_enabled
+            and scoped_user_ids
+        ):
+            try:
+                summaries = await load_participant_feedback_summaries(
+                    guild_id=self.surface.guild_id,
+                    author_id=self.message.author.id,
+                    scoped_user_ids=scoped_user_ids,
+                    display_names=display_names,
+                )
+                feedback_lines = format_participant_feedback_lines(
+                    summaries=summaries, guild_id=self.surface.guild_id
+                )
+            except Exception as exc:
+                # Broad on purpose: best-effort feedback context must never fail a reply turn.
+                logfire.warn(
+                    "Failed to load participant feedback context",
+                    message_id=self.message.id,
+                    guild_id=self.surface.guild_id,
+                    error_type=type(exc).__name__,
+                    _exc_info=exc,
+                )
+
+        turn_context_block = render_turn_context_block(
+            message_created_at=self.message.created_at,
+            guild_id=self.surface.guild_id,
+            trailing_gap=trailing_gap,
+            feedback_lines=feedback_lines,
+        )
         return ReplyContext(
             hist_messages=hist_messages,
             reference_messages=reference_messages,
@@ -987,4 +1103,5 @@ class ReplyContextBuilder(BaseModel):
             else MemoryCredits(),
             history_message_count=history_message_count,
             anchor_reused=anchor_reused,
+            scoped_user_ids=scoped_user_ids,
         )

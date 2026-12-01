@@ -18,6 +18,9 @@ from discordbot.cogs.gen_reply.feedback_store import (
     load_regen_chain_state,
     parse_reply_message_ids,
     update_reply_message_ids,
+    load_feedback_vote_context,
+    record_downvote_with_reason,
+    load_participant_feedback_summaries,
 )
 
 
@@ -434,3 +437,195 @@ async def test_record_reply_turn_persists_all_telemetry_fields_and_defaults_none
     assert legacy is not None
     for field_name in ReplyTurnTelemetry.model_fields:
         assert getattr(legacy, field_name) is None
+
+
+async def test_vote_context_and_record_downvote_with_reason_upsert_cleanly() -> None:
+    """Read-only lookup reports author + existing vote; modal upsert handles new and switched votes."""
+    assert await load_feedback_vote_context(reply_message_id=9601, user_id=200) is None
+    assert (
+        await record_downvote_with_reason(
+            reply_message_id=9601, user_id=200, user_name="bystander", reason_text="missing turn"
+        )
+        is None
+    )
+
+    await _seed_turn(reply_message_id=9601, author_id=100)
+    lookup_initial = await load_feedback_vote_context(reply_message_id=9601, user_id=200)
+    assert lookup_initial is not None
+    assert lookup_initial.author_id == 100
+    assert lookup_initial.existing_vote is None
+
+    created = await record_downvote_with_reason(
+        reply_message_id=9601,
+        user_id=200,
+        user_name="bystander",
+        user_display_name="Bob",
+        reason_text="  答錯了細節  ",
+    )
+    assert created is not None
+    assert created.action == "set"
+    assert created.vote == "down"
+    assert created.is_asker is False
+
+    lookup_down = await load_feedback_vote_context(reply_message_id=9601, user_id=200)
+    assert lookup_down is not None
+    assert lookup_down.existing_vote == "down"
+
+    await toggle_feedback_vote(
+        reply_message_id=9601, user_id=200, user_name="bystander", vote="up"
+    )
+    switched = await record_downvote_with_reason(
+        reply_message_id=9601,
+        user_id=200,
+        user_name="bystander",
+        user_display_name="Bob Updated",
+        reason_text="改回倒讚原因",
+    )
+    assert switched is not None
+    assert switched.action == "change"
+    async with open_session() as session:
+        row = await session.get(entity=ReplyFeedbackRow, ident=(9601, 200))
+    assert row is not None
+    assert row.vote == "down"
+    assert row.reason_tag == "other"
+    assert row.reason_text == "改回倒讚原因"
+    assert row.user_display_name == "Bob Updated"
+
+
+async def test_participant_feedback_summaries_isolate_scope_exclude_regen_and_cap_reasons() -> (
+    None
+):
+    """Summaries isolate guild/DM scopes, count NULL-tag downvotes, exclude regen, and cap reasons."""
+    # Guild 500 turns authored by speaker 100, bystander 200, and zero-vote member 300.
+    for msg_id, author_id in (
+        (9701, 100),
+        (9702, 100),
+        (9703, 100),
+        (9704, 100),
+        (9705, 100),
+        (9706, 200),
+        (9707, 300),
+    ):
+        await record_reply_turn(
+            reply_message_id=msg_id,
+            source_message_id=msg_id - 1000,
+            guild_id=500,
+            channel_id=600,
+            author_id=author_id,
+            surface="gateway",
+            route="QA",
+            model="gemini-4-neon",
+            effort="medium",
+            backend="responses",
+            question="q",
+            answer="a",
+        )
+    # Other guild (999) and DM (None) turns must never bleed into guild 500.
+    await record_reply_turn(
+        reply_message_id=9801,
+        source_message_id=8801,
+        guild_id=999,
+        channel_id=601,
+        author_id=100,
+        surface="gateway",
+        route="QA",
+        model="gemini-4-neon",
+        effort="medium",
+        backend="responses",
+        question="other guild",
+        answer="a",
+    )
+    await record_reply_turn(
+        reply_message_id=9901,
+        source_message_id=8901,
+        guild_id=None,
+        channel_id=602,
+        author_id=100,
+        surface="gateway",
+        route="QA",
+        model="gemini-4-neon",
+        effort="medium",
+        backend="responses",
+        question="dm q",
+        answer="a",
+    )
+
+    # Speaker 100 casts 1 upvote, 1 untagged downvote (must count!), 4 tagged downvotes (cap 3),
+    # and 1 implicit regen downvote (must be excluded!).
+    await toggle_feedback_vote(reply_message_id=9701, user_id=100, user_name="u100", vote="up")
+    await toggle_feedback_vote(reply_message_id=9702, user_id=100, user_name="u100", vote="down")
+    await record_regen_feedback(reply_message_id=9706, user_id=100, user_name="u100")
+    for msg_id, tag, text in (
+        (9703, "inaccurate", None),
+        (9704, "verbose", None),
+        (9705, "other", "r3"),
+        (9707, "tone", None),
+    ):
+        await toggle_feedback_vote(
+            reply_message_id=msg_id, user_id=100, user_name="u100", vote="down"
+        )
+        await set_feedback_reason(
+            reply_message_id=msg_id, user_id=100, reason_tag=tag, reason_text=text
+        )
+
+    # Member 200 casts 3 explicit downvotes with reasons (capped at 2 for non-speaker).
+    for msg_id, reason_text in ((9701, "bob r1"), (9702, "bob r2"), (9703, "bob r3")):
+        await record_downvote_with_reason(
+            reply_message_id=msg_id, user_id=200, user_name="u200", reason_text=reason_text
+        )
+
+    # Other guild and DM votes must stay isolated.
+    await record_downvote_with_reason(
+        reply_message_id=9801, user_id=100, user_name="u100", reason_text="guild 999 reason"
+    )
+    await record_downvote_with_reason(
+        reply_message_id=9901, user_id=100, user_name="u100", reason_text="dm reason"
+    )
+    await record_downvote_with_reason(
+        reply_message_id=9901, user_id=200, user_name="u200", reason_text="dm bystander"
+    )
+
+    guild_summaries = await load_participant_feedback_summaries(
+        guild_id=500,
+        author_id=100,
+        scoped_user_ids=frozenset({100, 200, 300}),
+        display_names={100: "Alice", 200: "Bob", 300: "ZeroVotes"},
+    )
+    # Member 300 has turns but 0 explicit votes, so they are omitted.
+    assert [s.user_id for s in guild_summaries] == [100, 200]
+    alice, bob = guild_summaries
+    assert alice.is_speaker is True
+    assert alice.turns_count == 5
+    assert alice.upvotes == 1
+    assert alice.downvotes == 5  # 1 NULL-tag + 4 tagged; regen excluded!
+    assert len(alice.recent_downvote_reasons) == 3
+    assert all(
+        r.text not in {"guild 999 reason", "dm reason"} for r in alice.recent_downvote_reasons
+    )
+
+    assert bob.is_speaker is False
+    assert bob.turns_count == 1
+    assert bob.upvotes == 0
+    assert bob.downvotes == 3
+    assert len(bob.recent_downvote_reasons) == 2
+
+    # DM scope returns ONLY author_id's DM rows (never guild rows and never other users).
+    dm_summaries = await load_participant_feedback_summaries(
+        guild_id=None,
+        author_id=100,
+        scoped_user_ids=frozenset({100, 200}),
+        display_names={100: "Alice", 200: "Bob"},
+    )
+    assert len(dm_summaries) == 1
+    assert dm_summaries[0].user_id == 100
+    assert dm_summaries[0].turns_count == 1
+    assert dm_summaries[0].downvotes == 1
+    assert [r.text for r in dm_summaries[0].recent_downvote_reasons] == ["dm reason"]
+
+    # Empty when nobody in scope has activity in this guild.
+    assert (
+        await load_participant_feedback_summaries(
+            guild_id=77777, author_id=100, scoped_user_ids=frozenset({100, 200})
+        )
+        == []
+    )
