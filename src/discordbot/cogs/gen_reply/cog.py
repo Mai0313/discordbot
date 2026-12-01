@@ -19,14 +19,21 @@ from nextcord import (
     Embed,
     Locale,
     Message,
+    NotFound,
     Attachment,
     Interaction,
     SlashOption,
     HTTPException,
+    AllowedMentions,
 )
 from nextcord.ext import tasks, commands
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import (
+    ban_notice_for_user,
+    allow_public_ban_notice,
+    reject_banned_slash_interaction,
+)
 from discordbot.typings.colors import DISCORD_RED
 from discordbot.utils.mentions import is_addressed_to_bot
 from discordbot.utils.timezone import database_now
@@ -39,7 +46,7 @@ from discordbot.utils.model_pricing import MODEL_INFO_REFRESH_MINUTES, refresh_m
 from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.cogs.gen_reply.regen import ReplyRegenerator
 from discordbot.utils.discord_embeds import embed_spacer_payload
-from discordbot.utils.discord_errors import is_reply_target_gone
+from discordbot.utils.discord_errors import is_reply_target_gone, report_discord_failure
 from discordbot.utils.media_delivery import MediaDeliveryPlanner, build_media_delivery_planner
 from discordbot.cogs.gen_reply.answer import RegenOptions
 from discordbot.cogs.gen_reply.surface import TurnSurface
@@ -136,7 +143,11 @@ class ReplyGeneratorCogs(commands.Cog):
         if self._resume_started:
             return
         # Register once regardless of `feedback_enabled` so buttons on earlier replies keep working.
-        self.bot.add_view(ReplyFeedbackView(allow_regen=True, on_regen=self.regenerator.handle))
+        self.bot.add_view(
+            ReplyFeedbackView(
+                allow_regen=True, on_regen=self.regenerator.handle, config=self.config
+            )
+        )
         memory_git.start()
         if not self.price_table_task.is_running():
             self.price_table_task.start()
@@ -339,6 +350,12 @@ class ReplyGeneratorCogs(commands.Cog):
             question (str): What the user wants to say.
             attachment (Attachment | None): Optional file attached to the invocation.
         """
+        if await reject_banned_slash_interaction(
+            interaction=interaction,
+            config=self.config,
+            log_event="gen_reply ask blocked banned user",
+        ):
+            return
         await interaction.response.defer()
         surface = TurnSurface.for_interaction(interaction=interaction, question=question)
         await self._run_turn(surface=surface, content=question)
@@ -354,6 +371,48 @@ class ReplyGeneratorCogs(commands.Cog):
             return
 
         if not is_addressed_to_bot(message=message, bot_user=self.bot.user):
+            return
+
+        ban_notice = ban_notice_for_user(user_id=message.author.id, config=self.config)
+        if ban_notice is not None:
+            should_post = allow_public_ban_notice(
+                channel_id=message.channel.id, user_id=message.author.id
+            )
+            logfire.info(
+                "gen_reply blocked banned user",
+                user_id=message.author.id,
+                user_name=message.author.name,
+                display_name=message.author.display_name,
+                message_id=message.id,
+                channel_id=message.channel.id,
+                guild_id=message.guild.id if message.guild else None,
+                guild_name=message.guild.name if message.guild else None,
+                notice_sent=should_post,
+            )
+            if not should_post:
+                return
+            try:
+                await message.reply(content=ban_notice, allowed_mentions=AllowedMentions.none())
+            except HTTPException as exc:
+                if not isinstance(exc, NotFound) and is_reply_target_gone(error=exc):
+                    logfire.info(
+                        "gen_reply ban notice's message is gone",
+                        message_id=message.id,
+                        channel_id=message.channel.id,
+                        user_id=message.author.id,
+                        code=exc.code,
+                        error_type=type(exc).__name__,
+                    )
+                    return
+                report_discord_failure(
+                    error=exc,
+                    not_found_message="gen_reply ban notice's message is gone",
+                    forbidden_message="gen_reply cannot send ban notice in this channel",
+                    other_message="failed to send gen_reply ban notice",
+                    message_id=message.id,
+                    channel_id=message.channel.id,
+                    user_id=message.author.id,
+                )
             return
 
         # Yield active research threads to `ResearchCogs` until the report lands.

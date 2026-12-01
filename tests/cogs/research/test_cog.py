@@ -1257,3 +1257,48 @@ async def test_completed_research_persists_token_and_cost_usage_in_reply_db(
     assert row.output_tokens == 567
     assert row.cached_tokens == 0
     assert row.cost_usd == pytest.approx(1234 * 1e-6 + 567 * 2e-6)
+
+
+async def test_deep_research_blocks_banned_user_before_defer_with_public_then_ephemeral_anti_flood(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/deep_research` blocks banned users before key/access checks and `defer()` with 5-min anti-flood."""
+    # Even without a Gemini key, banned users receive the ban notice rather than the disabled notice.
+    cog = _research_cog(gemini_api_key="")
+    cog.config.banned_user_ids = frozenset({300})
+    cog.config.banned_user_notice = "blocked from research"
+    now = 3000.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+
+    channel = text_channel_granting()
+    channel.send = AsyncMock(side_effect=AssertionError("banned user must not post an anchor"))
+
+    first = _ResearchInteraction(channel=channel)
+    first.user = FakeUser(user_id=300)
+    first.channel_id = 404
+    await cog.deep_research(as_interaction(fake=first), topic="AI safety")
+    assert first.response.deferred is False
+    assert len(first.response.sent) == 1
+    assert first.response.sent[0]["content"] == "blocked from research"
+    assert first.response.sent[0]["ephemeral"] is False
+    assert not cog._tasks
+
+    # Second call in the same channel within 5 minutes answers ephemerally.
+    now = 3050.0
+    second = _ResearchInteraction(channel=channel)
+    second.user = FakeUser(user_id=300)
+    second.channel_id = 404
+    await cog.deep_research(as_interaction(fake=second), topic="spam topic")
+    assert second.response.deferred is False
+    assert len(second.response.sent) == 1
+    assert second.response.sent[0]["content"] == "blocked from research"
+    assert second.response.sent[0]["ephemeral"] is True
+
+    # After 300 seconds, answers publicly again.
+    now = 3300.0
+    third = _ResearchInteraction(channel=channel)
+    third.user = FakeUser(user_id=300)
+    third.channel_id = 404
+    await cog.deep_research(as_interaction(fake=third), topic="after cooldown")
+    assert third.response.deferred is False
+    assert third.response.sent[0]["ephemeral"] is False

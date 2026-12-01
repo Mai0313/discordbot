@@ -2,6 +2,7 @@
 
 from typing import cast
 import asyncio
+from pathlib import Path
 import contextlib
 from collections.abc import AsyncIterator
 
@@ -11,6 +12,8 @@ from sqlalchemy import select
 from nextcord.ui import Button
 from openai.types.responses import ResponseStreamEvent
 
+from discordbot.typings.llm import LLMConfig
+from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings
 from discordbot.cogs.gen_reply.answer import AnswerTurn, RegenOptions
 from discordbot.cogs.gen_reply.context import ReplyContext
@@ -649,3 +652,60 @@ async def test_cancel_vote_button_clears_matching_vote_and_rejects_stale_clicks(
         row = await session.get(entity=ReplyFeedbackRow, ident=(7010, 100))
     assert row is not None
     assert row.vote == "down"
+
+
+async def test_feedback_buttons_always_reject_banned_user_ephemerally_without_db_writes(
+    bot_config_isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`👍`/`👎` always answer banned users ephemerally (including via global persistent view) with 0 DB writes."""
+    await _seed_turn(reply_message_id=7020, author_id=100)
+    # TOML bans only user 666 while `cog.config` bans only user 555, pinning both the wired
+    # `config=self._config` path on the globally registered view and the `config=None` live fallback.
+    bot_config_isolated.write_text(  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
+        data=(
+            "[global.reply]\n"
+            "banned_user_ids = [666]\n"
+            'banned_user_notice = "banned via live config"\n'
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+
+    cog = _cog()
+    cog.config = LLMConfig.model_construct(
+        banned_user_ids=frozenset({555}), banned_user_notice="banned via cog config"
+    )
+
+    async def noop_resume(**_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.cog.resume_after_restart", noop_resume)
+    try:
+        await cog.on_ready()
+        while cog._tasks:
+            await asyncio.gather(*list(cog._tasks))
+    finally:
+        task = cog.price_table_task.get_task()
+        cog.cog_unload()
+        if task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    registered_view = cast("ReplyFeedbackView", getattr(cog.bot, "added_views", [])[0])
+    for view, banned_id, expected_notice in (
+        (registered_view, 555, "banned via cog config"),
+        (ReplyFeedbackView(), 666, "banned via live config"),
+    ):
+        for custom_id in (FEEDBACK_UP_CUSTOM_ID, FEEDBACK_DOWN_CUSTOM_ID):
+            click = _feedback_interaction(reply_message_id=7020, user_id=banned_id)
+            await _button_by_id(view=view, custom_id=custom_id).callback(
+                as_interaction(fake=click)
+            )
+            assert click.response.deferred is False
+            assert len(click.response.sent) == 1
+            assert click.response.sent[0]["content"] == expected_notice
+            assert click.response.sent[0]["ephemeral"] is True
+
+    async with open_session() as session:
+        rows = list((await session.execute(select(ReplyFeedbackRow))).scalars())
+    assert rows == []

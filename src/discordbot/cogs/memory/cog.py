@@ -22,6 +22,7 @@ from nextcord.utils import utcnow
 from openai.types.responses.response_input_param import EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import reject_banned_slash_interaction
 from discordbot.typings.colors import DISCORD_RED, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.typings.models import RuntimeModelCatalog
 from discordbot.utils.timezone import database_now
@@ -346,6 +347,12 @@ class MemoryCogs(commands.Cog):
         Args:
             interaction (Interaction[commands.Bot]): Discord command interaction.
         """
+        if await reject_banned_slash_interaction(
+            interaction=interaction,
+            config=self.config,
+            log_event="memory server catchup blocked banned user",
+        ):
+            return
         guild = interaction.guild
         if guild is None:
             # User-installed commands can fire in unjoined guilds (`guild_id` set, `guild` None).
@@ -523,6 +530,12 @@ class MemoryCogs(commands.Cog):
         Args:
             interaction (Interaction[commands.Bot]): Discord command interaction.
         """
+        if await reject_banned_slash_interaction(
+            interaction=interaction,
+            config=self.config,
+            log_event="memory regenerate blocked banned user",
+        ):
+            return
         if interaction.user is None:
             return
         scope = user_scope(user_id=interaction.user.id)

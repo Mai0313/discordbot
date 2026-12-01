@@ -24,6 +24,7 @@ from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
 from nextcord.ext import commands
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import ban_notice_for_user
 from discordbot.typings.models import SlowModelSettings
 from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.llm_errors import extract_friendly_error
@@ -313,6 +314,19 @@ class ReplyRegenerator(BaseModel):
         self, interaction: Interaction[commands.Bot], reply_message_id: int
     ) -> str | None:
         """Returns a user-facing refusal reason before locking, or None when allowed."""
+        user = interaction.user
+        if user is not None:
+            ban_notice = ban_notice_for_user(user_id=user.id, config=self.config)
+            if ban_notice is not None:
+                logfire.info(
+                    "gen_reply regen blocked banned user",
+                    user_id=user.id,
+                    user_name=user.name,
+                    reply_message_id=reply_message_id,
+                    channel_id=interaction.channel_id,
+                    guild_id=interaction.guild_id,
+                )
+                return ban_notice
         if not self.config.feedback_enabled:
             return "目前已停用重新生成功能"
         turn = await load_reply_turn(reply_message_id=reply_message_id)
@@ -320,13 +334,10 @@ class ReplyRegenerator(BaseModel):
             return "這則回覆已超過可重新生成範圍"
         if turn.surface != "gateway" or turn.route != "QA":
             return "這則回覆不支援重新生成"
-        user = interaction.user
-        if user is None:
-            return "只有原發問者可以重新生成這則回覆"
-        is_allowed = user.id == turn.author_id or await self.bot.is_owner(user=cast("User", user))
-        if not is_allowed:
-            return "只有原發問者可以重新生成這則回覆"
-        return None
+        is_allowed = user is not None and (
+            user.id == turn.author_id or await self.bot.is_owner(user=cast("User", user))
+        )
+        return None if is_allowed else "只有原發問者可以重新生成這則回覆"
 
     async def _run_locked(
         self, interaction: Interaction[commands.Bot], reply_message_id: int

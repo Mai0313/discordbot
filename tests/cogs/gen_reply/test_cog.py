@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 import asyncio
 import contextlib
 
@@ -20,7 +20,13 @@ from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
 from discordbot.cogs.gen_reply.turn_state import dispatched_model, current_answer_streamer
 from discordbot.cogs.gen_reply.status_marks import FAILED_EMOJI, EMPTY_PROMPT_EMOJI
 
-from tests.helpers.casting import as_bot, as_message, make_invalid_form_body
+from tests.helpers.casting import (
+    as_bot,
+    as_message,
+    make_forbidden,
+    make_not_found,
+    make_invalid_form_body,
+)
 from tests.helpers.reply_fakes import (
     FakeAuthor,
     FakeMessage,
@@ -426,3 +432,149 @@ async def test_ask_without_a_proxy_key_answers_its_deferred_response() -> None:
 
     (edit,) = interaction.edits
     assert edit["embed"].footer.text == "OpenAIError"
+
+
+async def test_on_message_blocks_banned_user_with_anti_flood_and_zero_llm_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Banned gateway messages get one public notice per 5 min per channel, then stay silent."""
+    cog = ReplyGeneratorCogs(
+        bot=as_bot(
+            fake=SimpleNamespace(
+                user=SimpleNamespace(id=999, name="bot"), get_cog=lambda _name: None
+            )
+        )
+    )
+    cog.config = LLMConfig.model_construct(
+        banned_user_ids=frozenset({777}), banned_user_notice="banned line 1\nbanned line 2"
+    )
+    now = 1000.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+    infos = capture_logs(monkeypatch=monkeypatch, level="info")
+
+    # Unmentioned guild messages from a banned user are still ignored completely.
+    unmentioned = FakeMessage(content="just chatting", author=FakeAuthor(user_id=777))
+    await cog.on_message(message=as_message(fake=unmentioned))
+    assert unmentioned.replies == []
+    assert infos == []
+
+    # First mention replies publicly with notice, adds no reactions, and never builds toolkit.
+    first = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=777))
+    await cog.on_message(message=as_message(fake=first))
+    assert [reply.content for reply in first.replies] == ["banned line 1\nbanned line 2"]
+    assert first.added_reactions == []
+    assert "toolkit" not in cog.__dict__
+    assert any(
+        msg == "gen_reply blocked banned user" and fields.get("notice_sent") is True
+        for msg, fields in infos
+    )
+
+    # Second mention in the same channel within 5 minutes is silently suppressed.
+    now = 1100.0
+    second = FakeMessage(content="<@999> spam", author=FakeAuthor(user_id=777))
+    await cog.on_message(message=as_message(fake=second))
+    assert second.replies == []
+    assert second.added_reactions == []
+    assert any(
+        msg == "gen_reply blocked banned user" and fields.get("notice_sent") is False
+        for msg, fields in infos
+    )
+
+    # A different channel still receives its own public notice.
+    other_channel = FakeMessage(content="<@999> other", author=FakeAuthor(user_id=777))
+    other_channel.channel.id = 888
+    await cog.on_message(message=as_message(fake=other_channel))
+    assert [reply.content for reply in other_channel.replies] == ["banned line 1\nbanned line 2"]
+
+    # After 300 seconds, the original channel receives the public notice again.
+    now = 1300.0
+    later = FakeMessage(content="<@999> again", author=FakeAuthor(user_id=777))
+    await cog.on_message(message=as_message(fake=later))
+    assert [reply.content for reply in later.replies] == ["banned line 1\nbanned line 2"]
+    assert "toolkit" not in cog.__dict__
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_level", "expect_exc_info"),
+    [
+        (make_forbidden(message="missing access"), "warn", False),
+        (make_not_found(message="deleted"), "info", False),
+        (make_invalid_form_body(), "info", False),
+    ],
+    ids=["forbidden-403", "not-found", "reply-target-gone-50035"],
+)
+async def test_on_message_ban_notice_handles_discord_errors_without_crashing(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    expected_level: Literal["debug", "info", "warn", "error"],
+    expect_exc_info: bool,
+) -> None:
+    """Ban notice reply errors (403, NotFound, 50035) log cleanly without escaping."""
+    cog = _cog()
+    cog.config = LLMConfig.model_construct(
+        banned_user_ids=frozenset({777}), banned_user_notice="blocked"
+    )
+    records = capture_logs(monkeypatch=monkeypatch, level=expected_level)
+
+    message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=777))
+    message.reply_error = error
+    await cog.on_message(message=as_message(fake=message))
+
+    assert message.replies == []
+    assert message.channel.sent == []
+    matching = [fields for msg, fields in records if "ban notice" in msg]
+    assert len(matching) == 1
+    assert matching[0]["user_id"] == 777
+    assert matching[0]["message_id"] == message.id
+    assert ("_exc_info" in matching[0]) is expect_exc_info
+
+
+async def test_ask_blocks_banned_user_before_defer_with_public_then_ephemeral_anti_flood(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/ask` rejects banned users before `defer()`: public first, ephemeral inside 5-min window."""
+
+    async def _never(pipeline: ReplyPipeline) -> None:
+        del pipeline
+        raise AssertionError("banned /ask invocation must never reach ReplyPipeline")
+
+    now = 2000.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+
+    first = _interaction()
+    cog = _ask_cog(interaction=first, monkeypatch=monkeypatch, run=_never)
+    cog.config = LLMConfig.model_construct(
+        banned_user_ids=frozenset({first.user.id}), banned_user_notice="blocked notice"
+    )
+
+    await cog.ask(first, question="hi", attachment=None)
+    assert first.deferred is False
+    assert first.edits == []
+    assert len(first.sent) == 1
+    assert first.sent[0]["content"] == "blocked notice"
+    assert first.sent[0]["ephemeral"] is False
+
+    # Second `/ask` in the same channel within 5 minutes answers ephemerally.
+    now = 2060.0
+    second = _interaction()
+    await cog.ask(second, question="spam", attachment=None)
+    assert second.deferred is False
+    assert len(second.sent) == 1
+    assert second.sent[0]["content"] == "blocked notice"
+    assert second.sent[0]["ephemeral"] is True
+
+    # After 300 seconds, `/ask` answers publicly again.
+    now = 2300.0
+    third = _interaction()
+    await cog.ask(third, question="later", attachment=None)
+    assert third.deferred is False
+    assert third.sent[0]["ephemeral"] is False
+
+    # A gateway mention in the same channel right after `/ask`'s public notice is suppressed.
+    now = 2310.0
+    follow_up_msg = FakeMessage(
+        content="<@999> follow-up", author=FakeAuthor(user_id=first.user.id)
+    )
+    follow_up_msg.channel.id = first.channel_id
+    await cog.on_message(message=as_message(fake=follow_up_msg))
+    assert follow_up_msg.replies == []

@@ -34,6 +34,7 @@ from google.genai.types import HttpOptions
 
 from discordbot.utils.llm import create_text_or_none
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import reject_banned_slash_interaction
 
 # Imported as a module so a test that swaps one store call on it reaches this cog.
 from discordbot.cogs.research import database as db
@@ -253,6 +254,12 @@ class ResearchCogs(commands.Cog):
             interaction (Interaction[commands.Bot]): The slash command interaction.
             topic (str): The research topic or brief.
         """
+        if await reject_banned_slash_interaction(
+            interaction=interaction,
+            config=self.config,
+            log_event="deep_research blocked banned user",
+        ):
+            return
         if not self.config.gemini_key_configured:
             await interaction.response.send_message(content="深度研究目前停用中", ephemeral=True)
             return

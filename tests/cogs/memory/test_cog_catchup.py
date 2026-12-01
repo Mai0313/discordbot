@@ -414,3 +414,30 @@ async def test_catchup_task_done_callback_pops_slot_and_logs_crash(
         and isinstance(fields.get("_exc_info"), RuntimeError)
         for _message, fields in errors
     )
+
+
+async def test_catchup_blocks_banned_user_before_history_cooldown_or_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/memory server catchup` blocks banned users before channel/cooldown/LLM with anti-flood."""
+    writer, client = _writer(notes=("should never run",), draft=None)
+    cog = _cog(writer=writer)
+    cog.config.banned_user_ids = frozenset({1})
+    cog.config.banned_user_notice = "blocked from catchup"
+    now = 5000.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+
+    first = _CatchupInteraction(channel=_channel(messages=[_member_message("週五打瓦")]))
+    await MemoryCogs.memory_server_catchup.callback(cog, as_interaction(fake=first))
+    assert first.response.deferred is False
+    assert first.response.sent[0]["content"] == "blocked from catchup"
+    assert first.response.sent[0]["ephemeral"] is False
+    assert client.responses.parse_bodies == []
+    assert not catchup_on_cooldown(scope=SCOPE)
+
+    now = 5060.0
+    second = _CatchupInteraction(channel=_channel(messages=[_member_message("週五打瓦")]))
+    await MemoryCogs.memory_server_catchup.callback(cog, as_interaction(fake=second))
+    assert second.response.sent[0]["content"] == "blocked from catchup"
+    assert second.response.sent[0]["ephemeral"] is True
+    assert client.responses.parse_bodies == []
