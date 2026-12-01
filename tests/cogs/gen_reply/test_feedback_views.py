@@ -1,6 +1,6 @@
 """Tests for persistent feedback buttons, ephemeral reason picker, modal, and pipeline wiring."""
 
-from typing import cast
+from typing import Unpack, cast
 import asyncio
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
@@ -14,7 +14,7 @@ from nextcord.ui import Button
 from openai.types.responses import ResponseStreamEvent
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings
 from discordbot.cogs.gen_reply.answer import AnswerTurn, RegenOptions
@@ -54,7 +54,12 @@ from tests.helpers.reply_fakes import (
     _stream_events_from,
     hosting_off_planner,
 )
-from tests.helpers.discord_mocks import FakeUser, FakeInteraction, FakeDiscordMessage
+from tests.helpers.discord_mocks import (
+    FakeUser,
+    DiscordPayload,
+    FakeInteraction,
+    FakeDiscordMessage,
+)
 from tests.helpers.ask_interaction import _interaction as _ask_interaction
 
 
@@ -712,7 +717,19 @@ async def test_feedback_buttons_always_reject_banned_user_ephemerally_without_db
 
     async with open_session() as session:
         rows = list((await session.execute(select(ReplyFeedbackRow))).scalars())
+        denials = list(
+            (await session.execute(select(AccessDenialRow).order_by(AccessDenialRow.id))).scalars()
+        )
     assert rows == []
+    assert [
+        (row.user_id, row.surface, row.restriction, row.source_message_id, row.content)
+        for row in denials
+    ] == [
+        (555, "feedback_button", "ban", 7020, "vote:up"),
+        (555, "feedback_button", "ban", 7020, "vote:down"),
+        (666, "feedback_button", "ban", 7020, "vote:up"),
+        (666, "feedback_button", "ban", 7020, "vote:down"),
+    ]
 
 
 async def test_bystander_downvote_opens_mandatory_modal_without_writing_until_valid_submit() -> (
@@ -849,4 +866,47 @@ async def test_feedback_buttons_reject_cooled_down_user_ephemerally_without_db_w
 
     async with open_session() as session:
         rows = list((await session.execute(select(ReplyFeedbackRow))).scalars())
+        denials = list(
+            (await session.execute(select(AccessDenialRow).order_by(AccessDenialRow.id))).scalars()
+        )
     assert rows == []
+    assert [
+        (row.surface, row.restriction, row.source_message_id, row.content, row.notice_sent)
+        for row in denials
+    ] == [
+        ("feedback_button", "cooldown", 7040, "vote:up", "ephemeral"),
+        ("feedback_button", "cooldown", 7040, "vote:down", "ephemeral"),
+        ("feedback_button", "cooldown", 7040, "vote:down", "ephemeral"),
+    ]
+    assert all(row.remaining_seconds is not None and row.remaining_seconds > 0 for row in denials)
+
+
+async def test_feedback_button_denial_acks_interaction_before_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocked feedback button presses always send the ephemeral refusal before SQLite auditing."""
+    events: list[str] = []
+
+    async def _record_spy(**_kwargs: object) -> int:
+        events.append("record")
+        return 1
+
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.feedback_views.record_access_denial", _record_spy
+    )
+    cfg = LLMConfig.model_construct(banned_user_ids=frozenset({200}), banned_user_notice="nope")
+    view = ReplyFeedbackView(config=cfg)
+    click = _feedback_interaction(reply_message_id=7041, user_id=200)
+    original_send = click.response.send_message
+
+    async def _ack_spy(**kwargs: Unpack[DiscordPayload]) -> None:
+        events.append("ack")
+        await original_send(**kwargs)
+
+    monkeypatch.setattr(click.response, "send_message", _ack_spy)
+
+    await _button_by_id(view=view, custom_id=FEEDBACK_UP_CUSTOM_ID).callback(
+        as_interaction(fake=click)
+    )
+    # order-contract: Discord interaction ack must precede SQLite audit write.
+    assert events == ["ack", "record"]

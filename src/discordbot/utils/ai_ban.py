@@ -1,9 +1,10 @@
-"""Operator AI ban checks, temporary user cooldown persistence, and public-notice anti-flood.
+"""Operator AI ban checks, temporary user cooldown persistence, access-denial audit log, and public-notice anti-flood.
 
-Owns the `user_cooldown` table in `data/database/reply.db` so every cog enforcing AI access
-restrictions can read active cooldowns without importing across peer cogs. Omits
-`from __future__ import annotations` so SQLAlchemy resolves `Mapped[datetime]` at class-build
-time without ruff's `TC` rules hiding `datetime` under `TYPE_CHECKING`.
+Owns the `user_cooldown` and `access_denial` tables in `data/database/reply.db` so every cog
+enforcing AI access restrictions can read active cooldowns and record blocked attempts without
+importing across peer cogs. Omits `from __future__ import annotations` so SQLAlchemy resolves
+`Mapped[datetime]` at class-build time without ruff's `TC` rules hiding `datetime` under
+`TYPE_CHECKING`.
 """
 
 import math
@@ -21,10 +22,24 @@ from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 from discordbot.utils.lru import BoundedLRU
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.config import load_bot_config
+from discordbot.utils.timezone import database_now as _database_now
 from discordbot.utils.sqlite_config import open_reply_session
 
 BAN_PUBLIC_NOTICE_COOLDOWN_SECONDS: Final[float] = 300.0
 BAN_NOTICE_CACHE_MAX_ENTRIES: Final[int] = 4096
+ACCESS_DENIAL_CONTENT_MAX_CHARS: Final[int] = 2000
+
+AccessRestriction = Literal["ban", "cooldown"]
+AccessDenialSurface = Literal[
+    "gateway",
+    "ask",
+    "deep_research",
+    "memory_regenerate",
+    "memory_catchup",
+    "feedback_button",
+    "regen_button",
+]
+AccessDenialNotice = Literal["public", "ephemeral", "suppressed"]
 
 
 class Base(DeclarativeBase):
@@ -49,6 +64,33 @@ class UserCooldownRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     __table_args__ = (Index("ix_user_cooldown_target_expires", "target_user_id", "expires_at"),)
+
+
+class AccessDenialRow(Base):
+    """Audit row for one blocked ban/cooldown attempt across any AI entry point."""
+
+    __tablename__ = "access_denial"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    restriction: Mapped[str] = mapped_column(Text, nullable=False)
+    surface: Mapped[str] = mapped_column(Text, nullable=False)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    user_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    user_display_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    guild_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    channel_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    notice_sent: Mapped[str] = mapped_column(Text, nullable=False)
+    remaining_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_database_now, nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_access_denial_user_created_at", "user_id", "created_at"),
+        Index("ix_access_denial_created_at", "created_at"),
+    )
 
 
 class ActiveCooldown(BaseModel):
@@ -83,7 +125,7 @@ class ActiveCooldown(BaseModel):
 class AIAccessDenial(BaseModel):
     """Result of checking whether a user is blocked by an operator ban or an active cooldown."""
 
-    kind: Literal["ban", "cooldown"] = Field(
+    kind: AccessRestriction = Field(
         ..., description="Whether the refusal came from a permanent ban or a temporary cooldown."
     )
     notice: str = Field(..., description="Rendered user-facing refusal notice.")
@@ -340,18 +382,90 @@ def interaction_channel_id(interaction: Interaction[Any]) -> int:
     return 0
 
 
+async def record_access_denial(  # noqa: PLR0913 -- maps directly to access_denial columns
+    restriction: AccessRestriction,
+    surface: AccessDenialSurface,
+    user_id: int,
+    channel_id: int,
+    notice_sent: AccessDenialNotice,
+    user_name: str | None = None,
+    user_display_name: str | None = None,
+    guild_id: int | None = None,
+    source_message_id: int | None = None,
+    content: str | None = None,
+    remaining_seconds: int | None = None,
+    created_at: datetime | None = None,
+) -> int | None:
+    """Best-effort records one blocked ban/cooldown attempt in `reply.db` and returns its ID.
+
+    Swallows SQLite failures and logs at `warn` so audit persistence never breaks refusal delivery.
+
+    Args:
+        restriction (AccessRestriction): `"ban"` or `"cooldown"`.
+        surface (AccessDenialSurface): Entry point where the blocked attempt arrived.
+        user_id (int): Blocked Discord user ID.
+        channel_id (int): Discord channel or DM ID where the attempt arrived (0 when absent).
+        notice_sent (AccessDenialNotice): `"public"`, `"ephemeral"`, or `"suppressed"`.
+        user_name (str | None): Discord username when available.
+        user_display_name (str | None): Discord display name when available.
+        guild_id (int | None): Discord guild ID, or None in DM.
+        source_message_id (int | None): Discord message ID (gateway/buttons) or interaction ID (slash).
+        content (str | None): Attempted prompt or action token, clipped to 2000 characters.
+        remaining_seconds (int | None): Remaining cooldown seconds, or None for permanent ban.
+        created_at (datetime | None): Optional timestamp override; defaults to Asia/Taipei now.
+    """
+    clipped = content[:ACCESS_DENIAL_CONTENT_MAX_CHARS] if content is not None else None
+    row = AccessDenialRow(
+        restriction=restriction,
+        surface=surface,
+        user_id=user_id,
+        user_name=user_name,
+        user_display_name=user_display_name,
+        guild_id=guild_id,
+        channel_id=channel_id,
+        source_message_id=source_message_id,
+        content=clipped,
+        notice_sent=notice_sent,
+        remaining_seconds=remaining_seconds,
+        created_at=created_at if created_at is not None else _database_now(),
+    )
+    try:
+        async with open_reply_session() as session, session.begin():
+            session.add(instance=row)
+            await session.flush()
+            return row.id
+    except Exception as exc:
+        # Broad on purpose: audit logging must never break or displace refusal delivery.
+        logfire.warn(
+            "failed to record access denial",
+            restriction=restriction,
+            surface=surface,
+            user_id=user_id,
+            channel_id=channel_id,
+            error_type=type(exc).__name__,
+            _exc_info=exc,
+        )
+        return None
+
+
 async def reject_restricted_slash_interaction(
-    interaction: Interaction[commands.Bot], config: LLMConfig, log_event: str
+    interaction: Interaction[commands.Bot],
+    config: LLMConfig,
+    log_event: str,
+    surface: AccessDenialSurface,
+    content: str | None = None,
 ) -> bool:
     """Refuses a banned or cooled-down user's slash invocation before `defer()`, returning True when blocked.
 
     Sends the notice publicly outside the per-(channel, user) anti-flood window and ephemerally
-    inside it.
+    inside it, then records the blocked attempt in `access_denial` after acknowledging.
 
     Args:
         interaction (Interaction[commands.Bot]): Incoming slash command interaction.
         config (LLMConfig): Runtime LLM config carrying ban and cooldown settings.
         log_event (str): Structured `logfire.info` event message identifying the entry point.
+        surface (AccessDenialSurface): Slash command surface name for the audit log.
+        content (str | None): Optional user-supplied prompt or query text to audit.
     """
     user = interaction.user
     if user is None:
@@ -374,5 +488,18 @@ async def reject_restricted_slash_interaction(
     )
     await interaction.response.send_message(
         content=denial.notice, ephemeral=not is_public, allowed_mentions=AllowedMentions.none()
+    )
+    await record_access_denial(
+        restriction=denial.kind,
+        surface=surface,
+        user_id=user.id,
+        user_name=user.name,
+        user_display_name=user.display_name,
+        guild_id=interaction.guild_id,
+        channel_id=channel_id,
+        source_message_id=interaction.id,
+        content=content,
+        notice_sent="public" if is_public else "ephemeral",
+        remaining_seconds=denial.remaining_seconds,
     )
     return True

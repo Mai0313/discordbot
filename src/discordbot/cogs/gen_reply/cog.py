@@ -30,6 +30,8 @@ from nextcord.ext import tasks, commands
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import (
+    AccessDenialNotice,
+    record_access_denial,
     check_ai_access_denial,
     allow_public_ban_notice,
     reject_restricted_slash_interaction,
@@ -354,6 +356,8 @@ class ReplyGeneratorCogs(commands.Cog):
             interaction=interaction,
             config=self.config,
             log_event="gen_reply ask blocked restricted user",
+            surface="ask",
+            content=question,
         ):
             return
         await interaction.response.defer()
@@ -393,32 +397,48 @@ class ReplyGeneratorCogs(commands.Cog):
                 guild_name=message.guild.name if message.guild else None,
                 notice_sent=should_post,
             )
-            if not should_post:
-                return
-            try:
-                await message.reply(content=denial.notice, allowed_mentions=AllowedMentions.none())
-            except HTTPException as exc:
-                notice_label = "ban notice" if denial.kind == "ban" else "cooldown notice"
-                if not isinstance(exc, NotFound) and is_reply_target_gone(error=exc):
-                    logfire.info(
-                        f"gen_reply {notice_label}'s message is gone",
-                        restriction=denial.kind,
-                        message_id=message.id,
-                        channel_id=message.channel.id,
-                        user_id=message.author.id,
-                        code=exc.code,
-                        error_type=type(exc).__name__,
+            notice_sent: AccessDenialNotice = "suppressed"
+            if should_post:
+                try:
+                    await message.reply(
+                        content=denial.notice, allowed_mentions=AllowedMentions.none()
                     )
-                    return
-                report_discord_failure(
-                    error=exc,
-                    not_found_message=f"gen_reply {notice_label}'s message is gone",
-                    forbidden_message=f"gen_reply cannot send {notice_label} in this channel",
-                    other_message=f"failed to send gen_reply {notice_label}",
-                    message_id=message.id,
-                    channel_id=message.channel.id,
-                    user_id=message.author.id,
-                )
+                    notice_sent = "public"
+                except HTTPException as exc:
+                    notice_label = "ban notice" if denial.kind == "ban" else "cooldown notice"
+                    if not isinstance(exc, NotFound) and is_reply_target_gone(error=exc):
+                        logfire.info(
+                            f"gen_reply {notice_label}'s message is gone",
+                            restriction=denial.kind,
+                            message_id=message.id,
+                            channel_id=message.channel.id,
+                            user_id=message.author.id,
+                            code=exc.code,
+                            error_type=type(exc).__name__,
+                        )
+                    else:
+                        report_discord_failure(
+                            error=exc,
+                            not_found_message=f"gen_reply {notice_label}'s message is gone",
+                            forbidden_message=f"gen_reply cannot send {notice_label} in this channel",
+                            other_message=f"failed to send gen_reply {notice_label}",
+                            message_id=message.id,
+                            channel_id=message.channel.id,
+                            user_id=message.author.id,
+                        )
+            await record_access_denial(
+                restriction=denial.kind,
+                surface="gateway",
+                user_id=message.author.id,
+                user_name=message.author.name,
+                user_display_name=message.author.display_name,
+                guild_id=message.guild.id if message.guild else None,
+                channel_id=message.channel.id,
+                source_message_id=message.id,
+                content=message.content,
+                notice_sent=notice_sent,
+                remaining_seconds=denial.remaining_seconds,
+            )
             return
 
         # Yield active research threads to `ResearchCogs` until the report lands.

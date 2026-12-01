@@ -10,9 +10,10 @@ import subprocess
 
 import pytest
 from nextcord import Embed
+from sqlalchemy import select
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
 from discordbot.typings.colors import DISCORD_GREEN
 from discordbot.cogs.memory.cog import MemoryCogs, _catchup_boundary
 from discordbot.services.memory import pipeline, regeneration, consolidation
@@ -25,6 +26,7 @@ from discordbot.cogs.memory.views import (
     memory_footer_text,
 )
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
+from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.services.memory.store import (
     GLOBAL_COMPARTMENT,
     user_scope,
@@ -529,6 +531,15 @@ async def test_memory_regenerate_blocks_banned_user_before_scheduling_with_anti_
     show = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=show))
     assert isinstance(show.response.sent[-1]["embed"], Embed)
+
+    async with open_reply_session() as session:
+        denials = list(
+            (await session.execute(select(AccessDenialRow).order_by(AccessDenialRow.id))).scalars()
+        )
+    assert [(row.surface, row.restriction, row.notice_sent, row.content) for row in denials] == [
+        ("memory_regenerate", "ban", "public", None),
+        ("memory_regenerate", "ban", "ephemeral", None),
+    ]
 
 
 async def test_memory_regenerate_blocks_cooled_down_user_before_scheduling_with_anti_flood(
