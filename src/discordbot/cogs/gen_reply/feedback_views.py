@@ -15,7 +15,7 @@ from nextcord.ui import View, Button, TextInput, button
 from nextcord.ext import commands
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import ban_notice_for_user
+from discordbot.utils.ai_ban import check_ai_access_denial
 from discordbot.utils.logged_ui import LoggedView, LoggedModal
 from discordbot.cogs.gen_reply.feedback_store import (
     FeedbackVote,
@@ -23,6 +23,8 @@ from discordbot.cogs.gen_reply.feedback_store import (
     clear_feedback_vote,
     set_feedback_reason,
     toggle_feedback_vote,
+    load_feedback_vote_context,
+    record_downvote_with_reason,
 )
 
 FEEDBACK_UP_CUSTOM_ID = "gen_reply:feedback:up"
@@ -31,6 +33,8 @@ FEEDBACK_REGEN_CUSTOM_ID = "gen_reply:feedback:regen"
 type RegenHandler = Callable[[Interaction[commands.Bot]], Awaitable[None]]
 # Matches Discord's 15-minute ephemeral interaction token window.
 FEEDBACK_REASON_VIEW_TIMEOUT_SECONDS = 900.0
+# Minimum non-whitespace characters required when submitting a mandatory downvote reason modal.
+MANDATORY_DOWNVOTE_REASON_MIN_CHARS = 4
 # Shared subtext notice appended to public feedback-enabled footers and ephemeral vote notices.
 FEEDBACK_POLICY_NOTE = "-# 評分將用於架構改進，請依實際體驗選擇，惡意刷評將禁止使用"
 
@@ -153,6 +157,121 @@ class UpvoteConfirmView(LoggedView):
         self.add_item(
             item=_CancelVoteButton(reply_message_id=reply_message_id, expected_vote="up", row=0)
         )
+
+
+class DownvoteConfirmView(LoggedView):
+    """Ephemeral confirmation view carrying a single `取消評分` button after a modal downvote."""
+
+    interaction_failure_log: ClassVar[str] = "Downvote confirmation button failed"
+
+    def __init__(self, reply_message_id: int) -> None:
+        """Initializes the downvote confirmation view for `reply_message_id`."""
+        super().__init__(timeout=FEEDBACK_REASON_VIEW_TIMEOUT_SECONDS)
+        self.reply_message_id = reply_message_id
+        self.add_item(
+            item=_CancelVoteButton(reply_message_id=reply_message_id, expected_vote="down", row=0)
+        )
+
+
+class MandatoryDownvoteModal(LoggedModal):
+    """Free-text downvote modal opened before writing to `reply.db` for non-asker downvotes."""
+
+    def __init__(self, reply_message_id: int, config: LLMConfig | None = None) -> None:
+        """Initializes the modal with neutral copy matching the optional downvote reason form."""
+        super().__init__(title="補充倒讚原因")
+        self.reply_message_id = reply_message_id
+        self._config = config
+        self.reason_input: TextInput[View] = TextInput(
+            label="哪裡覺得不好?",
+            style=TextInputStyle.paragraph,
+            placeholder="例如：忘記前面的記憶、程式碼有錯、沒有看我附的圖...",
+            required=True,
+            min_length=MANDATORY_DOWNVOTE_REASON_MIN_CHARS,
+            max_length=300,
+        )
+        self.add_item(item=self.reason_input)
+
+    async def callback(self, interaction: Interaction[commands.Bot]) -> None:
+        """Validates the submitted reason, persists the downvote, and replies ephemerally."""
+        if interaction.user is None:
+            return
+        denial = await check_ai_access_denial(user_id=interaction.user.id, config=self._config)
+        if denial is not None:
+            logfire.info(
+                "gen_reply feedback blocked restricted user",
+                restriction=denial.kind,
+                remaining_seconds=denial.remaining_seconds,
+                user_id=interaction.user.id,
+                user_name=interaction.user.name,
+                reply_message_id=self.reply_message_id,
+                channel_id=interaction.channel_id,
+                guild_id=interaction.guild_id,
+                vote="down",
+            )
+            await interaction.response.send_message(
+                content=denial.notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+            )
+            return
+        cleaned = (self.reason_input.value or "").strip()
+        if len(cleaned) < MANDATORY_DOWNVOTE_REASON_MIN_CHARS:
+            await interaction.response.send_message(
+                content="請至少填寫 4 個字的具體原因",
+                ephemeral=True,
+                allowed_mentions=AllowedMentions.none(),
+            )
+            return
+        await interaction.response.defer(ephemeral=True, with_message=True)
+        try:
+            result = await record_downvote_with_reason(
+                reply_message_id=self.reply_message_id,
+                user_id=interaction.user.id,
+                user_name=interaction.user.name,
+                user_display_name=interaction.user.display_name,
+                reason_text=cleaned,
+            )
+            if result is None:
+                await interaction.edit_original_message(content="這則回覆已超過可評分範圍")
+                return
+            logfire.info(
+                "gen_reply feedback",
+                reply_message_id=self.reply_message_id,
+                source_message_id=result.source_message_id,
+                model=result.model,
+                effort=result.effort,
+                route=result.route,
+                user_id=interaction.user.id,
+                vote="down",
+                action=result.action,
+                is_asker=result.is_asker,
+            )
+            logfire.info(
+                "gen_reply feedback reason",
+                reply_message_id=self.reply_message_id,
+                source_message_id=result.source_message_id,
+                model=result.model,
+                effort=result.effort,
+                route=result.route,
+                user_id=interaction.user.id,
+                reason_tag="other",
+                reason_chars=len(cleaned),
+                is_asker=result.is_asker,
+            )
+            await interaction.edit_original_message(
+                content=f"已記錄 👎（原因：{cleaned}）\n{FEEDBACK_POLICY_NOTE}",
+                view=DownvoteConfirmView(reply_message_id=self.reply_message_id),
+            )
+        except Exception as exc:
+            # Broad on purpose: deferred modal callbacks must finish with a notice on failure.
+            logfire.error(
+                "Failed to record reply feedback",
+                reply_message_id=self.reply_message_id,
+                user_id=interaction.user.id,
+                vote="down",
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            with contextlib.suppress(HTTPException):
+                await interaction.edit_original_message(content="記錄評分時發生錯誤，請稍後再試")
 
 
 class DownvoteReasonView(LoggedView):
@@ -284,17 +403,92 @@ class ReplyFeedbackView(LoggedView):
                 if isinstance(child, Button) and child.custom_id == FEEDBACK_REGEN_CUSTOM_ID:
                     self.remove_item(item=child)
 
+    async def _handle_bystander_downvote_clear(
+        self, interaction: Interaction[commands.Bot], reply_message_id: int
+    ) -> None:
+        """Defers ephemerally and clears a bystander's existing downvote."""
+        if interaction.user is None:
+            return
+        await interaction.response.defer(ephemeral=True, with_message=True)
+        try:
+            result = await clear_feedback_vote(
+                reply_message_id=reply_message_id,
+                user_id=interaction.user.id,
+                expected_vote="down",
+            )
+            if result is None:
+                await interaction.edit_original_message(content="你已變更或取消這則評分")
+                return
+            logfire.info(
+                "gen_reply feedback",
+                reply_message_id=reply_message_id,
+                source_message_id=result.source_message_id,
+                model=result.model,
+                effort=result.effort,
+                route=result.route,
+                user_id=interaction.user.id,
+                vote="down",
+                action="clear",
+                is_asker=result.is_asker,
+            )
+            await interaction.edit_original_message(content="已取消評分")
+        except Exception as exc:
+            # Broad on purpose: deferred button callbacks must finish with a notice on failure.
+            logfire.error(
+                "Failed to cancel reply feedback vote",
+                reply_message_id=reply_message_id,
+                user_id=interaction.user.id,
+                expected_vote="down",
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            with contextlib.suppress(HTTPException):
+                await interaction.edit_original_message(content="記錄評分時發生錯誤，請稍後再試")
+
+    async def _maybe_handle_bystander_downvote(
+        self, interaction: Interaction[commands.Bot], reply_message_id: int
+    ) -> bool:
+        """Handles missing-turn or non-asker `👎` clicks before defer, returning True when handled."""
+        if interaction.user is None:
+            return True
+        # Read-only WAL lookup before ack so new bystander downvotes can open a modal directly.
+        lookup = await load_feedback_vote_context(
+            reply_message_id=reply_message_id, user_id=interaction.user.id
+        )
+        if lookup is None:
+            await interaction.response.send_message(
+                content="這則回覆已超過可評分範圍",
+                ephemeral=True,
+                allowed_mentions=AllowedMentions.none(),
+            )
+            return True
+        if interaction.user.id == lookup.author_id:
+            return False
+        if lookup.existing_vote == "down":
+            await self._handle_bystander_downvote_clear(
+                interaction=interaction, reply_message_id=reply_message_id
+            )
+            return True
+        await interaction.response.send_modal(
+            modal=MandatoryDownvoteModal(reply_message_id=reply_message_id, config=self._config)
+        )
+        return True
+
     async def _handle_vote(
         self, interaction: Interaction[commands.Bot], vote: FeedbackVote
     ) -> None:
-        """Defers ephemerally, toggles the vote in `reply.db`, and edits the ephemeral notice."""
+        """Checks bans/cooldowns, routes bystander downvotes to the modal, or toggles in `reply.db`."""
         if interaction.message is None or interaction.user is None:
             return
         reply_message_id = interaction.message.id
-        ban_notice = ban_notice_for_user(user_id=interaction.user.id, config=self._config)
-        if ban_notice is not None:
+        denial = await check_ai_access_denial(user_id=interaction.user.id, config=self._config)
+        if denial is not None:
             logfire.info(
-                "gen_reply feedback blocked banned user",
+                "gen_reply feedback blocked banned user"
+                if denial.kind == "ban"
+                else "gen_reply feedback blocked cooled-down user",
+                restriction=denial.kind,
+                remaining_seconds=denial.remaining_seconds,
                 user_id=interaction.user.id,
                 user_name=interaction.user.name,
                 reply_message_id=reply_message_id,
@@ -303,8 +497,12 @@ class ReplyFeedbackView(LoggedView):
                 vote=vote,
             )
             await interaction.response.send_message(
-                content=ban_notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+                content=denial.notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
             )
+            return
+        if vote == "down" and await self._maybe_handle_bystander_downvote(
+            interaction=interaction, reply_message_id=reply_message_id
+        ):
             return
         # `with_message=True` creates a new ephemeral reply instead of editing the public answer.
         await interaction.response.defer(ephemeral=True, with_message=True)

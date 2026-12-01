@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 from openai import APIError
 import pytest
@@ -15,6 +16,7 @@ from openai.types.responses.response_input_text_param import ResponseInputTextPa
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import get_active_cooldown, record_user_cooldown
 from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import ModelSettings, SlowModelSettings, RuntimeModelCatalog
 from discordbot.utils.model_pricing import TokenPricing
@@ -26,6 +28,7 @@ from discordbot.cogs.gen_reply.answer import (
 )
 from discordbot.services.memory.store import user_scope, server_scope
 from discordbot.cogs.gen_reply.context import ReplyContext, render_turn_context_block
+from discordbot.cogs.gen_reply.prompts import COOLDOWN_INSTRUCTION
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.services.memory.writer import RawMemoryDraft
 from discordbot.services.memory.prompts import PHASE1_EVALUATOR_PROMPT
@@ -136,7 +139,7 @@ async def test_answer_passes_inline_generators_for_configured_backends(
     assert (built[0]["video_generator"] is not None) is has_key
     dispatch = next(fields for text, fields in logged if text == "gen_reply answer dispatch")
     assert dispatch["markers"] == (
-        "voice,image,music,video,research" if has_key else "voice,image"
+        "voice,image,music,video,research,cooldown" if has_key else "voice,image,cooldown"
     )
 
 
@@ -999,3 +1002,128 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
     dispatches = [fields for text, fields in logged if text == "gen_reply answer dispatch"]
     assert "research" in str(dispatches[0]["markers"]).split(",")
     assert "research" not in str(dispatches[1]["markers"]).split(",")
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "non-streaming"])
+@pytest.mark.usefixtures("no_memory_review")
+async def test_cooldown_marker_persists_on_both_streaming_and_non_streaming_paths(
+    streaming: bool,
+) -> None:
+    """`<cooldown>` applies for speaker or whitelisted user on both streaming and non-streaming QA."""
+    cog = _cog()
+    cog.config = _config_stub(
+        answer_streaming_enabled=streaming, cooldown_enabled=True, cooldown_seconds=600
+    )
+    msg = FakeMessage(content="<@999> 刷屏", author=FakeAuthor(user_id=50))
+    raw_text = '下去冷靜冷靜，送你六百秒大禮包<cooldown user_id="60">repeated spam</cooldown>'
+    if streaming:
+        _recorded(cog).responses.stream_queue = [
+            [_text_event(delta=raw_text), _completed_event(input_tokens=10, output_tokens=5)]
+        ]
+    else:
+        _recorded(cog).responses.response_queue = [
+            SimpleNamespace(
+                status="completed",
+                model="gemini-4-neon",
+                output_text=raw_text,
+                output=[
+                    SimpleNamespace(
+                        type="message",
+                        content=[
+                            SimpleNamespace(type="output_text", text=raw_text, annotations=[])
+                        ],
+                    )
+                ],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5, input_tokens_details=None),
+                error=None,
+                incomplete_details=None,
+            )
+        ]
+
+    await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+        system_prompt="SYS", context=ReplyContext(scoped_user_ids=frozenset({50, 60}))
+    )
+
+    assert len(msg.replies) == 1
+    assert "<cooldown" not in (msg.replies[0].content or "")
+    assert "下去冷靜冷靜" in (msg.replies[0].content or "")
+    active = await get_active_cooldown(user_id=60)
+    assert active is not None
+    assert active.target_user_id == 60
+    assert active.triggered_by_user_id == 50
+    assert active.reason == "repeated spam"
+    assert active.reply_message_id == msg.replies[0].id
+    assert await get_active_cooldown(user_id=50) is None
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_active_and_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whitelist, bot-self, owner, banned, already-active, and kill-switch guardrails all hold."""
+    cog = _cog(bot_user_id=999)
+    owner_user_id = 777
+    monkeypatch.setattr(cog.bot, "owner_id", owner_user_id, raising=False)
+
+    # Pre-seed an already-active cooldown for user 300 so a second marker does not stack/overwrite.
+    now = datetime.now(tz=UTC)
+    existing_id = await record_user_cooldown(
+        target_user_id=300,
+        triggered_by_user_id=300,
+        guild_id=100,
+        channel_id=200,
+        source_message_id=1,
+        reply_message_id=2,
+        model="gemini-4-neon",
+        reason="original",
+        expires_at=now + timedelta(seconds=120),
+        created_at=now,
+    )
+
+    cog.config = _config_stub(
+        cooldown_enabled=True, banned_user_ids=frozenset({400}), cooldown_seconds=600
+    )
+
+    cases = [
+        # (target_in_tag, scoped_ids, expected_unchanged_user_id)
+        (888, frozenset({50}), 888),  # outside scoped_user_ids
+        (999, frozenset({50, 999}), 999),  # bot itself
+        (owner_user_id, frozenset({50, owner_user_id}), owner_user_id),  # bot owner
+        (400, frozenset({50, 400}), 400),  # permanently banned user
+        (300, frozenset({50, 300}), 300),  # already active cooldown
+    ]
+    for target_id, scoped, checked_id in cases:
+        msg = FakeMessage(content="<@999> test", author=FakeAuthor(user_id=50))
+        _recorded(cog).responses.stream_queue = [
+            [
+                _text_event(delta=f'好喔<cooldown user_id="{target_id}">abuse</cooldown>'),
+                _completed_event(input_tokens=10, output_tokens=5),
+            ]
+        ]
+        await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+            system_prompt="SYS", context=ReplyContext(scoped_user_ids=scoped)
+        )
+        assert "<cooldown" not in (msg.replies[0].content or "")
+        if checked_id == 300:
+            active = await get_active_cooldown(user_id=300)
+            assert active is not None
+            assert active.id == existing_id
+            assert active.reason == "original"
+        else:
+            assert await get_active_cooldown(user_id=checked_id) is None
+
+    # Kill-switch `cooldown_enabled=False` omits prompt instruction AND ignores emitted tag.
+    cog.config = _config_stub(cooldown_enabled=False)
+    msg_off = FakeMessage(content="<@999> test", author=FakeAuthor(user_id=55))
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="好喔<cooldown>should be ignored</cooldown>"),
+            _completed_event(input_tokens=10, output_tokens=5),
+        ]
+    ]
+    await _answer(cog=cog, message=as_message(fake=msg_off)).stream_answer(
+        system_prompt="SYS", context=ReplyContext(scoped_user_ids=frozenset({55}))
+    )
+    assert COOLDOWN_INSTRUCTION not in _recorded(cog).responses.create_instructions[-1]
+    assert "<cooldown" not in (msg_off.replies[0].content or "")
+    assert await get_active_cooldown(user_id=55) is None

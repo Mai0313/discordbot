@@ -9,10 +9,22 @@ import json
 from typing import Literal
 from datetime import datetime
 from contextlib import AbstractAsyncContextManager
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from pydantic import Field, BaseModel
-from sqlalchemy import Text, Float, Index, Boolean, Integer, DateTime, ForeignKey, select
+from sqlalchemy import (
+    Text,
+    Float,
+    Index,
+    Boolean,
+    Integer,
+    DateTime,
+    ForeignKey,
+    or_,
+    and_,
+    func,
+    select,
+)
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -114,6 +126,53 @@ class ReplyFeedbackRow(Base):
     reason_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_database_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_database_now)
+
+
+class FeedbackVoteLookup(BaseModel):
+    """Read-only lookup of a reply turn's author and one voter's current vote before acking."""
+
+    author_id: int = Field(..., description="Discord user id who originally asked the prompt.")
+    existing_vote: FeedbackVote | None = Field(
+        default=None, description="Voter's existing vote on this reply, or None if not yet rated."
+    )
+
+
+class DownvoteReasonExcerpt(BaseModel):
+    """One explicit downvote reason entry surfaced in per-participant feedback history."""
+
+    tag: str | None = Field(
+        default=None, description="Optional explicit downvote reason tag (never `regen`)."
+    )
+    text: str | None = Field(
+        default=None, description="Optional raw free-text downvote reason supplied by the user."
+    )
+
+
+class ParticipantFeedbackSummary(BaseModel):
+    """Per-participant turn and explicit feedback totals scoped to one guild or DM."""
+
+    user_id: int = Field(..., description="Discord user id of the participant.")
+    display_name: str = Field(
+        ..., description="Best available display name for the participant in this scope."
+    )
+    is_speaker: bool = Field(
+        ..., description="Whether this participant is the current turn's speaker."
+    )
+    turns_count: int = Field(
+        default=0, ge=0, description="Number of recorded AI reply turns authored by this user."
+    )
+    upvotes: int = Field(
+        default=0, ge=0, description="Explicit thumbs-up votes cast by this user in scope."
+    )
+    downvotes: int = Field(
+        default=0,
+        ge=0,
+        description="Explicit thumbs-down votes cast by this user in scope (excluding `regen`).",
+    )
+    recent_downvote_reasons: tuple[DownvoteReasonExcerpt, ...] = Field(
+        default=(),
+        description="Most recent explicit downvote reasons (up to 3 for speaker, 2 for others).",
+    )
 
 
 class FeedbackVoteResult(BaseModel):
@@ -413,6 +472,235 @@ async def load_reply_turn(reply_message_id: int) -> ReplyTurnRow | None:
     """Returns the single `ReplyTurnRow` for `reply_message_id`, or None when absent."""
     async with open_session() as session:
         return await session.get(entity=ReplyTurnRow, ident=reply_message_id)
+
+
+async def load_feedback_vote_context(
+    reply_message_id: int, user_id: int
+) -> FeedbackVoteLookup | None:
+    """Performs a fast read-only WAL lookup of the reply author and `user_id`'s current vote.
+
+    Returns None when no `reply_turn` row exists for `reply_message_id`.
+
+    Args:
+        reply_message_id (int): Discord message id carrying the feedback buttons.
+        user_id (int): Discord user id pressing the button.
+    """
+    async with open_session() as session:
+        turn = await session.get(entity=ReplyTurnRow, ident=reply_message_id)
+        if turn is None:
+            return None
+        existing = await session.get(entity=ReplyFeedbackRow, ident=(reply_message_id, user_id))
+        existing_vote: FeedbackVote | None = None
+        if existing is not None:
+            if existing.vote == "up":
+                existing_vote = "up"
+            elif existing.vote == "down":
+                existing_vote = "down"
+        return FeedbackVoteLookup(author_id=turn.author_id, existing_vote=existing_vote)
+
+
+async def record_downvote_with_reason(
+    reply_message_id: int,
+    user_id: int,
+    user_name: str,
+    reason_text: str,
+    user_display_name: str | None = None,
+) -> FeedbackVoteResult | None:
+    """Upserts an explicit `"down"` vote with `reason_tag="other"` and `reason_text`.
+
+    Returns None when no `reply_turn` row exists for `reply_message_id`.
+
+    Args:
+        reply_message_id (int): Discord message id carrying the feedback buttons.
+        user_id (int): Discord user id submitting the downvote modal.
+        user_name (str): Write-time username snapshot for reports.
+        reason_text (str): Validated non-empty free-text downvote explanation.
+        user_display_name (str | None): Write-time display name or guild nick of the voter.
+    """
+    cleaned = reason_text.strip()
+    async with open_session() as session, session.begin():
+        turn = await session.get(entity=ReplyTurnRow, ident=reply_message_id)
+        if turn is None:
+            return None
+        existing = await session.get(entity=ReplyFeedbackRow, ident=(reply_message_id, user_id))
+        now = _database_now()
+        action: FeedbackAction
+        if existing is None:
+            session.add(
+                instance=ReplyFeedbackRow(
+                    reply_message_id=reply_message_id,
+                    user_id=user_id,
+                    user_name=user_name,
+                    user_display_name=user_display_name,
+                    vote="down",
+                    reason_tag="other",
+                    reason_text=cleaned,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            action = "set"
+        else:
+            action = "change" if existing.vote != "down" else "set"
+            existing.vote = "down"
+            existing.user_name = user_name
+            existing.user_display_name = user_display_name
+            existing.reason_tag = "other"
+            existing.reason_text = cleaned
+            existing.updated_at = now
+        return FeedbackVoteResult(
+            action=action,
+            vote="down",
+            source_message_id=turn.source_message_id,
+            model=turn.model,
+            effort=turn.effort,
+            route=turn.route,
+            is_asker=user_id == turn.author_id,
+        )
+
+
+def _aggregate_feedback_rows(
+    feedback_rows: Sequence[tuple[int, str | None, str, str, str | None, str | None]],
+    author_id: int,
+    fallback_names: dict[int, str],
+) -> tuple[dict[int, int], dict[int, int], dict[int, list[DownvoteReasonExcerpt]]]:
+    """Aggregates explicit upvote/downvote counts and capped recent downvote reasons per user."""
+    upvotes_by_user: dict[int, int] = {}
+    downvotes_by_user: dict[int, int] = {}
+    reasons_by_user: dict[int, list[DownvoteReasonExcerpt]] = {}
+    for uid, user_display_name, user_name, vote, reason_tag, reason_text in feedback_rows:
+        if uid not in fallback_names and (fallback := user_display_name or user_name):
+            fallback_names[uid] = fallback
+        if vote == "up":
+            upvotes_by_user[uid] = upvotes_by_user.get(uid, 0) + 1
+            continue
+        downvotes_by_user[uid] = downvotes_by_user.get(uid, 0) + 1
+        max_reasons = 3 if uid == author_id else 2
+        cleaned_text = reason_text.strip() if reason_text else None
+        if (reason_tag or cleaned_text) and len(reasons_by_user.get(uid, ())) < max_reasons:
+            reasons_by_user.setdefault(uid, []).append(
+                DownvoteReasonExcerpt(tag=reason_tag, text=cleaned_text)
+            )
+    return upvotes_by_user, downvotes_by_user, reasons_by_user
+
+
+async def load_participant_feedback_summaries(
+    guild_id: int | None,
+    author_id: int,
+    scoped_user_ids: Sequence[int] | frozenset[int],
+    display_names: Mapping[int, str] | None = None,
+) -> list[ParticipantFeedbackSummary]:
+    """Returns per-participant turn and explicit feedback summaries strictly within `guild_id`.
+
+    In DMs (`guild_id is None`), queries only `guild_id IS NULL` rows and only `author_id`.
+    In guilds, queries only `ReplyTurnRow.guild_id == guild_id`, includes `author_id` whenever
+    they have any turns or explicit feedback in scope, and includes other scoped members only
+    when they have at least one explicit feedback vote in this guild. Excludes implicit
+    `reason_tag == "regen"` downvotes and never exposes model names or aggregate scores.
+
+    Args:
+        guild_id (int | None): Current Discord guild id, or None in a direct message.
+        author_id (int): Current turn's speaker user id.
+        scoped_user_ids (Sequence[int] | frozenset[int]): Allowed participant user ids for this turn.
+        display_names (Mapping[int, str] | None): Preferred display names from the current turn.
+    """
+    scoped_set = set(scoped_user_ids)
+    speaker_slot = [author_id] if author_id in scoped_set else []
+    target_ids = (
+        speaker_slot
+        if guild_id is None
+        else [*speaker_slot, *sorted(uid for uid in scoped_set if uid != author_id)]
+    )
+    if not target_ids:
+        return []
+
+    scope_filter = (
+        ReplyTurnRow.guild_id.is_(None) if guild_id is None else ReplyTurnRow.guild_id == guild_id
+    )
+    async with open_session() as session:
+        turn_rows = (
+            await session.execute(
+                statement=select(
+                    ReplyTurnRow.author_id,
+                    func.count(ReplyTurnRow.reply_message_id),
+                    func.max(ReplyTurnRow.author_display_name),
+                    func.max(ReplyTurnRow.author_name),
+                )
+                .where(scope_filter, ReplyTurnRow.author_id.in_(target_ids))
+                .group_by(ReplyTurnRow.author_id)
+            )
+        ).all()
+        feedback_rows = (
+            await session.execute(
+                statement=select(
+                    ReplyFeedbackRow.user_id,
+                    ReplyFeedbackRow.user_display_name,
+                    ReplyFeedbackRow.user_name,
+                    ReplyFeedbackRow.vote,
+                    ReplyFeedbackRow.reason_tag,
+                    ReplyFeedbackRow.reason_text,
+                )
+                .join(
+                    ReplyTurnRow,
+                    ReplyFeedbackRow.reply_message_id == ReplyTurnRow.reply_message_id,
+                )
+                .where(
+                    scope_filter,
+                    ReplyFeedbackRow.user_id.in_(target_ids),
+                    or_(
+                        ReplyFeedbackRow.vote == "up",
+                        and_(
+                            ReplyFeedbackRow.vote == "down",
+                            or_(
+                                ReplyFeedbackRow.reason_tag.is_(None),
+                                ReplyFeedbackRow.reason_tag != "regen",
+                            ),
+                        ),
+                    ),
+                )
+                .order_by(
+                    ReplyFeedbackRow.updated_at.desc(), ReplyFeedbackRow.reply_message_id.desc()
+                )
+            )
+        ).all()
+
+    turns_by_user: dict[int, int] = {}
+    fallback_names: dict[int, str] = {}
+    for uid, count, author_display_name, author_name in turn_rows:
+        turns_by_user[uid] = int(count)
+        if fallback := (author_display_name or author_name):
+            fallback_names[uid] = fallback
+
+    upvotes_by_user, downvotes_by_user, reasons_by_user = _aggregate_feedback_rows(
+        feedback_rows=[tuple(row) for row in feedback_rows],
+        author_id=author_id,
+        fallback_names=fallback_names,
+    )
+
+    preferred_names = display_names or {}
+    summaries: list[ParticipantFeedbackSummary] = []
+    for uid in target_ids:
+        is_speaker = uid == author_id
+        turns = turns_by_user.get(uid, 0)
+        ups = upvotes_by_user.get(uid, 0)
+        downs = downvotes_by_user.get(uid, 0)
+        if (turns == 0 and ups == 0 and downs == 0) or (
+            not is_speaker and ups == 0 and downs == 0
+        ):
+            continue
+        name = (preferred_names.get(uid) or "").strip() or fallback_names.get(uid) or f"user-{uid}"
+        summaries.append(
+            ParticipantFeedbackSummary(
+                user_id=uid,
+                display_name=name,
+                is_speaker=is_speaker,
+                turns_count=turns,
+                upvotes=ups,
+                downvotes=downs,
+                recent_downvote_reasons=tuple(reasons_by_user.get(uid, ())),
+            )
+        )
+    return summaries
 
 
 async def load_regen_chain_state(reply_message_id: int) -> RegenChainState | None:

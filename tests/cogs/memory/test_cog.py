@@ -4,6 +4,7 @@ import time
 from types import SimpleNamespace
 import asyncio
 from pathlib import Path
+from datetime import UTC, datetime, timedelta
 import contextlib
 import subprocess
 
@@ -11,6 +12,7 @@ import pytest
 from nextcord import Embed
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import record_user_cooldown
 from discordbot.typings.colors import DISCORD_GREEN
 from discordbot.cogs.memory.cog import MemoryCogs, _catchup_boundary
 from discordbot.services.memory import pipeline, regeneration, consolidation
@@ -527,3 +529,43 @@ async def test_memory_regenerate_blocks_banned_user_before_scheduling_with_anti_
     show = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=show))
     assert isinstance(show.response.sent[-1]["embed"], Embed)
+
+
+async def test_memory_regenerate_blocks_cooled_down_user_before_scheduling_with_anti_flood(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/memory regenerate` blocks cooled-down users before scheduling with public-then-ephemeral anti-flood."""
+    cog = make_memory_cog()
+    cog.config.cooldown_enabled = True
+    cog.config.cooldown_notice = "冷靜一下\n-# 還剩 {remaining}"
+    now_utc = datetime.now(tz=UTC)
+    await record_user_cooldown(
+        target_user_id=USER_ID,
+        triggered_by_user_id=USER_ID,
+        guild_id=10,
+        channel_id=20,
+        source_message_id=1,
+        reply_message_id=2,
+        model="gemini-4-neon",
+        reason="spam",
+        expires_at=now_utc + timedelta(seconds=300),
+        created_at=now_utc,
+    )
+    append_detail(scope=USER_SCOPE, text=DETAIL_EVIDENCE)
+    calls = _record_schedules(monkeypatch=monkeypatch)
+    now = 4500.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+
+    first = _interaction()
+    await MemoryCogs.memory_regenerate.callback(cog, as_interaction(fake=first))
+    assert calls == {}
+    assert first.response.deferred is False
+    assert "冷靜一下" in (first.response.sent[0]["content"] or "")
+    assert first.response.sent[0]["ephemeral"] is False
+
+    now = 4520.0
+    second = _interaction()
+    await MemoryCogs.memory_regenerate.callback(cog, as_interaction(fake=second))
+    assert calls == {}
+    assert "冷靜一下" in (second.response.sent[0]["content"] or "")
+    assert second.response.sent[0]["ephemeral"] is True

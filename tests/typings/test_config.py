@@ -375,3 +375,60 @@ def test_banned_user_config_deduplicates_ids_and_strips_toml_multiline_notice(
         LLMConfig(banned_user_ids=[0])
     with pytest.raises(ValidationError):
         LLMConfig(banned_user_notice="   \n  ")
+
+
+def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
+    bot_config_isolated: Path,
+) -> None:
+    """`feedback_context_enabled` and cooldown settings load defaults, strip multiline notices, and validate."""
+    default_config = load_bot_config()
+    reply = default_config.global_config.reply
+    assert reply.feedback_context_enabled is True
+    assert reply.cooldown_enabled is True
+    assert reply.cooldown_seconds == 600
+    assert reply.cooldown_notice == "下去冷靜冷靜 六百秒還沒到\n\n-# 還剩 {remaining}"
+
+    default_llm = LLMConfig()
+    assert default_llm.feedback_context_enabled is True
+    assert default_llm.cooldown_enabled is True
+    assert default_llm.cooldown_seconds == 600
+    assert default_llm.cooldown_notice == reply.cooldown_notice
+
+    bot_config_isolated.write_text(
+        data=(
+            "[global.reply]\n"
+            "feedback_context_enabled = false\n"
+            "cooldown_enabled = false\n"
+            "cooldown_seconds = 120\n"
+            'cooldown_notice = """\n'
+            "先冷靜一下\n"
+            "\n"
+            "-# 還剩 {remaining}\n"
+            '"""\n'
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+
+    overridden = load_bot_config().global_config.reply
+    assert overridden.feedback_context_enabled is False
+    assert overridden.cooldown_enabled is False
+    assert overridden.cooldown_seconds == 120
+    assert overridden.cooldown_notice == "先冷靜一下\n\n-# 還剩 {remaining}"
+
+    llm_overridden = LLMConfig()
+    assert llm_overridden.feedback_context_enabled is False
+    assert llm_overridden.cooldown_enabled is False
+    assert llm_overridden.cooldown_seconds == 120
+    assert llm_overridden.cooldown_notice == "先冷靜一下\n\n-# 還剩 {remaining}"
+
+    for bad_kwargs in (
+        {"cooldown_seconds": 0},
+        {"cooldown_seconds": -10},
+        {"cooldown_seconds": True},
+        {"cooldown_seconds": False},
+        {"cooldown_notice": ""},
+        {"cooldown_notice": "  \n  "},
+    ):
+        with pytest.raises(ValidationError):
+            LLMConfig.model_validate(obj=bad_kwargs)

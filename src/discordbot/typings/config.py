@@ -15,6 +15,8 @@ SlowEffortGrade = Literal["low", "medium", "high"]
 DEFAULT_CONFIG_PATH: Final[Path] = Path(__file__).resolve().parents[1] / "config.toml"
 LOCAL_CONFIG_PATH: Path = Path("./data/config.toml")
 DEFAULT_BANNED_USER_NOTICE: Final[str] = "懶得理你 你已經被禁止使用 AI 功能"
+DEFAULT_COOLDOWN_SECONDS: Final[int] = 600
+DEFAULT_COOLDOWN_NOTICE: Final[str] = "下去冷靜冷靜 六百秒還沒到\n\n-# 還剩 {remaining}"
 
 _cached_bot_config: "BotConfig | None" = None
 
@@ -254,6 +256,13 @@ def validate_banned_user_ids(value: object) -> list[int]:
     return deduped
 
 
+def validate_positive_int(value: object) -> int:
+    """Rejects booleans, floats, strings, and non-positive integers."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("must be a positive integer")
+    return value
+
+
 class ReplyGlobalConfig(BaseModel):
     """Operator-only AI reply switches loaded from `[global.reply]`."""
 
@@ -281,6 +290,33 @@ class ReplyGlobalConfig(BaseModel):
             "turn snapshots in `reply.db`."
         ),
     )
+    feedback_context_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether per-participant feedback history from `reply.db` is injected into `Current "
+            "Turn Context`; when false the feedback context section is omitted."
+        ),
+    )
+    cooldown_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether the QA prompt offers the `<cooldown>` marker and AI entry points enforce "
+            "active temporary cooldowns; when false cooldown instructions and checks are skipped."
+        ),
+    )
+    cooldown_seconds: int = Field(
+        default=DEFAULT_COOLDOWN_SECONDS,
+        ge=1,
+        description="Fixed duration in seconds of a model-triggered temporary AI cooldown.",
+        examples=[600],
+    )
+    cooldown_notice: str = Field(
+        default=DEFAULT_COOLDOWN_NOTICE,
+        description=(
+            "Notice sent to users under an active temporary AI cooldown (`{remaining}` is "
+            "substituted with the formatted remaining duration; outer whitespace is stripped)."
+        ),
+    )
     banned_user_ids: list[int] = Field(
         default_factory=list,
         description=(
@@ -303,10 +339,16 @@ class ReplyGlobalConfig(BaseModel):
         """Rejects booleans and non-positive integers and deduplicates while preserving order."""
         return validate_banned_user_ids(value=value)
 
-    @field_validator("banned_user_notice")
+    @field_validator("cooldown_seconds", mode="before")
     @classmethod
-    def _validate_banned_user_notice(cls, value: str) -> str:
-        """Strips surrounding whitespace/newlines and rejects blank ban notices."""
+    def _validate_cooldown_seconds(cls, value: object) -> int:
+        """Rejects booleans and non-positive integers for `cooldown_seconds`."""
+        return validate_positive_int(value=value)
+
+    @field_validator("banned_user_notice", "cooldown_notice")
+    @classmethod
+    def _validate_non_blank_notice(cls, value: str) -> str:
+        """Strips surrounding whitespace/newlines and rejects blank notices."""
         return _require_non_blank(value=value)
 
 

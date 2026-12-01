@@ -13,6 +13,7 @@ from discordbot.cogs.gen_reply.prompts import (
     REPLY_PROMPT,
     MUSIC_INSTRUCTION,
     VIDEO_INSTRUCTION,
+    COOLDOWN_INSTRUCTION,
     INLINE_IMAGE_INSTRUCTION,
     DEEP_RESEARCH_INSTRUCTION,
     format_identity_model,
@@ -69,6 +70,7 @@ def _added_words(before: str, after: str) -> list[str]:
     argnames=("switched_off", "promises", "says_instead"),
     argvalues=[
         ({"feedback_enabled": False}, ("feedback buttons", "regenerate the answer"), False),
+        ({"cooldown_enabled": False}, ("temporary AI cooldown", "cooldown notice"), False),
         ({"file_api_enabled": False}, ("I watch it and answer about it",), True),
         (
             {"gemini_api_key": ""},
@@ -83,7 +85,7 @@ def _added_words(before: str, after: str) -> list[str]:
             True,
         ),
     ],
-    ids=["feedback", "file-api", "keyless"],
+    ids=["feedback", "cooldown", "file-api", "keyless"],
 )
 def test_capabilities_block_drops_each_promise_its_switch_turns_off(
     switched_off: dict[str, object], promises: tuple[str, ...], says_instead: bool
@@ -152,6 +154,7 @@ async def test_the_answer_is_told_only_what_the_deployment_can_run(has_key: bool
             MUSIC_INSTRUCTION,
             VIDEO_INSTRUCTION,
             DEEP_RESEARCH_INSTRUCTION,
+            COOLDOWN_INSTRUCTION,
         )
         formatted_reply_prompt = format_identity_model(
             system_prompt=REPLY_PROMPT, model_label=RuntimeModelCatalog().slow_model.name

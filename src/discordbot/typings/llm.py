@@ -4,8 +4,11 @@ from pydantic import Field, BaseModel, AliasChoices, field_validator, model_vali
 from pydantic_settings import BaseSettings
 
 from discordbot.typings.config import (
+    DEFAULT_COOLDOWN_NOTICE,
+    DEFAULT_COOLDOWN_SECONDS,
     DEFAULT_BANNED_USER_NOTICE,
     load_bot_config,
+    validate_positive_int,
     validate_banned_user_ids,
 )
 
@@ -97,6 +100,34 @@ class LLMConfig(BaseModel):
             "and refuse `🔄` regeneration clicks."
         ),
     )
+    feedback_context_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether per-participant feedback history from `reply.db` is injected into `Current "
+            "Turn Context`; when false the feedback context section is omitted."
+        ),
+    )
+    cooldown_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether QA replies offer the `<cooldown>` marker and AI entry points enforce active "
+            "temporary cooldowns; when false `<cooldown>` tags are still stripped silently without "
+            "persisting or enforcing cooldowns."
+        ),
+    )
+    cooldown_seconds: int = Field(
+        default=DEFAULT_COOLDOWN_SECONDS,
+        ge=1,
+        description="Fixed duration in seconds of a model-triggered temporary AI cooldown.",
+        examples=[600],
+    )
+    cooldown_notice: str = Field(
+        default=DEFAULT_COOLDOWN_NOTICE,
+        description=(
+            "Notice sent to users under an active temporary AI cooldown (`{remaining}` is "
+            "substituted with the formatted remaining duration)."
+        ),
+    )
     file_api_enabled: bool = Field(
         default=True,
         description=(
@@ -134,10 +165,16 @@ class LLMConfig(BaseModel):
         """Normalizes list/set/frozenset inputs while rejecting booleans and non-positive IDs."""
         return frozenset(validate_banned_user_ids(value=value))
 
-    @field_validator("banned_user_notice")
+    @field_validator("cooldown_seconds", mode="before")
     @classmethod
-    def _validate_banned_user_notice(cls, value: str) -> str:
-        """Strips surrounding whitespace and rejects blank ban notices."""
+    def _validate_cooldown_seconds(cls, value: object) -> int:
+        """Rejects booleans and non-positive integers for `cooldown_seconds`."""
+        return validate_positive_int(value=value)
+
+    @field_validator("banned_user_notice", "cooldown_notice")
+    @classmethod
+    def _validate_non_blank_notice(cls, value: str) -> str:
+        """Strips surrounding whitespace and rejects blank notices."""
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("must not be blank")
@@ -158,6 +195,10 @@ class LLMConfig(BaseModel):
             "anthropic_api_key": credentials.anthropic_api_key,
             "xai_api_key": credentials.xai_api_key,
             "feedback_enabled": reply.feedback_enabled,
+            "feedback_context_enabled": reply.feedback_context_enabled,
+            "cooldown_enabled": reply.cooldown_enabled,
+            "cooldown_seconds": reply.cooldown_seconds,
+            "cooldown_notice": reply.cooldown_notice,
             "file_api_enabled": reply.file_api_enabled,
             "answer_streaming_enabled": reply.streaming_enabled,
             "banned_user_ids": frozenset(reply.banned_user_ids),

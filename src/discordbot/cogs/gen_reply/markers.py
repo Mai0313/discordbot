@@ -1,9 +1,9 @@
-"""Inline reply markers for spoken segments, media generation, research, and memory notes.
+"""Inline reply markers for spoken segments, media generation, research, memory, and cooldowns.
 
 `<generate-voice>` strips only its tags and keeps inner text visible in the reply. Every other
 marker (`<generate-image>`, `<generate-music>`, `<generate-video>`, `<deep-research>`,
-`<write-memory>`, `<forget-memory>`, `<write-server-memory>`) is pulled in full from the visible
-reply. Tags are hyphenated to avoid HTML, SVG, and SSML collisions.
+`<write-memory>`, `<forget-memory>`, `<write-server-memory>`, and `<cooldown>`) is pulled in full
+from the visible reply. Tags are hyphenated (or non-HTML) to avoid HTML, SVG, and SSML collisions.
 """
 
 import re
@@ -93,7 +93,14 @@ _WRITE_MEMORY = _declare(name="write-memory")
 _FORGET_MEMORY = _declare(name="forget-memory")
 _WRITE_SERVER_MEMORY = _declare(name="write-server-memory")
 
-MARKER_TAG_NAMES: Final[tuple[str, ...]] = tuple(marker.name for marker in _MARKERS)
+COOLDOWN_TAG_NAME: Final[str] = "cooldown"
+COOLDOWN_OPEN: Final[str] = f"<{COOLDOWN_TAG_NAME}>"
+COOLDOWN_CLOSE: Final[str] = f"</{COOLDOWN_TAG_NAME}>"
+
+MARKER_TAG_NAMES: Final[tuple[str, ...]] = (
+    *(marker.name for marker in _MARKERS),
+    COOLDOWN_TAG_NAME,
+)
 
 # Tag literals are the single source of truth shared by the prompt instructions and this parser.
 VOICE_OPEN = _VOICE.open
@@ -115,11 +122,80 @@ WRITE_SERVER_MEMORY_CLOSE = _WRITE_SERVER_MEMORY.close
 
 _PULLED = tuple(marker for marker in _MARKERS if marker is not _VOICE)
 
-_ALL_TAGS = tuple(
-    literal for marker in (*_PULLED, _VOICE) for literal in (marker.open, marker.close)
+_ALL_TAGS = (
+    *(literal for marker in (*_PULLED, _VOICE) for literal in (marker.open, marker.close)),
+    COOLDOWN_OPEN,
+    COOLDOWN_CLOSE,
+)
+
+_COOLDOWN_BLOCK_RE = re.compile(
+    pattern=rf"<{COOLDOWN_TAG_NAME}(\s+[^>]*)?>(.*?)</{COOLDOWN_TAG_NAME}>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_COOLDOWN_TRAILING_RE = re.compile(
+    pattern=rf"<{COOLDOWN_TAG_NAME}(\s+[^>]*)?>(.*)\Z", flags=re.IGNORECASE | re.DOTALL
+)
+_COOLDOWN_TAG_RE = re.compile(
+    pattern=rf"</?{COOLDOWN_TAG_NAME}(?:\s+[^>]*)?>", flags=re.IGNORECASE
+)
+_COOLDOWN_PARTIAL_OPEN_RE = re.compile(
+    pattern=rf"<{COOLDOWN_TAG_NAME}(?:\s+[^>]*)?\Z", flags=re.IGNORECASE
+)
+_COOLDOWN_ATTR_RE = re.compile(
+    pattern=r"""^\s+user_id\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))\s*$""", flags=re.IGNORECASE
 )
 
 _COLLAPSE_BLANK_LINES_RE = re.compile(r"\n{3,}")
+
+
+class CooldownRequest(BaseModel):
+    """Parsed `<cooldown>` marker payload targeting the current speaker or a scoped participant."""
+
+    target_user_id: int | None = Field(
+        default=None,
+        description=(
+            "Explicit target Discord user ID parsed from `user_id=...`, or None to target the "
+            "current speaker."
+        ),
+    )
+    reason: str = Field(
+        ..., description="Non-empty model-provided reason explaining why cooldown was triggered."
+    )
+
+
+def _parse_cooldown_attr(raw_attr: str | None) -> tuple[bool, int | None]:
+    """Parses an optional `user_id` attribute on `<cooldown>`, returning `(valid, user_id)`."""
+    if raw_attr is None or not raw_attr.strip():
+        return True, None
+    match = _COOLDOWN_ATTR_RE.match(string=raw_attr)
+    if match is None:
+        return False, None
+    uid = int(match.group(1) or match.group(2) or match.group(3))
+    if uid <= 0:
+        return False, None
+    return True, uid
+
+
+def _pull_cooldown(text: str) -> tuple[CooldownRequest | None, str]:
+    """Removes all `<cooldown>` blocks and unclosed trailing opens, returning the first valid one."""
+    first: CooldownRequest | None = None
+    for match in _COOLDOWN_BLOCK_RE.finditer(string=text):
+        if first is not None:
+            continue
+        valid, target_user_id = _parse_cooldown_attr(raw_attr=match.group(1))
+        reason = match.group(2).strip()
+        if valid and reason:
+            first = CooldownRequest(target_user_id=target_user_id, reason=reason)
+    cleaned = _COOLDOWN_BLOCK_RE.sub(repl="", string=text)
+    trailing = _COOLDOWN_TRAILING_RE.search(string=cleaned)
+    if trailing is not None:
+        if first is None:
+            valid, target_user_id = _parse_cooldown_attr(raw_attr=trailing.group(1))
+            reason = trailing.group(2).strip()
+            if valid and reason:
+                first = CooldownRequest(target_user_id=target_user_id, reason=reason)
+        cleaned = _COOLDOWN_TRAILING_RE.sub(repl="", string=cleaned)
+    return first, cleaned
 
 
 class InlineMarkers(BaseModel):
@@ -176,6 +252,10 @@ class InlineMarkers(BaseModel):
         default_factory=list,
         description="Every <write-server-memory> note about the community, in order; empty when none.",
     )
+    cooldown: CooldownRequest | None = Field(
+        default=None,
+        description="First valid non-empty `<cooldown>` request in this reply, or None when absent.",
+    )
 
     @property
     def media_requested(self) -> bool:
@@ -189,11 +269,11 @@ def extract_inline_markers(text: str) -> InlineMarkers:
     """Returns `text` split into visible reply text and extracted inline marker payloads.
 
     Pulled blocks (`<generate-image>`, `<generate-music>`, `<generate-video>`, `<deep-research>`,
-    and the memory tags) are removed completely, including unclosed trailing opens. Image prompts
-    are capped at `MAX_INLINE_IMAGES`, memory notes at `MAX_MEMORY_NOTES` per kind, and music,
-    video, and research keep only their first non-empty block. `<generate-voice>` tags are
-    stripped while leaving their inner text in place, and only complete voice blocks are
-    concatenated into `voice_text`. Stray unpaired tags are scrubbed.
+    `<cooldown>`, and the memory tags) are removed completely, including unclosed trailing opens.
+    Image prompts are capped at `MAX_INLINE_IMAGES`, memory notes at `MAX_MEMORY_NOTES` per kind,
+    and music, video, research, and cooldown keep only their first valid non-empty block.
+    `<generate-voice>` tags are stripped while leaving their inner text in place, and only
+    complete voice blocks are concatenated into `voice_text`. Stray unpaired tags are scrubbed.
 
     Args:
         text (str): Raw reply text from the answer model.
@@ -202,6 +282,7 @@ def extract_inline_markers(text: str) -> InlineMarkers:
     pulled: dict[str, list[str]] = {}
     for marker in _PULLED:
         pulled[marker.open], cleaned = marker.pull(text=cleaned)
+    cooldown, cleaned = _pull_cooldown(text=cleaned)
 
     # Complete voice blocks only: an unclosed <generate-voice> stays visible, so speaking it would
     # read unmarked text.
@@ -211,6 +292,8 @@ def extract_inline_markers(text: str) -> InlineMarkers:
     cleaned = _VOICE.block.sub(r"\1", cleaned)
     for marker in (*_PULLED, _VOICE):
         cleaned = marker.tag.sub("", cleaned)
+    cleaned = _COOLDOWN_TAG_RE.sub(repl="", string=cleaned)
+    cleaned = _COOLDOWN_PARTIAL_OPEN_RE.sub(repl="", string=cleaned)
     # Collapse extra blank lines only when markers were removed, preserving whitespace otherwise.
     if cleaned != text:
         cleaned = _COLLAPSE_BLANK_LINES_RE.sub("\n\n", cleaned).strip()
@@ -227,6 +310,7 @@ def extract_inline_markers(text: str) -> InlineMarkers:
         memory_notes=pulled[WRITE_MEMORY_OPEN][:MAX_MEMORY_NOTES],
         forget_notes=pulled[FORGET_MEMORY_OPEN][:MAX_MEMORY_NOTES],
         server_memory_notes=pulled[WRITE_SERVER_MEMORY_OPEN][:MAX_MEMORY_NOTES],
+        cooldown=cooldown,
     )
 
 
@@ -234,8 +318,9 @@ def scrub_markers_for_preview(text: str) -> str:
     """Returns `text` with complete, unclosed, or partially streamed markers hidden for preview.
 
     Pulled blocks and their unclosed trailing opens are removed in `_PULLED` order to match
-    `extract_inline_markers`, `<generate-voice>` tags are stripped while keeping their inner text,
-    and any trailing prefix of a known marker tag is trimmed.
+    `extract_inline_markers`, `<cooldown>` blocks and partial opening tags are hidden,
+    `<generate-voice>` tags are stripped while keeping their inner text, and any trailing prefix
+    of a known marker tag is trimmed.
 
     Args:
         text (str): Accumulated streaming reply text.
@@ -243,6 +328,10 @@ def scrub_markers_for_preview(text: str) -> str:
     cleaned = text
     for marker in _PULLED:
         cleaned = marker.hide(text=cleaned)
+    cleaned = _COOLDOWN_BLOCK_RE.sub(repl="", string=cleaned)
+    cleaned = _COOLDOWN_TRAILING_RE.sub(repl="", string=cleaned)
+    cleaned = _COOLDOWN_TAG_RE.sub(repl="", string=cleaned)
+    cleaned = _COOLDOWN_PARTIAL_OPEN_RE.sub(repl="", string=cleaned)
     cleaned = _VOICE.tag.sub("", _VOICE.block.sub(r"\1", cleaned))
     stripped = cleaned.rstrip()
     lowered = stripped.lower()

@@ -24,7 +24,7 @@ from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
 from nextcord.ext import commands
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import ban_notice_for_user
+from discordbot.utils.ai_ban import check_ai_access_denial
 from discordbot.typings.models import SlowModelSettings
 from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.llm_errors import extract_friendly_error
@@ -316,17 +316,21 @@ class ReplyRegenerator(BaseModel):
         """Returns a user-facing refusal reason before locking, or None when allowed."""
         user = interaction.user
         if user is not None:
-            ban_notice = ban_notice_for_user(user_id=user.id, config=self.config)
-            if ban_notice is not None:
+            denial = await check_ai_access_denial(user_id=user.id, config=self.config)
+            if denial is not None:
                 logfire.info(
-                    "gen_reply regen blocked banned user",
+                    "gen_reply regen blocked banned user"
+                    if denial.kind == "ban"
+                    else "gen_reply regen blocked cooled-down user",
+                    restriction=denial.kind,
+                    remaining_seconds=denial.remaining_seconds,
                     user_id=user.id,
                     user_name=user.name,
                     reply_message_id=reply_message_id,
                     channel_id=interaction.channel_id,
                     guild_id=interaction.guild_id,
                 )
-                return ban_notice
+                return denial.notice
         if not self.config.feedback_enabled:
             return "目前已停用重新生成功能"
         turn = await load_reply_turn(reply_message_id=reply_message_id)
