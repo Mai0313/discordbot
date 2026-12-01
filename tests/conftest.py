@@ -54,6 +54,7 @@ for name in list(os.environ):
         del os.environ[name]
 
 from discordbot.utils.lru import BoundedLRU  # noqa: E402 -- `.env` must be off first
+from discordbot.utils.ai_ban import reset_ban_notice_cooldown  # noqa: E402 -- `.env` must be off first
 from discordbot.utils.model_pricing import _LoadedTable  # noqa: E402 -- `.env` must be off first
 from discordbot.services.memory.git_history import memory_git  # noqa: E402 -- `.env` must be off first
 
@@ -261,6 +262,14 @@ def bot_config_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     monkeypatch.setattr("discordbot.typings.config.LOCAL_CONFIG_PATH", local_config)
     monkeypatch.setattr("discordbot.typings.config._cached_bot_config", None)
     return local_config
+
+
+@pytest.fixture(autouse=True)
+def ban_notice_cooldown_reset() -> Iterator[None]:
+    """Starts and ends each test with an empty public ban-notice cooldown table."""
+    reset_ban_notice_cooldown()
+    yield
+    reset_ban_notice_cooldown()
 
 
 @pytest.fixture(autouse=True)

@@ -57,6 +57,10 @@ file_api_enabled = true
 streaming_enabled = true
 # When false, finalized replies omit 👍/👎/🔄 buttons and skip reply.db turn snapshots.
 feedback_enabled = true
+# Operator-managed Discord user IDs blocked from AI replies, /ask, /deep_research, LLM memory commands, and reply feedback buttons.
+banned_user_ids = []
+# Notice shown to banned users (supports multiline TOML strings; leading/trailing whitespace is stripped).
+banned_user_notice = "懶得理你 你已經被禁止使用 AI 功能"
 
 [global.models]
 # Media, TTS, and deep-research model identifiers (no reasoning effort).

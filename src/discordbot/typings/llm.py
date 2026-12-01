@@ -1,9 +1,13 @@
 """Runtime LLM configuration: proxy/provider credentials from env and switches from TOML."""
 
-from pydantic import Field, BaseModel, AliasChoices, model_validator
+from pydantic import Field, BaseModel, AliasChoices, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
-from discordbot.typings.config import load_bot_config
+from discordbot.typings.config import (
+    DEFAULT_BANNED_USER_NOTICE,
+    load_bot_config,
+    validate_banned_user_ids,
+)
 
 
 class LLMCredentials(BaseSettings):
@@ -110,6 +114,34 @@ class LLMConfig(BaseModel):
             "finished without live preview edits."
         ),
     )
+    banned_user_ids: frozenset[int] = Field(
+        default_factory=frozenset,
+        description=(
+            "Discord user IDs blocked from AI replies, `/ask`, `/deep_research`, "
+            "`/memory regenerate`, `/memory server catchup`, and reply feedback/regeneration buttons."
+        ),
+    )
+    banned_user_notice: str = Field(
+        default=DEFAULT_BANNED_USER_NOTICE,
+        description=(
+            "Notice sent to banned users when AI entry points or feedback buttons refuse them."
+        ),
+    )
+
+    @field_validator("banned_user_ids", mode="before")
+    @classmethod
+    def _validate_banned_user_ids(cls, value: object) -> frozenset[int]:
+        """Normalizes list/set/frozenset inputs while rejecting booleans and non-positive IDs."""
+        return frozenset(validate_banned_user_ids(value=value))
+
+    @field_validator("banned_user_notice")
+    @classmethod
+    def _validate_banned_user_notice(cls, value: str) -> str:
+        """Strips surrounding whitespace and rejects blank ban notices."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("must not be blank")
+        return cleaned
 
     @model_validator(mode="before")
     @classmethod
@@ -128,6 +160,8 @@ class LLMConfig(BaseModel):
             "feedback_enabled": reply.feedback_enabled,
             "file_api_enabled": reply.file_api_enabled,
             "answer_streaming_enabled": reply.streaming_enabled,
+            "banned_user_ids": frozenset(reply.banned_user_ids),
+            "banned_user_notice": reply.banned_user_notice,
         }
         return {**defaults, **data}
 
