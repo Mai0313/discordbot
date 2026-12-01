@@ -258,6 +258,8 @@ class ResearchCogs(commands.Cog):
             interaction=interaction,
             config=self.config,
             log_event="deep_research blocked restricted user",
+            surface="deep_research",
+            content=topic,
         ):
             return
         if not self.config.gemini_key_configured:

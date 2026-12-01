@@ -24,7 +24,11 @@ from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
 from nextcord.ext import commands
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import check_ai_access_denial
+from discordbot.utils.ai_ban import (
+    record_access_denial,
+    check_ai_access_denial,
+    interaction_channel_id,
+)
 from discordbot.typings.models import SlowModelSettings
 from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.llm_errors import extract_friendly_error
@@ -131,6 +135,35 @@ class ReplyRegenerator(BaseModel):
         reply_message_id = interaction.message.id
         await interaction.response.defer(ephemeral=True, with_message=True)
         try:
+            denial = await check_ai_access_denial(user_id=interaction.user.id, config=self.config)
+            if denial is not None:
+                logfire.info(
+                    "gen_reply regen blocked banned user"
+                    if denial.kind == "ban"
+                    else "gen_reply regen blocked cooled-down user",
+                    restriction=denial.kind,
+                    remaining_seconds=denial.remaining_seconds,
+                    user_id=interaction.user.id,
+                    user_name=interaction.user.name,
+                    reply_message_id=reply_message_id,
+                    channel_id=interaction.channel_id,
+                    guild_id=interaction.guild_id,
+                )
+                await interaction.edit_original_message(content=denial.notice)
+                await record_access_denial(
+                    restriction=denial.kind,
+                    surface="regen_button",
+                    user_id=interaction.user.id,
+                    user_name=interaction.user.name,
+                    user_display_name=interaction.user.display_name,
+                    guild_id=interaction.guild_id,
+                    channel_id=interaction_channel_id(interaction=interaction),
+                    source_message_id=reply_message_id,
+                    content="regen",
+                    notice_sent="ephemeral",
+                    remaining_seconds=denial.remaining_seconds,
+                )
+                return
             refusal = await self._validate_access(
                 interaction=interaction, reply_message_id=reply_message_id
             )
@@ -315,22 +348,6 @@ class ReplyRegenerator(BaseModel):
     ) -> str | None:
         """Returns a user-facing refusal reason before locking, or None when allowed."""
         user = interaction.user
-        if user is not None:
-            denial = await check_ai_access_denial(user_id=user.id, config=self.config)
-            if denial is not None:
-                logfire.info(
-                    "gen_reply regen blocked banned user"
-                    if denial.kind == "ban"
-                    else "gen_reply regen blocked cooled-down user",
-                    restriction=denial.kind,
-                    remaining_seconds=denial.remaining_seconds,
-                    user_id=user.id,
-                    user_name=user.name,
-                    reply_message_id=reply_message_id,
-                    channel_id=interaction.channel_id,
-                    guild_id=interaction.guild_id,
-                )
-                return denial.notice
         if not self.config.feedback_enabled:
             return "目前已停用重新生成功能"
         turn = await load_reply_turn(reply_message_id=reply_message_id)

@@ -15,7 +15,11 @@ from nextcord.ui import View, Button, TextInput, button
 from nextcord.ext import commands
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import check_ai_access_denial
+from discordbot.utils.ai_ban import (
+    record_access_denial,
+    check_ai_access_denial,
+    interaction_channel_id,
+)
 from discordbot.utils.logged_ui import LoggedView, LoggedModal
 from discordbot.cogs.gen_reply.feedback_store import (
     FeedbackVote,
@@ -210,6 +214,19 @@ class MandatoryDownvoteModal(LoggedModal):
             )
             await interaction.response.send_message(
                 content=denial.notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+            )
+            await record_access_denial(
+                restriction=denial.kind,
+                surface="feedback_button",
+                user_id=interaction.user.id,
+                user_name=interaction.user.name,
+                user_display_name=interaction.user.display_name,
+                guild_id=interaction.guild_id,
+                channel_id=interaction_channel_id(interaction=interaction),
+                source_message_id=self.reply_message_id,
+                content="vote:down",
+                notice_sent="ephemeral",
+                remaining_seconds=denial.remaining_seconds,
             )
             return
         cleaned = (self.reason_input.value or "").strip()
@@ -498,6 +515,19 @@ class ReplyFeedbackView(LoggedView):
             )
             await interaction.response.send_message(
                 content=denial.notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+            )
+            await record_access_denial(
+                restriction=denial.kind,
+                surface="feedback_button",
+                user_id=interaction.user.id,
+                user_name=interaction.user.name,
+                user_display_name=interaction.user.display_name,
+                guild_id=interaction.guild_id,
+                channel_id=interaction_channel_id(interaction=interaction),
+                source_message_id=reply_message_id,
+                content=f"vote:{vote}",
+                notice_sent="ephemeral",
+                remaining_seconds=denial.remaining_seconds,
             )
             return
         if vote == "down" and await self._maybe_handle_bystander_downvote(

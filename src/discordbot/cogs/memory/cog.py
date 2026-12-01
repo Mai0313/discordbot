@@ -351,6 +351,7 @@ class MemoryCogs(commands.Cog):
             interaction=interaction,
             config=self.config,
             log_event="memory server catchup blocked restricted user",
+            surface="memory_catchup",
         ):
             return
         guild = interaction.guild
@@ -534,6 +535,7 @@ class MemoryCogs(commands.Cog):
             interaction=interaction,
             config=self.config,
             log_event="memory regenerate blocked restricted user",
+            surface="memory_regenerate",
         ):
             return
         if interaction.user is None:
