@@ -57,14 +57,21 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
         ("an image or a video (or", config.gemini_key_configured, "an image (or"),
         (
             "Finished replies also carry 👍 and 👎 feedback buttons underneath so anyone can rate the "
-            "answer; clicking again cancels the rating, switching overwrites it, and a 👎 offers "
-            "optional quick reason buttons (plus a short free-text form under 其他) visible only to "
-            "the person who clicked. Normal text replies in a server or DM (not `/ask`, image, or "
-            "video replies) also carry a 🔄 button so the original asker can regenerate the answer "
-            "in place, replacing the old reply once the new one lands; normally a reply can be "
-            "regenerated once, or across the remaining configured candidate models when multiple "
-            "candidates are active.\n\n",
+            "answer; clicking again cancels the rating, switching overwrites it, and a 👎 asks for "
+            "a short reason (either optional quick buttons with a free-text form under 其他 or a "
+            "short free-text form) visible only to the person who clicked. Normal text replies in "
+            "a server or DM (not `/ask`, image, or video replies) also carry a 🔄 button so the "
+            "original asker can regenerate the answer in place, replacing the old reply once the "
+            "new one lands; normally a reply can be regenerated once, or across the remaining "
+            "configured candidate models when multiple candidates are active.\n\n",
             config.feedback_enabled,
+            "",
+        ),
+        (
+            " I can also place someone who persistently spams or abuses me on a temporary AI "
+            "cooldown, during which they receive a cooldown notice with the remaining time "
+            "instead of AI replies or feedback actions.",
+            config.cooldown_enabled,
             "",
         ),
         (

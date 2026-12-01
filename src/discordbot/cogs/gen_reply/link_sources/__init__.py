@@ -277,9 +277,10 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
     )
 
 
-# Derived from `MARKER_TAG_NAMES` and case-insensitive to match `extract_inline_markers`.
+# Derived from `MARKER_TAG_NAMES` and case-insensitive to match `extract_inline_markers`,
+# including attribute-bearing tags such as `<cooldown user_id="...">`.
 _MARKER_TAG_RE = re.compile(
-    pattern=rf"</?({'|'.join(re.escape(pattern=name) for name in MARKER_TAG_NAMES)})>",
+    pattern=rf"</?({'|'.join(re.escape(pattern=name) for name in MARKER_TAG_NAMES)})(?:\s+[^>]*)?>",
     flags=re.IGNORECASE,
 )
 

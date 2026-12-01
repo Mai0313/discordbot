@@ -7,9 +7,11 @@ import pytest
 from discordbot.cogs.gen_reply.markers import (
     MAX_MEMORY_NOTES,
     MAX_INLINE_IMAGES,
+    CooldownRequest,
     extract_inline_markers,
     scrub_markers_for_preview,
 )
+from discordbot.cogs.gen_reply.link_sources import defuse_markers
 
 
 def test_extract_inline_markers_voice_keeps_content() -> None:
@@ -252,4 +254,63 @@ def test_scrub_hides_deep_research_mid_stream() -> None:
 def test_no_marker_leaves_text_and_brief_untouched() -> None:
     markers = extract_inline_markers(text="這只是一般回覆,沒有任何 marker")
     assert markers.research_brief is None
+    assert markers.cooldown is None
     assert markers.cleaned_text == "這只是一般回覆,沒有任何 marker"
+
+
+def test_cooldown_marker_parses_speaker_and_user_id_variants_with_cap_one() -> None:
+    """`<cooldown>` supports bare and `user_id` forms (quoted/unquoted/case-insensitive), cap 1."""
+    speaker = extract_inline_markers(
+        text='下去冷靜冷靜<cooldown>repeated spam</cooldown><cooldown user_id="222">second</cooldown>'
+    )
+    assert speaker.cleaned_text == "下去冷靜冷靜"
+    assert speaker.cooldown == CooldownRequest(target_user_id=None, reason="repeated spam")
+
+    for tag in (
+        '<cooldown user_id="123456">troll</cooldown>',
+        "<cooldown user_id='123456'>troll</cooldown>",
+        "<cooldown user_id=123456>troll</cooldown>",
+        '<COOLDOWN  USER_ID = "123456" >troll</COOLDOWN>',
+    ):
+        parsed = extract_inline_markers(text=f"送你大禮包\n{tag}")
+        assert parsed.cleaned_text == "送你大禮包"
+        assert parsed.cooldown == CooldownRequest(target_user_id=123456, reason="troll")
+
+
+def test_cooldown_marker_strips_invalid_empty_unclosed_and_stray_tags() -> None:
+    """Invalid attributes, empty bodies, unclosed tags, and stray tags never leak to Discord."""
+    for bad in (
+        '滾 <cooldown user_id="abc">bad</cooldown>',
+        '滾 <cooldown user_id="0">zero</cooldown>',
+        '滾 <cooldown foo="123">unknown</cooldown>',
+        "滾 <cooldown>   </cooldown>",
+        "滾 </cooldown>",
+        '滾 <cooldown user_id="123">',
+        '滾 <cooldown user_id="123',
+    ):
+        parsed = extract_inline_markers(text=bad)
+        assert parsed.cooldown is None
+        assert parsed.cleaned_text == "滾"
+
+    unclosed = extract_inline_markers(text='下去 <cooldown user_id="987">flooding gibberish')
+    assert unclosed.cleaned_text == "下去"
+    assert unclosed.cooldown == CooldownRequest(target_user_id=987, reason="flooding gibberish")
+
+
+def test_scrub_markers_for_preview_and_defuse_markers_handle_cooldown_attributes() -> None:
+    """Streaming preview hides partial `<cooldown...` tags and `defuse_markers` neutralizes attrs."""
+    for partial in (
+        "下去 <co",
+        "下去 <cooldown",
+        "下去 <cooldown ",
+        '下去 <cooldown user_id="123',
+        '下去 <cooldown user_id="123">spam',
+        '下去 <cooldown user_id="123">spam</cooldown>',
+    ):
+        assert scrub_markers_for_preview(text=partial) == "下去"
+
+    assert (
+        defuse_markers(text='<cooldown user_id="12345">spam</cooldown>')
+        == "(cooldown)spam(cooldown)"
+    )
+    assert defuse_markers(text="<COOLDOWN>spam</COOLDOWN>") == "(COOLDOWN)spam(COOLDOWN)"
