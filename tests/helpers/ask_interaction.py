@@ -78,11 +78,17 @@ class _FakeAskInteraction:
         )
         self.followup = _FakeFollowup()
         self.edits: list[dict[str, Any]] = []
+        self.sent: list[dict[str, Any]] = []
         self.deferred = False
         # Settable so a test can move the token's window without inventing a snowflake; the real
         # property derives it from `id` the same way.
         self.created_at = utcnow()
-        self.response = SimpleNamespace(defer=self._defer, is_done=lambda: self.deferred)
+        self.response = SimpleNamespace(
+            defer=self._defer,
+            send_message=self._send_message,
+            sent=self.sent,
+            is_done=lambda: self.deferred or bool(self.sent),
+        )
         self.client = SimpleNamespace(
             user=SimpleNamespace(id=BOT_USER_ID, name="pocat", discriminator="0")
         )
@@ -102,6 +108,10 @@ class _FakeAskInteraction:
     async def _defer(self) -> None:
         """Records that the three-second window was answered before any work started."""
         self.deferred = True
+
+    async def _send_message(self, **kwargs: Any) -> None:  # noqa: ANN401 -- passthrough Discord payload
+        """Records a direct response sent without deferring."""
+        self.sent.append(kwargs)
 
     async def edit_original_message(self, **kwargs: Any) -> SimpleNamespace:  # noqa: ANN401 -- passthrough Discord payload
         """Records an edit of the deferred response and returns its message."""

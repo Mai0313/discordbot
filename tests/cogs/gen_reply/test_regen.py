@@ -786,3 +786,27 @@ async def test_regen_treats_zero_weight_candidates_as_inactive(
     assert [edit["content"] for edit in click.edits] == ["正在重新生成回覆中⋯", "已重新生成回覆"]
     assert _recorded(cog).responses.create_models == ["gemini-4-neon"]
     assert _has_regen_button(view=source.replies[0].view) is False
+
+
+async def test_regen_rejects_banned_user_before_db_lock_or_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`🔄` refuses banned users ephemerally before `feedback_enabled`, DB lookup, lock, or LLM."""
+    cog = _cog()
+    cog.config.banned_user_ids = frozenset({100})
+    cog.config.banned_user_notice = "banned from regen"
+    cog.config.feedback_enabled = False
+
+    async def fail_db(**_kwargs: object) -> object:
+        raise AssertionError("banned regen click must not read reply.db")
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.regen.load_reply_turn", fail_db)
+    monkeypatch.setattr("discordbot.cogs.gen_reply.regen.load_regen_chain_state", fail_db)
+
+    click = _regen_interaction(reply_message_id=3101, user_id=100)
+    await cog.regenerator.handle(interaction=as_interaction(fake=click))
+
+    assert click.response.deferred is True
+    assert click.response.deferred_ephemeral is True
+    assert [edit["content"] for edit in click.edits] == ["banned from regen"]
+    assert _recorded(cog).responses.create_models == []

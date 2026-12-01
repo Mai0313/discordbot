@@ -14,6 +14,7 @@ SlowEffortGrade = Literal["low", "medium", "high"]
 
 DEFAULT_CONFIG_PATH: Final[Path] = Path(__file__).resolve().parents[1] / "config.toml"
 LOCAL_CONFIG_PATH: Path = Path("./data/config.toml")
+DEFAULT_BANNED_USER_NOTICE: Final[str] = "懶得理你 你已經被禁止使用 AI 功能"
 
 _cached_bot_config: "BotConfig | None" = None
 
@@ -238,6 +239,21 @@ def _require_non_blank(value: str) -> str:
     return cleaned
 
 
+def validate_banned_user_ids(value: object) -> list[int]:
+    """Rejects booleans and non-positive integers, deduplicating IDs while preserving order."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple, set, frozenset)):
+        raise ValueError("banned_user_ids must be a sequence of positive integers")
+    deduped: list[int] = []
+    seen: set[int] = set()
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+            raise ValueError("banned_user_ids entries must be positive integers")
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped
+
+
 class ReplyGlobalConfig(BaseModel):
     """Operator-only AI reply switches loaded from `[global.reply]`."""
 
@@ -265,6 +281,33 @@ class ReplyGlobalConfig(BaseModel):
             "turn snapshots in `reply.db`."
         ),
     )
+    banned_user_ids: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Operator-managed Discord user IDs blocked from AI replies, `/ask`, `/deep_research`, "
+            "`/memory regenerate`, `/memory server catchup`, and reply feedback/regeneration buttons."
+        ),
+        examples=[[], [123456789012345678]],
+    )
+    banned_user_notice: str = Field(
+        default=DEFAULT_BANNED_USER_NOTICE,
+        description=(
+            "Notice sent to banned users when AI entry points or feedback buttons refuse them "
+            "(leading/trailing whitespace is stripped; internal newlines are preserved)."
+        ),
+    )
+
+    @field_validator("banned_user_ids", mode="before")
+    @classmethod
+    def _validate_banned_user_ids(cls, value: object) -> list[int]:
+        """Rejects booleans and non-positive integers and deduplicates while preserving order."""
+        return validate_banned_user_ids(value=value)
+
+    @field_validator("banned_user_notice")
+    @classmethod
+    def _validate_banned_user_notice(cls, value: str) -> str:
+        """Strips surrounding whitespace/newlines and rejects blank ban notices."""
+        return _require_non_blank(value=value)
 
 
 class ReasoningModelConfig(BaseModel):

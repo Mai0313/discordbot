@@ -525,7 +525,7 @@ footer.end{
           <!-- entry -->
           <a class="n bg" href="#s4"><rect class="box" x="40" y="16" width="280" height="56" rx="6"/><rect class="pill" x="42" y="24" width="3" height="40" rx="1.5"/><text class="t" x="58" y="40">🔄 重新生成</text><text class="d" x="58" y="59">原發問者 · 固定 QA · 成功才刪舊</text></a>
           <a class="n" href="#s1"><rect class="box" x="360" y="16" width="280" height="56" rx="6"/><rect class="pill" x="362" y="24" width="3" height="40" rx="1.5"/><text class="t" x="378" y="40">收到訊息</text><text class="d" x="378" y="59">伺服器 @提及 · 私訊 · /ask</text></a>
-          <a class="n flag" href="#s1"><rect class="box" x="680" y="16" width="280" height="56" rx="6"/><rect class="pill" x="682" y="24" width="3" height="40" rx="1.5"/><text class="t" x="698" y="40">不回應，或只回一個 ?</text><text class="d" x="698" y="59">bot 發話 · 沒有 @ · 研究佔用 · 空訊息</text></a>
+          <a class="n flag" href="#s1"><rect class="box" x="680" y="16" width="280" height="56" rx="6"/><rect class="pill" x="682" y="24" width="3" height="40" rx="1.5"/><text class="t" x="698" y="40">不回應，固定提示，或只回 ?</text><text class="d" x="698" y="59">bot 發話 · 封鎖名單 · 沒有 @ · 研究佔用 · 空訊息</text></a>
 
           <!-- parallel -->
           <a class="n dx" href="#s11"><rect class="box" x="40" y="128" width="280" height="56" rx="6"/><rect class="pill" x="42" y="136" width="3" height="40" rx="1.5"/><text class="t" x="58" y="152">附件上傳</text><text class="d" x="58" y="171">Files API · 用到時才等</text></a>
@@ -622,6 +622,12 @@ footer.end{
             <li><span class="a">否 →</span> 訊息<strong>內文</strong>必須出現 <code>&lt;@bot&gt;</code>。只看內文不看 mentions 欄位，因為回覆通知會把 bot 塞進 mentions，那會讓「回覆 bot 貼的 Threads 展開」也被誤判成在叫它</li>
           </ul>
         </li>
+        <li><span class="q">發話者在 <code>[global.reply].banned_user_ids</code> 封鎖名單內嗎？</span>
+          <ul>
+            <li><span class="a">是（同頻道 5 分鐘內尚未公開提醒）→</span> 公開回覆 <code>banned_user_notice</code>，不呼叫任何模型、不加表情</li>
+            <li><span class="a">是（同頻道 5 分鐘內已提醒過）→</span> <span class="out no">靜音忽略</span>，避免被洗版</li>
+          </ul>
+        </li>
         <li><span class="q">這個頻道正在被深度研究佔用嗎？</span>
           <ul><li><span class="a">是 →</span> <span class="out no">跳過</span>，研究討論串在報告落地前是它自己的工作區；報告一落地就解除</li></ul>
         </li>
@@ -648,6 +654,7 @@ footer.end{
         <tr><td class="nowrap"><b>時間額度</b></td><td>無</td><td>互動 token <strong>15 分鐘</strong>後失效，之後連失敗通知都送不出去。所以 IMAGE / VIDEO 生成、QA 答案串流與 QA 回覆的內嵌媒體都被綁在「token 剩餘時間扣掉 60 秒」之內：生成或答案來不及就說明 Discord 視窗關了，內嵌媒體來不及就丟掉並留 ⏱️。IMAGE / VIDEO 交付後的人格回話刻意不綁，它沒有失敗通知需要留這段餘裕；VIDEO 人格回話看片用的 Files 上傳與記憶結果那行的事後編輯也沒綁</td></tr>
         <tr><td class="nowrap"><b>伺服器記憶</b></td><td>會讀也會寫（限公開頻道）</td><td>完全不碰。bot 不在頻道裡，判斷不了誰看得到，寫得進去卻讀不回來的社群記憶只會默默過期</td></tr>
         <tr><td class="nowrap"><b>回饋與重抽按鈕</b></td><td>開啟 <code>global.reply.feedback_enabled</code> 時附帶 👍 / 👎；QA 回覆在未達重抽上限前另附 🔄</td><td>開啟 <code>global.reply.feedback_enabled</code> 時附帶 👍 / 👎，但不提供 🔄（沒有可重抓的來源訊息）</td></tr>
+        <tr><td class="nowrap"><b>封鎖名單</b></td><td>在 <code>[global.reply].banned_user_ids</code> 內時於路由前直接擋下：同頻道每 5 分鐘最多公開回覆一次 <code>banned_user_notice</code>，其餘靜音；點擊 👍 / 👎 / 🔄 一律以僅本人可見的 <code>banned_user_notice</code> 拒絕且不寫入資料庫</td><td>在 <code>defer()</code> 前即擋下：同頻道 5 分鐘冷卻外公開回覆 <code>banned_user_notice</code>，冷卻內改為僅本人可見回覆（與 Gateway、<code>/deep_research</code> 共用同一個每頻道 5 分鐘防洗版視窗）</td></tr>
       </tbody>
     </table></div>
   </section>
@@ -931,7 +938,7 @@ footer.end{
       <div class="branch-col">
         <header><b>使用者直接下指令</b><span class="chip local">斜線指令</span></header>
         <div class="bc-body">
-          <p><code>/deep_research</code>，帶一個主題參數。頻道不對就直接擋掉，並說明只能在伺服器的一般文字頻道用。bot 在這裡缺上面那四項權限時，也在發任何東西之前就擋掉，回一句權限不夠；權限若在檢查之後才被收回，發錨點或開討論串被拒時一樣這樣說明。</p>
+          <p><code>/deep_research</code>，帶一個主題參數。先在 <code>defer()</code> 與權限檢查前核對 <code>[global.reply].banned_user_ids</code>（同頻道 5 分鐘冷卻外公開回 <code>banned_user_notice</code>，冷卻內改僅本人可見）。頻道不對就直接擋掉，並說明只能在伺服器的一般文字頻道用。bot 在這裡缺上面那四項權限時，也在發任何東西之前就擋掉，回一句權限不夠；權限若在檢查之後才被收回，發錨點或開討論串被拒時一樣這樣說明。</p>
           <p class="mut">會先發一則錨點訊息，討論串掛在它下面；主題是使用者輸入的，所以提及被限制到只能 ping 發起人。</p>
         </div>
       </div>
@@ -1139,15 +1146,17 @@ footer.end{
 
   <!-- ══════════════════════════════════════════════ 14 -->
   <section id="s14">
-    <div class="s-head"><span class="s-num">14</span><h2>總開關與它們關掉之後的行為</h2></div>
-    <p class="lede">直連 Google 的功能（音樂、內嵌影片、YouTube 觀看、深度研究）只以是否設定 <code>GEMINI_API_KEY</code> 為閘，不再各自留開關；下列三個營運總開關定義於 <code>src/discordbot/config.toml</code> 的 <code>[global.reply]</code>，所有模型與 QA 候選池則定義於 <code>[global.models]</code>（皆可在 <code>./data/config.toml</code> 覆寫，修改後重啟即生效）。</p>
+    <div class="s-head"><span class="s-num">14</span><h2>總開關與封鎖設定</h2></div>
+    <p class="lede">直連 Google 的功能（音樂、內嵌影片、YouTube 觀看、深度研究）只以是否設定 <code>GEMINI_API_KEY</code> 為閘，不再各自留開關；下列營運開關與封鎖設定定義於 <code>src/discordbot/config.toml</code> 的 <code>[global.reply]</code>，所有模型與 QA 候選池則定義於 <code>[global.models]</code>（皆可在 <code>./data/config.toml</code> 覆寫，修改後重啟即生效）。</p>
 
     <div class="tw"><table>
-      <thead><tr><th>開關（<code>[global.reply]</code>）</th><th>關掉（或開啟）會怎樣</th><th>需要直連金鑰</th></tr></thead>
+      <thead><tr><th>設定（<code>[global.reply]</code>）</th><th>作用與關閉／啟用後的行為</th><th>需要直連金鑰</th></tr></thead>
       <tbody>
         <tr><td class="m">feedback_enabled</td><td>完成的回覆不再附帶 👍 / 👎 / 🔄 按鈕與評分小字，也不寫入 <code>reply.db</code> 回合快照，並停用 🔄 重新生成</td><td>否</td></tr>
         <tr><td class="m">file_api_enabled</td><td>附件與連結貼文圖片改成 base64 內嵌（附件影音在模態閘擋下，連結貼文影片則直接跳過不下載也不上傳）。這是<strong>營運用</strong>的開關，擋的是機制不是功能</td><td>否</td></tr>
         <tr><td class="m">streaming_enabled</td><td>QA 回覆（含 YouTube Interactions）與 IMAGE / VIDEO 人格化回話改走非串流（<code>stream=False</code>），等完整結果回來後一次貼出，不做即時預覽編輯</td><td>否</td></tr>
+        <tr><td class="m">banned_user_ids</td><td>營運封鎖的 Discord 使用者 ID 清單（預設空陣列）。名單內帳號在路由、<code>defer()</code>、歷史讀取、附件上傳與任何模型呼叫前即被擋下，涵蓋 Gateway 提及／私訊、<code>/ask</code>、<code>/deep_research</code>、<code>/memory regenerate</code>、<code>/memory server catchup</code> 與 👍 / 👎 / 🔄 回饋／重抽按鈕</td><td>否</td></tr>
+        <tr><td class="m">banned_user_notice</td><td>封鎖名單帳號觸發時收到的固定提示文字（支援多行 TOML 字串，自動去除頭尾空白與換行）。公開提醒受每 <code>(channel_id, user_id)</code> 5 分鐘防洗版冷卻節流，回饋與重抽按鈕一律僅本人可見</td><td>否</td></tr>
       </tbody>
     </table></div>
   </section>

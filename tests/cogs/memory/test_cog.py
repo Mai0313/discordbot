@@ -490,3 +490,40 @@ async def test_both_cogs_on_ready_do_not_double_sweep_and_share_git_lifecycle(
         while gen_cog._tasks or mem_cog._tasks:
             await asyncio.gather(*list(gen_cog._tasks), *list(mem_cog._tasks))
     assert not memory_git.is_running
+
+
+async def test_memory_regenerate_blocks_banned_user_before_scheduling_with_anti_flood(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/memory regenerate` blocks banned users before evidence/LLM checks with 5-min anti-flood."""
+    cog = make_memory_cog()
+    cog.config.banned_user_ids = frozenset({USER_ID})
+    cog.config.banned_user_notice = "blocked from memory regen"
+    append_detail(scope=USER_SCOPE, text=DETAIL_EVIDENCE)
+    calls = _record_schedules(monkeypatch=monkeypatch)
+    now = 4000.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+
+    first = _interaction()
+    await MemoryCogs.memory_regenerate.callback(cog, as_interaction(fake=first))
+    assert calls == {}
+    assert first.response.deferred is False
+    assert first.response.sent == [
+        {
+            "content": "blocked from memory regen",
+            "ephemeral": False,
+            "allowed_mentions": first.response.sent[0]["allowed_mentions"],
+        }
+    ]
+
+    now = 4050.0
+    second = _interaction()
+    await MemoryCogs.memory_regenerate.callback(cog, as_interaction(fake=second))
+    assert calls == {}
+    assert second.response.sent[0]["content"] == "blocked from memory regen"
+    assert second.response.sent[0]["ephemeral"] is True
+
+    # Non-LLM read commands (`/memory show`) remain accessible to banned users.
+    show = _interaction()
+    await MemoryCogs.memory_show.callback(cog, as_interaction(fake=show))
+    assert isinstance(show.response.sent[-1]["embed"], Embed)

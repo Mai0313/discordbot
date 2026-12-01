@@ -10,10 +10,12 @@ import contextlib
 from collections.abc import Callable, Awaitable
 
 import logfire
-from nextcord import ButtonStyle, Interaction, HTTPException, TextInputStyle
+from nextcord import ButtonStyle, Interaction, HTTPException, TextInputStyle, AllowedMentions
 from nextcord.ui import View, Button, TextInput, button
 from nextcord.ext import commands
 
+from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import ban_notice_for_user
 from discordbot.utils.logged_ui import LoggedView, LoggedModal
 from discordbot.cogs.gen_reply.feedback_store import (
     FeedbackVote,
@@ -256,19 +258,27 @@ class ReplyFeedbackView(LoggedView):
 
     interaction_failure_log: ClassVar[str] = "Reply feedback button failed"
 
-    def __init__(self, allow_regen: bool = False, on_regen: RegenHandler | None = None) -> None:
+    def __init__(
+        self,
+        allow_regen: bool = False,
+        on_regen: RegenHandler | None = None,
+        config: LLMConfig | None = None,
+    ) -> None:
         """Initializes the persistent view (`timeout=None`) with stable `custom_id`s.
 
         Args:
             allow_regen (bool): Whether to include the `🔄` regenerate button in this row.
             on_regen (RegenHandler | None): Callback invoked when `🔄` is clicked on the globally
                 registered view.
+            config (LLMConfig | None): Optional runtime LLM config supplying the operator ban list;
+                falls back to the live `[global.reply]` config when omitted.
         """
         # `prevent_update=False` keeps nextcord from storing one immortal ViewStore entry per
         # delivered reply; `bot.add_view(ReplyFeedbackView(allow_regen=True, on_regen=...))`
         # registers the single global handler.
         super().__init__(timeout=None, prevent_update=False)
         self._on_regen = on_regen
+        self._config = config
         if not allow_regen:
             for child in list(self.children):
                 if isinstance(child, Button) and child.custom_id == FEEDBACK_REGEN_CUSTOM_ID:
@@ -281,6 +291,21 @@ class ReplyFeedbackView(LoggedView):
         if interaction.message is None or interaction.user is None:
             return
         reply_message_id = interaction.message.id
+        ban_notice = ban_notice_for_user(user_id=interaction.user.id, config=self._config)
+        if ban_notice is not None:
+            logfire.info(
+                "gen_reply feedback blocked banned user",
+                user_id=interaction.user.id,
+                user_name=interaction.user.name,
+                reply_message_id=reply_message_id,
+                channel_id=interaction.channel_id,
+                guild_id=interaction.guild_id,
+                vote=vote,
+            )
+            await interaction.response.send_message(
+                content=ban_notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+            )
+            return
         # `with_message=True` creates a new ephemeral reply instead of editing the public answer.
         await interaction.response.defer(ephemeral=True, with_message=True)
         try:
