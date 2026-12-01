@@ -30,9 +30,9 @@ from nextcord.ext import tasks, commands
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import (
-    ban_notice_for_user,
+    check_ai_access_denial,
     allow_public_ban_notice,
-    reject_banned_slash_interaction,
+    reject_restricted_slash_interaction,
 )
 from discordbot.typings.colors import DISCORD_RED
 from discordbot.utils.mentions import is_addressed_to_bot
@@ -350,10 +350,10 @@ class ReplyGeneratorCogs(commands.Cog):
             question (str): What the user wants to say.
             attachment (Attachment | None): Optional file attached to the invocation.
         """
-        if await reject_banned_slash_interaction(
+        if await reject_restricted_slash_interaction(
             interaction=interaction,
             config=self.config,
-            log_event="gen_reply ask blocked banned user",
+            log_event="gen_reply ask blocked restricted user",
         ):
             return
         await interaction.response.defer()
@@ -373,13 +373,17 @@ class ReplyGeneratorCogs(commands.Cog):
         if not is_addressed_to_bot(message=message, bot_user=self.bot.user):
             return
 
-        ban_notice = ban_notice_for_user(user_id=message.author.id, config=self.config)
-        if ban_notice is not None:
+        denial = await check_ai_access_denial(user_id=message.author.id, config=self.config)
+        if denial is not None:
             should_post = allow_public_ban_notice(
                 channel_id=message.channel.id, user_id=message.author.id
             )
             logfire.info(
-                "gen_reply blocked banned user",
+                "gen_reply blocked banned user"
+                if denial.kind == "ban"
+                else "gen_reply blocked cooled-down user",
+                restriction=denial.kind,
+                remaining_seconds=denial.remaining_seconds,
                 user_id=message.author.id,
                 user_name=message.author.name,
                 display_name=message.author.display_name,
@@ -392,11 +396,13 @@ class ReplyGeneratorCogs(commands.Cog):
             if not should_post:
                 return
             try:
-                await message.reply(content=ban_notice, allowed_mentions=AllowedMentions.none())
+                await message.reply(content=denial.notice, allowed_mentions=AllowedMentions.none())
             except HTTPException as exc:
+                notice_label = "ban notice" if denial.kind == "ban" else "cooldown notice"
                 if not isinstance(exc, NotFound) and is_reply_target_gone(error=exc):
                     logfire.info(
-                        "gen_reply ban notice's message is gone",
+                        f"gen_reply {notice_label}'s message is gone",
+                        restriction=denial.kind,
                         message_id=message.id,
                         channel_id=message.channel.id,
                         user_id=message.author.id,
@@ -406,9 +412,9 @@ class ReplyGeneratorCogs(commands.Cog):
                     return
                 report_discord_failure(
                     error=exc,
-                    not_found_message="gen_reply ban notice's message is gone",
-                    forbidden_message="gen_reply cannot send ban notice in this channel",
-                    other_message="failed to send gen_reply ban notice",
+                    not_found_message=f"gen_reply {notice_label}'s message is gone",
+                    forbidden_message=f"gen_reply cannot send {notice_label} in this channel",
+                    other_message=f"failed to send gen_reply {notice_label}",
                     message_id=message.id,
                     channel_id=message.channel.id,
                     user_id=message.author.id,

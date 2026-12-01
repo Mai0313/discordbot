@@ -5,12 +5,14 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 import asyncio
+from datetime import UTC, datetime, timedelta
 import contextlib
 
 import pytest
 from nextcord import Attachment
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import record_user_cooldown
 from discordbot.cogs.gen_reply import cog as gen_reply_cog
 from discordbot.typings.models import SlowModelSettings, RouteClassification, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
@@ -578,3 +580,67 @@ async def test_ask_blocks_banned_user_before_defer_with_public_then_ephemeral_an
     follow_up_msg.channel.id = first.channel_id
     await cog.on_message(message=as_message(fake=follow_up_msg))
     assert follow_up_msg.replies == []
+
+
+async def test_gateway_and_ask_block_cooled_down_user_with_shared_anti_flood_and_zero_llm_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active cooldown blocks gateway `on_message` and `/ask` before LLM calls, sharing 5-min anti-flood."""
+
+    async def _never(pipeline: ReplyPipeline) -> None:
+        del pipeline
+        raise AssertionError("cooled-down invocation must never reach ReplyPipeline")
+
+    now_mono = 6000.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now_mono)
+
+    ask_first = _interaction()
+    cog = _ask_cog(interaction=ask_first, monkeypatch=monkeypatch, run=_never)
+    cog.config = LLMConfig.model_construct(
+        cooldown_enabled=True, cooldown_notice="下去冷靜\n-# 還剩 {remaining}"
+    )
+
+    now_utc = datetime.now(tz=UTC)
+    await record_user_cooldown(
+        target_user_id=ask_first.user.id,
+        triggered_by_user_id=ask_first.user.id,
+        guild_id=100,
+        channel_id=ask_first.channel_id,
+        source_message_id=1,
+        reply_message_id=2,
+        model="gemini-4-neon",
+        reason="spam",
+        expires_at=now_utc + timedelta(seconds=300),
+        created_at=now_utc,
+    )
+
+    # First gateway mention gets public cooldown notice with remaining duration and zero mentions.
+    msg1 = FakeMessage(content="<@999> ping1", author=FakeAuthor(user_id=ask_first.user.id))
+    msg1.channel.id = ask_first.channel_id
+    await cog.on_message(message=as_message(fake=msg1))
+    assert len(msg1.replies) == 1
+    assert "下去冷靜" in (msg1.replies[0].content or "")
+    assert "還剩" in (msg1.replies[0].content or "")
+
+    # Second gateway mention inside 5-min window stays silent.
+    now_mono = 6020.0
+    msg2 = FakeMessage(content="<@999> ping2", author=FakeAuthor(user_id=ask_first.user.id))
+    msg2.channel.id = ask_first.channel_id
+    await cog.on_message(message=as_message(fake=msg2))
+    assert msg2.replies == []
+
+    # `/ask` in same channel inside 5-min window answers ephemerally before `defer()`.
+    now_mono = 6040.0
+    await cog.ask(ask_first, question="hi", attachment=None)
+    assert ask_first.deferred is False
+    assert len(ask_first.sent) == 1
+    assert "下去冷靜" in ask_first.sent[0]["content"]
+    assert ask_first.sent[0]["ephemeral"] is True
+
+    # After 300 seconds, `/ask` answers publicly again.
+    now_mono = 6310.0
+    ask_second = _interaction()
+    await cog.ask(ask_second, question="hi again", attachment=None)
+    assert ask_second.deferred is False
+    assert ask_second.sent[0]["ephemeral"] is False
+    assert "下去冷靜" in ask_second.sent[0]["content"]

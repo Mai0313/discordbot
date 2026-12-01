@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, NoReturn, cast
 import asyncio
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx2
@@ -12,6 +13,7 @@ from nextcord import Embed, Thread, Permissions, AllowedMentions, PartialMessage
 from sqlalchemy.exc import OperationalError
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import record_user_cooldown
 from discordbot.cogs.research import cog as research_cog
 from discordbot.cogs.research import database as rdb
 from discordbot.utils.timezone import database_now
@@ -1302,3 +1304,50 @@ async def test_deep_research_blocks_banned_user_before_defer_with_public_then_ep
     await cog.deep_research(as_interaction(fake=third), topic="after cooldown")
     assert third.response.deferred is False
     assert third.response.sent[0]["ephemeral"] is False
+
+
+async def test_deep_research_blocks_cooled_down_user_before_defer_with_anti_flood(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/deep_research` blocks cooled-down users before defer with public-then-ephemeral anti-flood."""
+    cog = _research_cog(gemini_api_key="test-key")
+    cog.config.cooldown_enabled = True
+    cog.config.cooldown_notice = "冷靜冷靜\n-# 還剩 {remaining}"
+    now_utc = datetime.now(tz=UTC)
+    await record_user_cooldown(
+        target_user_id=301,
+        triggered_by_user_id=301,
+        guild_id=10,
+        channel_id=405,
+        source_message_id=1,
+        reply_message_id=2,
+        model="gemini-4-neon",
+        reason="spam",
+        expires_at=now_utc + timedelta(seconds=240),
+        created_at=now_utc,
+    )
+    now = 3500.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+
+    channel = text_channel_granting()
+    channel.send = AsyncMock(
+        side_effect=AssertionError("cooled-down user must not post an anchor")
+    )
+
+    first = _ResearchInteraction(channel=channel)
+    first.user = FakeUser(user_id=301)
+    first.channel_id = 405
+    await cog.deep_research(as_interaction(fake=first), topic="AI")
+    assert first.response.deferred is False
+    assert "冷靜冷靜" in (first.response.sent[0]["content"] or "")
+    assert first.response.sent[0]["ephemeral"] is False
+    assert not cog._tasks
+
+    now = 3530.0
+    second = _ResearchInteraction(channel=channel)
+    second.user = FakeUser(user_id=301)
+    second.channel_id = 405
+    await cog.deep_research(as_interaction(fake=second), topic="AI 2")
+    assert second.response.deferred is False
+    assert "冷靜冷靜" in (second.response.sent[0]["content"] or "")
+    assert second.response.sent[0]["ephemeral"] is True

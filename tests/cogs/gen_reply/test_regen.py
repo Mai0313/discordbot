@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 import asyncio
 from pathlib import Path
+from datetime import UTC, datetime, timedelta
 from collections.abc import AsyncIterator
 
 import pytest
@@ -11,6 +12,7 @@ from sqlalchemy import select
 from nextcord.ui import Button
 from openai.types.responses import ResponseStreamEvent
 
+from discordbot.utils.ai_ban import record_user_cooldown
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings, RouteClassification
 from discordbot.cogs.gen_reply.turn_state import current_answer_streamer
@@ -809,4 +811,41 @@ async def test_regen_rejects_banned_user_before_db_lock_or_llm(
     assert click.response.deferred is True
     assert click.response.deferred_ephemeral is True
     assert [edit["content"] for edit in click.edits] == ["banned from regen"]
+    assert _recorded(cog).responses.create_models == []
+
+
+async def test_regen_rejects_cooled_down_user_ephemerally_without_db_lock_or_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`🔄` refuses cooled-down users ephemerally before loading regen chain or calling LLM."""
+    cog = _cog()
+    cog.config.cooldown_enabled = True
+    cog.config.cooldown_notice = "冷靜一下\n-# 還剩 {remaining}"
+    now = datetime.now(tz=UTC)
+    await record_user_cooldown(
+        target_user_id=100,
+        triggered_by_user_id=100,
+        guild_id=10,
+        channel_id=20,
+        source_message_id=1,
+        reply_message_id=2,
+        model="gemini-4-neon",
+        reason="spam",
+        expires_at=now + timedelta(seconds=180),
+        created_at=now,
+    )
+
+    async def fail_turn(**_kwargs: object) -> object:
+        raise AssertionError("cooled-down regen click must not load turn or run regen")
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.regen.load_reply_turn", fail_turn)
+    monkeypatch.setattr("discordbot.cogs.gen_reply.regen.load_regen_chain_state", fail_turn)
+
+    click = _regen_interaction(reply_message_id=3102, user_id=100)
+    await cog.regenerator.handle(interaction=as_interaction(fake=click))
+
+    assert click.response.deferred is True
+    assert click.response.deferred_ephemeral is True
+    assert len(click.edits) == 1
+    assert "冷靜一下" in click.edits[0]["content"]
     assert _recorded(cog).responses.create_models == []

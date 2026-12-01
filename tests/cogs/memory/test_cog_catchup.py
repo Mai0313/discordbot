@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 from openai import OpenAIError
@@ -12,6 +12,7 @@ from nextcord import Embed, TextChannel
 from pydantic import BaseModel
 from nextcord.utils import utcnow
 
+from discordbot.utils.ai_ban import record_user_cooldown
 from discordbot.typings.colors import DISCORD_RED, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.typings.models import ModelSettings
 from discordbot.cogs.memory.cog import MemoryCogs, _catchup_tasks
@@ -439,5 +440,45 @@ async def test_catchup_blocks_banned_user_before_history_cooldown_or_llm(
     second = _CatchupInteraction(channel=_channel(messages=[_member_message("週五打瓦")]))
     await MemoryCogs.memory_server_catchup.callback(cog, as_interaction(fake=second))
     assert second.response.sent[0]["content"] == "blocked from catchup"
+    assert second.response.sent[0]["ephemeral"] is True
+    assert client.responses.parse_bodies == []
+
+
+async def test_catchup_blocks_cooled_down_user_before_history_cooldown_or_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/memory server catchup` blocks cooled-down users before channel/LLM with anti-flood."""
+    writer, client = _writer(notes=("should never run",), draft=None)
+    cog = _cog(writer=writer)
+    cog.config.cooldown_enabled = True
+    cog.config.cooldown_notice = "冷靜一下\n-# 還剩 {remaining}"
+    now_utc = datetime.now(tz=UTC)
+    await record_user_cooldown(
+        target_user_id=1,
+        triggered_by_user_id=1,
+        guild_id=10,
+        channel_id=20,
+        source_message_id=1,
+        reply_message_id=2,
+        model="gemini-4-neon",
+        reason="spam",
+        expires_at=now_utc + timedelta(seconds=300),
+        created_at=now_utc,
+    )
+    now = 5500.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+
+    first = _CatchupInteraction(channel=_channel(messages=[_member_message("週五打瓦")]))
+    await MemoryCogs.memory_server_catchup.callback(cog, as_interaction(fake=first))
+    assert first.response.deferred is False
+    assert "冷靜一下" in (first.response.sent[0]["content"] or "")
+    assert first.response.sent[0]["ephemeral"] is False
+    assert client.responses.parse_bodies == []
+    assert not catchup_on_cooldown(scope=SCOPE)
+
+    now = 5530.0
+    second = _CatchupInteraction(channel=_channel(messages=[_member_message("週五打瓦")]))
+    await MemoryCogs.memory_server_catchup.callback(cog, as_interaction(fake=second))
+    assert "冷靜一下" in (second.response.sent[0]["content"] or "")
     assert second.response.sent[0]["ephemeral"] is True
     assert client.responses.parse_bodies == []
