@@ -18,7 +18,7 @@ An answer can stop partway, most often because the provider's content filter cut
 
 Finished replies also carry 👍 and 👎 feedback buttons underneath so anyone can rate the answer; clicking again cancels the rating, switching overwrites it, and a 👎 asks for a short reason (either optional quick buttons with a free-text form under 其他 or a short free-text form) visible only to the person who clicked. Normal text replies in a server or DM (not `/ask`, image, or video replies) also carry a 🔄 button so the original asker can regenerate the answer in place, replacing the old reply once the new one lands; normally a reply can be regenerated once, or across the remaining configured candidate models when multiple candidates are active.
 
-Operator-banned accounts receive a fixed notice instead of AI replies. I can also place someone who persistently spams or abuses me on a temporary AI cooldown, during which they receive a cooldown notice with the remaining time instead of AI replies or feedback actions.
+Operator-banned accounts (permanent or temporary) receive a refusal notice (including any recorded reason and remaining time for temporary bans) instead of AI replies or feedback actions. Someone who spams, disrupts the chat, or rapidly spams feedback/regenerate buttons can also be placed on a temporary AI cooldown, during which they receive a cooldown notice with the reason and remaining time instead of AI replies or feedback actions.
 
 ### Links I open on my own
 

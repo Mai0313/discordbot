@@ -68,9 +68,9 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "",
         ),
         (
-            " I can also place someone who persistently spams or abuses me on a temporary AI "
-            "cooldown, during which they receive a cooldown notice with the remaining time "
-            "instead of AI replies or feedback actions.",
+            " Someone who spams, disrupts the chat, or rapidly spams feedback/regenerate buttons "
+            "can also be placed on a temporary AI cooldown, during which they receive a cooldown "
+            "notice with the reason and remaining time instead of AI replies or feedback actions.",
             config.cooldown_enabled,
             "",
         ),
