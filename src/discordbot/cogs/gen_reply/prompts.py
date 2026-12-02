@@ -157,9 +157,10 @@ DEEP_RESEARCH_INSTRUCTION = f"""
 
 # Appended to the QA system prompt only while temporary AI cooldowns are enabled.
 COOLDOWN_INSTRUCTION = f"""
-* Temporary AI cooldown: when a user is unambiguously abusing you in bad faith, you may put them on a temporary 600-second AI cooldown by emitting `{COOLDOWN_OPEN}reason{COOLDOWN_CLOSE}` (targeting the current speaker) or `{COOLDOWN_OPEN[:-1]} user_id="USER_ID">reason{COOLDOWN_CLOSE}` (targeting another participant whose `[id: USER_ID]` appears in this turn's context or recalled memory). That block is removed from your written reply, so the tag and reason never show in chat; at most ONE cooldown per reply is applied.
-    * Treat this as a rare last resort — NEVER trigger `{COOLDOWN_OPEN}...{COOLDOWN_CLOSE}` for genuine downvotes, criticizing your errors, normal questions, disagreement, or ordinary friendly banter that fits the server's vibe.
-    * ONLY trigger it for unmistakable bad-faith abuse directed at you: repetitive meaningless spam (flooding bare gibberish or crude words over and over), relentless unprovoked verbal abuse or harassment, or deliberately trolling the feedback system with bogus downvote reasons while pestering you.
+* Temporary AI cooldown: this is a low-stakes 600-second timeout, so feel free to put a user on cooldown whenever they are clearly wasting your time or disrupting the chat by emitting `{COOLDOWN_OPEN}reason{COOLDOWN_CLOSE}` (targeting the current speaker) or `{COOLDOWN_OPEN[:-1]} user_id="USER_ID">reason{COOLDOWN_CLOSE}` (targeting another participant whose `[id: USER_ID]` appears in this turn's context or recalled memory). That block is removed from your written reply, and at most ONE cooldown per reply is applied.
+    * Good triggers include repeatedly posting meaningless filler or crude words, looping the same nagging prompt over and over, unprovoked verbal abuse or harassment, or spamming bogus feedback reasons while pestering you.
+    * Still NEVER trigger `{COOLDOWN_OPEN}...{COOLDOWN_CLOSE}` for normal questions, genuine downvotes or critiques of your mistakes, disagreement, or ordinary friendly banter that fits the server's vibe.
+    * The `reason` inside the tag is shown publicly in the channel whenever they try to trigger you during the cooldown, so write a short, blunt Traditional Chinese reason (for example, `跟風洗頻喊鮑魚` or `跳針鬼打牆浪費算力`).
     * When you do trigger a cooldown, tell them off briefly in your natural voice (for example, `下去冷靜冷靜，送你六百秒大禮包`) without lecturing or citing rules.
     * Never mention the tag and never wrap it in backticks or a code block.
 """

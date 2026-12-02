@@ -147,7 +147,10 @@ class ReplyGeneratorCogs(commands.Cog):
         # Register once regardless of `feedback_enabled` so buttons on earlier replies keep working.
         self.bot.add_view(
             ReplyFeedbackView(
-                allow_regen=True, on_regen=self.regenerator.handle, config=self.config
+                allow_regen=True,
+                on_regen=self.regenerator.handle,
+                config=self.config,
+                bot=self.bot,
             )
         )
         memory_git.start()

@@ -25,9 +25,14 @@ from nextcord.ext import commands
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import (
+    BUTTON_SPAM_COOLDOWN_REASON,
+    is_bot_owner,
+    record_button_press,
     record_access_denial,
     check_ai_access_denial,
     interaction_channel_id,
+    render_restriction_notice,
+    persist_button_spam_cooldown,
 )
 from discordbot.typings.models import SlowModelSettings
 from discordbot.utils.reactions import ReactionStatusChain
@@ -162,6 +167,34 @@ class ReplyRegenerator(BaseModel):
                     content="regen",
                     notice_sent="ephemeral",
                     remaining_seconds=denial.remaining_seconds,
+                )
+                return
+            if (
+                self.config.cooldown_enabled
+                and not await is_bot_owner(bot=self.bot, user_id=interaction.user.id)
+                and record_button_press(user_id=interaction.user.id)
+            ):
+                notice = render_restriction_notice(
+                    template=self.config.cooldown_notice,
+                    reason=BUTTON_SPAM_COOLDOWN_REASON,
+                    remaining_seconds=self.config.cooldown_seconds,
+                )
+                logfire.info(
+                    "gen_reply regen button spam cooldown triggered",
+                    user_id=interaction.user.id,
+                    user_name=interaction.user.name,
+                    reply_message_id=reply_message_id,
+                    channel_id=interaction.channel_id,
+                    guild_id=interaction.guild_id,
+                    cooldown_seconds=self.config.cooldown_seconds,
+                )
+                await interaction.edit_original_message(content=notice)
+                await persist_button_spam_cooldown(
+                    interaction=interaction,
+                    surface="regen_button",
+                    reply_message_id=reply_message_id,
+                    content="regen",
+                    cooldown_seconds=self.config.cooldown_seconds,
                 )
                 return
             refusal = await self._validate_access(
