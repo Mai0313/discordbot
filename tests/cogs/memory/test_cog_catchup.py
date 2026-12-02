@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from nextcord.utils import utcnow
 
-from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.typings.colors import DISCORD_RED, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.typings.models import ModelSettings
 from discordbot.cogs.memory.cog import MemoryCogs, _catchup_tasks
@@ -425,8 +425,10 @@ async def test_catchup_blocks_banned_user_before_history_cooldown_or_llm(
     """`/memory server catchup` blocks banned users before channel/cooldown/LLM with anti-flood."""
     writer, client = _writer(notes=("should never run",), draft=None)
     cog = _cog(writer=writer)
-    cog.config.banned_user_ids = frozenset({1})
     cog.config.banned_user_notice = "blocked from catchup"
+    await record_user_restriction(
+        target_user_id=1, kind="ban", source="operator", reason="洗頻", expires_at=None
+    )
     now = 5000.0
     monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
 
@@ -464,8 +466,10 @@ async def test_catchup_blocks_cooled_down_user_before_history_cooldown_or_llm(
     cog.config.cooldown_enabled = True
     cog.config.cooldown_notice = "冷靜一下\n-# 還剩 {remaining}"
     now_utc = datetime.now(tz=UTC)
-    await record_user_cooldown(
+    await record_user_restriction(
         target_user_id=1,
+        kind="cooldown",
+        source="ai",
         triggered_by_user_id=1,
         guild_id=10,
         channel_id=20,

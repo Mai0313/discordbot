@@ -49,8 +49,14 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     assert config.global_config.reply.file_api_enabled is True
     assert config.global_config.reply.streaming_enabled is True
     assert config.global_config.reply.feedback_enabled is True
-    assert config.global_config.reply.banned_user_ids == []
-    assert config.global_config.reply.banned_user_notice == "懶得理你 你已經被禁止使用 AI 功能"
+    assert (
+        config.global_config.reply.banned_user_notice
+        == "好了啦下去 你已經被永久禁用 AI 功能\n\n-# 原因: {reason}"
+    )
+    assert (
+        config.global_config.reply.temp_banned_user_notice
+        == "好了啦下去 你已被暫時禁用 AI 功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+    )
     assert config.global_config.models.image == "gemini-nano-banana-2.1"
     assert config.global_config.models.video == "gemini-omni-1.2-flash"
     assert config.global_config.models.music == "lyria-3.5"
@@ -151,16 +157,12 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         '[global.emojis]\nunknown_emoji = "x"\n',
         "[global.reply]\nanswer_streaming_enabled = false\n",
         "[global.reply]\nslow_model_blind_test_enabled = true\n",
-        "[global.reply]\nbanned_user_ids = [true]\n",
-        "[global.reply]\nbanned_user_ids = [false]\n",
-        "[global.reply]\nbanned_user_ids = [0]\n",
-        "[global.reply]\nbanned_user_ids = [-42]\n",
-        '[global.reply]\nbanned_user_ids = ["123"]\n',
-        "[global.reply]\nbanned_user_ids = [12.5]\n",
-        "[global.reply]\nbanned_user_ids = 123\n",
+        "[global.reply]\nbanned_user_ids = [123]\n",
         '[global.reply]\nbanned_user_notice = ""\n',
         '[global.reply]\nbanned_user_notice = "   "\n',
         '[global.reply]\nbanned_user_notice = """\n   \n"""\n',
+        '[global.reply]\ntemp_banned_user_notice = ""\n',
+        '[global.reply]\ntemp_banned_user_notice = "   "\n',
         '[global.models]\nunknown_tier = "x"\n',
         '[global.models]\nimage = "   "\n',
         '[global.models]\ntriage = { name = "gemini-3.5-flash-lite", effort = "minimal", extra = 1 }\n',
@@ -191,16 +193,12 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "emojis",
         "reply",
         "removed-blind-test-flag",
-        "reply-ban-id-true",
-        "reply-ban-id-false",
-        "reply-ban-id-zero",
-        "reply-ban-id-negative",
-        "reply-ban-id-string",
-        "reply-ban-id-float",
-        "reply-ban-id-scalar",
+        "removed-banned-user-ids",
         "reply-ban-notice-empty",
         "reply-ban-notice-spaces",
         "reply-ban-notice-multiline-blank",
+        "reply-temp-ban-notice-empty",
+        "reply-temp-ban-notice-spaces",
         "models-extra",
         "models-blank-name",
         "reasoning-model-extra",
@@ -334,17 +332,23 @@ def test_operational_consumers_read_local_config_overrides(
     assert parsed.dir == str(usage_dir)
 
 
-def test_banned_user_config_deduplicates_ids_and_strips_toml_multiline_notice(
+def test_restriction_notices_strip_toml_multiline_outer_newlines_and_reject_blank(
     bot_config_isolated: Path,
 ) -> None:
-    """`banned_user_ids` deduplicates in order and multiline TOML notices strip outer newlines."""
+    """Multiline TOML restriction notices strip outer newlines and reject blank values."""
     bot_config_isolated.write_text(
         data=(
             "[global.reply]\n"
-            "banned_user_ids = [300, 100, 300, 200, 100]\n"
             'banned_user_notice = """\n'
-            "懶得理你 你已經被禁止使用 AI 功能\n"
-            "有其他疑問請聯繫管理員\n"
+            "好了啦下去 你已經被永久禁用 AI 功能\n"
+            "\n"
+            "-# 原因: {reason}\n"
+            '"""\n'
+            'temp_banned_user_notice = """\n'
+            "好了啦下去 你已被暫時禁用 AI 功能\n"
+            "\n"
+            "-# 原因: {reason}\n"
+            "-# 還剩 {remaining}\n"
             '"""\n'
         ),
         encoding="utf-8",
@@ -352,29 +356,23 @@ def test_banned_user_config_deduplicates_ids_and_strips_toml_multiline_notice(
     clear_bot_config_cache()
 
     config = load_bot_config()
-    assert config.global_config.reply.banned_user_ids == [300, 100, 200]
     assert (
         config.global_config.reply.banned_user_notice
-        == "懶得理你 你已經被禁止使用 AI 功能\n有其他疑問請聯繫管理員"
+        == "好了啦下去 你已經被永久禁用 AI 功能\n\n-# 原因: {reason}"
+    )
+    assert (
+        config.global_config.reply.temp_banned_user_notice
+        == "好了啦下去 你已被暫時禁用 AI 功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
     )
 
     llm_config = LLMConfig()
-    assert llm_config.banned_user_ids == frozenset({100, 200, 300})
-    assert (
-        llm_config.banned_user_notice
-        == "懶得理你 你已經被禁止使用 AI 功能\n有其他疑問請聯繫管理員"
-    )
+    assert llm_config.banned_user_notice == config.global_config.reply.banned_user_notice
+    assert llm_config.temp_banned_user_notice == config.global_config.reply.temp_banned_user_notice
 
-    # Explicit kwargs accept list, set, or frozenset and reject invalid entries.
-    assert LLMConfig(banned_user_ids=[42, 42]).banned_user_ids == frozenset({42})
-    assert LLMConfig(banned_user_ids={7, 8}).banned_user_ids == frozenset({7, 8})
-    assert LLMConfig(banned_user_ids=frozenset({9})).banned_user_ids == frozenset({9})
-    with pytest.raises(ValidationError):
-        LLMConfig(banned_user_ids=[True])
-    with pytest.raises(ValidationError):
-        LLMConfig(banned_user_ids=[0])
     with pytest.raises(ValidationError):
         LLMConfig(banned_user_notice="   \n  ")
+    with pytest.raises(ValidationError):
+        LLMConfig(temp_banned_user_notice="   \n  ")
 
 
 def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
@@ -386,7 +384,10 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
     assert reply.feedback_context_enabled is True
     assert reply.cooldown_enabled is True
     assert reply.cooldown_seconds == 600
-    assert reply.cooldown_notice == "下去冷靜冷靜 六百秒還沒到\n\n-# 還剩 {remaining}"
+    assert (
+        reply.cooldown_notice
+        == "下去冷靜冷靜 六百秒還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+    )
 
     default_llm = LLMConfig()
     assert default_llm.feedback_context_enabled is True

@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.cogs.research import cog as research_cog
 from discordbot.cogs.research import database as rdb
 from discordbot.utils.timezone import database_now
@@ -1269,8 +1269,10 @@ async def test_deep_research_blocks_banned_user_before_defer_with_public_then_ep
     """`/deep_research` blocks banned users before key/access checks and `defer()` with 5-min anti-flood."""
     # Even without a Gemini key, banned users receive the ban notice rather than the disabled notice.
     cog = _research_cog(gemini_api_key="")
-    cog.config.banned_user_ids = frozenset({300})
     cog.config.banned_user_notice = "blocked from research"
+    await record_user_restriction(
+        target_user_id=300, kind="ban", source="operator", reason="洗頻", expires_at=None
+    )
     now = 3000.0
     monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
 
@@ -1326,8 +1328,10 @@ async def test_deep_research_blocks_cooled_down_user_before_defer_with_anti_floo
     cog.config.cooldown_enabled = True
     cog.config.cooldown_notice = "冷靜冷靜\n-# 還剩 {remaining}"
     now_utc = datetime.now(tz=UTC)
-    await record_user_cooldown(
+    await record_user_restriction(
         target_user_id=301,
+        kind="cooldown",
+        source="ai",
         triggered_by_user_id=301,
         guild_id=10,
         channel_id=405,

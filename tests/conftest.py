@@ -54,7 +54,7 @@ for name in list(os.environ):
         del os.environ[name]
 
 from discordbot.utils.lru import BoundedLRU  # noqa: E402 -- `.env` must be off first
-from discordbot.utils.ai_ban import reset_ban_notice_cooldown  # noqa: E402 -- `.env` must be off first
+from discordbot.utils.ai_ban import reset_ban_notice_cooldown, reset_button_spam_tracker  # noqa: E402 -- `.env` must be off first
 from discordbot.utils.model_pricing import _LoadedTable  # noqa: E402 -- `.env` must be off first
 from discordbot.services.memory.git_history import memory_git  # noqa: E402 -- `.env` must be off first
 
@@ -270,6 +270,14 @@ def ban_notice_cooldown_reset() -> Iterator[None]:
     reset_ban_notice_cooldown()
     yield
     reset_ban_notice_cooldown()
+
+
+@pytest.fixture(autouse=True)
+def button_spam_tracker_reset() -> Iterator[None]:
+    """Starts and ends each test with an empty button-spam sliding-window tracker."""
+    reset_button_spam_tracker()
+    yield
+    reset_button_spam_tracker()
 
 
 @pytest.fixture(autouse=True)
