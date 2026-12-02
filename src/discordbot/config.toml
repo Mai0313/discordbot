@@ -63,16 +63,26 @@ feedback_context_enabled = true
 cooldown_enabled = true
 # Duration in seconds of a model-triggered temporary AI cooldown.
 cooldown_seconds = 600
-# Notice shown to users under an active temporary AI cooldown (`{remaining}` is substituted at send time).
+# Notice shown to users under an active temporary AI cooldown (`{reason}` and `{remaining}` are substituted at send time).
 cooldown_notice = """
 下去冷靜冷靜 六百秒還沒到
 
+-# 原因: {reason}
 -# 還剩 {remaining}
 """
-# Operator-managed Discord user IDs blocked from AI replies, /ask, /deep_research, LLM memory commands, and reply feedback buttons.
-banned_user_ids = []
-# Notice shown to banned users (supports multiline TOML strings; leading/trailing whitespace is stripped).
-banned_user_notice = "懶得理你 你已經被禁止使用 AI 功能"
+# Notice shown to permanently banned users (`{reason}` line is omitted when absent).
+banned_user_notice = """
+好了啦下去 你已經被永久禁用 AI 功能
+
+-# 原因: {reason}
+"""
+# Notice shown to temporarily banned users (`{reason}` and `{remaining}` are substituted at send time).
+temp_banned_user_notice = """
+好了啦下去 你已被暫時禁用 AI 功能
+
+-# 原因: {reason}
+-# 還剩 {remaining}
+"""
 
 [global.models]
 # Media, TTS, and deep-research model identifiers (no reasoning effort).

@@ -7,9 +7,9 @@ from discordbot.typings.config import (
     DEFAULT_COOLDOWN_NOTICE,
     DEFAULT_COOLDOWN_SECONDS,
     DEFAULT_BANNED_USER_NOTICE,
+    DEFAULT_TEMP_BANNED_USER_NOTICE,
     load_bot_config,
     validate_positive_int,
-    validate_banned_user_ids,
 )
 
 
@@ -124,8 +124,8 @@ class LLMConfig(BaseModel):
     cooldown_notice: str = Field(
         default=DEFAULT_COOLDOWN_NOTICE,
         description=(
-            "Notice sent to users under an active temporary AI cooldown (`{remaining}` is "
-            "substituted with the formatted remaining duration)."
+            "Notice sent to users under an active temporary AI cooldown (`{reason}` and "
+            "`{remaining}` are substituted at send time)."
         ),
     )
     file_api_enabled: bool = Field(
@@ -145,25 +145,20 @@ class LLMConfig(BaseModel):
             "finished without live preview edits."
         ),
     )
-    banned_user_ids: frozenset[int] = Field(
-        default_factory=frozenset,
-        description=(
-            "Discord user IDs blocked from AI replies, `/ask`, `/deep_research`, "
-            "`/memory regenerate`, `/memory server catchup`, and reply feedback/regeneration buttons."
-        ),
-    )
     banned_user_notice: str = Field(
         default=DEFAULT_BANNED_USER_NOTICE,
         description=(
-            "Notice sent to banned users when AI entry points or feedback buttons refuse them."
+            "Notice sent to permanently banned users when AI entry points or feedback buttons "
+            "refuse them."
         ),
     )
-
-    @field_validator("banned_user_ids", mode="before")
-    @classmethod
-    def _validate_banned_user_ids(cls, value: object) -> frozenset[int]:
-        """Normalizes list/set/frozenset inputs while rejecting booleans and non-positive IDs."""
-        return frozenset(validate_banned_user_ids(value=value))
+    temp_banned_user_notice: str = Field(
+        default=DEFAULT_TEMP_BANNED_USER_NOTICE,
+        description=(
+            "Notice sent to temporarily banned users when AI entry points or feedback buttons "
+            "refuse them."
+        ),
+    )
 
     @field_validator("cooldown_seconds", mode="before")
     @classmethod
@@ -171,7 +166,7 @@ class LLMConfig(BaseModel):
         """Rejects booleans and non-positive integers for `cooldown_seconds`."""
         return validate_positive_int(value=value)
 
-    @field_validator("banned_user_notice", "cooldown_notice")
+    @field_validator("banned_user_notice", "temp_banned_user_notice", "cooldown_notice")
     @classmethod
     def _validate_non_blank_notice(cls, value: str) -> str:
         """Strips surrounding whitespace and rejects blank notices."""
@@ -201,8 +196,8 @@ class LLMConfig(BaseModel):
             "cooldown_notice": reply.cooldown_notice,
             "file_api_enabled": reply.file_api_enabled,
             "answer_streaming_enabled": reply.streaming_enabled,
-            "banned_user_ids": frozenset(reply.banned_user_ids),
             "banned_user_notice": reply.banned_user_notice,
+            "temp_banned_user_notice": reply.temp_banned_user_notice,
         }
         return {**defaults, **data}
 

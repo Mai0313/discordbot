@@ -14,9 +14,8 @@ import contextlib
 from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
 import logfire
-from nextcord import User, Object, Message, AllowedMentions
+from nextcord import Message, AllowedMentions
 from pydantic import Field, BaseModel, ConfigDict
-from nextcord.ext import commands
 from openai.types.responses import Response, ResponseStreamEvent
 from openai.types.responses.response_input_param import ResponseInputParam, EasyInputMessageParam
 from openai.types.responses.response_input_file_param import ResponseInputFileParam
@@ -24,7 +23,7 @@ from openai.types.responses.response_input_text_param import ResponseInputTextPa
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import get_active_cooldown, record_user_cooldown
+from discordbot.utils.ai_ban import is_bot_owner, get_active_restriction, record_user_restriction
 from discordbot.typings.memory import MemoryWriteSummary
 from discordbot.typings.models import ModelSettings, SlowModelSettings
 from discordbot.utils.discord_errors import report_discord_failure
@@ -265,30 +264,6 @@ def count_media_parts(answer_input: ResponseInputParam) -> int:
             continue
         total += sum(1 for part in content if part["type"] in ("input_file", "input_image"))
     return total
-
-
-async def _is_bot_owner(bot: commands.Bot, user_id: int) -> bool:
-    """Returns whether `user_id` is a bot owner, failing safe (True) if owner lookup raises."""
-    owner_id = getattr(bot, "owner_id", None)
-    if isinstance(owner_id, int) and not isinstance(owner_id, bool) and user_id == owner_id:
-        return True
-    owner_ids = getattr(bot, "owner_ids", None)
-    if owner_ids and user_id in owner_ids:
-        return True
-    is_owner = getattr(bot, "is_owner", None)
-    if is_owner is None:
-        return False
-    try:
-        return bool(await is_owner(user=cast("User", Object(id=user_id))))
-    except Exception as exc:
-        # Broad on purpose: fail safe on lookup failure so a bot owner is never cooled down.
-        logfire.warn(
-            "gen_reply cooldown owner check failed; skipping cooldown conservatively",
-            user_id=user_id,
-            error_type=type(exc).__name__,
-            _exc_info=exc,
-        )
-        return True
 
 
 def memory_report_for(
@@ -1106,7 +1081,7 @@ class AnswerTurn(BaseModel):
                 message_id=self.message.id,
             )
             return
-        if await _is_bot_owner(bot=self.toolkit.bot, user_id=target_id):
+        if await is_bot_owner(bot=self.toolkit.bot, user_id=target_id):
             logfire.info(
                 "gen_reply user cooldown skipped",
                 reason="owner",
@@ -1115,39 +1090,43 @@ class AnswerTurn(BaseModel):
                 message_id=self.message.id,
             )
             return
-        if target_id in self.config.banned_user_ids:
-            logfire.info(
-                "gen_reply user cooldown skipped",
-                reason="banned",
-                target_user_id=target_id,
-                triggered_by_user_id=self.message.author.id,
-                message_id=self.message.id,
-            )
-            return
         now = datetime.now(tz=UTC)
         try:
-            existing = await get_active_cooldown(user_id=target_id, now=now)
+            existing = await get_active_restriction(
+                user_id=target_id, include_cooldown=True, now=now
+            )
             if existing is not None:
-                logfire.info(
-                    "gen_reply user cooldown skipped",
-                    reason="already_active",
-                    target_user_id=target_id,
-                    triggered_by_user_id=self.message.author.id,
-                    message_id=self.message.id,
-                    remaining_seconds=existing.remaining_seconds,
-                )
+                if existing.kind == "ban":
+                    logfire.info(
+                        "gen_reply user cooldown skipped",
+                        reason="banned",
+                        target_user_id=target_id,
+                        triggered_by_user_id=self.message.author.id,
+                        message_id=self.message.id,
+                    )
+                else:
+                    logfire.info(
+                        "gen_reply user cooldown skipped",
+                        reason="already_active",
+                        target_user_id=target_id,
+                        triggered_by_user_id=self.message.author.id,
+                        message_id=self.message.id,
+                        remaining_seconds=existing.remaining_seconds,
+                    )
                 return
             expires_at = now + timedelta(seconds=self.config.cooldown_seconds)
             reply_message_id = streamer.last_reply.id if streamer.last_reply is not None else None
-            await record_user_cooldown(
+            await record_user_restriction(
                 target_user_id=target_id,
+                kind="cooldown",
+                source="ai",
+                reason=cooldown.reason,
                 triggered_by_user_id=self.message.author.id,
                 guild_id=self.surface.guild_id,
                 channel_id=self.message.channel.id,
                 source_message_id=self.message.id,
                 reply_message_id=reply_message_id,
                 model=model_name,
-                reason=cooldown.reason,
                 expires_at=expires_at,
                 created_at=now,
             )

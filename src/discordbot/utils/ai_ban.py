@@ -1,21 +1,23 @@
-"""Operator AI ban checks, temporary user cooldown persistence, access-denial audit log, and public-notice anti-flood.
+"""Unified AI ban/cooldown persistence, refusal notices, button-spam tracking, and access-denial audit log.
 
-Owns the `user_cooldown` and `access_denial` tables in `data/database/reply.db` so every cog
-enforcing AI access restrictions can read active cooldowns and record blocked attempts without
+Owns the `user_restriction` and `access_denial` tables in `data/database/reply.db` so every cog
+enforcing AI access restrictions can read active bans/cooldowns and record blocked attempts without
 importing across peer cogs. Omits `from __future__ import annotations` so SQLAlchemy resolves
 `Mapped[datetime]` at class-build time without ruff's `TC` rules hiding `datetime` under
 `TYPE_CHECKING`.
 """
 
+import re
 import math
 from time import monotonic
-from typing import Any, Final, Literal
-from datetime import UTC, datetime
+from typing import Any, Final, Literal, cast
+from datetime import UTC, datetime, timedelta
+from collections import deque
 
 import logfire
-from nextcord import Interaction, AllowedMentions
+from nextcord import User, Object, Interaction, AllowedMentions
 from pydantic import Field, BaseModel, PrivateAttr
-from sqlalchemy import Text, Index, Integer, DateTime, select
+from sqlalchemy import Text, Index, Integer, DateTime, or_, and_, case, select
 from nextcord.ext import commands
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 
@@ -27,9 +29,18 @@ from discordbot.utils.sqlite_config import open_reply_session
 
 BAN_PUBLIC_NOTICE_COOLDOWN_SECONDS: Final[float] = 300.0
 BAN_NOTICE_CACHE_MAX_ENTRIES: Final[int] = 4096
+BUTTON_SPAM_WINDOW_SECONDS: Final[float] = 60.0
+BUTTON_SPAM_MAX_PRESSES: Final[int] = 6
+BUTTON_SPAM_CACHE_MAX_ENTRIES: Final[int] = 4096
+BUTTON_SPAM_COOLDOWN_REASON: Final[str] = "短時間狂戳評分按鈕洗頻"
 ACCESS_DENIAL_CONTENT_MAX_CHARS: Final[int] = 2000
 
-AccessRestriction = Literal["ban", "cooldown"]
+_NOTICE_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"\{reason\}|\{remaining\}")
+
+RestrictionKind = Literal["ban", "cooldown"]
+RestrictionSource = Literal["operator", "ai", "button_spam"]
+RestrictionStatus = Literal["active", "expired", "revoked"]
+AccessRestriction = RestrictionKind
 AccessDenialSurface = Literal[
     "gateway",
     "ask",
@@ -42,28 +53,42 @@ AccessDenialSurface = Literal[
 AccessDenialNotice = Literal["public", "ephemeral", "suppressed"]
 
 
+def _utc_now() -> datetime:
+    """Returns the current UTC timestamp for `user_restriction` ORM defaults."""
+    return datetime.now(tz=UTC)
+
+
 class Base(DeclarativeBase):
     """Base class for AI access-restriction tables stored in `reply.db`."""
 
 
-class UserCooldownRow(Base):
-    """One model-triggered temporary AI cooldown persisted in `reply.db`."""
+class UserRestrictionRow(Base):
+    """One permanent ban, temporary ban, or temporary AI cooldown persisted in `reply.db`."""
 
-    __tablename__ = "user_cooldown"
+    __tablename__ = "user_restriction"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     target_user_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    triggered_by_user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    triggered_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     guild_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    channel_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    source_message_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    channel_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     reply_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    model: Mapped[str] = mapped_column(Text, nullable=False)
-    reason: Mapped[str] = mapped_column(Text, nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
 
-    __table_args__ = (Index("ix_user_cooldown_target_expires", "target_user_id", "expires_at"),)
+    __table_args__ = (
+        Index("ix_user_restriction_target_active", "target_user_id", "revoked_at", "expires_at"),
+        Index("ix_user_restriction_kind_active", "kind", "revoked_at", "expires_at"),
+    )
 
 
 class AccessDenialRow(Base):
@@ -93,45 +118,73 @@ class AccessDenialRow(Base):
     )
 
 
-class ActiveCooldown(BaseModel):
-    """An active temporary AI cooldown row normalized to UTC with remaining duration."""
+class ActiveRestriction(BaseModel):
+    """A `user_restriction` row normalized to UTC with computed status and remaining duration."""
 
-    id: int = Field(..., description="Primary key of the active `user_cooldown` row.")
-    target_user_id: int = Field(..., description="Discord user ID currently under cooldown.")
-    triggered_by_user_id: int = Field(
-        ..., description="Discord user ID whose message triggered the cooldown."
+    id: int = Field(..., description="Primary key of the `user_restriction` row.")
+    target_user_id: int = Field(..., description="Discord user ID targeted by this restriction.")
+    kind: RestrictionKind = Field(..., description="Restriction category (`ban` or `cooldown`).")
+    source: RestrictionSource = Field(
+        ..., description="Origin of the restriction (`operator`, `ai`, or `button_spam`)."
+    )
+    reason: str | None = Field(
+        default=None, description="Public short reason rendered in Discord refusal notices."
+    )
+    comment: str | None = Field(
+        default=None,
+        description="Internal operator audit memo (never displayed in Discord notices).",
+    )
+    triggered_by_user_id: int | None = Field(
+        default=None, description="Discord user ID whose message triggered an AI cooldown."
     )
     guild_id: int | None = Field(
-        default=None, description="Discord guild ID where the cooldown was issued, or None in DM."
+        default=None, description="Discord guild ID where the restriction was issued, or None."
     )
-    channel_id: int = Field(..., description="Discord channel ID where the cooldown was issued.")
-    source_message_id: int = Field(
-        ..., description="Triggering Discord message ID that produced the cooldown."
+    channel_id: int | None = Field(
+        default=None, description="Discord channel ID where the restriction was issued, or None."
+    )
+    source_message_id: int | None = Field(
+        default=None, description="Triggering Discord message ID, if any."
     )
     reply_message_id: int | None = Field(
-        default=None, description="Bot reply message ID that carried the `<cooldown>` marker."
+        default=None, description="Bot reply message ID that carried `<cooldown>`, if any."
     )
-    model: str = Field(..., description="Answer model name that emitted the `<cooldown>` marker.")
-    reason: str = Field(..., description="Model-provided reason recorded with the cooldown.")
-    expires_at: datetime = Field(..., description="UTC timestamp when the cooldown expires.")
-    created_at: datetime = Field(..., description="UTC timestamp when the cooldown was issued.")
-    remaining_seconds: int = Field(
-        ...,
+    model: str | None = Field(
+        default=None, description="Answer model name that emitted `<cooldown>`, if any."
+    )
+    expires_at: datetime | None = Field(
+        default=None, description="UTC expiry timestamp, or None for a permanent ban."
+    )
+    revoked_at: datetime | None = Field(
+        default=None, description="UTC timestamp when manually revoked, or None."
+    )
+    created_at: datetime = Field(..., description="UTC timestamp when the restriction was issued.")
+    status: RestrictionStatus = Field(
+        default="active",
+        description="Computed lifecycle state at lookup time (`active`, `expired`, or `revoked`).",
+    )
+    remaining_seconds: int | None = Field(
+        default=None,
         ge=1,
-        description="Whole seconds remaining until `expires_at` (rounded up, at least 1).",
+        description=(
+            "Whole seconds remaining until `expires_at` (rounded up, at least 1) while active "
+            "and timed, or None for permanent, expired, or revoked restrictions."
+        ),
     )
 
 
 class AIAccessDenial(BaseModel):
-    """Result of checking whether a user is blocked by an operator ban or an active cooldown."""
+    """Result of checking whether a user is blocked by an active ban or cooldown."""
 
     kind: AccessRestriction = Field(
-        ..., description="Whether the refusal came from a permanent ban or a temporary cooldown."
+        ..., description="Whether the refusal came from a ban or a temporary cooldown."
     )
     notice: str = Field(..., description="Rendered user-facing refusal notice.")
     remaining_seconds: int | None = Field(
         default=None,
-        description="Whole seconds remaining for a temporary cooldown, or None for a permanent ban.",
+        description=(
+            "Whole seconds remaining for a temporary ban or cooldown, or None for a permanent ban."
+        ),
     )
 
 
@@ -142,8 +195,55 @@ def _as_utc(dt: datetime) -> datetime:
     return dt.astimezone(tz=UTC)
 
 
+def _clean_optional_text(value: str | None) -> str | None:
+    """Strips surrounding whitespace and normalizes empty strings to None."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _row_to_restriction(row: UserRestrictionRow, current_utc: datetime) -> ActiveRestriction:
+    """Converts an ORM `UserRestrictionRow` to a UTC-normalized `ActiveRestriction`."""
+    expires_utc = _as_utc(dt=row.expires_at) if row.expires_at is not None else None
+    revoked_utc = _as_utc(dt=row.revoked_at) if row.revoked_at is not None else None
+    created_utc = _as_utc(dt=row.created_at)
+    if revoked_utc is not None:
+        status: RestrictionStatus = "revoked"
+        remaining: int | None = None
+    elif expires_utc is not None and expires_utc <= current_utc:
+        status = "expired"
+        remaining = None
+    else:
+        status = "active"
+        remaining = (
+            max(1, math.ceil((expires_utc - current_utc).total_seconds()))
+            if expires_utc is not None
+            else None
+        )
+    return ActiveRestriction(
+        id=row.id,
+        target_user_id=row.target_user_id,
+        kind=cast("RestrictionKind", row.kind),
+        source=cast("RestrictionSource", row.source),
+        reason=row.reason,
+        comment=row.comment,
+        triggered_by_user_id=row.triggered_by_user_id,
+        guild_id=row.guild_id,
+        channel_id=row.channel_id,
+        source_message_id=row.source_message_id,
+        reply_message_id=row.reply_message_id,
+        model=row.model,
+        expires_at=expires_utc,
+        revoked_at=revoked_utc,
+        created_at=created_utc,
+        status=status,
+        remaining_seconds=remaining,
+    )
+
+
 def format_remaining_cooldown(seconds: float) -> str:
-    """Formats a remaining cooldown duration in Traditional Chinese.
+    """Formats a remaining restriction duration in Traditional Chinese.
 
     Args:
         seconds (int | float): Remaining duration in seconds.
@@ -159,104 +259,250 @@ def format_remaining_cooldown(seconds: float) -> str:
     return f"{hours} 小時 {minutes} 分" if minutes else f"{hours} 小時"
 
 
-def render_cooldown_notice(template: str, remaining_seconds: float) -> str:
-    """Substitutes `{remaining}` in `template` without failing on unrelated braces.
+def render_restriction_notice(
+    template: str, reason: str | None = None, remaining_seconds: float | None = None
+) -> str:
+    """Substitutes `{reason}` and `{remaining}` safely, omitting lines whose placeholder is absent.
 
     Args:
-        template (str): Cooldown notice template from `[global.reply].cooldown_notice`.
-        remaining_seconds (int | float): Remaining cooldown duration in seconds.
+        template (str): Notice template from `[global.reply]`.
+        reason (str | None): Optional public reason text; None/blank drops lines holding `{reason}`.
+        remaining_seconds (float | None): Optional remaining seconds; None drops lines holding
+            `{remaining}`.
     """
-    return template.replace("{remaining}", format_remaining_cooldown(seconds=remaining_seconds))
+    cleaned_reason = reason.strip() if reason is not None else ""
+    formatted_remaining = (
+        format_remaining_cooldown(seconds=remaining_seconds)
+        if remaining_seconds is not None
+        else None
+    )
+    replacements: dict[str, str] = {}
+    if cleaned_reason:
+        replacements["{reason}"] = cleaned_reason
+    if formatted_remaining is not None:
+        replacements["{remaining}"] = formatted_remaining
+
+    output_lines: list[str] = []
+    for line in template.splitlines():
+        if "{reason}" in line and not cleaned_reason:
+            continue
+        if "{remaining}" in line and formatted_remaining is None:
+            continue
+        rendered_line = (
+            _NOTICE_PLACEHOLDER_RE.sub(
+                repl=lambda match: replacements.get(match.group(0), match.group(0)), string=line
+            )
+            if replacements
+            else line
+        )
+        output_lines.append(rendered_line)
+    rendered = "\n".join(output_lines)
+    rendered = re.sub(pattern=r"\n{3,}", repl="\n\n", string=rendered)
+    return rendered.strip()
 
 
-async def record_user_cooldown(  # noqa: PLR0913 -- maps directly to user_cooldown columns
+async def record_user_restriction(  # noqa: PLR0913 -- maps directly to user_restriction columns
     target_user_id: int,
-    triggered_by_user_id: int,
-    guild_id: int | None,
-    channel_id: int,
-    source_message_id: int,
-    reply_message_id: int | None,
-    model: str,
-    reason: str,
-    expires_at: datetime,
+    kind: RestrictionKind,
+    source: RestrictionSource,
+    reason: str | None = None,
+    comment: str | None = None,
+    triggered_by_user_id: int | None = None,
+    guild_id: int | None = None,
+    channel_id: int | None = None,
+    source_message_id: int | None = None,
+    reply_message_id: int | None = None,
+    model: str | None = None,
+    expires_at: datetime | None = None,
     created_at: datetime | None = None,
+    replace_active_ban: bool = False,
 ) -> int:
-    """Persists one temporary cooldown row in UTC and returns its autoincrement ID.
+    """Persists one `user_restriction` row in UTC and returns its autoincrement ID.
+
+    When `kind == "ban"` and `replace_active_ban` is True, any prior active `ban` rows for
+    `target_user_id` are marked `revoked_at = created_utc` inside the same transaction so audit
+    history stays intact without overlapping active bans.
 
     Args:
-        target_user_id (int): Discord user ID placed on cooldown.
-        triggered_by_user_id (int): Discord user ID whose message triggered the turn.
-        guild_id (int | None): Discord guild ID, or None in DM.
-        channel_id (int): Discord channel ID where the turn ran.
-        source_message_id (int): Triggering Discord message ID.
-        reply_message_id (int | None): Bot reply message ID carrying the `<cooldown>` marker.
-        model (str): Answer model name that emitted the marker.
-        reason (str): Model-provided reason text.
-        expires_at (datetime): Timestamp when the cooldown ends (normalized to UTC).
-        created_at (datetime | None): Timestamp when the cooldown began; defaults to UTC now.
+        target_user_id (int): Discord user ID placed under restriction.
+        kind (RestrictionKind): `"ban"` or `"cooldown"`.
+        source (RestrictionSource): `"operator"`, `"ai"`, or `"button_spam"`.
+        reason (str | None): Short public reason shown in Discord notices.
+        comment (str | None): Internal operator audit memo (never shown in Discord).
+        triggered_by_user_id (int | None): Author user ID for AI-triggered cooldowns.
+        guild_id (int | None): Discord guild ID where issued, or None.
+        channel_id (int | None): Discord channel ID where issued, or None.
+        source_message_id (int | None): Triggering Discord message ID, if any.
+        reply_message_id (int | None): Bot reply message ID carrying `<cooldown>`, if any.
+        model (str | None): Answer model name that emitted `<cooldown>`, if any.
+        expires_at (datetime | None): Expiry timestamp (normalized to UTC), or None for permanent.
+        created_at (datetime | None): Creation timestamp (normalized to UTC); defaults to UTC now.
+        replace_active_ban (bool): Whether to revoke prior active `ban` rows for this user first.
     """
     created_utc = _as_utc(dt=created_at if created_at is not None else datetime.now(tz=UTC))
-    expires_utc = _as_utc(dt=expires_at)
-    row = UserCooldownRow(
+    expires_utc = _as_utc(dt=expires_at) if expires_at is not None else None
+    row = UserRestrictionRow(
         target_user_id=target_user_id,
+        kind=kind,
+        source=source,
+        reason=_clean_optional_text(value=reason),
+        comment=_clean_optional_text(value=comment),
         triggered_by_user_id=triggered_by_user_id,
         guild_id=guild_id,
         channel_id=channel_id,
         source_message_id=source_message_id,
         reply_message_id=reply_message_id,
         model=model,
-        reason=reason,
         expires_at=expires_utc,
+        revoked_at=None,
         created_at=created_utc,
     )
     async with open_reply_session() as session, session.begin():
+        if kind == "ban" and replace_active_ban:
+            prior_rows = (
+                await session.execute(
+                    statement=select(UserRestrictionRow).where(
+                        UserRestrictionRow.target_user_id == target_user_id,
+                        UserRestrictionRow.kind == "ban",
+                        UserRestrictionRow.revoked_at.is_(None),
+                        or_(
+                            UserRestrictionRow.expires_at.is_(None),
+                            UserRestrictionRow.expires_at > created_utc,
+                        ),
+                    )
+                )
+            ).scalars()
+            for prior in prior_rows:
+                prior.revoked_at = created_utc
         session.add(instance=row)
         await session.flush()
         return row.id
 
 
-async def get_active_cooldown(user_id: int, now: datetime | None = None) -> ActiveCooldown | None:
-    """Returns `user_id`'s latest unexpired cooldown row at `now`, or None when none is active.
+async def revoke_user_restrictions(
+    user_id: int, kind: RestrictionKind | None = None, now: datetime | None = None
+) -> int:
+    """Marks matching active restrictions for `user_id` as revoked, returning the count revoked.
 
     Args:
-        user_id (int): Discord user ID to look up.
+        user_id (int): Discord user ID whose active restrictions should be revoked.
+        kind (RestrictionKind | None): Optional filter (`"ban"` or `"cooldown"`); None revokes all.
+        now (datetime | None): Revocation timestamp (normalized to UTC); defaults to UTC now.
+    """
+    current_utc = _as_utc(dt=now if now is not None else datetime.now(tz=UTC))
+    conditions = [
+        UserRestrictionRow.target_user_id == user_id,
+        UserRestrictionRow.revoked_at.is_(None),
+        or_(UserRestrictionRow.expires_at.is_(None), UserRestrictionRow.expires_at > current_utc),
+    ]
+    if kind is not None:
+        conditions.append(UserRestrictionRow.kind == kind)
+    async with open_reply_session() as session, session.begin():
+        rows = list(
+            (
+                await session.execute(statement=select(UserRestrictionRow).where(*conditions))
+            ).scalars()
+        )
+        for row in rows:
+            row.revoked_at = current_utc
+        return len(rows)
+
+
+async def list_user_restrictions(
+    include_inactive: bool = False, now: datetime | None = None
+) -> list[ActiveRestriction]:
+    """Lists active (or all) `user_restriction` rows ordered newest first.
+
+    Args:
+        include_inactive (bool): When True, includes expired and revoked history rows.
         now (datetime | None): Comparison timestamp (normalized to UTC); defaults to UTC now.
     """
     current_utc = _as_utc(dt=now if now is not None else datetime.now(tz=UTC))
+    stmt = select(UserRestrictionRow)
+    if not include_inactive:
+        stmt = stmt.where(
+            UserRestrictionRow.revoked_at.is_(None),
+            or_(
+                UserRestrictionRow.expires_at.is_(None),
+                UserRestrictionRow.expires_at > current_utc,
+            ),
+        )
+    stmt = stmt.order_by(UserRestrictionRow.id.desc())
+    async with open_reply_session() as session:
+        rows = list((await session.execute(statement=stmt)).scalars())
+    restrictions = [_row_to_restriction(row=row, current_utc=current_utc) for row in rows]
+    if not include_inactive:
+        return [item for item in restrictions if item.status == "active"]
+    return restrictions
+
+
+async def get_active_restriction(
+    user_id: int, include_cooldown: bool = True, now: datetime | None = None
+) -> ActiveRestriction | None:
+    """Returns `user_id`'s highest-priority active restriction at `now`, or None.
+
+    Priority order: permanent `"ban"` (`expires_at IS NULL`) > latest timed `"ban"` > latest
+    `"cooldown"`.
+
+    Args:
+        user_id (int): Discord user ID to look up.
+        include_cooldown (bool): Whether `"cooldown"` rows are considered alongside `"ban"` rows.
+        now (datetime | None): Comparison timestamp (normalized to UTC); defaults to UTC now.
+    """
+    current_utc = _as_utc(dt=now if now is not None else datetime.now(tz=UTC))
+    conditions = [
+        UserRestrictionRow.target_user_id == user_id,
+        UserRestrictionRow.revoked_at.is_(None),
+        # SQLite stores UTC wall-clock text without offset; pass UTC datetime.
+        or_(UserRestrictionRow.expires_at.is_(None), UserRestrictionRow.expires_at > current_utc),
+    ]
+    if not include_cooldown:
+        conditions.append(UserRestrictionRow.kind == "ban")
+    priority = case(
+        (and_(UserRestrictionRow.kind == "ban", UserRestrictionRow.expires_at.is_(None)), 0),
+        (UserRestrictionRow.kind == "ban", 1),
+        else_=2,
+    )
     async with open_reply_session() as session:
         row = (
             await session.execute(
-                statement=select(UserCooldownRow)
-                .where(
-                    UserCooldownRow.target_user_id == user_id,
-                    # SQLite stores UTC wall-clock text without offset; pass UTC datetime.
-                    UserCooldownRow.expires_at > current_utc,
+                statement=select(UserRestrictionRow)
+                .where(*conditions)
+                .order_by(
+                    priority.asc(),
+                    UserRestrictionRow.expires_at.desc(),
+                    UserRestrictionRow.id.desc(),
                 )
-                .order_by(UserCooldownRow.expires_at.desc(), UserCooldownRow.id.desc())
                 .limit(limit=1)
             )
         ).scalar_one_or_none()
     if row is None:
         return None
-    expires_utc = _as_utc(dt=row.expires_at)
-    created_utc = _as_utc(dt=row.created_at)
-    if expires_utc <= current_utc:
+    restriction = _row_to_restriction(row=row, current_utc=current_utc)
+    if restriction.status != "active":
         return None
-    remaining = max(1, math.ceil((expires_utc - current_utc).total_seconds()))
-    return ActiveCooldown(
-        id=row.id,
-        target_user_id=row.target_user_id,
-        triggered_by_user_id=row.triggered_by_user_id,
-        guild_id=row.guild_id,
-        channel_id=row.channel_id,
-        source_message_id=row.source_message_id,
-        reply_message_id=row.reply_message_id,
-        model=row.model,
-        reason=row.reason,
-        expires_at=expires_utc,
-        created_at=created_utc,
-        remaining_seconds=remaining,
-    )
+    return restriction
+
+
+async def load_active_banned_user_ids(now: datetime | None = None) -> frozenset[int]:
+    """Returns Discord user IDs with an active `"ban"` row at `now`."""
+    current_utc = _as_utc(dt=now if now is not None else datetime.now(tz=UTC))
+    async with open_reply_session() as session:
+        user_ids = (
+            await session.execute(
+                statement=select(UserRestrictionRow.target_user_id)
+                .distinct()
+                .where(
+                    UserRestrictionRow.kind == "ban",
+                    UserRestrictionRow.revoked_at.is_(None),
+                    or_(
+                        UserRestrictionRow.expires_at.is_(None),
+                        UserRestrictionRow.expires_at > current_utc,
+                    ),
+                )
+            )
+        ).scalars()
+        return frozenset(user_ids)
 
 
 class BanNoticeCooldown(BaseModel):
@@ -300,7 +546,62 @@ class BanNoticeCooldown(BaseModel):
         self._last_public_notice.clear()
 
 
+class ButtonSpamTracker(BaseModel):
+    """Per-user sliding-window counter detecting rapid feedback/regen button spam."""
+
+    window_seconds: float = Field(
+        default=BUTTON_SPAM_WINDOW_SECONDS,
+        gt=0.0,
+        description="Sliding window in seconds over which button presses are counted.",
+    )
+    max_presses: int = Field(
+        default=BUTTON_SPAM_MAX_PRESSES,
+        ge=1,
+        description="Maximum presses allowed inside `window_seconds` before triggering cooldown.",
+    )
+    max_entries: int = Field(
+        default=BUTTON_SPAM_CACHE_MAX_ENTRIES,
+        ge=1,
+        description="Maximum distinct user IDs retained in the LRU cache.",
+    )
+    _press_times: BoundedLRU[int, deque[float]] = PrivateAttr()
+
+    def model_post_init(self, context: object, /) -> None:
+        """Initializes the bounded LRU holding per-user press-timestamp deques."""
+        del context
+        self._press_times = BoundedLRU(max_entries=self.max_entries)
+
+    def record_press(self, user_id: int, now: float | None = None) -> bool:
+        """Records one button press for `user_id`, returning True when spam threshold is exceeded.
+
+        Clears `user_id`'s tracked deque once triggered so a subsequent press after cooldown
+        expiry starts fresh.
+
+        Args:
+            user_id (int): Discord user ID who clicked a feedback or regen button.
+            now (float | None): Monotonic clock reading; defaults to `time.monotonic()`.
+        """
+        current = monotonic() if now is None else now
+        timestamps = self._press_times.get(key=user_id)
+        if timestamps is None:
+            timestamps = deque()
+        while timestamps and (current - timestamps[0]) >= self.window_seconds:
+            timestamps.popleft()
+        timestamps.append(current)
+        if len(timestamps) > self.max_presses:
+            timestamps.clear()
+            self._press_times.pop(key=user_id)
+            return True
+        self._press_times.set(key=user_id, value=timestamps)
+        return False
+
+    def clear(self) -> None:
+        """Removes all tracked per-user press histories."""
+        self._press_times.clear()
+
+
 _public_notice_cooldown = BanNoticeCooldown()
+_button_spam_tracker = ButtonSpamTracker()
 
 
 def allow_public_ban_notice(channel_id: int, user_id: int, now: float | None = None) -> bool:
@@ -321,53 +622,104 @@ def reset_ban_notice_cooldown() -> None:
     _public_notice_cooldown.clear()
 
 
-def ban_notice_for_user(user_id: int, config: LLMConfig | None = None) -> str | None:
-    """Returns the ban notice text if `user_id` is permanently banned, else None.
-
-    Reads `config` when provided, or the live `[global.reply]` section from `load_bot_config()`.
+def record_button_press(user_id: int, now: float | None = None) -> bool:
+    """Records one feedback/regen button press, returning True when spam cooldown should fire.
 
     Args:
-        user_id (int): Discord user ID to check.
-        config (LLMConfig | None): Optional runtime LLM config; defaults to `load_bot_config()`.
+        user_id (int): Discord user ID who clicked the button.
+        now (float | None): Optional monotonic clock reading for deterministic tests.
     """
-    if config is not None:
-        return config.banned_user_notice if user_id in config.banned_user_ids else None
-    reply = load_bot_config().global_config.reply
-    return reply.banned_user_notice if user_id in reply.banned_user_ids else None
+    return _button_spam_tracker.record_press(user_id=user_id, now=now)
+
+
+def reset_button_spam_tracker() -> None:
+    """Clears the process-wide button-spam sliding-window tracker."""
+    _button_spam_tracker.clear()
+
+
+async def is_bot_owner(bot: commands.Bot, user_id: int) -> bool:
+    """Returns whether `user_id` is a bot owner, failing safe (True) if owner lookup raises.
+
+    Args:
+        bot (commands.Bot): Bot instance carrying owner metadata and `is_owner`.
+        user_id (int): Discord user ID to check.
+    """
+    owner_id = getattr(bot, "owner_id", None)
+    if isinstance(owner_id, int) and not isinstance(owner_id, bool) and user_id == owner_id:
+        return True
+    owner_ids = getattr(bot, "owner_ids", None)
+    if owner_ids and user_id in owner_ids:
+        return True
+    check_owner = getattr(bot, "is_owner", None)
+    if check_owner is None:
+        return False
+    try:
+        return bool(await check_owner(user=cast("User", Object(id=user_id))))
+    except Exception as exc:
+        # Broad on purpose: fail safe on lookup failure so a bot owner is never cooled down.
+        logfire.warn(
+            "restriction owner check failed; skipping cooldown conservatively",
+            user_id=user_id,
+            error_type=type(exc).__name__,
+            _exc_info=exc,
+        )
+        return True
 
 
 async def check_ai_access_denial(
     user_id: int, config: LLMConfig | None = None, now: datetime | None = None
 ) -> AIAccessDenial | None:
-    """Returns the refusal notice when `user_id` is permanently banned or on active cooldown.
+    """Returns the rendered refusal notice when `user_id` has an active ban or cooldown.
 
-    Checks permanent bans first (zero DB reads when banned), then checks `user_cooldown` in
-    `reply.db` only when `cooldown_enabled` is true.
+    Queries `user_restriction` in `reply.db` (always checking `kind="ban"`, and including
+    `kind="cooldown"` only while `cooldown_enabled` is true).
 
     Args:
         user_id (int): Discord user ID to check.
         config (LLMConfig | None): Optional runtime LLM config; defaults to `load_bot_config()`.
         now (datetime | None): Optional comparison timestamp for deterministic tests.
     """
-    ban_notice = ban_notice_for_user(user_id=user_id, config=config)
-    if ban_notice is not None:
-        return AIAccessDenial(kind="ban", notice=ban_notice)
     if config is not None:
         cooldown_enabled = config.cooldown_enabled
+        banned_notice = config.banned_user_notice
+        temp_banned_notice = config.temp_banned_user_notice
         cooldown_notice = config.cooldown_notice
     else:
         reply = load_bot_config().global_config.reply
         cooldown_enabled = reply.cooldown_enabled
+        banned_notice = reply.banned_user_notice
+        temp_banned_notice = reply.temp_banned_user_notice
         cooldown_notice = reply.cooldown_notice
-    if not cooldown_enabled:
-        return None
-    active = await get_active_cooldown(user_id=user_id, now=now)
+
+    active = await get_active_restriction(
+        user_id=user_id, include_cooldown=cooldown_enabled, now=now
+    )
     if active is None:
         return None
+    if active.kind == "ban":
+        if active.expires_at is None:
+            return AIAccessDenial(
+                kind="ban",
+                notice=render_restriction_notice(
+                    template=banned_notice, reason=active.reason, remaining_seconds=None
+                ),
+                remaining_seconds=None,
+            )
+        return AIAccessDenial(
+            kind="ban",
+            notice=render_restriction_notice(
+                template=temp_banned_notice,
+                reason=active.reason,
+                remaining_seconds=active.remaining_seconds,
+            ),
+            remaining_seconds=active.remaining_seconds,
+        )
     return AIAccessDenial(
         kind="cooldown",
-        notice=render_cooldown_notice(
-            template=cooldown_notice, remaining_seconds=active.remaining_seconds
+        notice=render_restriction_notice(
+            template=cooldown_notice,
+            reason=active.reason,
+            remaining_seconds=active.remaining_seconds,
         ),
         remaining_seconds=active.remaining_seconds,
     )
@@ -411,7 +763,7 @@ async def record_access_denial(  # noqa: PLR0913 -- maps directly to access_deni
         guild_id (int | None): Discord guild ID, or None in DM.
         source_message_id (int | None): Discord message ID (gateway/buttons) or interaction ID (slash).
         content (str | None): Attempted prompt or action token, clipped to 2000 characters.
-        remaining_seconds (int | None): Remaining cooldown seconds, or None for permanent ban.
+        remaining_seconds (int | None): Remaining restriction seconds, or None for permanent ban.
         created_at (datetime | None): Optional timestamp override; defaults to Asia/Taipei now.
     """
     clipped = content[:ACCESS_DENIAL_CONTENT_MAX_CHARS] if content is not None else None
@@ -446,6 +798,67 @@ async def record_access_denial(  # noqa: PLR0913 -- maps directly to access_deni
             _exc_info=exc,
         )
         return None
+
+
+async def persist_button_spam_cooldown(  # noqa: PLR0913 -- carries interaction audit metadata
+    interaction: Interaction[commands.Bot],
+    surface: Literal["feedback_button", "regen_button"],
+    reply_message_id: int,
+    content: str,
+    cooldown_seconds: int,
+    now: datetime | None = None,
+) -> None:
+    """Persists a button-spam cooldown row and matching access-denial audit row after ack.
+
+    Args:
+        interaction (Interaction[commands.Bot]): Already-acknowledged button interaction.
+        surface (Literal["feedback_button", "regen_button"]): Button surface name.
+        reply_message_id (int): Discord reply message ID holding the button.
+        content (str): Action token recorded in `access_denial` (`vote:up`, `vote:down`, `regen`).
+        cooldown_seconds (int): Cooldown duration in seconds.
+        now (datetime | None): Optional UTC timestamp override for deterministic tests.
+    """
+    user = interaction.user
+    if user is None:
+        return
+    current_utc = _as_utc(dt=now if now is not None else datetime.now(tz=UTC))
+    channel_id = interaction_channel_id(interaction=interaction)
+    try:
+        await record_user_restriction(
+            target_user_id=user.id,
+            kind="cooldown",
+            source="button_spam",
+            reason=BUTTON_SPAM_COOLDOWN_REASON,
+            guild_id=interaction.guild_id,
+            channel_id=channel_id,
+            source_message_id=reply_message_id,
+            expires_at=current_utc + timedelta(seconds=cooldown_seconds),
+            created_at=current_utc,
+        )
+    except Exception as exc:
+        # Broad on purpose: post-ack restriction write must not crash the handler or skip audit log.
+        logfire.warn(
+            "failed to record button-spam cooldown",
+            surface=surface,
+            user_id=user.id,
+            channel_id=channel_id,
+            reply_message_id=reply_message_id,
+            error_type=type(exc).__name__,
+            _exc_info=exc,
+        )
+    await record_access_denial(
+        restriction="cooldown",
+        surface=surface,
+        user_id=user.id,
+        user_name=user.name,
+        user_display_name=user.display_name,
+        guild_id=interaction.guild_id,
+        channel_id=channel_id,
+        source_message_id=reply_message_id,
+        content=content,
+        notice_sent="ephemeral",
+        remaining_seconds=cooldown_seconds,
+    )
 
 
 async def reject_restricted_slash_interaction(
