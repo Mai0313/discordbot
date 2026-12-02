@@ -16,10 +16,16 @@ from nextcord.ext import commands
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import (
+    BUTTON_SPAM_COOLDOWN_REASON,
+    is_bot_owner,
+    record_button_press,
     record_access_denial,
     check_ai_access_denial,
     interaction_channel_id,
+    render_restriction_notice,
+    persist_button_spam_cooldown,
 )
+from discordbot.typings.config import load_bot_config
 from discordbot.utils.logged_ui import LoggedView, LoggedModal
 from discordbot.cogs.gen_reply.feedback_store import (
     FeedbackVote,
@@ -399,6 +405,7 @@ class ReplyFeedbackView(LoggedView):
         allow_regen: bool = False,
         on_regen: RegenHandler | None = None,
         config: LLMConfig | None = None,
+        bot: commands.Bot | None = None,
     ) -> None:
         """Initializes the persistent view (`timeout=None`) with stable `custom_id`s.
 
@@ -406,8 +413,9 @@ class ReplyFeedbackView(LoggedView):
             allow_regen (bool): Whether to include the `🔄` regenerate button in this row.
             on_regen (RegenHandler | None): Callback invoked when `🔄` is clicked on the globally
                 registered view.
-            config (LLMConfig | None): Optional runtime LLM config supplying the operator ban list;
-                falls back to the live `[global.reply]` config when omitted.
+            config (LLMConfig | None): Optional runtime LLM config supplying cooldown settings and
+                restriction notice templates; falls back to live `[global.reply]` config when omitted.
+            bot (commands.Bot | None): Bot instance used to exempt owners from button-spam cooldowns.
         """
         # `prevent_update=False` keeps nextcord from storing one immortal ViewStore entry per
         # delivered reply; `bot.add_view(ReplyFeedbackView(allow_regen=True, on_regen=...))`
@@ -415,6 +423,7 @@ class ReplyFeedbackView(LoggedView):
         super().__init__(timeout=None, prevent_update=False)
         self._on_regen = on_regen
         self._config = config
+        self._bot = bot
         if not allow_regen:
             for child in list(self.children):
                 if isinstance(child, Button) and child.custom_id == FEEDBACK_REGEN_CUSTOM_ID:
@@ -491,6 +500,56 @@ class ReplyFeedbackView(LoggedView):
         )
         return True
 
+    async def _maybe_trigger_button_spam_cooldown(
+        self, interaction: Interaction[commands.Bot], reply_message_id: int, vote: FeedbackVote
+    ) -> bool:
+        """Triggers a temporary cooldown when a non-owner spams feedback buttons, returning True."""
+        user = interaction.user
+        if user is None:
+            return False
+        if self._config is not None:
+            cooldown_enabled = self._config.cooldown_enabled
+            cooldown_seconds = self._config.cooldown_seconds
+            cooldown_notice = self._config.cooldown_notice
+        else:
+            reply = load_bot_config().global_config.reply
+            cooldown_enabled = reply.cooldown_enabled
+            cooldown_seconds = reply.cooldown_seconds
+            cooldown_notice = reply.cooldown_notice
+        if not cooldown_enabled:
+            return False
+        bot = self._bot or getattr(interaction, "client", None)
+        if bot is not None and await is_bot_owner(bot=bot, user_id=user.id):
+            return False
+        if not record_button_press(user_id=user.id):
+            return False
+        notice = render_restriction_notice(
+            template=cooldown_notice,
+            reason=BUTTON_SPAM_COOLDOWN_REASON,
+            remaining_seconds=cooldown_seconds,
+        )
+        logfire.info(
+            "gen_reply feedback button spam cooldown triggered",
+            user_id=user.id,
+            user_name=user.name,
+            reply_message_id=reply_message_id,
+            channel_id=interaction.channel_id,
+            guild_id=interaction.guild_id,
+            vote=vote,
+            cooldown_seconds=cooldown_seconds,
+        )
+        await interaction.response.send_message(
+            content=notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+        )
+        await persist_button_spam_cooldown(
+            interaction=interaction,
+            surface="feedback_button",
+            reply_message_id=reply_message_id,
+            content=f"vote:{vote}",
+            cooldown_seconds=cooldown_seconds,
+        )
+        return True
+
     async def _handle_vote(
         self, interaction: Interaction[commands.Bot], vote: FeedbackVote
     ) -> None:
@@ -530,8 +589,13 @@ class ReplyFeedbackView(LoggedView):
                 remaining_seconds=denial.remaining_seconds,
             )
             return
-        if vote == "down" and await self._maybe_handle_bystander_downvote(
-            interaction=interaction, reply_message_id=reply_message_id
+        if await self._maybe_trigger_button_spam_cooldown(
+            interaction=interaction, reply_message_id=reply_message_id, vote=vote
+        ) or (
+            vote == "down"
+            and await self._maybe_handle_bystander_downvote(
+                interaction=interaction, reply_message_id=reply_message_id
+            )
         ):
             return
         # `with_message=True` creates a new ephemeral reply instead of editing the public answer.

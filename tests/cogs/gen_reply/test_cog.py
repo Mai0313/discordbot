@@ -13,7 +13,7 @@ from nextcord import Attachment
 from sqlalchemy import select
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.cogs.gen_reply import cog as gen_reply_cog
 from discordbot.typings.models import SlowModelSettings, RouteClassification, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
@@ -449,8 +449,9 @@ async def test_on_message_blocks_banned_user_with_anti_flood_and_zero_llm_calls(
             )
         )
     )
-    cog.config = LLMConfig.model_construct(
-        banned_user_ids=frozenset({777}), banned_user_notice="banned line 1\nbanned line 2"
+    cog.config = LLMConfig.model_construct(banned_user_notice="banned line 1\nbanned line 2")
+    await record_user_restriction(
+        target_user_id=777, kind="ban", source="operator", reason="洗頻", expires_at=None
     )
     now = 1000.0
     monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
@@ -532,8 +533,9 @@ async def test_on_message_ban_notice_handles_discord_errors_without_crashing(
 ) -> None:
     """Ban notice reply errors (403, NotFound, 50035) log cleanly without escaping."""
     cog = _cog()
-    cog.config = LLMConfig.model_construct(
-        banned_user_ids=frozenset({777}), banned_user_notice="blocked"
+    cog.config = LLMConfig.model_construct(banned_user_notice="blocked")
+    await record_user_restriction(
+        target_user_id=777, kind="ban", source="operator", reason="洗頻", expires_at=None
     )
     records = capture_logs(monkeypatch=monkeypatch, level=expected_level)
 
@@ -572,8 +574,9 @@ async def test_ask_blocks_banned_user_before_defer_with_public_then_ephemeral_an
 
     first = _interaction()
     cog = _ask_cog(interaction=first, monkeypatch=monkeypatch, run=_never)
-    cog.config = LLMConfig.model_construct(
-        banned_user_ids=frozenset({first.user.id}), banned_user_notice="blocked notice"
+    cog.config = LLMConfig.model_construct(banned_user_notice="blocked notice")
+    await record_user_restriction(
+        target_user_id=first.user.id, kind="ban", source="operator", reason="洗頻", expires_at=None
     )
 
     await cog.ask(first, question="hi", attachment=None)
@@ -645,8 +648,10 @@ async def test_gateway_and_ask_block_cooled_down_user_with_shared_anti_flood_and
     )
 
     now_utc = datetime.now(tz=UTC)
-    await record_user_cooldown(
+    await record_user_restriction(
         target_user_id=ask_first.user.id,
+        kind="cooldown",
+        source="ai",
         triggered_by_user_id=ask_first.user.id,
         guild_id=100,
         channel_id=ask_first.channel_id,

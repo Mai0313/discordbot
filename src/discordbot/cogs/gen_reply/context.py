@@ -19,6 +19,7 @@ from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from openai.types.responses.response_input_param import ResponseInputParam, EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import load_active_banned_user_ids
 from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import ModelSettings
 from discordbot.utils.timezone import TAIWAN_TIMEZONE
@@ -1043,7 +1044,17 @@ class ReplyContextBuilder(BaseModel):
         if recall.optional_candidates:
             memories.extend(self._resolve_picks(recall=recall, picked_ids=picked_ids))
 
-        excluded_ids = set(self.toolkit.config.banned_user_ids)
+        try:
+            excluded_ids = set(await load_active_banned_user_ids())
+        except Exception as exc:
+            # Broad on purpose: best-effort ban lookup must never fail context building.
+            logfire.warn(
+                "Failed to load active banned user IDs",
+                message_id=self.message.id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            excluded_ids = set()
         if self.bot_user_id is not None:
             excluded_ids.add(self.bot_user_id)
         raw_scoped: set[int] = {self.message.author.id}

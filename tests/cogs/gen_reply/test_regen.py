@@ -1,7 +1,7 @@
 """Tests for `🔄` reply regeneration: permissions, locks, blind-test exclusion, deletion, rollback."""
 
 from types import SimpleNamespace
-from typing import Unpack
+from typing import Any, Unpack
 import asyncio
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
@@ -13,7 +13,13 @@ from sqlalchemy import select
 from nextcord.ui import Button
 from openai.types.responses import ResponseStreamEvent
 
-from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
+from discordbot.utils.ai_ban import (
+    BUTTON_SPAM_COOLDOWN_REASON,
+    AccessDenialRow,
+    get_active_restriction,
+    record_user_restriction,
+    persist_button_spam_cooldown,
+)
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings, RouteClassification
 from discordbot.cogs.gen_reply.turn_state import current_answer_streamer
@@ -528,6 +534,8 @@ async def test_regen_rejects_disabled_unknown_unsupported_and_unreachable_source
 ) -> None:
     """Validation guards reject disabled feedback, unknown/non-QA/ask turns, and unreachable sources."""
     cog = _cog()
+    # Exercises 7 sequential rejection branches as one user without tripping button-spam cooldown.
+    cog.config.cooldown_enabled = False
 
     # Feedback disabled.
     cog.config.feedback_enabled = False
@@ -801,9 +809,11 @@ async def test_regen_rejects_banned_user_before_db_lock_or_llm(
 ) -> None:
     """`🔄` refuses banned users ephemerally before `feedback_enabled`, DB lookup, lock, or LLM."""
     cog = _cog()
-    cog.config.banned_user_ids = frozenset({100})
     cog.config.banned_user_notice = "banned from regen"
     cog.config.feedback_enabled = False
+    await record_user_restriction(
+        target_user_id=100, kind="ban", source="operator", reason="洗頻", expires_at=None
+    )
 
     async def fail_db(**_kwargs: object) -> object:
         raise AssertionError("banned regen click must not read reply.db")
@@ -838,8 +848,10 @@ async def test_regen_rejects_cooled_down_user_ephemerally_without_db_lock_or_llm
     cog.config.cooldown_enabled = True
     cog.config.cooldown_notice = "冷靜一下\n-# 還剩 {remaining}"
     now = datetime.now(tz=UTC)
-    await record_user_cooldown(
+    await record_user_restriction(
         target_user_id=100,
+        kind="cooldown",
+        source="ai",
         triggered_by_user_id=100,
         guild_id=10,
         channel_id=20,
@@ -883,8 +895,10 @@ async def test_regen_denial_edits_ephemeral_notice_before_recording(
 ) -> None:
     """Blocked regen clicks finish editing the ephemeral notice before writing `access_denial`."""
     cog = _cog()
-    cog.config.banned_user_ids = frozenset({100})
     cog.config.banned_user_notice = "banned from regen"
+    await record_user_restriction(
+        target_user_id=100, kind="ban", source="operator", reason="洗頻", expires_at=None
+    )
     events: list[str] = []
 
     async def _record_spy(**_kwargs: object) -> int:
@@ -904,3 +918,82 @@ async def test_regen_denial_edits_ephemeral_notice_before_recording(
     await cog.regenerator.handle(interaction=as_interaction(fake=click))
     # order-contract: ephemeral refusal edit must precede SQLite audit write.
     assert events == ["edit", "record"]
+
+
+async def test_regen_button_spam_triggers_600s_cooldown_before_regen_and_exempts_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """7th `🔄` click in 60s edits ephemerally before DB writes with zero regen; owner is exempt."""
+    cog = _cog()
+    cog.config.cooldown_enabled = True
+    cog.config.cooldown_seconds = 600
+    cog.config.cooldown_notice = "冷靜\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+    owner_id = 777
+    monkeypatch.setattr(cog.bot, "owner_id", owner_id, raising=False)
+    now = 8000.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+
+    # First 6 clicks are allowed to proceed to normal validation (missing turn notice).
+    for i in range(6):
+        now = 8000.0 + i
+        click = _regen_interaction(reply_message_id=3200, user_id=100)
+        await cog.regenerator.handle(interaction=as_interaction(fake=click))
+        assert click.edits[-1]["content"] == "這則回覆已超過可重新生成範圍"
+
+    # 7th click triggers button-spam cooldown before `_validate_access` / lock / LLM.
+    async def _fail_validate(**_kwargs: object) -> object:
+        raise AssertionError("button-spam regen click must not reach validation or regen")
+
+    events: list[str] = []
+    original_persist = persist_button_spam_cooldown
+
+    async def _persist_spy(**kwargs: Any) -> None:  # noqa: ANN401 -- test spy forwarding kwargs
+        events.append("persist")
+        await original_persist(**kwargs)
+
+    now = 8010.0
+    seventh = _regen_interaction(reply_message_id=3201, user_id=100)
+    original_edit = seventh.edit_original_message
+
+    async def _edit_spy(**kwargs: Unpack[OriginalEditPayload]) -> None:
+        events.append("edit")
+        await original_edit(**kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(cog.regenerator, "_validate_access", _fail_validate)
+        scoped.setattr(
+            "discordbot.cogs.gen_reply.regen.persist_button_spam_cooldown", _persist_spy
+        )
+        scoped.setattr(seventh, "edit_original_message", _edit_spy)
+        await cog.regenerator.handle(interaction=as_interaction(fake=seventh))
+
+    # order-contract: ephemeral refusal edit must precede SQLite cooldown and audit writes.
+    assert events == ["edit", "persist"]
+    assert BUTTON_SPAM_COOLDOWN_REASON in seventh.edits[0]["content"]
+    assert "10 分" in seventh.edits[0]["content"]
+    assert _recorded(cog).responses.create_models == []
+
+    active = await get_active_restriction(user_id=100)
+    assert active is not None
+    assert (active.kind, active.source, active.reason, active.source_message_id) == (
+        "cooldown",
+        "button_spam",
+        BUTTON_SPAM_COOLDOWN_REASON,
+        3201,
+    )
+    async with open_session() as session:
+        denials = list((await session.execute(select(AccessDenialRow))).scalars())
+    assert len(denials) == 1
+    assert (denials[0].restriction, denials[0].surface, denials[0].content) == (
+        "cooldown",
+        "regen_button",
+        "regen",
+    )
+
+    # Owner is exempt across 8 rapid clicks.
+    for i in range(8):
+        now = 8020.0 + i
+        owner_click = _regen_interaction(reply_message_id=3202, user_id=owner_id)
+        await cog.regenerator.handle(interaction=as_interaction(fake=owner_click))
+        assert owner_click.edits[-1]["content"] == "這則回覆已超過可重新生成範圍"
+    assert await get_active_restriction(user_id=owner_id) is None

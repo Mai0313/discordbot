@@ -16,7 +16,7 @@ from openai.types.responses.response_input_text_param import ResponseInputTextPa
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import get_active_cooldown, record_user_cooldown
+from discordbot.utils.ai_ban import get_active_restriction, record_user_restriction
 from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import ModelSettings, SlowModelSettings, RuntimeModelCatalog
 from discordbot.utils.model_pricing import TokenPricing
@@ -1047,13 +1047,15 @@ async def test_cooldown_marker_persists_on_both_streaming_and_non_streaming_path
     assert len(msg.replies) == 1
     assert "<cooldown" not in (msg.replies[0].content or "")
     assert "下去冷靜冷靜" in (msg.replies[0].content or "")
-    active = await get_active_cooldown(user_id=60)
+    active = await get_active_restriction(user_id=60)
     assert active is not None
+    assert active.kind == "cooldown"
+    assert active.source == "ai"
     assert active.target_user_id == 60
     assert active.triggered_by_user_id == 50
     assert active.reason == "repeated spam"
     assert active.reply_message_id == msg.replies[0].id
-    assert await get_active_cooldown(user_id=50) is None
+    assert await get_active_restriction(user_id=50) is None
 
 
 @pytest.mark.usefixtures("no_memory_review")
@@ -1065,10 +1067,12 @@ async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_a
     owner_user_id = 777
     monkeypatch.setattr(cog.bot, "owner_id", owner_user_id, raising=False)
 
-    # Pre-seed an already-active cooldown for user 300 so a second marker does not stack/overwrite.
+    # Pre-seed an already-active cooldown for user 300 and an active ban for user 400.
     now = datetime.now(tz=UTC)
-    existing_id = await record_user_cooldown(
+    existing_id = await record_user_restriction(
         target_user_id=300,
+        kind="cooldown",
+        source="ai",
         triggered_by_user_id=300,
         guild_id=100,
         channel_id=200,
@@ -1079,10 +1083,16 @@ async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_a
         expires_at=now + timedelta(seconds=120),
         created_at=now,
     )
-
-    cog.config = _config_stub(
-        cooldown_enabled=True, banned_user_ids=frozenset({400}), cooldown_seconds=600
+    ban_id = await record_user_restriction(
+        target_user_id=400,
+        kind="ban",
+        source="operator",
+        reason="permanent ban",
+        expires_at=None,
+        created_at=now,
     )
+
+    cog.config = _config_stub(cooldown_enabled=True, cooldown_seconds=600)
 
     cases = [
         # (target_in_tag, scoped_ids, expected_unchanged_user_id)
@@ -1105,12 +1115,17 @@ async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_a
         )
         assert "<cooldown" not in (msg.replies[0].content or "")
         if checked_id == 300:
-            active = await get_active_cooldown(user_id=300)
+            active = await get_active_restriction(user_id=300)
             assert active is not None
             assert active.id == existing_id
             assert active.reason == "original"
+        elif checked_id == 400:
+            active_ban = await get_active_restriction(user_id=400)
+            assert active_ban is not None
+            assert active_ban.id == ban_id
+            assert active_ban.kind == "ban"
         else:
-            assert await get_active_cooldown(user_id=checked_id) is None
+            assert await get_active_restriction(user_id=checked_id) is None
 
     # Kill-switch `cooldown_enabled=False` omits prompt instruction AND ignores emitted tag.
     cog.config = _config_stub(cooldown_enabled=False)
@@ -1126,4 +1141,4 @@ async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_a
     )
     assert COOLDOWN_INSTRUCTION not in _recorded(cog).responses.create_instructions[-1]
     assert "<cooldown" not in (msg_off.replies[0].content or "")
-    assert await get_active_cooldown(user_id=55) is None
+    assert await get_active_restriction(user_id=55) is None

@@ -13,7 +13,7 @@ from nextcord import Embed
 from sqlalchemy import select
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.typings.colors import DISCORD_GREEN
 from discordbot.cogs.memory.cog import MemoryCogs, _catchup_boundary
 from discordbot.services.memory import pipeline, regeneration, consolidation
@@ -501,8 +501,10 @@ async def test_memory_regenerate_blocks_banned_user_before_scheduling_with_anti_
 ) -> None:
     """`/memory regenerate` blocks banned users before evidence/LLM checks with 5-min anti-flood."""
     cog = make_memory_cog()
-    cog.config.banned_user_ids = frozenset({USER_ID})
     cog.config.banned_user_notice = "blocked from memory regen"
+    await record_user_restriction(
+        target_user_id=USER_ID, kind="ban", source="operator", reason="洗頻", expires_at=None
+    )
     append_detail(scope=USER_SCOPE, text=DETAIL_EVIDENCE)
     calls = _record_schedules(monkeypatch=monkeypatch)
     now = 4000.0
@@ -550,8 +552,10 @@ async def test_memory_regenerate_blocks_cooled_down_user_before_scheduling_with_
     cog.config.cooldown_enabled = True
     cog.config.cooldown_notice = "冷靜一下\n-# 還剩 {remaining}"
     now_utc = datetime.now(tz=UTC)
-    await record_user_cooldown(
+    await record_user_restriction(
         target_user_id=USER_ID,
+        kind="cooldown",
+        source="ai",
         triggered_by_user_id=USER_ID,
         guild_id=10,
         channel_id=20,

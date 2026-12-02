@@ -1,6 +1,6 @@
 """Tests for persistent feedback buttons, ephemeral reason picker, modal, and pipeline wiring."""
 
-from typing import Unpack, cast
+from typing import Any, Unpack, cast
 import asyncio
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
@@ -14,7 +14,13 @@ from nextcord.ui import Button
 from openai.types.responses import ResponseStreamEvent
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import AccessDenialRow, record_user_cooldown
+from discordbot.utils.ai_ban import (
+    BUTTON_SPAM_COOLDOWN_REASON,
+    AccessDenialRow,
+    get_active_restriction,
+    record_user_restriction,
+    persist_button_spam_cooldown,
+)
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings
 from discordbot.cogs.gen_reply.answer import AnswerTurn, RegenOptions
@@ -668,21 +674,21 @@ async def test_feedback_buttons_always_reject_banned_user_ephemerally_without_db
 ) -> None:
     """`👍`/`👎` always answer banned users ephemerally (including via global persistent view) with 0 DB writes."""
     await _seed_turn(reply_message_id=7020, author_id=100)
-    # TOML bans only user 666 while `cog.config` bans only user 555, pinning both the wired
-    # `config=self._config` path on the globally registered view and the `config=None` live fallback.
+    await record_user_restriction(
+        target_user_id=555, kind="ban", source="operator", reason="洗頻", expires_at=None
+    )
+    await record_user_restriction(
+        target_user_id=666, kind="ban", source="operator", reason="洗頻", expires_at=None
+    )
     bot_config_isolated.write_text(  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
-        data=(
-            "[global.reply]\n"
-            "banned_user_ids = [666]\n"
-            'banned_user_notice = "banned via live config"\n'
-        ),
+        data='[global.reply]\nbanned_user_notice = "banned via live config\\n-# 原因: {reason}"\n',
         encoding="utf-8",
     )
     clear_bot_config_cache()
 
     cog = _cog()
     cog.config = LLMConfig.model_construct(
-        banned_user_ids=frozenset({555}), banned_user_notice="banned via cog config"
+        banned_user_notice="banned via cog config\n-# 原因: {reason}"
     )
 
     async def noop_resume(**_kwargs: object) -> None:
@@ -702,8 +708,8 @@ async def test_feedback_buttons_always_reject_banned_user_ephemerally_without_db
 
     registered_view = cast("ReplyFeedbackView", getattr(cog.bot, "added_views", [])[0])
     for view, banned_id, expected_notice in (
-        (registered_view, 555, "banned via cog config"),
-        (ReplyFeedbackView(), 666, "banned via live config"),
+        (registered_view, 555, "banned via cog config\n-# 原因: 洗頻"),
+        (ReplyFeedbackView(), 666, "banned via live config\n-# 原因: 洗頻"),
     ):
         for custom_id in (FEEDBACK_UP_CUSTOM_ID, FEEDBACK_DOWN_CUSTOM_ID):
             click = _feedback_interaction(reply_message_id=7020, user_id=banned_id)
@@ -830,8 +836,10 @@ async def test_feedback_buttons_reject_cooled_down_user_ephemerally_without_db_w
     """Active cooldown refuses `👍`/`👎` (and modal submits) ephemerally with zero DB writes."""
     await _seed_turn(reply_message_id=7040, author_id=100)
     now = datetime.now(tz=UTC)
-    await record_user_cooldown(
+    await record_user_restriction(
         target_user_id=200,
+        kind="cooldown",
+        source="ai",
         triggered_by_user_id=200,
         guild_id=10,
         channel_id=20,
@@ -894,7 +902,10 @@ async def test_feedback_button_denial_acks_interaction_before_recording(
     monkeypatch.setattr(
         "discordbot.cogs.gen_reply.feedback_views.record_access_denial", _record_spy
     )
-    cfg = LLMConfig.model_construct(banned_user_ids=frozenset({200}), banned_user_notice="nope")
+    await record_user_restriction(
+        target_user_id=200, kind="ban", source="operator", reason="洗頻", expires_at=None
+    )
+    cfg = LLMConfig.model_construct(banned_user_notice="nope")
     view = ReplyFeedbackView(config=cfg)
     click = _feedback_interaction(reply_message_id=7041, user_id=200)
     original_send = click.response.send_message
@@ -910,3 +921,87 @@ async def test_feedback_button_denial_acks_interaction_before_recording(
     )
     # order-contract: Discord interaction ack must precede SQLite audit write.
     assert events == ["ack", "record"]
+
+
+async def test_feedback_button_spam_triggers_600s_cooldown_acks_before_write_and_exempts_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """7th click in 60s acks ephemerally before persisting cooldown with 0 vote write; owner is exempt."""
+    await _seed_turn(reply_message_id=7050, author_id=100)
+    await _seed_turn(reply_message_id=7051, author_id=100)
+    now = 5000.0
+    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
+
+    owner_id = 999
+    bot = _cog().bot
+    monkeypatch.setattr(bot, "owner_id", owner_id, raising=False)
+    cfg = LLMConfig.model_construct(
+        cooldown_enabled=True,
+        cooldown_seconds=600,
+        cooldown_notice="冷靜冷靜\n\n-# 原因: {reason}\n-# 還剩 {remaining}",
+    )
+    view = ReplyFeedbackView(config=cfg, bot=bot)
+    up_btn = _button_by_id(view=view, custom_id=FEEDBACK_UP_CUSTOM_ID)
+
+    # First 6 clicks succeed normally (alternating toggle on/off leaves 0 vote after click 6).
+    for i in range(6):
+        now = 5000.0 + i
+        click = _feedback_interaction(reply_message_id=7050, user_id=100)
+        await up_btn.callback(as_interaction(fake=click))
+        assert click.response.deferred is True
+
+    # 7th click triggers button-spam cooldown: acks BEFORE persisting, skips vote write on 7051.
+    events: list[str] = []
+    original_persist = persist_button_spam_cooldown
+
+    async def _persist_spy(**kwargs: Any) -> None:  # noqa: ANN401 -- test spy forwarding kwargs
+        events.append("persist")
+        await original_persist(**kwargs)
+
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.feedback_views.persist_button_spam_cooldown", _persist_spy
+    )
+
+    now = 5010.0
+    seventh = _feedback_interaction(reply_message_id=7051, user_id=100)
+    original_send = seventh.response.send_message
+
+    async def _ack_spy(**kwargs: Unpack[DiscordPayload]) -> None:
+        events.append("ack")
+        await original_send(**kwargs)
+
+    monkeypatch.setattr(seventh.response, "send_message", _ack_spy)
+    await up_btn.callback(as_interaction(fake=seventh))
+
+    # order-contract: Discord ephemeral ack must precede SQLite cooldown and audit writes.
+    assert events == ["ack", "persist"]
+    assert seventh.response.deferred is False
+    assert seventh.response.sent[0]["ephemeral"] is True
+    assert BUTTON_SPAM_COOLDOWN_REASON in (seventh.response.sent[0]["content"] or "")
+    assert "10 分" in (seventh.response.sent[0]["content"] or "")
+
+    active = await get_active_restriction(user_id=100)
+    assert active is not None
+    assert (active.kind, active.source, active.reason, active.source_message_id) == (
+        "cooldown",
+        "button_spam",
+        BUTTON_SPAM_COOLDOWN_REASON,
+        7051,
+    )
+    async with open_session() as session:
+        assert await session.get(entity=ReplyFeedbackRow, ident=(7051, 100)) is None
+        denials = list((await session.execute(select(AccessDenialRow))).scalars())
+    assert len(denials) == 1
+    assert (denials[0].restriction, denials[0].surface, denials[0].remaining_seconds) == (
+        "cooldown",
+        "feedback_button",
+        600,
+    )
+
+    # Owner can click 8 times in 60s and never triggers button-spam cooldown.
+    for i in range(8):
+        now = 5020.0 + i
+        owner_click = _feedback_interaction(reply_message_id=7050, user_id=owner_id)
+        await up_btn.callback(as_interaction(fake=owner_click))
+        assert owner_click.response.deferred is True
+    assert await get_active_restriction(user_id=owner_id) is None

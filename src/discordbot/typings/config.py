@@ -14,9 +14,14 @@ SlowEffortGrade = Literal["low", "medium", "high"]
 
 DEFAULT_CONFIG_PATH: Final[Path] = Path(__file__).resolve().parents[1] / "config.toml"
 LOCAL_CONFIG_PATH: Path = Path("./data/config.toml")
-DEFAULT_BANNED_USER_NOTICE: Final[str] = "懶得理你 你已經被禁止使用 AI 功能"
+DEFAULT_BANNED_USER_NOTICE: Final[str] = "好了啦下去 你已經被永久禁用 AI 功能\n\n-# 原因: {reason}"
+DEFAULT_TEMP_BANNED_USER_NOTICE: Final[str] = (
+    "好了啦下去 你已被暫時禁用 AI 功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+)
 DEFAULT_COOLDOWN_SECONDS: Final[int] = 600
-DEFAULT_COOLDOWN_NOTICE: Final[str] = "下去冷靜冷靜 六百秒還沒到\n\n-# 還剩 {remaining}"
+DEFAULT_COOLDOWN_NOTICE: Final[str] = (
+    "下去冷靜冷靜 六百秒還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+)
 
 _cached_bot_config: "BotConfig | None" = None
 
@@ -241,21 +246,6 @@ def _require_non_blank(value: str) -> str:
     return cleaned
 
 
-def validate_banned_user_ids(value: object) -> list[int]:
-    """Rejects booleans and non-positive integers, deduplicating IDs while preserving order."""
-    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple, set, frozenset)):
-        raise ValueError("banned_user_ids must be a sequence of positive integers")
-    deduped: list[int] = []
-    seen: set[int] = set()
-    for item in value:
-        if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
-            raise ValueError("banned_user_ids entries must be positive integers")
-        if item not in seen:
-            seen.add(item)
-            deduped.append(item)
-    return deduped
-
-
 def validate_positive_int(value: object) -> int:
     """Rejects booleans, floats, strings, and non-positive integers."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -313,31 +303,25 @@ class ReplyGlobalConfig(BaseModel):
     cooldown_notice: str = Field(
         default=DEFAULT_COOLDOWN_NOTICE,
         description=(
-            "Notice sent to users under an active temporary AI cooldown (`{remaining}` is "
-            "substituted with the formatted remaining duration; outer whitespace is stripped)."
+            "Notice sent to users under an active temporary AI cooldown (`{reason}` and "
+            "`{remaining}` are substituted at send time; outer whitespace is stripped)."
         ),
-    )
-    banned_user_ids: list[int] = Field(
-        default_factory=list,
-        description=(
-            "Operator-managed Discord user IDs blocked from AI replies, `/ask`, `/deep_research`, "
-            "`/memory regenerate`, `/memory server catchup`, and reply feedback/regeneration buttons."
-        ),
-        examples=[[], [123456789012345678]],
     )
     banned_user_notice: str = Field(
         default=DEFAULT_BANNED_USER_NOTICE,
         description=(
-            "Notice sent to banned users when AI entry points or feedback buttons refuse them "
-            "(leading/trailing whitespace is stripped; internal newlines are preserved)."
+            "Notice sent to permanently banned users when AI entry points or feedback buttons "
+            "refuse them (`{reason}` is substituted when recorded; outer whitespace is stripped)."
         ),
     )
-
-    @field_validator("banned_user_ids", mode="before")
-    @classmethod
-    def _validate_banned_user_ids(cls, value: object) -> list[int]:
-        """Rejects booleans and non-positive integers and deduplicates while preserving order."""
-        return validate_banned_user_ids(value=value)
+    temp_banned_user_notice: str = Field(
+        default=DEFAULT_TEMP_BANNED_USER_NOTICE,
+        description=(
+            "Notice sent to temporarily banned users when AI entry points or feedback buttons "
+            "refuse them (`{reason}` and `{remaining}` are substituted at send time; outer "
+            "whitespace is stripped)."
+        ),
+    )
 
     @field_validator("cooldown_seconds", mode="before")
     @classmethod
@@ -345,7 +329,7 @@ class ReplyGlobalConfig(BaseModel):
         """Rejects booleans and non-positive integers for `cooldown_seconds`."""
         return validate_positive_int(value=value)
 
-    @field_validator("banned_user_notice", "cooldown_notice")
+    @field_validator("banned_user_notice", "temp_banned_user_notice", "cooldown_notice")
     @classmethod
     def _validate_non_blank_notice(cls, value: str) -> str:
         """Strips surrounding whitespace/newlines and rejects blank notices."""

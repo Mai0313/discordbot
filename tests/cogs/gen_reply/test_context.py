@@ -10,6 +10,7 @@ import pytest
 from openai.types.responses.response_input_param import EasyInputMessageParam
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
+from discordbot.utils.ai_ban import record_user_restriction, revoke_user_restrictions
 from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.input import shorten_earlier_reply
 from discordbot.cogs.gen_reply.recall import UserMemory, RecallContext
@@ -850,10 +851,16 @@ async def test_anchored_history_reuses_anchor_past_fresh_message_limit(
 async def test_context_build_populates_scoped_user_ids_and_tail_feedback_context() -> None:
     """`build()` computes `scoped_user_ids` minus bot/banned and injects sanitized tail feedback."""
     cog = _cog(bot_user_id=BOT_ID)
-    cog.config = _config_stub(
-        banned_user_ids=frozenset({400}), feedback_enabled=True, feedback_context_enabled=True
-    )
+    cog.config = _config_stub(feedback_enabled=True, feedback_context_enabled=True)
     cog.toolkit.config = cog.config
+    # User 400 is actively banned; user 401 had a ban that was revoked and stays eligible.
+    await record_user_restriction(
+        target_user_id=400, kind="ban", source="operator", reason="洗頻", expires_at=None
+    )
+    await record_user_restriction(
+        target_user_id=401, kind="ban", source="operator", reason="old", expires_at=None
+    )
+    await revoke_user_restrictions(user_id=401)
 
     # Seed guild 100 feedback for speaker 10 and recalled member 20 (with injection payload & >100 char reason).
     await record_reply_turn(
@@ -893,6 +900,9 @@ async def test_context_build_populates_scoped_user_ids_and_tail_feedback_context
             UserMemory(
                 user_id="400", prompt_label="Banned", credit_label="Banned", memory="banned"
             ),
+            UserMemory(
+                user_id="401", prompt_label="Unbanned", credit_label="Unbanned", memory="ok"
+            ),
         ],
         optional_candidates={},
         remaining_slots=0,
@@ -901,7 +911,7 @@ async def test_context_build_populates_scoped_user_ids_and_tail_feedback_context
         history_limit=50, parts_task=parts_task, recall=recall, recall_picks=recall_picks
     )
 
-    assert ctx.scoped_user_ids == frozenset({10, 20})
+    assert ctx.scoped_user_ids == frozenset({10, 20, 401})
     assert ctx.turn_context_block is not None
     turn_text = _text(block=ctx.turn_context_block)
     assert "Participant feedback history (this server):" in turn_text
