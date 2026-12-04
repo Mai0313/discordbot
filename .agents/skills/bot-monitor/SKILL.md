@@ -6,7 +6,9 @@ description: >-
 
 # Bot Monitor
 
-Produce an evidence-backed operational report from live runtime artifacts without interrupting the running bot. Cover the dimensions the request asks for; a general status check spans health/cache/spend, reply satisfaction, and restrictions/abuse.
+Produce an evidence-backed operational report from live runtime artifacts without interrupting the running bot. A routine status check covers the 5 blocks below; cover only the requested dimensions for targeted inquiries.
+
+- **Deliverable**: for a full or multi-dimension status check, deliver the report as a standalone artifact using whatever rich rendering the current runtime supports (prefer interactive HTML over Markdown when supported), and keep the chat reply to the headline verdict, open decisions or action items, and a link to the artifact; answer narrow single-metric lookups directly in chat.
 
 ## Data Sources and Traps
 
@@ -18,28 +20,32 @@ Run commands from the repository root and always open SQLite files read-only (`s
 - **Cost coverage**: `reply_turn.cost_usd` covers proxied QA turns (and `research.cost_usd` covers deep research when populated); direct-to-provider media (`IMAGE`, `VIDEO`, `MUSIC`, inline TTS/media) and pre-telemetry turns carry `NULL` or `0` cost. Pair `reply.db` spend with `uv run usage-report` (`data/usage/YYYY-MM.jsonl`) for full-feature counts.
 - **Gitignored `./data/` and multiline logfire entries**: `./data/` is gitignored, so pass `--no-ignore` to `rg` when searching `./data/logs/` or `./data/memories/`. `./data/logs/*.log` prints event fields (`user_id`, `vote`, `model`, `message_id`) on indented `│ ` lines below the header (`gen_reply feedback`, `gen_reply regen`, `gen_reply received`), so single-line `grep` misses them.
 
-## 1. Health, Prompt Cache, Latency, and Spend
+## 1. Service Health and Error Rates
 
-Start with the built-in offline reports:
+- **Container state**: check `discordbot-bot-1` uptime and deployed commit/revision (degrading gracefully if Docker is unavailable).
+- **Log error rates**: scan `./data/logs/` for `gen_reply received` vs `gen_reply failed` failure rate and error-category breakdown (`UNAVAILABLE`, `Timeout`, `Connection`, etc.), plus `RouteClassification failed` and `Prompt refinement failed`.
+
+## 2. Prompt Cache, Latency, Fallback, and Spend
+
+Start with the built-in offline reports, using a default window from the last deploy or last 48h with a prior-day baseline (preferring a cohort boundary such as a deploy or model-weight change rather than mixing incompatible configs):
 
 ```bash
 uv run feedback-report [--since YYYY-MM-DD]
 uv run usage-report [YYYY-MM]
 ```
 
-Report these signals for the inspected window (prefer a cohort boundary such as a deploy or model-weight change rather than mixing incompatible configs):
+- **Prompt cache**: report daily **anchor reuse** (`anchor_reused = 1` share on `reply_turn`, which measures whether the local prefix window held) separately from **clamped provider cache hit rate** (`SUM(MIN(cached_tokens, input_tokens)) / SUM(input_tokens)`). High anchor reuse with low provider cache hit indicates upstream cache eviction or proxy fallbacks, not a broken local window.
+- **Latency and proxy fallbacks**: report p50 and p95 `first_token_seconds` and `answer_seconds`, proxy fallback rate (`requested_model IS NOT NULL AND requested_model != model`), per-served-model split (`requested_model -> model`), and time-of-day shift when fallback spikes.
+- **Spend and feature mix**: report total and per-turn spend from `reply_turn` + `research`, and `usage-report` feature mix (`IMAGE`, `VIDEO`, `MUSIC`, `download_video`, `deep_research`, `memory`) from `data/usage/YYYY-MM.jsonl`.
 
-- **Prompt cache**: report **anchor reuse** (`anchor_reused = 1` share on `reply_turn`, which measures whether the local prefix window held) separately from **clamped provider cache hit rate** (`SUM(MIN(cached_tokens, input_tokens)) / SUM(input_tokens)`). High anchor reuse with low provider cache hit indicates upstream cache eviction or proxy fallbacks, not a broken local window.
-- **Latency and proxy fallbacks**: report median and tail `first_token_seconds` and `answer_seconds`, plus fallback rate where `requested_model IS NOT NULL AND requested_model != model`.
-- **Spend and feature mix**: report total spend, spend per turn, top spenders from `reply_turn` + `research`, and non-QA feature volume (`IMAGE`, `VIDEO`, `MUSIC`, `download_video`, `deep_research`, `memory`) from `data/usage/YYYY-MM.jsonl`.
+## 3. Reply Satisfaction and Quality
 
-## 2. Reply Satisfaction and Quality
-
-- Report overall vs `--asker-only` approval rates (`👍`/`👎`), `Regen` rate and `Pairwise` head-to-head outcomes (`From -> To`, `Explicit Win`, `Soft Accept`, `Both Failed`), downvote reason breakdown, and average reply length by `(model, effort)` on `reply_turn`.
+- Report overall vs `--asker-only` approval rates (`👍`/`👎`), `🔄` regen rate and `Pairwise` head-to-head outcomes (`From -> To`, `Explicit Win`, `Soft Accept`, `Both Failed`), and average QA length by `(model, effort)` on `reply_turn`.
+- Summarize every explicit `👎` with its original Q&A/reason and root-cause bucket (`model`, `memory/tone`, `routing/tool`, or `prompt`).
 - Remember that `🔄` regenerations record an implicit downvote (`reason_tag='regen'`) excluded from `By Model` vote totals yet included in `Recent Feedback`, `--down-only`, and `--inspect` (`--reason` only accepts explicit tags `off_topic`, `inaccurate`, `tone`, `verbose`, `other`).
 - Before diagnosing downvote causes, checking memory/tone files, or proposing any change to `src/discordbot/cogs/gen_reply/prompts.py`, read [references/reply-quality.md](references/reply-quality.md) for noisy-vote filtering, root-cause buckets, and blind-test / prompt-edit safeguards.
 
-## 3. Restrictions, Access Denials, and Abuse Audits
+## 4. Restrictions, Access Denials, and Channel Reactions
 
 Inspect active and recent enforcement state first:
 
@@ -48,8 +54,13 @@ uv run manage-ban list          # active bans and cooldowns
 uv run manage-ban list --all    # include expired and revoked history
 ```
 
-- **Restriction and denial telemetry**: query `user_restriction` (`kind` in `('ban', 'cooldown')`, `source` in `('operator', 'ai', 'button_spam')`, `reason`, `comment`, `expires_at`) and `access_denial` (`restriction`, `surface` in `gateway`, `ask`, `deep_research`, `memory_regenerate`, `memory_catchup`, `feedback_button`, `regen_button`, `content`, `notice_sent`) to see whether AI or button-spam cooldowns are firing and whether restricted users keep hammering the bot.
-- **Abuse screening across sources**: check non-owner, non-banned users across `reply_turn` (short-prompt ratio, duplicate loops, rapid-fire bursts, hostile/NSFW spam), `messages.db` (bot-mention share and pre-window history), `data/usage/YYYY-MM.jsonl`, and `./data/logs/*.log`. Because `reply_feedback` upserts a single row per `(reply_message_id, user_id)`, rapid button toggling shows up in `user_restriction` (`source='button_spam'`), `access_denial`, and multiline `gen_reply feedback` / `gen_reply regen` log blocks rather than `reply_feedback` counts alone.
+- **Restrictions and denials**: query `user_restriction` (`kind` in `('ban', 'cooldown')`, `source` in `('operator', 'ai', 'button_spam')`, `reason`, `comment`, `expires_at`) and `access_denial` hit ranking by user and `surface` (`gateway`, `ask`, `deep_research`, `memory_regenerate`, `memory_catchup`, `feedback_button`, `regen_button`, `content`, `notice_sent`) to see whether AI or button-spam cooldowns are firing and whether restricted users keep hammering the bot.
+- **Channel reactions**: check `messages.db` for notable channel reactions or appeals from restricted users and their peers.
+
+## 5. Abuse Screening and Watch List
+
+- **Abuse screening**: screen non-owner, non-banned active users against the compute-wasting abuse standard across `reply_turn` (short-prompt ratio, duplicate loops, rapid-fire bursts, hostile/NSFW spam), `messages.db` (bot-mention share and pre-window history), `data/usage/YYYY-MM.jsonl`, and `./data/logs/*.log`. Because `reply_feedback` upserts a single row per `(reply_message_id, user_id)`, rapid button toggling shows up in `user_restriction` (`source='button_spam'`), `access_denial`, and multiline `gen_reply feedback` / `gen_reply regen` log blocks rather than `reply_feedback` counts alone.
+- **Candidates vs contrast**: present any ban or watch candidates with spend and transcript context alongside top legitimate high-spend users as contrast.
 - **Moderation standard**:
     - **Flag for banning ONLY senseless compute-wasting abuse**: repeated meaningless filler or crude/hate-speech spam, duplicate nagging loops, rapid-fire harassment bursts with no real questions, or malicious button/downvote mashing.
     - **Do NOT flag as ban-worthy abuse**: playful banter or roasting the bot, fun prompt-injection, jailbreak, or economy-transfer trick attempts, or heavy legitimate usage and high spend (coding/document review, frequent regular chat, genuine research, or active creative image/video generation).
