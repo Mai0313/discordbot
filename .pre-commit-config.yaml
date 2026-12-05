@@ -56,7 +56,7 @@ repos:
 
   # shell script linter
   - repo: https://github.com/koalaman/shellcheck-precommit
-    rev: v0.11.0
+    rev: v0.12.0
     hooks:
       - id: shellcheck
 
@@ -128,7 +128,7 @@ repos:
   #       entry: bash -c 'if command -v code2flow >/dev/null 2>&1; then code2flow **/**/*.py -o ./.github/code2flow/flow.png; else echo "code2flow not installed, skipping"; fi'
 
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: v1.0.0
+    rev: v1.1.0
     hooks:
       - id: ty
         # ty checks the whole repo (src, tests, scripts), so its environment
@@ -149,7 +149,7 @@ repos:
       - id: gitleaks
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.11
+    rev: 0.13.13
     hooks:
       - id: uv-sync
         args: ["--all-groups"]
