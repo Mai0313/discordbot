@@ -28,7 +28,7 @@ from discordbot.utils.ai_ban import (
     revoke_user_restrictions,
     format_remaining_cooldown,
     render_restriction_notice,
-    load_active_banned_user_ids,
+    load_active_restrictions_for_users,
     reject_restricted_slash_interaction,
 )
 from discordbot.typings.config import clear_bot_config_cache
@@ -254,7 +254,10 @@ async def test_restriction_priority_replace_revoke_list_and_active_ban_ids() -> 
     active = await get_active_restriction(user_id=600, now=now)
     assert active is not None
     assert (active.id, active.kind) == (cd_id, "cooldown")
-    assert await load_active_banned_user_ids(now=now) == frozenset()
+    assert (
+        await load_active_restrictions_for_users(user_ids=[600], include_cooldown=False, now=now)
+        == {}
+    )
 
     # Shorter timed ban still outranks longer cooldown.
     temp_ban_id = await record_user_restriction(
@@ -274,7 +277,11 @@ async def test_restriction_priority_replace_revoke_list_and_active_ban_ids() -> 
         "暫時封鎖",
         "internal memo",
     )
-    assert await load_active_banned_user_ids(now=now + timedelta(seconds=2)) == frozenset({600})
+    batch_after_temp_ban = await load_active_restrictions_for_users(
+        user_ids=[600], include_cooldown=False, now=now + timedelta(seconds=2)
+    )
+    assert set(batch_after_temp_ban) == {600}
+    assert batch_after_temp_ban[600].id == temp_ban_id
 
     # Permanent ban with `replace_active_ban=True` revokes prior active ban and preserves history.
     perm_ban_id = await record_user_restriction(
@@ -315,7 +322,12 @@ async def test_restriction_priority_replace_revoke_list_and_active_ban_ids() -> 
         user_id=600, kind="ban", now=now + timedelta(seconds=20)
     )
     assert revoked_bans == 2
-    assert await load_active_banned_user_ids(now=now + timedelta(seconds=25)) == frozenset()
+    assert (
+        await load_active_restrictions_for_users(
+            user_ids=[600], include_cooldown=False, now=now + timedelta(seconds=25)
+        )
+        == {}
+    )
     active_after_unban = await get_active_restriction(user_id=600, now=now + timedelta(seconds=25))
     assert active_after_unban is not None
     assert active_after_unban.id == cd_id
@@ -335,6 +347,152 @@ async def test_restriction_priority_replace_revoke_list_and_active_ban_ids() -> 
     async with open_reply_session() as session:
         stored = list((await session.execute(select(UserRestrictionRow))).scalars())
     assert len(stored) == 4
+
+
+async def test_load_active_restrictions_for_users_priority_filtering_and_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch lookup returns `{}` without DB access on empty input and deduplicates by priority."""
+
+    def _forbid_db() -> object:
+        raise AssertionError("open_reply_session should not be called for empty user_ids")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr("discordbot.utils.ai_ban.open_reply_session", _forbid_db)
+        assert await load_active_restrictions_for_users(user_ids=[]) == {}
+
+    now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+
+    # User 701: permanent ban + timed ban + cooldown -> permanent ban wins.
+    await record_user_restriction(
+        target_user_id=701,
+        kind="cooldown",
+        source="ai",
+        reason="cd",
+        expires_at=now + timedelta(hours=3),
+        created_at=now,
+    )
+    await record_user_restriction(
+        target_user_id=701,
+        kind="ban",
+        source="operator",
+        reason="temp",
+        expires_at=now + timedelta(hours=2),
+        created_at=now,
+    )
+    u701_perm_id = await record_user_restriction(
+        target_user_id=701,
+        kind="ban",
+        source="operator",
+        reason="perm",
+        expires_at=None,
+        created_at=now,
+    )
+
+    # User 702: two timed bans + longer cooldown -> latest timed ban wins (still `"ban"`).
+    await record_user_restriction(
+        target_user_id=702,
+        kind="cooldown",
+        source="ai",
+        reason="long cd",
+        expires_at=now + timedelta(hours=5),
+        created_at=now,
+    )
+    await record_user_restriction(
+        target_user_id=702,
+        kind="ban",
+        source="operator",
+        reason="short temp ban",
+        expires_at=now + timedelta(minutes=20),
+        created_at=now,
+    )
+    u702_later_ban_id = await record_user_restriction(
+        target_user_id=702,
+        kind="ban",
+        source="operator",
+        reason="later temp ban",
+        expires_at=now + timedelta(hours=1),
+        created_at=now,
+    )
+
+    # User 703: two cooldowns -> latest cooldown wins; omitted when `include_cooldown=False`.
+    await record_user_restriction(
+        target_user_id=703,
+        kind="cooldown",
+        source="ai",
+        reason="earlier cd",
+        expires_at=now + timedelta(minutes=5),
+        created_at=now,
+    )
+    u703_later_cd_id = await record_user_restriction(
+        target_user_id=703,
+        kind="cooldown",
+        source="button_spam",
+        reason="later cd",
+        expires_at=now + timedelta(minutes=15),
+        created_at=now,
+    )
+
+    # User 704: expired ban + revoked ban -> excluded.
+    await record_user_restriction(
+        target_user_id=704,
+        kind="ban",
+        source="operator",
+        reason="expired",
+        expires_at=now - timedelta(seconds=1),
+        created_at=now - timedelta(hours=1),
+    )
+    await record_user_restriction(
+        target_user_id=704,
+        kind="ban",
+        source="operator",
+        reason="revoked",
+        expires_at=None,
+        created_at=now - timedelta(minutes=10),
+    )
+    await revoke_user_restrictions(user_id=704, now=now - timedelta(seconds=5))
+
+    # User 705: active ban not requested in `user_ids` -> excluded.
+    await record_user_restriction(
+        target_user_id=705, kind="ban", source="operator", reason="unrequested", expires_at=None
+    )
+
+    all_active = await load_active_restrictions_for_users(
+        user_ids=[701, 702, 703, 704, 701], include_cooldown=True, now=now
+    )
+    assert set(all_active) == {701, 702, 703}
+    assert (all_active[701].id, all_active[701].kind) == (u701_perm_id, "ban")
+    assert (all_active[702].id, all_active[702].kind) == (u702_later_ban_id, "ban")
+    assert (all_active[703].id, all_active[703].kind) == (u703_later_cd_id, "cooldown")
+
+    # Naive UTC and Taipei timezone inputs evaluate identically.
+    taipei_active = await load_active_restrictions_for_users(
+        user_ids=[701, 702, 703, 704],
+        include_cooldown=True,
+        now=now.astimezone(tz=TAIWAN_TIMEZONE),
+    )
+    naive_active = await load_active_restrictions_for_users(
+        user_ids=[701, 702, 703, 704], include_cooldown=True, now=now.replace(tzinfo=None)
+    )
+    assert {uid: r.id for uid, r in taipei_active.items()} == {
+        701: u701_perm_id,
+        702: u702_later_ban_id,
+        703: u703_later_cd_id,
+    }
+    assert {uid: r.id for uid, r in naive_active.items()} == {
+        701: u701_perm_id,
+        702: u702_later_ban_id,
+        703: u703_later_cd_id,
+    }
+
+    # `include_cooldown=False` keeps active bans (including 702 who also has a cooldown) and drops 703.
+    bans_only = await load_active_restrictions_for_users(
+        user_ids=[701, 702, 703, 704], include_cooldown=False, now=now
+    )
+    assert {uid: (r.id, r.kind) for uid, r in bans_only.items()} == {
+        701: (u701_perm_id, "ban"),
+        702: (u702_later_ban_id, "ban"),
+    }
 
 
 async def test_check_ai_access_denial_renders_perm_temp_and_cooldown_notices_without_comment(

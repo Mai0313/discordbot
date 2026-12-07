@@ -19,7 +19,11 @@ from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from openai.types.responses.response_input_param import ResponseInputParam, EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import load_active_banned_user_ids
+from discordbot.utils.ai_ban import (
+    ActiveRestriction,
+    is_bot_owner,
+    load_active_restrictions_for_users,
+)
 from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import ModelSettings
 from discordbot.utils.timezone import TAIWAN_TIMEZONE
@@ -27,6 +31,7 @@ from discordbot.cogs.gen_reply.input import MessageInputBuilder, shorten_earlier
 from discordbot.utils.llm_transcript import (
     USAGE_FOOTER_RE,
     marker_block,
+    sanitize_identity,
     render_author_identity,
     defuse_separator_fences,
 )
@@ -62,6 +67,8 @@ from discordbot.typings.context_budgets import (
     MAX_HISTORY_INLINE_BYTES,
     MEMORY_CONTEXT_TARGET_USERS,
     HISTORY_PER_MESSAGE_OVERHEAD,
+    MAX_RESTRICTION_REASON_CHARS,
+    MAX_RESTRICTION_CONTEXT_USERS,
     MAX_HISTORY_ANCHOR_MEDIA_PARTS,
 )
 from discordbot.utils.channel_visibility import channel_is_public
@@ -76,6 +83,8 @@ from discordbot.cogs.gen_reply.attachment.base import AttachmentSource
 
 if TYPE_CHECKING:
     from collections.abc import Sequence, Awaitable
+
+    from nextcord import User, Member
 
 type MessageParts = tuple[list[EasyInputMessageParam], list[EasyInputMessageParam]]
 
@@ -120,8 +129,9 @@ class ReplyContext(BaseModel):
     turn_context_block: SkipValidation[EasyInputMessageParam | None] = Field(
         default=None,
         description=(
-            "Per-turn location, current time, and optional trailing history gap marker placed "
-            "right before the current message so the earlier prefix stays cacheable."
+            "Per-turn location, current time, optional feedback and active restriction lines, "
+            "and optional trailing history gap marker placed right before the current message "
+            "so the earlier prefix stays cacheable."
         ),
     )
     memory_credits: MemoryCredits = Field(
@@ -398,13 +408,241 @@ def reference_header(ref: Message) -> EasyInputMessageParam:
     )
 
 
-def _sanitize_feedback_snippet(text: str, max_chars: int) -> str:
+class _RestrictionCandidate(BaseModel):
+    """Raw identity fields collected for a guild participant before restriction lookup."""
+
+    model_config = ConfigDict(frozen=True)
+
+    display_name: str | None = Field(
+        default=None, description="Discord display name when collected from a Discord user object."
+    )
+    username: str | None = Field(
+        default=None, description="Discord username when collected from a Discord user object."
+    )
+    label: str | None = Field(
+        default=None, description="Recall label when collected without a Discord user object."
+    )
+
+
+class ActiveRestrictionEntry(BaseModel):
+    """One participant paired with their active AI restriction for `Current Turn Context`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    user_id: int = Field(..., description="Discord user ID of the restricted participant.")
+    display_name: str | None = Field(
+        default=None, description="Discord display name or nickname when a User object was seen."
+    )
+    username: str | None = Field(
+        default=None, description="Discord username handle when a User object was seen."
+    )
+    label: str | None = Field(
+        default=None,
+        description="Fallback recall label when no Discord User object was available.",
+    )
+    restriction: ActiveRestriction = Field(
+        ..., description="Highest-priority active `ban` or `cooldown` row for this participant."
+    )
+
+
+def _sanitize_turn_context_snippet(text: str, max_chars: int) -> str:
     """Flattens whitespace, defuses markers and separator fences, and truncates to `max_chars`."""
     collapsed = " ".join(text.split())
     defused = defuse_separator_fences(text=defuse_markers(text=collapsed))
     if len(defused) > max_chars:
         return f"{defused[: max_chars - 1]}…"
     return defused
+
+
+def _sanitize_identity_part(text: str, max_chars: int = 80) -> str:
+    """Sanitizes one identity field against `[id:`, markers, separator fences, and newlines."""
+    return _sanitize_turn_context_snippet(text=sanitize_identity(value=text), max_chars=max_chars)
+
+
+def _format_restriction_identity(
+    user_id: int,
+    display_name: str | None = None,
+    username: str | None = None,
+    label: str | None = None,
+) -> str:
+    """Formats a sanitized participant identity with `[id: user_id]` for restriction lines."""
+    safe_display = _sanitize_identity_part(text=display_name) if display_name else ""
+    safe_username = _sanitize_identity_part(text=username) if username else ""
+    if safe_display and safe_username:
+        return f"{safe_display} ({safe_username}) [id: {user_id}]"
+    if safe_display:
+        return f"{safe_display} [id: {user_id}]"
+    if safe_username:
+        return f"{safe_username} [id: {user_id}]"
+    safe_label = _sanitize_identity_part(text=label) if label else ""
+    if safe_label:
+        return f"{safe_label} [id: {user_id}]"
+    return f"user-{user_id} [id: {user_id}]"
+
+
+def _add_restriction_user(
+    candidates: dict[int, _RestrictionCandidate],
+    user: "User | Member",
+    excluded_ids: frozenset[int],
+) -> None:
+    """Records a non-bot Discord user into `candidates` on first appearance."""
+    uid = user.id
+    if uid in candidates or uid in excluded_ids or getattr(user, "bot", False):
+        return
+    candidates[uid] = _RestrictionCandidate(display_name=user.display_name, username=user.name)
+
+
+def _add_restriction_recall_candidates(
+    candidates: dict[int, _RestrictionCandidate],
+    recall: RecallPlan,
+    picked_ids: "Sequence[str]",
+    excluded_ids: frozenset[int],
+) -> None:
+    """Appends Tier 3a deterministic memories and Tier 3b validated route-picked candidates."""
+    for memory in recall.memories:
+        if not memory.user_id.isdigit():
+            continue
+        uid = int(memory.user_id)
+        if uid not in candidates and uid not in excluded_ids:
+            candidates[uid] = _RestrictionCandidate(
+                label=memory.credit_label or memory.prompt_label
+            )
+
+    for raw in picked_ids:
+        cleaned = raw.strip().lstrip("<@!").rstrip(">")
+        if not cleaned.isdigit():
+            continue
+        uid = int(cleaned)
+        candidate = recall.optional_candidates.get(uid)
+        if candidate is None or uid in candidates or uid in excluded_ids:
+            continue
+        candidates[uid] = _RestrictionCandidate(
+            label=candidate.credit_label or candidate.prompt_label
+        )
+
+
+def _collect_restriction_candidates(  # noqa: PLR0913 -- collects ordered candidates across turn inputs
+    message: Message,
+    guild_id: int | None,
+    bot_user_id: int | None,
+    recall: RecallPlan,
+    picked_ids: "Sequence[str]",
+    kept_history: "Sequence[Message]",
+) -> dict[int, _RestrictionCandidate]:
+    """Collects non-bot, non-speaker guild participant candidates in strict relevance order.
+
+    Returns an empty mapping outside a guild (`guild_id is None`) so DM turns never probe global
+    ban state for arbitrary mentioned user IDs.
+    """
+    if guild_id is None:
+        return {}
+    candidates: dict[int, _RestrictionCandidate] = {}
+    excluded_ids = (
+        frozenset({message.author.id, bot_user_id})
+        if bot_user_id is not None
+        else frozenset({message.author.id})
+    )
+
+    # Tier 1: direct mentions in the current message.
+    for mentioned in sorted(message.mentions, key=lambda user: user.id):
+        _add_restriction_user(candidates=candidates, user=mentioned, excluded_ids=excluded_ids)
+
+    # Tier 2: replied-to message author and mentions.
+    replied_to = replied_to_message(message=message)
+    if replied_to is not None:
+        _add_restriction_user(
+            candidates=candidates, user=replied_to.author, excluded_ids=excluded_ids
+        )
+        for mentioned in sorted(replied_to.mentions, key=lambda user: user.id):
+            _add_restriction_user(candidates=candidates, user=mentioned, excluded_ids=excluded_ids)
+
+    # Tier 3: deterministic recalled memories and validated route-picked optional candidates.
+    _add_restriction_recall_candidates(
+        candidates=candidates, recall=recall, picked_ids=picked_ids, excluded_ids=excluded_ids
+    )
+
+    # Tier 4: visible channel history, newest message first.
+    for hist_msg in reversed(kept_history):
+        _add_restriction_user(
+            candidates=candidates, user=hist_msg.author, excluded_ids=excluded_ids
+        )
+        for mentioned in sorted(hist_msg.mentions, key=lambda user: user.id):
+            _add_restriction_user(candidates=candidates, user=mentioned, excluded_ids=excluded_ids)
+
+    return candidates
+
+
+def format_active_restriction_lines(
+    entries: "Sequence[ActiveRestrictionEntry]", guild_id: int | None
+) -> list[str]:
+    """Formats sanitized active AI restriction lines for `Current Turn Context`.
+
+    Uses absolute `Asia/Taipei` ISO-8601 seconds timestamps, redacts cooldown reasons that
+    originated in another guild or DM, and omits internal audit metadata such as `comment` and
+    `model`.
+
+    Args:
+        entries (Sequence[ActiveRestrictionEntry]): Ordered participant restriction entries.
+        guild_id (int | None): Current Discord guild id, or None in a direct message.
+    """
+    if not entries:
+        return []
+    source_labels = {"operator": "by operator", "ai": "by AI", "button_spam": "button spam"}
+    lines = ["Active AI restrictions for relevant participants:"]
+    for entry in entries:
+        restriction = entry.restriction
+        identity = _format_restriction_identity(
+            user_id=entry.user_id,
+            display_name=entry.display_name,
+            username=entry.username,
+            label=entry.label,
+        )
+        source_label = source_labels[restriction.source]
+        if restriction.kind == "ban":
+            if restriction.expires_at is None:
+                created_taipei = restriction.created_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(
+                    timespec="seconds"
+                )
+                status_text = (
+                    f"permanently banned from AI features ({source_label}, since {created_taipei})"
+                )
+            else:
+                expires_taipei = restriction.expires_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(
+                    timespec="seconds"
+                )
+                status_text = (
+                    f"temporarily banned from AI features ({source_label}, until {expires_taipei})"
+                )
+            include_reason = True
+        else:
+            if restriction.expires_at is not None:
+                expires_taipei = restriction.expires_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(
+                    timespec="seconds"
+                )
+                status_text = f"on temporary AI cooldown ({source_label}, until {expires_taipei})"
+            else:
+                created_taipei = restriction.created_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(
+                    timespec="seconds"
+                )
+                status_text = f"on temporary AI cooldown ({source_label}, since {created_taipei})"
+            include_reason = (
+                restriction.guild_id is not None
+                and guild_id is not None
+                and restriction.guild_id == guild_id
+            )
+        safe_reason = (
+            _sanitize_turn_context_snippet(
+                text=sanitize_identity(value=restriction.reason),
+                max_chars=MAX_RESTRICTION_REASON_CHARS,
+            )
+            if include_reason and restriction.reason
+            else ""
+        )
+        if safe_reason:
+            lines.append(f"- {identity}: {status_text}; reason: {safe_reason}")
+        else:
+            lines.append(f"- {identity}: {status_text}")
+    return lines
 
 
 def format_participant_feedback_lines(
@@ -422,7 +660,7 @@ def format_participant_feedback_lines(
     lines = [f"Participant feedback history ({scope_label}):"]
     for summary in summaries:
         safe_name = (
-            _sanitize_feedback_snippet(text=summary.display_name, max_chars=80)
+            _sanitize_turn_context_snippet(text=summary.display_name, max_chars=80)
             or f"user-{summary.user_id}"
         )
         role_suffix = " (current speaker)" if summary.is_speaker else ""
@@ -433,7 +671,9 @@ def format_participant_feedback_lines(
         reasons: list[str] = []
         for reason in summary.recent_downvote_reasons:
             safe_text = (
-                _sanitize_feedback_snippet(text=reason.text, max_chars=100) if reason.text else ""
+                _sanitize_turn_context_snippet(text=reason.text, max_chars=100)
+                if reason.text
+                else ""
             )
             if reason.tag and safe_text:
                 reasons.append(f"[{reason.tag}] {safe_text}")
@@ -452,18 +692,20 @@ def render_turn_context_block(
     guild_id: int | None,
     trailing_gap: str | None = None,
     feedback_lines: "Sequence[str]" = (),
+    restriction_lines: "Sequence[str]" = (),
 ) -> EasyInputMessageParam:
-    """Returns the per-turn location, time, trailing-gap, and optional feedback marker block.
+    """Returns the per-turn location, time, trailing-gap, feedback, and restriction marker block.
 
-    Keeping per-turn location, timestamp, trailing gap, and participant feedback history out of
-    `instructions` and `hist_messages` preserves prefix caching across turns. Location is id-only
-    (never guild name).
+    Keeping per-turn location, timestamp, trailing gap, participant feedback history, and active
+    AI restrictions out of `instructions` and `hist_messages` preserves prefix caching across
+    turns. Location is id-only (never guild name).
 
     Args:
         message_created_at (datetime): Creation timestamp of the message being answered.
         guild_id (int | None): Guild id from the turn surface, or None in a direct message.
         trailing_gap (str | None): Gap separator from the last history message to this turn, if any.
         feedback_lines (Sequence[str]): Optional sanitized per-participant feedback history lines.
+        restriction_lines (Sequence[str]): Optional sanitized active AI restriction lines.
     """
     if guild_id is not None:
         conversation_location = f"a Discord server (guild id {guild_id})"
@@ -480,6 +722,8 @@ def render_turn_context_block(
     ]
     if feedback_lines:
         lines.extend(feedback_lines)
+    if restriction_lines:
+        lines.extend(restriction_lines)
     if trailing_gap is not None:
         lines.append(trailing_gap)
     return marker_block(text="\n".join(lines))
@@ -723,10 +967,10 @@ class ReplyContextBuilder(BaseModel):
 
     async def _render_history_with_stats(
         self, hist_messages: list[Message]
-    ) -> tuple[list[EasyInputMessageParam], int, bool | None]:
-        """Renders history blocks and returns `(blocks, kept_message_count, anchor_reused)`."""
+    ) -> tuple[list[EasyInputMessageParam], list[Message], bool | None]:
+        """Renders history blocks and returns `(blocks, kept_messages, anchor_reused)`."""
         if not hist_messages:
-            return [], 0, None
+            return [], [], None
         input_builder = self._input_builder
         model_name = (
             self.slow_model.name
@@ -790,7 +1034,7 @@ class ReplyContextBuilder(BaseModel):
         # Label only (no behavior rules): `REPLY_PROMPT` owns subject selection, and the memory
         # review transcript reuses this header verbatim.
         header = marker_block(text="==== Chat History: earlier messages in this channel. ====")
-        return [header, *blocks], len(kept), anchor_reused
+        return [header, *blocks], kept, anchor_reused
 
     async def render_history(self, hist_messages: list[Message]) -> list[EasyInputMessageParam]:
         """Returns rendered history blocks with an append-only anchor window for prefix caching.
@@ -804,7 +1048,7 @@ class ReplyContextBuilder(BaseModel):
         Args:
             hist_messages (list[Message]): Raw history messages ordered oldest-first.
         """
-        blocks, _kept_count, _anchor_reused = await self._render_history_with_stats(
+        blocks, _kept, _anchor_reused = await self._render_history_with_stats(
             hist_messages=hist_messages
         )
         return blocks
@@ -992,6 +1236,69 @@ class ReplyContextBuilder(BaseModel):
         )
         return kept
 
+    async def _load_restriction_context(
+        self,
+        raw_scoped: set[int],
+        recall: RecallPlan,
+        picked_ids: "Sequence[str]",
+        kept_history: "Sequence[Message]",
+    ) -> tuple[frozenset[int], list[str]]:
+        """Resolves `scoped_user_ids` and formatted active restriction lines in one DB query."""
+        restriction_candidates = _collect_restriction_candidates(
+            message=self.message,
+            guild_id=self.surface.guild_id,
+            bot_user_id=self.bot_user_id,
+            recall=recall,
+            picked_ids=picked_ids,
+            kept_history=kept_history,
+        )
+        lookup_ids = raw_scoped | restriction_candidates.keys()
+        if self.bot_user_id is not None:
+            lookup_ids.discard(self.bot_user_id)
+
+        include_cooldown = bool(restriction_candidates) and self.toolkit.config.cooldown_enabled
+        try:
+            active_by_user = await load_active_restrictions_for_users(
+                user_ids=lookup_ids, include_cooldown=include_cooldown
+            )
+        except Exception as exc:
+            # Broad on purpose: best-effort restriction lookup must never fail context building.
+            logfire.warn(
+                "Failed to load active user restrictions",
+                message_id=self.message.id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            active_by_user = {}
+
+        excluded_ids = {
+            uid for uid, restriction in active_by_user.items() if restriction.kind == "ban"
+        }
+        if self.bot_user_id is not None:
+            excluded_ids.add(self.bot_user_id)
+        scoped_user_ids = frozenset(uid for uid in raw_scoped if uid not in excluded_ids)
+
+        restriction_entries: list[ActiveRestrictionEntry] = []
+        for uid, candidate in restriction_candidates.items():
+            restriction = active_by_user.get(uid)
+            if restriction is None or await is_bot_owner(bot=self.toolkit.bot, user_id=uid):
+                continue
+            restriction_entries.append(
+                ActiveRestrictionEntry(
+                    user_id=uid,
+                    display_name=candidate.display_name,
+                    username=candidate.username,
+                    label=candidate.label,
+                    restriction=restriction,
+                )
+            )
+            if len(restriction_entries) >= MAX_RESTRICTION_CONTEXT_USERS:
+                break
+        restriction_lines = format_active_restriction_lines(
+            entries=restriction_entries, guild_id=self.surface.guild_id
+        )
+        return scoped_user_ids, restriction_lines
+
     async def build(
         self,
         history_limit: int,
@@ -1022,11 +1329,12 @@ class ReplyContextBuilder(BaseModel):
         # Cancelling `build` cancels `parts_task`; safe only while nothing else awaits it.
         with logfire.span("gen_reply context build", message_id=self.message.id):
             (
-                (hist_messages, history_message_count, anchor_reused),
+                (hist_messages, kept_history, anchor_reused),
                 (reference_messages, current_message),
             ) = await asyncio.gather(
                 self._render_history_with_stats(hist_messages=raw_history), parts_task
             )
+        history_message_count = len(kept_history)
         logfire.info(
             "gen_reply context build done",
             elapsed_seconds=time.monotonic() - build_started,
@@ -1044,19 +1352,6 @@ class ReplyContextBuilder(BaseModel):
         if recall.optional_candidates:
             memories.extend(self._resolve_picks(recall=recall, picked_ids=picked_ids))
 
-        try:
-            excluded_ids = set(await load_active_banned_user_ids())
-        except Exception as exc:
-            # Broad on purpose: best-effort ban lookup must never fail context building.
-            logfire.warn(
-                "Failed to load active banned user IDs",
-                message_id=self.message.id,
-                error_type=type(exc).__name__,
-                _exc_info=exc,
-            )
-            excluded_ids = set()
-        if self.bot_user_id is not None:
-            excluded_ids.add(self.bot_user_id)
         raw_scoped: set[int] = {self.message.author.id}
         display_names: dict[int, str] = {self.message.author.id: self.message.author.display_name}
         for memory in memories:
@@ -1067,7 +1362,10 @@ class ReplyContextBuilder(BaseModel):
                     label = (memory.credit_label or memory.prompt_label or "").strip()
                     if label:
                         display_names[uid] = label
-        scoped_user_ids = frozenset(uid for uid in raw_scoped if uid not in excluded_ids)
+
+        scoped_user_ids, restriction_lines = await self._load_restriction_context(
+            raw_scoped=raw_scoped, recall=recall, picked_ids=picked_ids, kept_history=kept_history
+        )
 
         feedback_lines: list[str] = []
         if (
@@ -1100,6 +1398,7 @@ class ReplyContextBuilder(BaseModel):
             guild_id=self.surface.guild_id,
             trailing_gap=trailing_gap,
             feedback_lines=feedback_lines,
+            restriction_lines=restriction_lines,
         )
         return ReplyContext(
             hist_messages=hist_messages,

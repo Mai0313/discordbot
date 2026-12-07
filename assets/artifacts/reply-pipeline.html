@@ -777,7 +777,7 @@ footer.end{
       <li><span class="st">語氣偏好</span><span class="sd">只讀發話者一個人的，每一則回覆都無條件帶上，不做選取。它會覆蓋預設的嘴賤人格——但只管「怎麼講」，不管「講什麼」。</span></li>
       <li><span class="st">被回覆的訊息</span><span class="sd">緊貼在記憶之後，附一段分隔說明：當前訊息指涉不明的東西就在這裡，包含它的附件。只會有一則，Discord 不會巢狀傳遞更上層的父訊息。</span></li>
       <li><span class="st">連結貼文區塊</span><span class="sd">被路由選中的來源才有，按註冊順序排。</span></li>
-      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、開啟 <code>feedback_enabled</code> 與 <code>feedback_context_enabled</code> 時嚴格限定本伺服器／本私訊且經白名單過濾的參與者回饋歷史（發言次數、明確 👍 / 👎 與最近淨化倒讚原因，不含模型名與總分）、距離最後一則歷史超過 30 分鐘的間隔標記，以及當輪是否可發動深度研究的可用狀態。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、<code>/ask</code>、討論串與伺服器頻道維持 100% 部署靜態，對前綴快取零影響。</span></li>
+      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、開啟 <code>feedback_enabled</code> 與 <code>feedback_context_enabled</code> 時嚴格限定本伺服器／本私訊且經白名單過濾的參與者回饋歷史（發言次數、明確 👍 / 👎 與最近淨化倒讚原因，不含模型名與總分）、公會回合中相關參與者的有效 AI 封鎖／冷卻狀態（<code>user_restriction</code>；採台北絕對時間戳記與淨化後的公開原因，不輸出 <code>comment</code> 與跨伺服器冷卻原因，無相符者時完全省略）、距離最後一則歷史超過 30 分鐘的間隔標記，以及當輪是否可發動深度研究的可用狀態。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、<code>/ask</code>、討論串與伺服器頻道維持 100% 部署靜態，對前綴快取零影響。</span></li>
       <li><span class="st">當前訊息</span><span class="sd">永遠放最後，模型答的就是它。</span></li>
     </ol>
     <p class="mut">前綴快取按供應商分流：Claude 在 QA 的全域靜態 <code>capabilities</code>（<code>role="system"</code>）加上 1 小時 TTL（<code>{"type": "ephemeral", "ttl": "1h"}</code>），在 <code>server_memory_block</code>（若有）與最後一則非空 <code>hist_messages</code>（若有）加上 5 分鐘 <code>cache_control: ephemeral</code>，並在缺少伺服器記憶（私訊 / <code>/ask</code>）或無歷史而未滿 3 個項目級斷點時補給使用者記憶／語氣偏好尾端（項目級最多 3 個），搭配頂層 5 分鐘自動快取（共不超過 4 個）；媒體人格回話則最多在最後一則非空歷史與使用者記憶／語氣偏好尾端各加 1 個 5 分鐘斷點。OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
@@ -1155,7 +1155,7 @@ footer.end{
       <tbody>
         <tr><td class="m">feedback_enabled</td><td>完成的回覆不再附帶 👍 / 👎 / 🔄 按鈕與評分小字，也不寫入 <code>reply.db</code> 回合快照，並停用 🔄 重新生成與回饋歷史注入</td><td>否</td></tr>
         <tr><td class="m">feedback_context_enabled</td><td>關閉時不在尾端 <code>Current Turn Context</code> 注入參與者回饋歷史（預設開啟，需同時開啟 <code>feedback_enabled</code>）</td><td>否</td></tr>
-        <tr><td class="m">cooldown_enabled</td><td>關閉時 QA 提示詞不提供 <code>&lt;cooldown&gt;</code> 標記、略過按鈕洗頻自動冷卻與所有入口的冷卻檢查（標記本身仍會靜默剝除）</td><td>否</td></tr>
+        <tr><td class="m">cooldown_enabled</td><td>關閉時 QA 提示詞不提供 <code>&lt;cooldown&gt;</code> 標記、略過按鈕洗頻自動冷卻、所有入口的冷卻檢查與 <code>Current Turn Context</code> 中的冷卻狀態注入（標記本身仍會靜默剝除；封鎖狀態不受影響）</td><td>否</td></tr>
         <tr><td class="m">cooldown_seconds</td><td>模型觸發或按鈕洗頻觸發暫時 AI 冷卻的固定秒數（正整數，預設 <code>600</code>）</td><td>否</td></tr>
         <tr><td class="m">cooldown_notice</td><td>處於暫時 AI 冷卻中的帳號收到的提示模板（支援多行 TOML 字串，自動代入 <code>{reason}</code> 與 <code>{remaining}</code> 並省略空佔位行）。公開提醒共用每 <code>(channel_id, user_id)</code> 5 分鐘防洗版視窗，回饋與重抽按鈕一律僅本人可見</td><td>否</td></tr>
         <tr><td class="m">file_api_enabled</td><td>附件與連結貼文圖片改成 base64 內嵌（附件影音在模態閘擋下，連結貼文影片則直接跳過不下載也不上傳）。這是<strong>營運用</strong>的開關，擋的是機制不是功能</td><td>否</td></tr>
