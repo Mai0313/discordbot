@@ -42,6 +42,7 @@ from tests.helpers.memory import drain_memory_turns, wait_for_persisted_writes
 from tests.helpers.casting import as_message, make_forbidden, make_not_found
 from tests.helpers.gen_reply import FakeGeminiClient, interactions_turn_events
 from tests.helpers.reply_fakes import (
+    FAKE_MESSAGE_CREATED_AT,
     FakeAuthor,
     FakeMessage,
     _cog,
@@ -569,6 +570,29 @@ def test_apply_anthropic_cache_control_marks_prefix_without_mutating_context() -
     assert cast("dict[str, object]", persona_marked[0])["cache_control"] == {"type": "ephemeral"}
     assert cast("dict[str, object]", persona_marked[3])["cache_control"] == {"type": "ephemeral"}
 
+    # Adding active restriction lines to `turn_context_block` keeps identical prefix mark indices.
+    restricted_turn_context = render_turn_context_block(
+        message_created_at=FAKE_MESSAGE_CREATED_AT,
+        guild_id=100,
+        restriction_lines=[
+            "Active AI restrictions for relevant participants:",
+            "- Bob (bob) [id: 400]: permanently banned from AI features (by operator, since 2026-12-02T14:30:00+08:00)",
+        ],
+    )
+    restricted_context = context.model_copy(update={"turn_context_block": restricted_turn_context})
+    restricted_marked = apply_anthropic_cache_control(
+        items=restricted_context.answer_input(config=_config_stub()),
+        context=restricted_context,
+        include_capabilities=True,
+    )
+    restricted_indices = [
+        i
+        for i, item in enumerate(restricted_marked)
+        if "cache_control" in cast("dict[str, object]", item)
+    ]
+    assert restricted_indices == marked_indices
+    assert "cache_control" not in cast("dict[str, object]", restricted_turn_context)
+
 
 @pytest.mark.parametrize(
     ("has_server", "has_hist", "has_user_or_tone", "expected_indices"),
@@ -935,7 +959,14 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
     monkeypatch.setattr("discordbot.cogs.gen_reply.answer.maybe_launch_research", fake_launch)
 
     msg = FakeMessage(content="<@999> research this", author=FakeAuthor(user_id=1))
-    turn_context = render_turn_context_block(message_created_at=msg.created_at, guild_id=123)
+    turn_context = render_turn_context_block(
+        message_created_at=msg.created_at,
+        guild_id=123,
+        restriction_lines=[
+            "Active AI restrictions for relevant participants:",
+            "- Bob (bob) [id: 400]: permanently banned from AI features (by operator, since 2026-12-02T14:30:00+08:00)",
+        ],
+    )
     original_turn_context_text = cast("list[dict[str, str]]", turn_context["content"])[0]["text"]
     current_msg = EasyInputMessageParam(role="user", content="research this")
     model = SlowModelSettings(name="gemini-4-neon", effort="medium")
@@ -994,6 +1025,10 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
     assert len(unavail_parts) == 1
     assert len(none_parts) == 1
     assert "Deep research: available" in avail_parts[0]["text"]
+    assert "Active AI restrictions for relevant participants:" in avail_parts[0]["text"]
+    assert avail_parts[0]["text"].index("Active AI restrictions") < avail_parts[0]["text"].index(
+        "Deep research: available"
+    )
     assert "Deep research: unavailable in this channel" in unavail_parts[0]["text"]
     assert "Deep research: unavailable in this channel" in none_parts[0]["text"]
 

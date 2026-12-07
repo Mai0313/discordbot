@@ -140,6 +140,17 @@ MAX_INSTAGRAM_COMMENTS: Final[int] = 20
 MAX_BILIBILI_DESCRIPTION_CHARS: Final[int] = 1000
 
 # --------------------------------------------------------------------------------------
+# Turn-context restrictions
+# --------------------------------------------------------------------------------------
+
+# Max active restriction lines injected into `Current Turn Context` per reply (highest-priority
+# candidates win; bounds prompt size during raid/mass-ban events).
+MAX_RESTRICTION_CONTEXT_USERS: Final[int] = 10
+
+# Per-reason char cap for sanitized active restriction reasons in `Current Turn Context`.
+MAX_RESTRICTION_REASON_CHARS: Final[int] = 100
+
+# --------------------------------------------------------------------------------------
 # Requests that are not the reply
 # --------------------------------------------------------------------------------------
 

@@ -13,11 +13,12 @@ from time import monotonic
 from typing import Any, Final, Literal, cast
 from datetime import UTC, datetime, timedelta
 from collections import deque
+from collections.abc import Collection
 
 import logfire
 from nextcord import User, Object, Interaction, AllowedMentions
 from pydantic import Field, BaseModel, PrivateAttr
-from sqlalchemy import Text, Index, Integer, DateTime, or_, and_, case, select
+from sqlalchemy import Case, Text, Index, Integer, DateTime, or_, and_, case, select
 from nextcord.ext import commands
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 
@@ -436,6 +437,15 @@ async def list_user_restrictions(
     return restrictions
 
 
+def _active_restriction_priority() -> Case[int]:
+    """SQL priority expression: permanent ban (0) > timed ban (1) > cooldown (2)."""
+    return case(
+        (and_(UserRestrictionRow.kind == "ban", UserRestrictionRow.expires_at.is_(None)), 0),
+        (UserRestrictionRow.kind == "ban", 1),
+        else_=2,
+    )
+
+
 async def get_active_restriction(
     user_id: int, include_cooldown: bool = True, now: datetime | None = None
 ) -> ActiveRestriction | None:
@@ -458,11 +468,7 @@ async def get_active_restriction(
     ]
     if not include_cooldown:
         conditions.append(UserRestrictionRow.kind == "ban")
-    priority = case(
-        (and_(UserRestrictionRow.kind == "ban", UserRestrictionRow.expires_at.is_(None)), 0),
-        (UserRestrictionRow.kind == "ban", 1),
-        else_=2,
-    )
+    priority = _active_restriction_priority()
     async with open_reply_session() as session:
         row = (
             await session.execute(
@@ -484,25 +490,52 @@ async def get_active_restriction(
     return restriction
 
 
-async def load_active_banned_user_ids(now: datetime | None = None) -> frozenset[int]:
-    """Returns Discord user IDs with an active `"ban"` row at `now`."""
+async def load_active_restrictions_for_users(
+    user_ids: Collection[int], include_cooldown: bool = True, now: datetime | None = None
+) -> dict[int, ActiveRestriction]:
+    """Returns each user's highest-priority active restriction for `user_ids` at `now`.
+
+    Uses one SQLite query backed by `ix_user_restriction_target_active`. Priority per user
+    matches `get_active_restriction`: permanent `"ban"` > latest timed `"ban"` > latest
+    `"cooldown"`.
+
+    Args:
+        user_ids (Collection[int]): Discord user IDs to look up.
+        include_cooldown (bool): Whether `"cooldown"` rows are included alongside `"ban"` rows.
+        now (datetime | None): Comparison timestamp (normalized to UTC); defaults to UTC now.
+    """
+    target_ids = sorted(set(user_ids))
+    if not target_ids:
+        return {}
     current_utc = _as_utc(dt=now if now is not None else datetime.now(tz=UTC))
+    conditions = [
+        UserRestrictionRow.target_user_id.in_(target_ids),
+        UserRestrictionRow.revoked_at.is_(None),
+        # SQLite stores UTC wall-clock text without offset; pass UTC datetime.
+        or_(UserRestrictionRow.expires_at.is_(None), UserRestrictionRow.expires_at > current_utc),
+    ]
+    if not include_cooldown:
+        conditions.append(UserRestrictionRow.kind == "ban")
+    priority = _active_restriction_priority()
+    stmt = (
+        select(UserRestrictionRow)
+        .where(*conditions)
+        .order_by(
+            priority.asc(), UserRestrictionRow.expires_at.desc(), UserRestrictionRow.id.desc()
+        )
+    )
     async with open_reply_session() as session:
-        user_ids = (
-            await session.execute(
-                statement=select(UserRestrictionRow.target_user_id)
-                .distinct()
-                .where(
-                    UserRestrictionRow.kind == "ban",
-                    UserRestrictionRow.revoked_at.is_(None),
-                    or_(
-                        UserRestrictionRow.expires_at.is_(None),
-                        UserRestrictionRow.expires_at > current_utc,
-                    ),
-                )
-            )
-        ).scalars()
-        return frozenset(user_ids)
+        rows = list((await session.execute(statement=stmt)).scalars())
+
+    active: dict[int, ActiveRestriction] = {}
+    for row in rows:
+        if row.target_user_id in active:
+            continue
+        restriction = _row_to_restriction(row=row, current_utc=current_utc)
+        if restriction.status != "active":
+            continue
+        active[row.target_user_id] = restriction
+    return active
 
 
 class BanNoticeCooldown(BaseModel):

@@ -109,6 +109,16 @@ def test_capabilities_block_drops_each_promise_its_switch_turns_off(
         assert _added_words(before=all_on, after=content)
 
 
+def test_capabilities_block_keeps_operator_only_ban_lift_when_cooldown_disabled() -> None:
+    """Turning off `cooldown_enabled` strips only the cooldown sentence, keeping ban-lift text."""
+    content = render_capabilities_block(
+        config=_ALL_ON.model_copy(update={"cooldown_enabled": False})
+    )["content"]
+    assert isinstance(content, str)
+    assert "; only the operator can lift a ban." in content
+    assert "temporary AI cooldown" not in content
+
+
 def _media_sentence(content: str) -> str:
     """The sentence listing the media a reply can produce, unwrapped onto one line."""
     after = content.split("when the moment calls for it: ", maxsplit=1)[1]
