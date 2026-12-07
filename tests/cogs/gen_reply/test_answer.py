@@ -30,15 +30,19 @@ from discordbot.services.memory.store import user_scope, server_scope
 from discordbot.cogs.gen_reply.context import ReplyContext, render_turn_context_block
 from discordbot.cogs.gen_reply.prompts import COOLDOWN_INSTRUCTION
 from discordbot.cogs.gen_reply.surface import TurnSurface
-from discordbot.services.memory.writer import RawMemoryDraft
+from discordbot.services.memory.writer import MemoryWriterAI, RawMemoryDraft, MemoryObservation
 from discordbot.services.memory.prompts import PHASE1_EVALUATOR_PROMPT
-from discordbot.cogs.gen_reply.streaming import ResponseStreamer, IncompleteAnswerError
+from discordbot.cogs.gen_reply.streaming import (
+    MEMORY_PENDING_NOTE,
+    ResponseStreamer,
+    IncompleteAnswerError,
+)
 from discordbot.cogs.gen_reply.generation import ImageGenerator, VoiceGenerator
 from discordbot.cogs.gen_reply.status_marks import YOUTUBE_EMOJI
 from discordbot.cogs.gen_reply.feedback_store import load_reply_turn
 from discordbot.services.memory.server_prompts import SERVER_PHASE1_EVALUATOR_PROMPT
 
-from tests.helpers.memory import drain_memory_turns, wait_for_persisted_writes
+from tests.helpers.memory import FakeMemoryClient, drain_memory_turns, wait_for_persisted_writes
 from tests.helpers.casting import as_message, make_forbidden, make_not_found
 from tests.helpers.gen_reply import FakeGeminiClient, interactions_turn_events
 from tests.helpers.reply_fakes import (
@@ -65,6 +69,7 @@ from tests.helpers.logfire_capture import capture_logs
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from pydantic import BaseModel
     from openai.types.responses import ResponseStreamEvent
     from openai.types.responses.response_input_param import ResponseInputParam
 
@@ -1177,3 +1182,124 @@ async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_a
     assert COOLDOWN_INSTRUCTION not in _recorded(cog).responses.create_instructions[-1]
     assert "<cooldown" not in (msg_off.replies[0].content or "")
     assert await get_active_restriction(user_id=55) is None
+
+
+@pytest.mark.parametrize("surface_kind", ["public_guild", "private_guild", "dm", "ask"])
+async def test_server_memory_only_turn_gates_pending_note_and_report_by_channel_eligibility(
+    monkeypatch: pytest.MonkeyPatch, surface_kind: str
+) -> None:
+    """`<write-server-memory>` shows a pending note and schedules server memory only in public guilds."""
+    cog = _cog()
+    cog.config = _config_stub()
+    scheduled: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.answer.schedule_memory_update",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="好喔<write-server-memory>週五都在聊炸雞</write-server-memory>"),
+            _completed_event(input_tokens=10, output_tokens=5),
+        ]
+    ]
+
+    if surface_kind == "ask":
+        interaction = _interaction(guild_id=GUILD_ID, context=InteractionContextType.guild)
+        await interaction.response.defer()
+        surface = TurnSurface.for_interaction(interaction=interaction, question="記下來")
+        turn = AnswerTurn(
+            config=cog.config,
+            media_delivery=cog.media_delivery,
+            toolkit=cog.toolkit,
+            surface=surface,
+        )
+        await turn.stream_answer(system_prompt="SYS", context=ReplyContext())
+        reply_content = str(interaction.edits[-1]["content"])
+    else:
+        message = FakeMessage(content="<@999> 記下來", author=FakeAuthor(user_id=77))
+        if surface_kind == "dm":
+            message.guild = None
+        elif surface_kind == "private_guild":
+            monkeypatch.setattr(
+                "discordbot.cogs.gen_reply.answer.channel_is_public", lambda **_: False
+            )
+        await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+            system_prompt="SYS", context=ReplyContext()
+        )
+        reply_content = message.replies[0].content or ""
+
+    expected_server = surface_kind == "public_guild"
+    assert (MEMORY_PENDING_NOTE in reply_content) is expected_server
+    server_calls = [call for call in scheduled if call["scope"] == server_scope(server_id=1)]
+    assert bool(server_calls) is expected_server
+    if expected_server:
+        assert server_calls[0]["remember_notes"] == ("週五都在聊炸雞",)
+        assert server_calls[0]["report"] is not None
+
+
+@pytest.mark.usefixtures("memory_isolated_dir")
+async def test_combined_user_and_server_memory_turn_merges_both_footers_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A public-guild QA turn writing both personal and server memory merges both into the reply footer."""
+    cog = _cog()
+    cog.config = _config_stub()
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(
+                delta=(
+                    "了解"
+                    "<write-memory>使用者偏好繁體中文</write-memory>"
+                    "<write-server-memory>本群週五都在聊炸雞</write-server-memory>"
+                )
+            ),
+            _completed_event(input_tokens=10, output_tokens=5),
+        ]
+    ]
+
+    def _obs(summary: str, key: str) -> MemoryObservation:
+        return MemoryObservation(
+            category="stable_preference",
+            subject_is_target_user=True,
+            evidence_kind="explicit_preference",
+            confidence="high",
+            durability="stable",
+            promotion_eligible=True,
+            normalized_key=key,
+            sharing="global",
+            summary_zh=summary,
+            evidence_quote=summary,
+        )
+
+    async def review_answer(body: str, text_format: type[BaseModel]) -> BaseModel:
+        del text_format
+        if "target_server_id" in body:
+            return RawMemoryDraft(
+                has_signal=True, observations=(_obs("週五都在聊炸雞", "culture.friday_chicken"),)
+            )
+        return RawMemoryDraft(
+            has_signal=True, observations=(_obs("偏好繁體中文", "preference.lang"),)
+        )
+
+    fake_memory_client = FakeMemoryClient()
+    fake_memory_client.responses.answer = review_answer
+    writer = MemoryWriterAI(
+        client=cast("Any", fake_memory_client),
+        model=ModelSettings(name="test-memories-model", effort="minimal"),
+    )
+    monkeypatch.setattr(type(cog.toolkit), "memory_writer", property(lambda _self: writer))
+
+    message = FakeMessage(content="<@999> 嗨", author=FakeAuthor(user_id=88))
+    context = ReplyContext(
+        current_message=[EasyInputMessageParam(role="user", content="Alice (alice) [id: 88]: 嗨")]
+    )
+    await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+        system_prompt="SYS", context=context
+    )
+    await drain_memory_turns(scopes=(user_scope(user_id=88), server_scope(server_id=1)))
+    await wait_for_persisted_writes()
+
+    content = message.replies[0].content or ""
+    assert MEMORY_PENDING_NOTE not in content
+    assert "-# ✏️ 記下了 偏好繁體中文；群組記憶：週五都在聊炸雞" in content
+    assert USAGE_FOOTER_RE.sub("", content) == "了解"

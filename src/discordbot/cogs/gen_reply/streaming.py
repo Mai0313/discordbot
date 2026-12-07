@@ -168,6 +168,13 @@ class ResponseStreamer(BaseModel):
             "be overwritten by an error."
         ),
     )
+    server_memory_enabled: bool = Field(
+        default=False,
+        description=(
+            "Whether `<write-server-memory>` notes from this turn will be scheduled (public "
+            "guild channels only), gating the pending memory note."
+        ),
+    )
     displayed_content: str = Field(
         default="", description="The text last written to the Discord reply."
     )
@@ -712,7 +719,9 @@ class ResponseStreamer(BaseModel):
         """Returns whether `reply` should show `MEMORY_PENDING_NOTE` within Discord's cap."""
         if not self.carries_turn_notices:
             return False
-        if not (self.markers.memory_notes or self.markers.forget_notes):
+        has_personal = bool(self.markers.memory_notes or self.markers.forget_notes)
+        has_server = self.server_memory_enabled and bool(self.markers.server_memory_notes)
+        if not (has_personal or has_server):
             return False
         spliced = len(self._body_text) + 1 + len(MEMORY_PENDING_NOTE) + footer_chars
         return spliced <= DISCORD_MESSAGE_LIMIT
@@ -720,13 +729,14 @@ class ResponseStreamer(BaseModel):
     async def set_memory_note(self, line: str) -> None:
         """Replaces the memory status line on `reply` above `_usage_footer`.
 
-        No-ops when `reply` is absent or adding a first note exceeds `DISCORD_MESSAGE_LIMIT`;
-        withdraws an existing pending note if its replacement would overflow.
+        No-ops when `reply` is absent, `line` matches the current note, or adding a first note
+        exceeds `DISCORD_MESSAGE_LIMIT`; withdraws an existing pending note if its replacement
+        would overflow.
 
         Args:
             line (str): Formatted memory subtext line to display.
         """
-        if self.reply is None or not self._usage_footer:
+        if self.reply is None or not self._usage_footer or line == self._memory_note:
             return
         updated = self._render_reply_content(memory_note=line)
         if len(updated) > DISCORD_MESSAGE_LIMIT:
