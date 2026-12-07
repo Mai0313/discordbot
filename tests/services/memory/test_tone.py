@@ -85,7 +85,9 @@ async def test_a_forget_takes_what_it_names_out_of_the_tone_note() -> None:
     run = start_run(
         scope=USER_SCOPE, writer=writer, identity=IDENTITY, started_at=time.monotonic()
     )
-    assert await tone.forget_tone(run=run, forgets=forgets)
+    outcome = await tone.forget_tone(run=run, forgets=forgets)
+    assert outcome.completed is True
+    assert outcome.deleted == 2
 
     assert read_tone(scope=USER_SCOPE) == "## 語氣偏好\n- 回答要簡潔"
     # Two older entries offered, the restatement after the forget not among them.
@@ -145,7 +147,9 @@ async def test_a_forget_reaches_a_tone_note_under_any_header_the_write_accepts(
     run = start_run(
         scope=USER_SCOPE, writer=writer, identity=IDENTITY, started_at=time.monotonic()
     )
-    assert await tone.forget_tone(run=run, forgets=forgets)
+    outcome = await tone.forget_tone(run=run, forgets=forgets)
+    assert outcome.completed is True
+    assert outcome.deleted == 1
 
     assert read_tone(scope=USER_SCOPE) == expected
 

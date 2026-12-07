@@ -13,7 +13,7 @@ from collections.abc import Callable
 import logfire
 
 from discordbot.typings.memory import TONE_HEADER
-from discordbot.services.memory.run import ConsolidationRun
+from discordbot.services.memory.run import ForgetOutcome, ConsolidationRun
 from discordbot.services.memory.store import (
     read_tone,
     clear_tone,
@@ -112,7 +112,7 @@ async def forget_tone(
     forgets: str,
     evidence_only: bool = False,
     pending_edits: list[Callable[[str], str]] | None = None,
-) -> bool:
+) -> ForgetOutcome:
     """Removes lines and evidence named by `forgets` from the per-user tone tier.
 
     Offers only evidence stamped before the newest forget request; the model replies with line
@@ -129,11 +129,11 @@ async def forget_tone(
             `rewrite_evidence` disk writes until the caller's commit point.
 
     Returns:
-        True when the pass succeeded or had nothing to offer; False when the call failed or a
-        clear overtook it.
+        `ForgetOutcome` reporting whether the pass completed and how many tone lines and tone
+        evidence entries were actually removed.
     """
     if run.flavor != "user" or not forgets:
-        return True
+        return ForgetOutcome()
     cutoff = newest_stamp(text=forgets)
     note = "" if evidence_only else read_tone(scope=run.scope)
     # Preserve text on the same line after TONE_HEADER so it is offered to the forget pass.
@@ -146,19 +146,20 @@ async def forget_tone(
         observation for observation in _tone_observations(text=corpus) if observation[0] < cutoff
     ]
     if not note_lines and not evidence:
-        return True
+        return ForgetOutcome()
     result = await run.writer.forget_tone(
         forgets=forgets, note_lines=note_lines, evidence=tuple(line for _, _, line in evidence)
     )
     if result is None:
         logfire.warn("Memory tone forget call failed; keeping raw batch", scope=run.scope)
-        return False
+        return ForgetOutcome(completed=False)
     if cleared_since(scope=run.scope, started_at=run.started_at):
-        return False
+        return ForgetOutcome(completed=False)
     kept = [
         line for number, line in enumerate(note_lines, start=1) if number not in result.drop_lines
     ]
-    if len(kept) < len(note_lines):
+    dropped_lines = len(note_lines) - len(kept)
+    if dropped_lines:
         if kept:
             write_tone(scope=run.scope, content="\n".join([TONE_HEADER, *kept]))
         else:
@@ -174,7 +175,7 @@ async def forget_tone(
             pending_edits.append(edit)
         else:
             await rewrite_evidence(scope=run.scope, edit=edit, started_at=run.started_at)
-    return True
+    return ForgetOutcome(completed=True, deleted=dropped_lines + len(doomed))
 
 
 def tone_evidence_from_raw(raw_text: str) -> str:

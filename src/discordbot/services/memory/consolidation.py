@@ -15,7 +15,7 @@ from pydantic import Field, BaseModel, ConfigDict
 
 from discordbot.typings.memory import MemoryFact, MemoryFlavor
 from discordbot.typings.timeouts import MEMORY_CONSOLIDATE_TIMEOUT_SECONDS
-from discordbot.services.memory.run import ConsolidationRun, start_run
+from discordbot.services.memory.run import ForgetOutcome, ConsolidationRun, start_run
 from discordbot.services.memory.tone import forget_tone, update_tone_note
 from discordbot.services.memory.facts import today_utc, is_past_recent_ttl, sections_for_flavor
 from discordbot.services.memory.store import (
@@ -131,9 +131,34 @@ async def consolidate_if_needed(scope: str, writer: MemoryWriterAI, identity: st
         )
 
 
+class ConsolidationOutcome(BaseModel):
+    """Post-consolidation forget deletion accounting returned by `consolidate_after_turn`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    forgets_completed: bool = Field(
+        default=True,
+        description=(
+            "Whether every forget pass in this run completed without LLM failure, timeout, "
+            "or an intervening clear."
+        ),
+    )
+    facts_deleted: int = Field(
+        default=0, description="Stored compartment facts removed by forget passes in this run."
+    )
+    tone_deleted: int = Field(
+        default=0, description="Tone note lines and tone evidence entries removed in this run."
+    )
+
+    @property
+    def deleted(self) -> int:
+        """Returns the total stored facts and tone entries removed by forget passes."""
+        return self.facts_deleted + self.tone_deleted
+
+
 async def consolidate_after_turn(
     scope: str, forced: bool, started_at: float, writer: MemoryWriterAI, identity: str
-) -> None:
+) -> ConsolidationOutcome:
     """Consolidates `scope` when its backlog warrants it, as of `started_at`.
 
     Caller must hold the scope lock and a semaphore permit. Stamps the cooldown at attempt time,
@@ -146,11 +171,14 @@ async def consolidate_after_turn(
         started_at (float): `time.monotonic()` timestamp for `cleared_since` checks.
         writer (MemoryWriterAI): Memory writing service running the consolidation calls.
         identity (str): Rendered owner identity stamped onto written facts.
+
+    Returns:
+        `ConsolidationOutcome` recording forget completion and actual deletions.
     """
     if not _should_consolidate(scope=scope, forced=forced):
-        return
+        return ConsolidationOutcome()
     _last_consolidation[scope] = time.monotonic()
-    await _consolidate_locked(
+    return await _consolidate_locked(
         run=start_run(scope=scope, writer=writer, identity=identity, started_at=started_at)
     )
 
@@ -171,13 +199,17 @@ def _should_consolidate(scope: str, forced: bool = False) -> bool:
     return time.monotonic() - last_attempt >= MEMORY_CONSOLIDATION_COOLDOWN_SECONDS
 
 
-async def _consolidate_locked(run: ConsolidationRun) -> None:
+async def _consolidate_locked(run: ConsolidationRun) -> ConsolidationOutcome:
     """Fans one raw batch out over `run.scope`'s compartments and retires completed segments.
 
     Caller must hold the scope lock and a semaphore permit.
     """
     segments = forget_segments(raw_text=read_raw_entries(scope=run.scope))
     completed = 0
+    forgets_completed = True
+    all_forgets_ran = False
+    facts_deleted = 0
+    tone_deleted = 0
     try:
         async with asyncio.timeout(MEMORY_CONSOLIDATE_TIMEOUT_SECONDS):
             # Process segments in chronological order so each forget reaches prior facts without
@@ -188,18 +220,31 @@ async def _consolidate_locked(run: ConsolidationRun) -> None:
                 # forgets so deleted facts stop injecting immediately.
                 if observed:
                     observed = await _consolidate_observations(run=run, raw_text=observations)
-                if not await apply_forget_buckets(run=run, forgets=forgets):
+                fact_forget = await apply_forget_buckets(run=run, forgets=forgets)
+                facts_deleted += fact_forget.deleted
+                if not fact_forget.completed:
+                    forgets_completed = False
                     break
                 # Tone preferences live outside facts; pass only this segment's forgets so later
                 # restatements survive.
-                if not await forget_tone(run=run, forgets=forgets):
+                tone_forget = await forget_tone(run=run, forgets=forgets)
+                tone_deleted += tone_forget.deleted
+                if not tone_forget.completed:
+                    forgets_completed = False
                     break
+                if forgets and not observed:
+                    # Prior observations never materialized into facts, so 0 deletions cannot
+                    # prove nothing matched.
+                    forgets_completed = False
                 completed += observed
             else:
+                all_forgets_ran = True
                 # Compact only after all forgets finish, and even after a failed observation pass
                 # to shrink oversized compartments before retry.
                 await _compact_oversized(run=run)
     except TimeoutError as error:
+        if not all_forgets_ran:
+            forgets_completed = False
         logfire.warn(
             "Memory consolidation fan-out timed out; keeping the unfinished part of the raw batch",
             scope=run.scope,
@@ -207,9 +252,11 @@ async def _consolidate_locked(run: ConsolidationRun) -> None:
             completed_segments=completed,
             _exc_info=error,
         )
-    if not completed or cleared_since(scope=run.scope, started_at=run.started_at):
-        return
-    await _retire_completed_segments(run=run, segments=segments, completed=completed)
+    if completed and not cleared_since(scope=run.scope, started_at=run.started_at):
+        await _retire_completed_segments(run=run, segments=segments, completed=completed)
+    return ConsolidationOutcome(
+        forgets_completed=forgets_completed, facts_deleted=facts_deleted, tone_deleted=tone_deleted
+    )
 
 
 async def _retire_completed_segments(
@@ -311,7 +358,7 @@ async def _consolidate_observations(run: ConsolidationRun, raw_text: str) -> boo
 
 async def apply_forget_buckets(
     run: ConsolidationRun, forgets: str, pending_edits: list[Callable[[str], str]] | None = None
-) -> bool:
+) -> ForgetOutcome:
     """Runs one deletion-only pass per compartment reachable by `forgets`.
 
     Removes released evidence keys from `raw.md` and `detail.md` after each applied compartment
@@ -325,15 +372,16 @@ async def apply_forget_buckets(
             `rewrite_evidence` disk writes until the caller's commit point.
 
     Returns:
-        True when every compartment's forget pass applied; False when the caller must keep the
-        raw batch for a retry.
+        `ForgetOutcome` reporting whether every compartment's forget pass applied and how many
+        stored facts were deleted.
     """
     buckets = partition_forget_requests(
         raw_text=forgets, compartments=tuple(list_compartments(scope=run.scope))
     )
+    deleted = 0
     for compartment, forget_text in sorted(buckets.items()):
         if cleared_since(scope=run.scope, started_at=run.started_at):
-            return False
+            return ForgetOutcome(completed=False, deleted=deleted)
         outcome = await _consolidate_compartment(
             run=run,
             compartment=compartment,
@@ -343,10 +391,11 @@ async def apply_forget_buckets(
             ),
         )
         if outcome is None or not outcome.applied:
-            return False
+            return ForgetOutcome(completed=False, deleted=deleted)
+        deleted += outcome.deleted
         if outcome.released_keys:
             if cleared_since(scope=run.scope, started_at=run.started_at):
-                return False
+                return ForgetOutcome(completed=False, deleted=deleted)
             edit = partial(
                 drop_released_evidence,
                 released={compartment: outcome.released_keys},
@@ -356,7 +405,7 @@ async def apply_forget_buckets(
                 pending_edits.append(edit)
             else:
                 await rewrite_evidence(scope=run.scope, edit=edit, started_at=run.started_at)
-    return True
+    return ForgetOutcome(completed=True, deleted=deleted)
 
 
 async def _compact_oversized(run: ConsolidationRun) -> None:
