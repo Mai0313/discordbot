@@ -10,7 +10,7 @@ import threading
 import pytest
 from pydantic import BaseModel
 
-from discordbot.typings.memory import MemoryOwner, MemoryWriteSummary
+from discordbot.typings.memory import MemoryOwner, MemoryWriteSummary, MemoryForgetOutcome
 from discordbot.utils.timezone import database_now
 from discordbot.services.memory import database as memory_db
 from discordbot.services.memory import inflight, pipeline, consolidation
@@ -19,6 +19,7 @@ from discordbot.services.memory.store import (
     read_tone,
     user_scope,
     write_fact,
+    write_tone,
     mark_cleared,
     server_scope,
     cleared_since,
@@ -31,9 +32,11 @@ from discordbot.services.memory.store import (
     list_compartments,
 )
 from discordbot.services.memory.writer import (
+    ToneForget,
     MemoryWriterAI,
     RawMemoryDraft,
     MemoryObservation,
+    ConsolidatedMemory,
     user_subject,
     server_subject,
     render_turn_payload,
@@ -47,6 +50,7 @@ from discordbot.services.memory.server_prompts import (
 
 from tests.helpers.memory import (
     get_job,
+    make_delta,
     assert_cleared_row,
     drain_memory_turns,
     wait_for_persisted_writes,
@@ -61,11 +65,13 @@ from tests.helpers.user_memory import (
     _writer,
     _answers,
     _schedule,
+    _no_change,
     _no_signal,
     _stage_row,
     _memory_text,
     _observation,
     _stored_fact,
+    _consolidate_at,
     _report_recorder,
     _wait_for_inflight,
     _populate_every_tier,
@@ -179,16 +185,27 @@ async def test_a_turn_that_records_nothing_still_answers_the_report(
 
 @pytest.mark.usefixtures("memory_isolated_dir")
 async def test_a_failed_review_still_reports_the_forget_it_already_wrote() -> None:
-    """A forget is durable before the evaluator runs, so a failed review does not hide it.
+    """A forget runs forced consolidation even when the review fails, reporting real deletions.
 
     Its remembered half stays empty rather than being guessed at: the notes that would fill it
     are exactly what the call that failed was reviewing.
-
-    The turn carries a remember note as well, and has to: `evaluate` short-circuits on an empty
-    `notes` and never reaches the LLM, so a forget-only turn cannot fail this way at all.
     """
+    fact_id = "c" * 16
+    write_fact(scope=USER_SCOPE, fact=_stored_fact(fact_id=fact_id, text="有一台舊筆電"))
     writer, fake_client = _writer()
-    fake_client.responses.raises = RuntimeError("the evaluator call blew up")
+
+    async def review_fails_forget_deletes(
+        body: str, text_format: type[BaseModel]
+    ) -> BaseModel | None:
+        if text_format is RawMemoryDraft:
+            raise RuntimeError("the evaluator call blew up")
+        if text_format is ToneForget:
+            return ToneForget()
+        if "forget_request" in body:
+            return ConsolidatedMemory(deltas=(make_delta(action="delete", fact_id=fact_id),))
+        return _no_change()
+
+    fake_client.responses.answer = review_fails_forget_deletes
     reported, record = _report_recorder()
     _schedule(
         writer=writer,
@@ -200,7 +217,218 @@ async def test_a_failed_review_still_reports_the_forget_it_already_wrote() -> No
 
     assert len(reported) == 1
     assert reported[0].forgotten == ("別再提那台舊筆電",)
+    assert reported[0].forget_outcome == "deleted"
     assert reported[0].remembered == ()
+
+
+@pytest.mark.usefixtures("memory_isolated_dir")
+async def test_remember_only_settles_before_non_forced_consolidation_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Remember-only turns settle their footer immediately after review without waiting on consolidation."""
+    _consolidate_at(monkeypatch=monkeypatch, entries=1)
+    consolidation_started = asyncio.Event()
+    release_consolidation = asyncio.Event()
+    writer, fake_client = _writer()
+
+    async def slow_consolidation(body: str, text_format: type[BaseModel]) -> BaseModel:
+        del body
+        if text_format is RawMemoryDraft:
+            return _draft("偏好繁體中文", normalized_key="preference.lang")
+        consolidation_started.set()
+        await release_consolidation.wait()
+        return _no_change()
+
+    fake_client.responses.answer = slow_consolidation
+    reported, record = _report_recorder()
+    _schedule(writer=writer, remember_notes=("他偏好繁體中文",), report=record)
+
+    await consolidation_started.wait()
+    assert reported == [MemoryWriteSummary(remembered=("偏好繁體中文",))]
+    release_consolidation.set()
+    await _wait_for_inflight()
+    assert len(reported) == 1
+
+
+@pytest.mark.usefixtures("memory_isolated_dir")
+async def test_forget_only_waits_for_consolidation_and_reports_deleted_fact() -> None:
+    """A forget-only turn reports `deleted` only after consolidation actually removes a stored fact."""
+    fact_id = "d" * 16
+    write_fact(scope=USER_SCOPE, fact=_stored_fact(fact_id=fact_id, text="使用者住在台中"))
+    consolidation_started = asyncio.Event()
+    release_consolidation = asyncio.Event()
+    writer, fake_client = _writer()
+
+    async def gated_forget(body: str, text_format: type[BaseModel]) -> BaseModel:
+        if text_format is ToneForget:
+            return ToneForget()
+        if "forget_request" in body:
+            consolidation_started.set()
+            await release_consolidation.wait()
+            return ConsolidatedMemory(deltas=(make_delta(action="delete", fact_id=fact_id),))
+        return _no_change()
+
+    fake_client.responses.answer = gated_forget
+    reported, record = _report_recorder()
+    _schedule(writer=writer, remember_notes=(), forget_notes=("我已經不住台中了",), report=record)
+
+    await consolidation_started.wait()
+    assert reported == []
+    release_consolidation.set()
+    await _wait_for_inflight()
+    assert reported == [
+        MemoryWriteSummary(forgotten=("我已經不住台中了",), forget_outcome="deleted")
+    ]
+    assert "台中" not in _memory_text()
+
+
+@pytest.mark.usefixtures("memory_isolated_dir")
+async def test_forget_only_reports_deleted_when_tone_line_is_removed() -> None:
+    """Deleting a tone line (with zero fact deletions) still counts as a real forget."""
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n- 喜歡粗口互嗆\n- 回答要簡潔")
+    writer, fake_client = _writer()
+
+    async def drop_tone(body: str, text_format: type[BaseModel]) -> BaseModel:
+        del body
+        if text_format is ToneForget:
+            return ToneForget(drop_lines=(1,))
+        return _no_change()
+
+    fake_client.responses.answer = drop_tone
+    reported, record = _report_recorder()
+    _schedule(writer=writer, remember_notes=(), forget_notes=("不想再被粗口互嗆",), report=record)
+    await _wait_for_inflight()
+
+    assert reported == [
+        MemoryWriteSummary(forgotten=("不想再被粗口互嗆",), forget_outcome="deleted")
+    ]
+    assert "粗口互嗆" not in read_tone(scope=USER_SCOPE)
+
+
+@pytest.mark.usefixtures("memory_isolated_dir")
+async def test_forget_only_reports_not_found_when_consolidation_deletes_nothing() -> None:
+    """Zero deleted facts and zero deleted tone lines never produce a false `不再記得`."""
+    write_fact(scope=USER_SCOPE, fact=_stored_fact(fact_id="e" * 16, text="喜歡喝咖啡"))
+    writer, fake_client = _writer()
+    fake_client.responses.answer = _answers()
+    reported, record = _report_recorder()
+    _schedule(writer=writer, remember_notes=(), forget_notes=("我不住火星",), report=record)
+    await _wait_for_inflight()
+
+    assert reported == [MemoryWriteSummary(forgotten=(), forget_outcome="not_found")]
+
+
+@pytest.mark.usefixtures("memory_isolated_dir")
+@pytest.mark.parametrize("failure_mode", ["llm_failed", "timeout", "raised"])
+async def test_forget_only_reports_failed_when_consolidation_fails(
+    monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    """Consolidation failures or timeouts settle honestly with `failed` and never stay stuck."""
+    write_fact(scope=USER_SCOPE, fact=_stored_fact(fact_id="f" * 16, text="使用者住在台中"))
+    writer, fake_client = _writer()
+    if failure_mode == "llm_failed":
+        fake_client.responses.raises = RuntimeError("consolidation llm down")
+    elif failure_mode == "timeout":
+        monkeypatch.setattr(consolidation, "MEMORY_CONSOLIDATE_TIMEOUT_SECONDS", 0.01)
+
+        async def slow_forget(body: str, text_format: type[BaseModel]) -> BaseModel:
+            del body, text_format
+            await asyncio.sleep(1.0)
+            return _no_change()
+
+        fake_client.responses.answer = slow_forget
+    else:
+
+        async def exploding_consolidate(**kwargs: object) -> object:
+            del kwargs
+            raise RuntimeError("unexpected consolidation crash")
+
+        monkeypatch.setattr(pipeline, "consolidate_after_turn", exploding_consolidate)
+
+    reported, record = _report_recorder()
+    _schedule(writer=writer, remember_notes=(), forget_notes=("我已經不住台中了",), report=record)
+    await drain_memory_turns(scopes=(USER_SCOPE,))
+
+    assert reported == [MemoryWriteSummary(forgotten=(), forget_outcome="failed")]
+
+
+@pytest.mark.usefixtures("memory_isolated_dir")
+async def test_forget_reports_failed_when_pre_forget_observation_consolidation_fails() -> None:
+    """When pre-forget observation consolidation fails with 0 deletions, forget reports `failed`."""
+    append_raw_entry(
+        scope=USER_SCOPE,
+        entry_text=render_memory_observations(
+            observations=(_observation(summary="住在台中", normalized_key="fact.city"),),
+            source="guild 42",
+        ),
+    )
+    writer, fake_client = _writer()
+
+    async def observation_fails_forget_empty(
+        body: str, text_format: type[BaseModel]
+    ) -> BaseModel | None:
+        if text_format is ToneForget:
+            return ToneForget()
+        if "forget_request" in body:
+            return _no_change()
+        # Observation consolidation fails before the staged fact reaches `facts/`.
+        return None
+
+    fake_client.responses.answer = observation_fails_forget_empty
+    reported, record = _report_recorder()
+    _schedule(writer=writer, remember_notes=(), forget_notes=("我已經不住台中了",), report=record)
+    await _wait_for_inflight()
+
+    assert reported == [MemoryWriteSummary(forgotten=(), forget_outcome="failed")]
+
+
+@pytest.mark.usefixtures("memory_isolated_dir")
+@pytest.mark.parametrize(
+    ("mode", "expected_forgotten", "expected_outcome"),
+    [
+        ("both_succeed", ("已經不住台中了",), "deleted"),
+        ("forget_missed", (), "not_found"),
+        ("forget_failed", (), "failed"),
+    ],
+)
+async def test_combined_remember_and_forget_reports_each_half_truthfully(
+    mode: str, expected_forgotten: tuple[str, ...], expected_outcome: MemoryForgetOutcome
+) -> None:
+    """Combined turns report staged remembers alongside the true post-consolidation forget outcome."""
+    fact_id = "1" * 16
+    write_fact(scope=USER_SCOPE, fact=_stored_fact(fact_id=fact_id, text="使用者住在台中"))
+    writer, fake_client = _writer()
+
+    async def answer(body: str, text_format: type[BaseModel]) -> BaseModel | None:
+        if text_format is RawMemoryDraft:
+            return _draft("現在住在台南", normalized_key="fact.city")
+        if text_format is ToneForget:
+            return ToneForget()
+        if "forget_request" in body:
+            if mode == "both_succeed":
+                return ConsolidatedMemory(deltas=(make_delta(action="delete", fact_id=fact_id),))
+            if mode == "forget_failed":
+                return None
+            return _no_change()
+        return _no_change()
+
+    fake_client.responses.answer = answer
+    reported, record = _report_recorder()
+    _schedule(
+        writer=writer,
+        remember_notes=("現在住在台南",),
+        forget_notes=("已經不住台中了",),
+        report=record,
+    )
+    await _wait_for_inflight()
+
+    assert reported == [
+        MemoryWriteSummary(
+            remembered=("現在住在台南",),
+            forgotten=expected_forgotten,
+            forget_outcome=expected_outcome,
+        )
+    ]
 
 
 async def test_a_failed_review_still_writes_the_forgets_of_later_rounds() -> None:

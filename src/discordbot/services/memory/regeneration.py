@@ -373,11 +373,15 @@ async def _reapply_forgets(
     run: ConsolidationRun, forgets: str, pending_edits: list[Callable[[str], str]]
 ) -> bool:
     """Replays one segment's forget requests against rebuilt facts and tone evidence."""
-    return await apply_forget_buckets(
+    fact_outcome = await apply_forget_buckets(
         run=run, forgets=forgets, pending_edits=pending_edits
-    ) and await forget_tone(
+    )
+    if not fact_outcome.completed:
+        return False
+    tone_outcome = await forget_tone(
         run=run, forgets=forgets, evidence_only=True, pending_edits=pending_edits
     )
+    return tone_outcome.completed
 
 
 def _date_rebuilt_facts(run: ConsolidationRun, evidence: str) -> None:

@@ -12,9 +12,10 @@ from datetime import datetime
 from collections.abc import Callable
 
 import logfire
+from pydantic import Field, BaseModel, ConfigDict
 from openai.types.responses.response_input_param import EasyInputMessageParam
 
-from discordbot.typings.memory import MemoryWriteSummary
+from discordbot.typings.memory import MemoryWriteSummary, MemoryForgetOutcome
 from discordbot.utils.timezone import database_now
 
 # Imported as a module so a test that swaps one database call on it reaches the calls here.
@@ -57,6 +58,7 @@ from discordbot.services.memory.raw_entries import (
     render_memory_observations,
 )
 from discordbot.services.memory.consolidation import (
+    ConsolidationOutcome,
     needs_consolidation,
     consolidate_if_needed,
     consolidate_after_turn,
@@ -213,10 +215,28 @@ def _resume_memory_update(  # noqa: PLR0913 -- mirrors a persisted row's columns
     )
 
 
+class _StageResult(BaseModel):
+    """Outcome of phase-1 note review and staging handed to consolidation and reporting."""
+
+    model_config = ConfigDict(frozen=True)
+
+    consolidate: bool = Field(
+        default=False, description="Whether consolidation should run after staging."
+    )
+    observations: tuple[MemoryObservation, ...] = Field(
+        default=(), description="Reviewed observations appended to `raw.md` in this turn."
+    )
+    forget_notes: tuple[str, ...] = Field(
+        default=(), description="Forget notes appended to `raw.md` in this turn."
+    )
+
+
 def _write_summary(
-    observations: tuple[MemoryObservation, ...], forgotten: tuple[str, ...]
+    observations: tuple[MemoryObservation, ...],
+    forgotten: tuple[str, ...] = (),
+    forget_outcome: MemoryForgetOutcome = "none",
 ) -> MemoryWriteSummary:
-    """Builds the raw-append `MemoryWriteSummary` from staged observations and filed forgets."""
+    """Builds the `MemoryWriteSummary` from staged observations and post-consolidation forgets."""
     return MemoryWriteSummary(
         remembered=tuple(
             observation.summary_zh
@@ -225,12 +245,28 @@ def _write_summary(
         ),
         private=sum(1 for observation in observations if observation.sharing == "source_only"),
         forgotten=forgotten,
+        forget_outcome=forget_outcome,
     )
+
+
+def _forget_summary(
+    observations: tuple[MemoryObservation, ...],
+    forget_notes: tuple[str, ...],
+    outcome: ConsolidationOutcome,
+) -> MemoryWriteSummary:
+    """Builds the post-consolidation write summary for a turn carrying forget notes."""
+    if outcome.deleted > 0:
+        return _write_summary(
+            observations=observations, forgotten=forget_notes, forget_outcome="deleted"
+        )
+    forget_outcome: MemoryForgetOutcome = "not_found" if outcome.forgets_completed else "failed"
+    return _write_summary(observations=observations, forget_outcome=forget_outcome)
 
 
 async def _run_memory_update(turn: MemoryTurn) -> None:
     """Stages `turn`, reviews its notes, consolidates if needed, and settles its report once."""
     settled = False
+    fallback_summary = MemoryWriteSummary()
 
     async def settle(summary: MemoryWriteSummary) -> None:
         """Answers the caller's report once, whichever way this turn ends."""
@@ -259,31 +295,57 @@ async def _run_memory_update(turn: MemoryTurn) -> None:
             # Clear landed during staging; drop the in-memory turn (tombstone owns DB ordering).
             return
         async with scope_lock(scope=turn.scope), memory_semaphore():
-            forced = await _review_and_stage(
-                turn=turn, report=settle if turn.report is not None else None
-            )
-            if forced is None:
+            staged = await _review_and_stage(turn=turn)
+            if not staged.forget_notes:
+                # Remember-only turns settle immediately after review without waiting on
+                # threshold-gated consolidation.
+                if staged.observations:
+                    await settle(_write_summary(observations=staged.observations))
+                if not staged.consolidate:
+                    return
+                await consolidate_after_turn(
+                    scope=turn.scope,
+                    forced=False,
+                    started_at=turn.captured_at,
+                    writer=turn.writer,
+                    identity=turn.identity,
+                )
                 return
-            await consolidate_after_turn(
+            # Preserve staged observations and report failed forget if consolidation raises.
+            fallback_summary = _write_summary(
+                observations=staged.observations, forget_outcome="failed"
+            )
+            outcome = await consolidate_after_turn(
                 scope=turn.scope,
-                forced=forced,
+                forced=True,
                 started_at=turn.captured_at,
                 writer=turn.writer,
                 identity=turn.identity,
             )
+            if cleared_since(scope=turn.scope, started_at=turn.captured_at):
+                fallback_summary = MemoryWriteSummary()
+                return
+            await settle(
+                _forget_summary(
+                    observations=staged.observations,
+                    forget_notes=staged.forget_notes,
+                    outcome=outcome,
+                )
+            )
     finally:
         # Settle any exit path that did not report (clear, error, or failed review) so replies
         # do not stay stuck on `正在整理記憶⋯`.
-        await settle(MemoryWriteSummary())
+        await settle(
+            MemoryWriteSummary()
+            if cleared_since(scope=turn.scope, started_at=turn.captured_at)
+            else fallback_summary
+        )
 
 
-async def _review_and_stage(  # noqa: C901 -- one review per round, and every write after an await needs its own clear check
-    turn: MemoryTurn, report: MemoryWriteReport | None
-) -> bool | None:
-    """Reviews `turn`'s notes and stages survivors, returning forced consolidation or None.
+async def _review_and_stage(turn: MemoryTurn) -> _StageResult:
+    """Reviews `turn`'s notes and stages survivors, returning consolidation and report inputs.
 
-    Caller must hold `scope_lock(turn.scope)` and a semaphore permit; `report` must swallow its own
-    errors.
+    Caller must hold `scope_lock(turn.scope)` and a semaphore permit.
     """
     scope = turn.scope
     transcript, rounds = parse_turn_payload(payload=turn.transcript)
@@ -318,7 +380,7 @@ async def _review_and_stage(  # noqa: C901 -- one review per round, and every wr
             await safe_db_write(
                 coro=memory_db.mark_done(scope=scope, token=turn.token), scope=scope
             )
-            return None
+            return _StageResult()
         if draft is None:
             reviewed = False
             continue
@@ -340,7 +402,9 @@ async def _review_and_stage(  # noqa: C901 -- one review per round, and every wr
             flavor=flavor_of(scope=scope),
         )
         await safe_db_write(coro=memory_db.mark_done(scope=scope, token=turn.token), scope=scope)
-        return True if forget_notes else None
+        return _StageResult(
+            consolidate=bool(forget_notes), observations=tuple(kept), forget_notes=forget_notes
+        )
     if not reviewed:
         # Park payload intact so the next restart retries once.
         logfire.warn(
@@ -352,20 +416,17 @@ async def _review_and_stage(  # noqa: C901 -- one review per round, and every wr
             coro=memory_db.mark_failed(scope=scope, token=turn.token, error="evaluate failed"),
             scope=scope,
         )
-        if report is not None and (kept or forget_notes):
-            # Report already-staged rounds and forgets now; resumed retries carry no report.
-            await report(_write_summary(observations=tuple(kept), forgotten=forget_notes))
         # Still force consolidation for filed forgets even though the review failed.
-        return True if forget_notes else None
+        return _StageResult(
+            consolidate=bool(forget_notes), observations=tuple(kept), forget_notes=forget_notes
+        )
     if not kept and not forget_notes:
         logfire.debug("Memory notes survived nothing", scope=scope, notes=len(remember_notes))
         await safe_db_write(coro=memory_db.mark_done(scope=scope, token=turn.token), scope=scope)
-        return None
+        return _StageResult()
     # Mark done before consolidation so a consolidation crash never re-runs phase-1 review.
     await safe_db_write(coro=memory_db.mark_done(scope=scope, token=turn.token), scope=scope)
-    if report is not None:
-        await report(_write_summary(observations=tuple(kept), forgotten=forget_notes))
-    return bool(forget_notes)
+    return _StageResult(consolidate=True, observations=tuple(kept), forget_notes=forget_notes)
 
 
 async def _safe_list_resumable(updated_before: datetime) -> list[memory_db.MemoryJob]:

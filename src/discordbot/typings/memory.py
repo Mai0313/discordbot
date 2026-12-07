@@ -133,6 +133,9 @@ class MemoryFact(BaseModel):
     )
 
 
+type MemoryForgetOutcome = Literal["none", "deleted", "not_found", "failed"]
+
+
 class MemoryWriteSummary(BaseModel):
     """Structured summary of one turn's memory writes for the reply footer note.
 
@@ -147,7 +150,20 @@ class MemoryWriteSummary(BaseModel):
     )
     private: int = Field(default=0, description="Observations recorded but not named.")
     forgotten: tuple[str, ...] = Field(
-        default=(), description="What the user asked to have dropped, in their own framing."
+        default=(),
+        description=(
+            "What the user asked to have dropped, populated only when consolidation actually "
+            "deleted stored memory."
+        ),
+    )
+    forget_outcome: MemoryForgetOutcome = Field(
+        default="none",
+        description=(
+            "Post-consolidation result of this turn's forget requests: `none` when no forget "
+            "was filed, `deleted` when stored facts or tone entries were removed, `not_found` "
+            "when consolidation completed with zero deletions, or `failed` when consolidation "
+            "failed, timed out, or was aborted."
+        ),
     )
 
 

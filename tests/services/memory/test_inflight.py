@@ -13,6 +13,7 @@ from discordbot.services.memory import database as memory_db
 from discordbot.services.memory import inflight, pipeline
 from discordbot.services.memory.store import (
     user_scope,
+    write_fact,
     mark_cleared,
     read_detail_tail,
     read_raw_entries,
@@ -21,12 +22,13 @@ from discordbot.services.memory.store import (
 from discordbot.services.memory.writer import (
     ToneForget,
     RawMemoryDraft,
+    ConsolidatedMemory,
     user_subject,
     parse_turn_payload,
     render_turn_payload,
 )
 
-from tests.helpers.memory import get_job, drain_memory_turns, wait_for_persisted_writes
+from tests.helpers.memory import get_job, make_delta, drain_memory_turns, wait_for_persisted_writes
 from tests.helpers.user_memory import (
     USER_ID,
     IDENTITY,
@@ -38,6 +40,7 @@ from tests.helpers.user_memory import (
     _no_signal,
     _stage_row,
     _observation,
+    _stored_fact,
     _consolidate_at,
     _report_recorder,
     _wait_for_inflight,
@@ -147,16 +150,17 @@ async def test_a_merged_forget_reaches_what_an_older_waiting_turn_remembered() -
 
 
 async def test_a_partly_failed_merge_still_reports_what_it_staged() -> None:
-    """A later round's failed review must not hide what an earlier round already took down.
+    """A later round's failed review must not hide what an earlier round staged or what a forget deleted.
 
     A resumed retry carries no report, so this is the only chance the replies get to hear it.
     """
+    fact_id = "b" * 16
+    write_fact(scope=USER_SCOPE, fact=_stored_fact(fact_id=fact_id, text="有一台舊筆電"))
     writer, fake_client = _writer()
     reviews: list[int] = []
 
     async def second_review_fails(body: str, text_format: type[BaseModel]) -> BaseModel:
-        """Reviews the first round, fails the second, changes no fact."""
-        del body
+        """Reviews the first round, fails the second, and deletes the forgotten fact."""
         if text_format is ToneForget:
             return ToneForget()
         if text_format is RawMemoryDraft:
@@ -164,6 +168,8 @@ async def test_a_partly_failed_merge_still_reports_what_it_staged() -> None:
             if len(reviews) > 1:
                 raise RuntimeError("review is down")
             return _draft("養了一隻貓", normalized_key="fact.pet")
+        if "forget_request" in body:
+            return ConsolidatedMemory(deltas=(make_delta(action="delete", fact_id=fact_id),))
         return _no_change()
 
     fake_client.responses.answer = second_review_fails
@@ -188,6 +194,7 @@ async def test_a_partly_failed_merge_still_reports_what_it_staged() -> None:
     assert len(reported) == 1
     assert reported[0].remembered == ("養了一隻貓",)
     assert reported[0].forgotten == ("別提舊筆電",)
+    assert reported[0].forget_outcome == "deleted"
 
 
 async def test_a_merged_report_answers_the_newer_reply_when_the_older_one_raises() -> None:

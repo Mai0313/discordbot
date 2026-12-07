@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from discordbot.typings.memory import MemoryWriteSummary
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.utils.media_delivery import MediaItem, MediaPlan, MediaDeliveryPlanner
-from discordbot.cogs.gen_reply.answer import memory_report_for
+from discordbot.cogs.gen_reply.answer import (
+    memory_report_for,
+    memory_reports_for,
+    render_memory_note,
+)
+from discordbot.cogs.gen_reply.prompts import REPLY_PROMPT
 from discordbot.cogs.gen_reply.streaming import MEMORY_PENDING_NOTE
 from discordbot.cogs.gen_reply.references import message_link_texts, authored_link_texts
 from discordbot.cogs.gen_reply.inline_media import InlineMediaAttacher
@@ -323,3 +330,210 @@ async def test_memory_note_replacement_preserves_matching_body_text() -> None:
     assert content.startswith(quoted_body)
     assert content.count(MEMORY_PENDING_NOTE) == 1
     assert "-# ✏️ 記下了 喜歡貓" in content
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected_line"),
+    [
+        (
+            MemoryWriteSummary(forgotten=("我住在台中",), forget_outcome="deleted"),
+            "-# 🩹 不再記得 我住在台中",
+        ),
+        (MemoryWriteSummary(forget_outcome="not_found"), "-# 🩹 沒有找到可刪除的對應記憶"),
+        (MemoryWriteSummary(forget_outcome="failed"), "-# 🩹 這次沒有刪掉任何記憶"),
+        (
+            MemoryWriteSummary(remembered=("現在住台南",), forget_outcome="not_found"),
+            "-# ✏️ 記下了 現在住台南\n-# 🩹 沒有找到可刪除的對應記憶",
+        ),
+        (
+            MemoryWriteSummary(remembered=("現在住台南",), forget_outcome="failed"),
+            "-# ✏️ 記下了 現在住台南\n-# 🩹 這次沒有刪掉任何記憶",
+        ),
+        (MemoryWriteSummary(), "-# ✏️ 這次沒有記下什麼"),
+    ],
+    ids=[
+        "forget-deleted",
+        "forget-not-found",
+        "forget-failed",
+        "remember-and-forget-not-found",
+        "remember-and-forget-failed",
+        "nothing-recorded",
+    ],
+)
+async def test_memory_report_renders_truthful_forget_outcomes_and_strips_from_history(
+    summary: MemoryWriteSummary, expected_line: str
+) -> None:
+    """Every truthful forget/remember footer line renders cleanly and strips on re-read."""
+    message = FakeMessage()
+    streamer = _streamer(message=message)
+    await _stream(
+        streamer=streamer,
+        responses=_stream_events_from(
+            events=[_text_event(delta="好喔"), _completed_event(input_tokens=3, output_tokens=4)]
+        ),
+    )
+
+    await memory_report_for(streamer=streamer)(summary)
+
+    content = message.replies[0].content or ""
+    assert expected_line in content
+    assert USAGE_FOOTER_RE.sub("", content) == "好喔"
+
+
+@pytest.mark.parametrize(
+    ("server_memory_enabled", "expected"),
+    [(True, True), (False, False)],
+    ids=["public-guild-channel", "ineligible-channel"],
+)
+async def test_server_memory_pending_note_requires_server_memory_enabled(
+    server_memory_enabled: bool, expected: bool
+) -> None:
+    """`<write-server-memory>` alone shows `正在整理記憶⋯` only when server memory will run."""
+    message = FakeMessage()
+    streamer = _streamer(message=message, server_memory_enabled=server_memory_enabled)
+    await _stream(
+        streamer=streamer,
+        responses=_stream_events_from(
+            events=[
+                _text_event(delta="好喔<write-server-memory>週五聊炸雞</write-server-memory>"),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+
+    assert (MEMORY_PENDING_NOTE in (message.replies[0].content or "")) is expected
+
+
+async def test_server_memory_only_report_updates_and_settles_pending_note() -> None:
+    """Server-only turns show `群組記憶：...` when saved and `這次沒有記下什麼` when rejected."""
+    for summary, expected in (
+        (
+            MemoryWriteSummary(remembered=("社群週五愛聊炸雞",)),
+            "-# ✏️ 記下了 群組記憶：社群週五愛聊炸雞",
+        ),
+        (MemoryWriteSummary(), "-# ✏️ 這次沒有記下什麼"),
+    ):
+        message = FakeMessage()
+        streamer = _streamer(message=message, server_memory_enabled=True)
+        await _stream(
+            streamer=streamer,
+            responses=_stream_events_from(
+                events=[
+                    _text_event(delta="好喔<write-server-memory>週五聊炸雞</write-server-memory>"),
+                    _completed_event(input_tokens=3, output_tokens=4),
+                ]
+            ),
+        )
+        assert MEMORY_PENDING_NOTE in (message.replies[0].content or "")
+        user_report, server_report = memory_reports_for(
+            streamer=streamer, expect_user=False, expect_server=True
+        )
+        assert user_report is None
+        assert server_report is not None
+
+        await server_report(summary)
+
+        content = message.replies[0].content or ""
+        assert MEMORY_PENDING_NOTE not in content
+        assert expected in content
+        assert USAGE_FOOTER_RE.sub("", content) == "好喔"
+
+
+async def test_dual_scope_reports_merge_cleanly_without_clobbering_or_premature_empty() -> None:
+    """Dual user + server reports keep pending until both settle and merge both scopes cleanly."""
+    # Case 1: server settles first (with note), user settles second (with note) -> merged.
+    message = FakeMessage()
+    streamer = _streamer(message=message, server_memory_enabled=True)
+    await _stream(
+        streamer=streamer,
+        responses=_stream_events_from(
+            events=[
+                _text_event(
+                    delta=(
+                        "好喔<write-memory>偏好繁體中文</write-memory>"
+                        "<write-server-memory>社群週五愛聊炸雞</write-server-memory>"
+                    )
+                ),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+    user_report, server_report = memory_reports_for(
+        streamer=streamer, expect_user=True, expect_server=True
+    )
+    assert user_report is not None
+    assert server_report is not None
+
+    await server_report(MemoryWriteSummary(remembered=("社群週五愛聊炸雞",)))
+    interim = message.replies[0].content or ""
+    assert "-# ✏️ 記下了 群組記憶：社群週五愛聊炸雞" in interim
+    assert MEMORY_PENDING_NOTE in interim
+    assert "這次沒有記下什麼" not in interim
+
+    await user_report(MemoryWriteSummary(remembered=("偏好繁體中文",)))
+    final = message.replies[0].content or ""
+    assert MEMORY_PENDING_NOTE not in final
+    assert "-# ✏️ 記下了 偏好繁體中文；群組記憶：社群週五愛聊炸雞" in final
+    assert USAGE_FOOTER_RE.sub("", final) == "好喔"
+
+    # Case 2: first scope yields nothing while second is pending -> stays pending until both empty.
+    empty_msg = FakeMessage()
+    empty_streamer = _streamer(message=empty_msg, server_memory_enabled=True)
+    await _stream(
+        streamer=empty_streamer,
+        responses=_stream_events_from(
+            events=[
+                _text_event(
+                    delta="<write-memory>無訊號</write-memory><write-server-memory>無訊號</write-server-memory>好"
+                ),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+    u_rep, s_rep = memory_reports_for(
+        streamer=empty_streamer, expect_user=True, expect_server=True
+    )
+    assert u_rep is not None
+    assert s_rep is not None
+    await s_rep(MemoryWriteSummary())
+    assert MEMORY_PENDING_NOTE in (empty_msg.replies[0].content or "")
+    assert "這次沒有記下什麼" not in (empty_msg.replies[0].content or "")
+    await u_rep(MemoryWriteSummary())
+    assert "-# ✏️ 這次沒有記下什麼" in (empty_msg.replies[0].content or "")
+    assert MEMORY_PENDING_NOTE not in (empty_msg.replies[0].content or "")
+
+    # Case 3: concurrent completion is serialized so neither scope clobbers the other.
+    race_msg = FakeMessage()
+    race_streamer = _streamer(message=race_msg, server_memory_enabled=True)
+    await _stream(
+        streamer=race_streamer,
+        responses=_stream_events_from(
+            events=[
+                _text_event(
+                    delta="<write-memory>喜歡貓</write-memory><write-server-memory>群梗</write-server-memory>好"
+                ),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+    u_race, s_race = memory_reports_for(
+        streamer=race_streamer, expect_user=True, expect_server=True
+    )
+    assert u_race is not None
+    assert s_race is not None
+    await asyncio.gather(
+        u_race(MemoryWriteSummary(remembered=("喜歡貓",))),
+        s_race(MemoryWriteSummary(remembered=("群梗",))),
+    )
+    raced = race_msg.replies[0].content or ""
+    assert "-# ✏️ 記下了 喜歡貓；群組記憶：群梗" in raced
+    assert MEMORY_PENDING_NOTE not in raced
+
+
+def test_reply_prompt_forbids_claiming_completed_memory_writes_in_prose() -> None:
+    """The memory prompt section forbids claiming memory writes/deletes already succeeded in prose."""
+    assert "NEVER state in your reply prose that you have already remembered" in REPLY_PROMPT
+    assert "Acknowledging in persona what the user asked for is fine" not in REPLY_PROMPT
+    assert (
+        render_memory_note(user=MemoryWriteSummary(private=2)) == "-# ✏️ 記下了 另外私下記了 2 則"
+    )

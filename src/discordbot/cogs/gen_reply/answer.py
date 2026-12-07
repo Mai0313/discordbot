@@ -51,7 +51,11 @@ from discordbot.services.memory.writer import (
     server_subject,
     target_centered_memory_messages,
 )
-from discordbot.cogs.gen_reply.streaming import ResponseStreamer, stream_answer
+from discordbot.cogs.gen_reply.streaming import (
+    MEMORY_PENDING_NOTE,
+    ResponseStreamer,
+    stream_answer,
+)
 from discordbot.services.memory.pipeline import schedule_memory_update
 from discordbot.utils.channel_visibility import channel_is_public
 from discordbot.cogs.gen_reply.turn_state import dispatched_model
@@ -266,6 +270,105 @@ def count_media_parts(answer_input: ResponseInputParam) -> int:
     return total
 
 
+def _write_clauses(summary: MemoryWriteSummary) -> list[str]:
+    """Returns the named and private-count clauses for one scope's remembered observations."""
+    clauses: list[str] = []
+    if summary.remembered:
+        clauses.append("、".join(summary.remembered))
+    if summary.private:
+        # Counted, never quoted, and phrased as a standalone clause when nothing else recorded.
+        clauses.append(f"另外私下記了 {summary.private} 則")
+    return clauses
+
+
+def _forget_line(summary: MemoryWriteSummary) -> str:
+    """Returns the forget subtext line for `summary`, or empty when no forget ran."""
+    if summary.forgotten:
+        return f"-# {MEMORY_FORGET_EMOJI} 不再記得 {'、'.join(summary.forgotten)}"
+    if summary.forget_outcome == "not_found":
+        return f"-# {MEMORY_FORGET_EMOJI} 沒有找到可刪除的對應記憶"
+    if summary.forget_outcome == "failed":
+        return f"-# {MEMORY_FORGET_EMOJI} 這次沒有刪掉任何記憶"
+    return ""
+
+
+def render_memory_note(
+    user: MemoryWriteSummary | None = None,
+    server: MemoryWriteSummary | None = None,
+    pending: bool = False,
+) -> str:
+    """Renders the Discord subtext lines for settled (and optional pending) memory scopes.
+
+    Args:
+        user (MemoryWriteSummary | None): Settled personal memory write summary, if any.
+        server (MemoryWriteSummary | None): Settled server memory write summary, if any.
+        pending (bool): Whether another scheduled scope is still running.
+    """
+    lines: list[str] = []
+    write_parts: list[str] = _write_clauses(summary=user) if user is not None else []
+    server_clauses = _write_clauses(summary=server) if server is not None else []
+    if server_clauses:
+        write_parts.append(f"群組記憶：{'；'.join(server_clauses)}")
+    if write_parts:
+        lines.append(f"-# {MEMORY_WRITE_EMOJI} 記下了 {'；'.join(write_parts)}")
+    if user is not None and (forget := _forget_line(summary=user)):
+        lines.append(forget)
+    if pending:
+        lines.append(MEMORY_PENDING_NOTE)
+    elif not lines:
+        lines.append(f"-# {MEMORY_WRITE_EMOJI} 這次沒有記下什麼")
+    return "\n".join(lines)
+
+
+def memory_reports_for(
+    streamer: ResponseStreamer, expect_user: bool, expect_server: bool
+) -> tuple[
+    Callable[[MemoryWriteSummary], Awaitable[None]] | None,
+    Callable[[MemoryWriteSummary], Awaitable[None]] | None,
+]:
+    """Returns coordinated per-scope report callbacks that merge user and server outcomes.
+
+    When both scopes are scheduled, each callback updates its own slot under a per-turn lock and
+    keeps `MEMORY_PENDING_NOTE` visible until every scheduled scope settles, showing
+    `這次沒有記下什麼` only when all scheduled scopes recorded nothing.
+
+    Args:
+        streamer (ResponseStreamer): Streamer that owns the reply message and footer.
+        expect_user (bool): Whether a personal memory update is scheduled for this turn.
+        expect_server (bool): Whether a server memory update is scheduled for this turn.
+    """
+    if not expect_user and not expect_server:
+        return None, None
+
+    # Per-turn lock (never module-global) so concurrent user/server completions edit in order.
+    lock = asyncio.Lock()
+    slots: dict[Literal["user", "server"], MemoryWriteSummary | None] = {}
+    if expect_user:
+        slots["user"] = None
+    if expect_server:
+        slots["server"] = None
+
+    def _callback_for(
+        slot: Literal["user", "server"],
+    ) -> Callable[[MemoryWriteSummary], Awaitable[None]]:
+        async def report(summary: MemoryWriteSummary) -> None:
+            """Records `summary` for `slot` and re-renders the reply's memory note."""
+            async with lock:
+                slots[slot] = summary
+                still_pending = any(value is None for value in slots.values())
+                line = render_memory_note(
+                    user=slots.get("user"), server=slots.get("server"), pending=still_pending
+                )
+                await streamer.set_memory_note(line=line)
+
+        return report
+
+    return (
+        _callback_for(slot="user") if expect_user else None,
+        _callback_for(slot="server") if expect_server else None,
+    )
+
+
 def memory_report_for(
     streamer: ResponseStreamer,
 ) -> Callable[[MemoryWriteSummary], Awaitable[None]]:
@@ -280,20 +383,7 @@ def memory_report_for(
 
     async def report(summary: MemoryWriteSummary) -> None:
         """Replaces the reply's memory note with what this turn actually recorded."""
-        lines: list[str] = []
-        parts: list[str] = []
-        if summary.remembered:
-            parts.append("、".join(summary.remembered))
-        if summary.private:
-            # Counted, never quoted, and phrased as a standalone clause when nothing else recorded.
-            parts.append(f"另外私下記了 {summary.private} 則")
-        if parts:
-            lines.append(f"-# {MEMORY_WRITE_EMOJI} 記下了 {'；'.join(parts)}")
-        if summary.forgotten:
-            lines.append(f"-# {MEMORY_FORGET_EMOJI} 不再記得 {'、'.join(summary.forgotten)}")
-        if not lines:
-            lines.append(f"-# {MEMORY_WRITE_EMOJI} 這次沒有記下什麼")
-        await streamer.set_memory_note(line="\n".join(lines))
+        await streamer.set_memory_note(line=render_memory_note(user=summary))
 
     return report
 
@@ -948,9 +1038,13 @@ class AnswerTurn(BaseModel):
         )
         streaming = self.config.answer_streaming_enabled
         media_parts_count = count_media_parts(answer_input=answer_input)
+        server_memory_enabled = channel_is_public(
+            guild=self.message.guild, channel=self.message.channel
+        )
         streamer = ResponseStreamer(
             message=self.message,
             surface=self.surface,
+            server_memory_enabled=server_memory_enabled,
             memory_lookups=context.memory_credits,
             model_display_name=model_display_name,
             model_effort=resolved_effort,
@@ -1187,6 +1281,20 @@ class AnswerTurn(BaseModel):
             current_message=context.current_message,
             target_user_id=message.author.id,
         )
+        # Server memory requires a real guild and `@everyone` visibility so private channels
+        # (and `/ask`, where channel visibility cannot be checked) never leak into shared memory.
+        guild = message.guild
+        server_eligible = guild is not None and channel_is_public(
+            guild=guild, channel=message.channel
+        )
+        remember_notes = tuple(streamer.markers.memory_notes)
+        forget_notes = tuple(streamer.markers.forget_notes)
+        server_notes = tuple(streamer.markers.server_memory_notes) if server_eligible else ()
+        user_report, server_report = memory_reports_for(
+            streamer=streamer,
+            expect_user=bool(remember_notes or forget_notes),
+            expect_server=bool(server_notes),
+        )
         # Use `surface.guild_id`, not `message.guild` (None on `/ask`), so source compartments
         # match what reads look up.
         schedule_memory_update(
@@ -1200,24 +1308,19 @@ class AnswerTurn(BaseModel):
                 username=message.author.name,
                 user_id=message.author.id,
             ),
-            remember_notes=tuple(streamer.markers.memory_notes),
-            forget_notes=tuple(streamer.markers.forget_notes),
-            report=memory_report_for(streamer=streamer),
+            remember_notes=remember_notes,
+            forget_notes=forget_notes,
+            report=user_report,
         )
-        # Server memory requires a real guild and `@everyone` visibility so private channels
-        # (and `/ask`, where channel visibility cannot be checked) never leak into shared memory.
-        if message.guild is None:
-            return
-        if not channel_is_public(guild=message.guild, channel=message.channel):
+        if guild is None or not server_eligible:
             return
         schedule_memory_update(
-            scope=server_scope(server_id=message.guild.id),
-            subject=server_subject(server_id=message.guild.id),
+            scope=server_scope(server_id=guild.id),
+            subject=server_subject(server_id=guild.id),
             message_list=context.message_list,
             full_reply=full_reply,
             writer=self.toolkit.memory_writer,
-            identity=render_server_identity(
-                server_name=message.guild.name, server_id=message.guild.id
-            ),
-            remember_notes=tuple(streamer.markers.server_memory_notes),
+            identity=render_server_identity(server_name=guild.name, server_id=guild.id),
+            remember_notes=server_notes,
+            report=server_report,
         )

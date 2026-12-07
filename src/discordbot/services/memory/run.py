@@ -40,6 +40,21 @@ class ConsolidationRun(BaseModel):
         return flavor_of(scope=self.scope)
 
 
+class ForgetOutcome(BaseModel):
+    """Result of one forget pass over compartments or the tone tier."""
+
+    model_config = ConfigDict(frozen=True)
+
+    completed: bool = Field(
+        default=True,
+        description="Whether every forget call finished without failure or an intervening clear.",
+    )
+    deleted: int = Field(
+        default=0,
+        description="Number of stored facts, tone lines, or tone evidence entries removed.",
+    )
+
+
 def start_run(
     scope: str, writer: MemoryWriterAI, identity: str, started_at: float
 ) -> ConsolidationRun:
