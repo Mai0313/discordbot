@@ -7,7 +7,9 @@ import pytest
 from discordbot.cogs.gen_reply.recall import RecallCandidate
 from discordbot.cogs.gen_reply.prompts import (
     IMAGE_PROMPT,
+    REPLY_PROMPT,
     VIDEO_PROMPT,
+    PERSONA_CHOICES,
     ROUTE_RECALL_SECTION,
     route_prompt,
 )
@@ -90,3 +92,14 @@ def test_the_route_prompt_defines_all_three_effort_grades() -> None:
         assert grade in prompt
     assert "three grades" in prompt
     assert "xhigh" not in prompt
+
+
+def test_persona_choices_and_reply_prompt_discourage_repetitive_openers() -> None:
+    """Persona and reply prompts keep tone-note examples optional and suppress clock-time openers."""
+    assert "never a mandatory opening prefix" in PERSONA_CHOICES
+    assert "Vary how you open replies" in PERSONA_CHOICES
+    assert "never a mandatory opening prefix" in REPLY_PROMPT
+    assert "message_created_at_asia_taipei" in REPLY_PROMPT
+    assert (
+        "do not open replies by announcing or commenting on the current clock time" in REPLY_PROMPT
+    )
