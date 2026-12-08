@@ -24,7 +24,9 @@ from discordbot.typings.models import (
     ModelSettings,
     AnswerToolName,
     SlowModelSettings,
+    RouteClassification,
     RuntimeModelCatalog,
+    RecallRouteClassification,
 )
 from discordbot.utils.model_pricing import TokenPricing
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
@@ -59,6 +61,8 @@ from tests.helpers.reply_fakes import (
     _cog,
     _answer,
     _recorded,
+    _seed_fact,
+    _seed_alias,
     _text_event,
     _config_stub,
     _run_pipeline,
@@ -1488,3 +1492,183 @@ async def test_youtube_qa_threads_selected_tools_into_interactions(
     assert interactions.calls[0].tools is None
     assert interactions.calls[1].tools is not None
     assert [tool.type for tool in interactions.calls[1].tools] == ["google_search"]
+
+
+@pytest.mark.usefixtures("no_memory_review", "memory_isolated_dir")
+async def test_qa_pipeline_persists_debug_telemetry_including_markers_and_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA turns record triage metrics, pre-answer timing, cited domains, and inline side effects."""
+    cog = _cog()
+    cog.config = _config_stub(feedback_enabled=True, cooldown_enabled=True)
+    cog.toolkit.config = cog.config
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-4-neon", effort="high"),)),
+    )
+    _recorded(cog).responses.output_parsed = RecallRouteClassification(
+        decision="QA",
+        effort="medium",
+        watch_video=False,
+        link_context_sources=["twitter"],
+        recall_user_ids=["42"],
+        select_tools=["web_search"],
+    )
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(
+                delta=(
+                    "Done!"
+                    "<write-memory>likes cats</write-memory>"
+                    "<write-server-memory>server plays mario kart</write-server-memory>"
+                    "<forget-memory>old hobby</forget-memory>"
+                    "<cooldown>spam</cooldown>"
+                )
+            ),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(
+                    model="gemini-4-neon",
+                    usage=SimpleNamespace(
+                        input_tokens=100, output_tokens=50, input_tokens_details=None
+                    ),
+                    output=[
+                        SimpleNamespace(
+                            type="message",
+                            content=[
+                                SimpleNamespace(
+                                    type="output_text",
+                                    annotations=[
+                                        SimpleNamespace(
+                                            type="url_citation",
+                                            url="https://docs.python.org/3/",
+                                            title="Python",
+                                        ),
+                                        SimpleNamespace(
+                                            type="url_citation",
+                                            url="https://example.com/a",
+                                            title="Example",
+                                        ),
+                                        SimpleNamespace(
+                                            type="url_citation",
+                                            url="https://docs.python.org/3/library/",
+                                            title="Library",
+                                        ),
+                                    ],
+                                )
+                            ],
+                        )
+                    ],
+                ),
+            ),
+        ]
+    ]
+    # Make `channel_is_public` True for public server-memory write eligibility.
+    monkeypatch.setattr("discordbot.cogs.gen_reply.answer.channel_is_public", lambda **_kw: True)
+    # Seed a recall candidate so `RecallRouteClassification` is offered.
+    _seed_alias(subject_id=42, text="Boss(社群暱稱:李董)")
+    _seed_fact(scope=user_scope(user_id=42), text="喜歡貓")
+
+    message = FakeMessage(content="<@999> 問一下李董", author=FakeAuthor(user_id=10))
+    await _run_pipeline(cog=cog, message=message)
+    assert message.replies
+
+    row = await load_reply_turn(reply_message_id=message.replies[-1].id)
+    assert row is not None
+    assert row.selected_tools == '["web_search"]'
+    assert row.triage_model == cog.toolkit.runtime_models.triage_model.name
+    assert row.triage_seconds is not None
+    assert row.triage_seconds >= 0
+    assert row.triage_fallback is False
+    assert row.watch_video is False
+    assert row.link_context_sources == '["twitter"]'
+    assert row.recall_user_ids == '["42"]'
+    assert row.pre_answer_seconds is not None
+    assert row.pre_answer_seconds >= 0
+    assert row.cited_domains == '["docs.python.org", "example.com"]'
+    assert row.inline_memory_writes == 2
+    assert row.inline_memory_forgets == 1
+    assert row.inline_cooldown is True
+
+
+@pytest.mark.usefixtures("no_memory_review", "memory_isolated_dir")
+async def test_qa_private_channel_and_triage_fallback_telemetry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Private channels exclude server memory writes, disabled cooldown stays False, and fallback sets True."""
+    cog = _cog()
+    cog.config = _config_stub(feedback_enabled=True, cooldown_enabled=False)
+    cog.toolkit.config = cog.config
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-4-neon", effort="low"),)),
+    )
+    monkeypatch.setattr("discordbot.cogs.gen_reply.answer.channel_is_public", lambda **_kw: False)
+    _recorded(cog).responses.output_parsed = None
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(
+                delta=(
+                    "OK"
+                    "<write-memory>personal note</write-memory>"
+                    "<write-server-memory>blocked private server note</write-server-memory>"
+                    "<cooldown>ignored while disabled</cooldown>"
+                )
+            ),
+            _completed_event(input_tokens=50, output_tokens=20),
+        ]
+    ]
+    message = FakeMessage(content="<@999> secret", author=FakeAuthor(user_id=10))
+    await _run_pipeline(cog=cog, message=message)
+    assert message.replies
+
+    row = await load_reply_turn(reply_message_id=message.replies[-1].id)
+    assert row is not None
+    assert row.triage_fallback is True
+    assert row.selected_tools == '["web_search", "url_fetch"]'
+    assert row.link_context_sources == "[]"
+    assert row.recall_user_ids == "[]"
+    assert row.cited_domains == "[]"
+    assert row.inline_memory_writes == 1
+    assert row.inline_memory_forgets == 0
+    assert row.inline_cooldown is False
+
+
+@pytest.mark.usefixtures("no_memory_review", "memory_isolated_dir")
+async def test_image_pipeline_persists_triage_and_pre_answer_telemetry_without_qa_fields() -> None:
+    """IMAGE turns record triage and pre-answer telemetry while leaving QA-only columns NULL."""
+    cog = _cog()
+    cog.config = _config_stub(feedback_enabled=True)
+    cog.toolkit.config = cog.config
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="IMAGE", effort="low", watch_video=False, link_context_sources=[]
+    )
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="Here is your cat!"),
+            _completed_event(input_tokens=50, output_tokens=10),
+        ]
+    ]
+    message = FakeMessage(content="<@999> draw a cat", author=FakeAuthor(user_id=20))
+    await _run_pipeline(cog=cog, message=message)
+    assert message.replies
+
+    row = await load_reply_turn(reply_message_id=message.replies[-1].id)
+    assert row is not None
+    assert row.route == "IMAGE"
+    assert row.triage_model == cog.toolkit.runtime_models.triage_model.name
+    assert row.triage_seconds is not None
+    assert row.triage_seconds >= 0
+    assert row.triage_fallback is False
+    assert row.watch_video is False
+    assert row.link_context_sources == "[]"
+    assert row.recall_user_ids == "[]"
+    assert row.pre_answer_seconds is not None
+    assert row.pre_answer_seconds >= 0
+    assert row.selected_tools is None
+    assert row.cited_domains is None
+    assert row.inline_memory_writes is None
+    assert row.inline_memory_forgets is None
+    assert row.inline_cooldown is None

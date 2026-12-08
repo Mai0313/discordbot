@@ -8,6 +8,8 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 import contextlib
 
+import httpx2
+from openai import APIError
 import pytest
 from nextcord import Attachment
 from sqlalchemy import select
@@ -21,8 +23,14 @@ from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.cogs.gen_reply.context import ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.routing import RouteClassifier
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
-from discordbot.cogs.gen_reply.turn_state import dispatched_model, current_answer_streamer
+from discordbot.cogs.gen_reply.streaming import AnswerStreamError
+from discordbot.cogs.gen_reply.turn_state import (
+    dispatched_model,
+    turn_diagnostics,
+    current_answer_streamer,
+)
 from discordbot.cogs.gen_reply.status_marks import FAILED_EMOJI, EMPTY_PROMPT_EMOJI
+from discordbot.cogs.gen_reply.feedback_store import ReplyFailureRow
 
 from tests.helpers.casting import (
     as_bot,
@@ -693,3 +701,232 @@ async def test_gateway_and_ask_block_cooled_down_user_with_shared_anti_flood_and
     assert ask_second.deferred is False
     assert ask_second.sent[0]["ephemeral"] is False
     assert "下去冷靜" in ask_second.sent[0]["content"]
+
+
+async def test_run_turn_records_pre_route_failure_on_gateway_and_ask() -> None:
+    """Pre-route errors persist `reply_failure` rows with `route=None` and `model=None`."""
+    cog = ReplyGeneratorCogs(
+        bot=as_bot(
+            fake=SimpleNamespace(
+                user=FakeUser(user_id=BOT_USER_ID, name="pocat", bot=True),
+                get_cog=lambda name: None,
+            )
+        )
+    )
+    cog.config = LLMConfig.model_construct(feedback_enabled=False)
+
+    gateway_msg = FakeMessage(content=f"<@{BOT_USER_ID}> hi", author=FakeAuthor(user_id=10))
+    await cog.on_message(message=as_message(fake=gateway_msg))
+
+    ask_interaction = _interaction()
+    await cog.ask(ask_interaction, question="hello", attachment=None)
+
+    async with open_reply_session() as session:
+        rows = list(
+            (await session.execute(select(ReplyFailureRow).order_by(ReplyFailureRow.id))).scalars()
+        )
+    assert len(rows) == 2
+    gw_row, ask_row = rows
+
+    assert gw_row.surface == "gateway"
+    assert gw_row.source_message_id == gateway_msg.id
+    assert gw_row.route is None
+    assert gw_row.model is None
+    assert gw_row.effort is None
+    assert gw_row.backend is None
+    assert gw_row.selected_tools is None
+    assert gw_row.error_type == "OpenAIError"
+    assert gw_row.had_reasoning is False
+    assert gw_row.had_content is False
+    assert gw_row.elapsed_seconds >= 0
+
+    assert ask_row.surface == "ask"
+    assert ask_row.source_message_id == ASK_SNOWFLAKE
+    assert ask_row.route is None
+    assert ask_row.model is None
+    assert ask_row.error_type == "OpenAIError"
+    assert turn_diagnostics.get() is None
+
+
+@pytest.mark.usefixtures("no_memory_review", "memory_isolated_dir")
+async def test_run_turn_records_mid_thinking_and_mid_content_failures_even_with_feedback_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-stream errors capture `had_reasoning`, `had_content`, status code, and QA diagnostics."""
+    cog = _cog()
+    cog.config = LLMConfig.model_construct(
+        base_url="http://127.0.0.1/v1",
+        api_key="test-key",
+        feedback_enabled=False,
+        answer_streaming_enabled=True,
+    )
+    cog.toolkit.config = cog.config
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-answer-tier", effort="high"),)),
+    )
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="QA", effort="medium", select_tools=["web_search"]
+    )
+    request = httpx2.Request(method="POST", url="http://127.0.0.1/v1/responses")
+    created_ev = SimpleNamespace(
+        type="response.created", response=SimpleNamespace(model="gemini-answer-tier")
+    )
+    reasoning_ev = SimpleNamespace(
+        type="response.reasoning_summary_text.delta", delta="thinking..."
+    )
+    content_ev = SimpleNamespace(type="response.output_text.delta", delta="partial answer")
+
+    def _failing_stream(events: tuple[object, ...], exc: Exception) -> Any:  # noqa: ANN401 -- test double
+        async def _create(**_kwargs: object) -> Any:  # noqa: ANN401 -- test async generator
+            async def _gen() -> Any:  # noqa: ANN401 -- test async generator
+                for event in events:
+                    yield event
+                raise exc
+
+            return _gen()
+
+        return _create
+
+    monkeypatch.setattr(
+        _recorded(cog).responses,
+        "create",
+        _failing_stream(
+            events=(created_ev, reasoning_ev),
+            exc=APIError(message="upstream overloaded 503", request=request, body={"code": "503"}),
+        ),
+    )
+    msg_thinking = FakeMessage(content="<@999> explain", author=FakeAuthor(user_id=11))
+    await cog.on_message(message=as_message(fake=msg_thinking))
+
+    monkeypatch.setattr(
+        _recorded(cog).responses,
+        "create",
+        _failing_stream(
+            events=(created_ev, reasoning_ev, content_ev),
+            exc=AnswerStreamError(message="rate limited", code="rate_limit_exceeded"),
+        ),
+    )
+    msg_content = FakeMessage(content="<@999> keep going", author=FakeAuthor(user_id=12))
+    await cog.on_message(message=as_message(fake=msg_content))
+
+    async with open_reply_session() as session:
+        rows = list(
+            (await session.execute(select(ReplyFailureRow).order_by(ReplyFailureRow.id))).scalars()
+        )
+    assert len(rows) == 2
+    thinking_row, content_row = rows
+
+    assert (
+        thinking_row.source_message_id,
+        thinking_row.route,
+        thinking_row.model,
+        thinking_row.effort,
+        thinking_row.backend,
+        thinking_row.streaming,
+        thinking_row.selected_tools,
+        thinking_row.error_type,
+        thinking_row.status_code,
+        thinking_row.had_reasoning,
+        thinking_row.had_content,
+    ) == (
+        msg_thinking.id,
+        "QA",
+        "gemini-answer-tier",
+        "medium",
+        "responses",
+        True,
+        '["web_search"]',
+        "APIError",
+        503,
+        True,
+        False,
+    )
+    assert "upstream overloaded 503" in thinking_row.error_message
+
+    assert (
+        content_row.source_message_id,
+        content_row.route,
+        content_row.model,
+        content_row.error_type,
+        content_row.status_code,
+        content_row.error_message,
+        content_row.had_reasoning,
+        content_row.had_content,
+    ) == (
+        msg_content.id,
+        "QA",
+        "gemini-answer-tier",
+        "AnswerStreamError",
+        429,
+        "rate limited",
+        True,
+        True,
+    )
+    assert (dispatched_model.get(), current_answer_streamer.get(), turn_diagnostics.get()) == (
+        None,
+        None,
+        None,
+    )
+
+
+async def test_failure_telemetry_db_error_does_not_block_user_failure_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DB failure inside `record_reply_failure` logs a warning and still delivers the error embed."""
+    cog = _cog()
+    monkeypatch.setattr(RouteClassifier, "classify", _classify_stub(route=RuntimeError("boom")))
+    monkeypatch.setattr(ReplyContextBuilder, "build", _build_stub(context=ReplyContext()))
+
+    async def broken_record(**_kwargs: object) -> None:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(gen_reply_cog, "record_reply_failure", broken_record)
+    warnings = capture_logs(monkeypatch=monkeypatch, level="warn")
+
+    message = FakeMessage(content="<@999> fail cleanly", author=FakeAuthor(user_id=15))
+    await cog.on_message(message=as_message(fake=message))
+
+    assert len(message.replies) == 1
+    assert message.replies[0].embed is not None
+    assert message.replies[0].embed.footer.text == "RuntimeError"
+    assert any(
+        msg == "Failed to record reply_failure telemetry"
+        and fields.get("error_type") == "RuntimeError"
+        for msg, fields in warnings
+    )
+
+
+async def test_run_turn_records_post_route_pre_dispatch_failure_with_model_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failures after triage finishes but before answer/media dispatch record `model=None`."""
+    cog = _cog()
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="QA", effort="medium", select_tools=["web_search"]
+    )
+
+    async def failing_build(self: object, **_kwargs: object) -> ReplyContext:
+        del self
+        raise RuntimeError("history fetch exploded")
+
+    monkeypatch.setattr(ReplyContextBuilder, "build", failing_build)
+
+    message = FakeMessage(content="<@999> recap", author=FakeAuthor(user_id=16))
+    await cog.on_message(message=as_message(fake=message))
+
+    async with open_reply_session() as session:
+        rows = list((await session.execute(select(ReplyFailureRow))).scalars())
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.source_message_id == message.id
+    assert row.route == "QA"
+    assert row.effort == "medium"
+    assert row.selected_tools == '["web_search"]'
+    assert row.backend is None
+    assert row.model is None
+    assert row.error_type == "RuntimeError"
+    assert row.error_message == "history fetch exploded"
+    assert row.had_reasoning is False
+    assert row.had_content is False

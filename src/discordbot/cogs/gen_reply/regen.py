@@ -41,7 +41,11 @@ from discordbot.utils.asyncio_locks import KeyedLockManager
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.cogs.gen_reply.answer import RegenOptions, max_regens_for
 from discordbot.cogs.gen_reply.surface import TurnSurface
-from discordbot.cogs.gen_reply.turn_state import dispatched_model, current_answer_streamer
+from discordbot.cogs.gen_reply.turn_state import (
+    dispatched_model,
+    turn_diagnostics,
+    current_answer_streamer,
+)
 from discordbot.cogs.gen_reply.status_marks import FAILED_EMOJI
 from discordbot.cogs.gen_reply.feedback_store import (
     RegenChainState,
@@ -338,6 +342,7 @@ class ReplyRegenerator(BaseModel):
         )
         dispatched_model.set(None)
         current_answer_streamer.set(None)
+        turn_diagnostics.set(None)
         try:
             new_reply_message_id = await self.start_turn(
                 surface=surface, content=source_message.content, reactions=reactions, regen=regen

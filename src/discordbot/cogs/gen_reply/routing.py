@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from openai import APIError
 import logfire
 from nextcord import Message
-from pydantic import Field, BaseModel, ConfigDict, SkipValidation, ValidationError
+from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation, ValidationError
 from openai.types.responses.response_input_param import ResponseInputParam, EasyInputMessageParam
 
 from discordbot.typings.models import (
@@ -26,6 +26,35 @@ from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.cogs.gen_reply.turn_state import dispatched_model
 
 
+class TriageTelemetry(BaseModel):
+    """Per-turn triage metrics captured outside `RouteClassification` so its LLM schema stays pure."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str | None = Field(
+        default=None, description="Model name that ran the triage call, or None when unmeasured."
+    )
+    elapsed_seconds: float | None = Field(
+        default=None, description="Elapsed seconds for the triage call, or None when unmeasured."
+    )
+    fallback: bool | None = Field(
+        default=None,
+        description=(
+            "True when triage fell back to default QA on empty, parse, or retryable API error, "
+            "False on normal triage."
+        ),
+    )
+    watch_video: bool = Field(
+        default=False, description="Triage `watch_video` decision for linked YouTube playback."
+    )
+    link_context_sources: tuple[str, ...] = Field(
+        default=(), description="Sorted, deduplicated triage-selected link context sources."
+    )
+    recall_user_ids: tuple[str, ...] = Field(
+        default=(), description="Sorted, deduplicated triage-selected oblique-recall user ids."
+    )
+
+
 class RouteClassifier(BaseModel):
     """Runs the triage call for one message."""
 
@@ -39,6 +68,12 @@ class RouteClassifier(BaseModel):
         ),
     )
     message: SkipValidation[Message] = Field(..., description="The message being classified.")
+    _last_telemetry: TriageTelemetry | None = PrivateAttr(default=None)
+
+    @property
+    def last_telemetry(self) -> TriageTelemetry | None:
+        """Returns triage telemetry from the most recent completed `classify` call, if any."""
+        return self._last_telemetry
 
     async def classify(  # noqa: PLR0913 -- carries message context, recall candidates, and slow-model defaults
         self,
@@ -93,8 +128,10 @@ class RouteClassifier(BaseModel):
             text_format = RecallRouteClassification
 
         triage_model = self.toolkit.runtime_models.triage_model
+        self._last_telemetry = None
         dispatched_model.set(triage_model.name)
         started = time.monotonic()
+        triage_fallback = False
         try:
             with logfire.span("gen_reply route", message_id=self.message.id):
                 responses = await self.toolkit.openai_client.responses.parse(
@@ -109,6 +146,7 @@ class RouteClassifier(BaseModel):
             route = responses.output_parsed
             if route is None:
                 # Refusals or empty outputs parse to None without raising.
+                triage_fallback = True
                 logfire.warn(
                     "RouteClassification returned no parsed output; defaulting to QA",
                     message_id=self.message.id,
@@ -125,6 +163,7 @@ class RouteClassifier(BaseModel):
                     route = route.model_copy(update={"select_tools": normalized_tools})
         except ValidationError as exc:
             # ValidationError covers both empty output text and schema mismatches.
+            triage_fallback = True
             logfire.warn(
                 "RouteClassification parse failed; defaulting to QA",
                 message_id=self.message.id,
@@ -138,6 +177,7 @@ class RouteClassifier(BaseModel):
             # Retryable provider errors degrade to QA; non-retryable errors propagate.
             if not is_retryable_llm_error(exc=exc):
                 raise
+            triage_fallback = True
             logfire.warn(
                 "RouteClassification call failed; defaulting to QA",
                 message_id=self.message.id,
@@ -149,10 +189,24 @@ class RouteClassifier(BaseModel):
             route = RouteClassification(
                 decision="QA", effort=default_effort, select_tools=list(allowed_tools)
             )
+        # Release triage attribution once routing finishes so post-route pre-dispatch failures report None.
+        dispatched_model.set(None)
+        elapsed_seconds = time.monotonic() - started
+        recall_user_ids = (
+            route.recall_user_ids if isinstance(route, RecallRouteClassification) else []
+        )
+        self._last_telemetry = TriageTelemetry(
+            model=triage_model.name,
+            elapsed_seconds=elapsed_seconds,
+            fallback=triage_fallback,
+            watch_video=route.watch_video,
+            link_context_sources=tuple(sorted(dict.fromkeys(route.link_context_sources))),
+            recall_user_ids=tuple(sorted(dict.fromkeys(recall_user_ids))),
+        )
         # Log elapsed_seconds explicitly; logfire's console exporter prints no span duration.
         logfire.info(
             "gen_reply route done",
-            elapsed_seconds=time.monotonic() - started,
+            elapsed_seconds=elapsed_seconds,
             model=triage_model.name,
             decision=route.decision,
             effort=route.effort,
@@ -160,9 +214,7 @@ class RouteClassifier(BaseModel):
             link_context_sources=route.link_context_sources,
             watch_video=route.watch_video,
             recall_candidates=len(recall_candidates),
-            recall_user_ids=route.recall_user_ids
-            if isinstance(route, RecallRouteClassification)
-            else [],
+            recall_user_ids=recall_user_ids,
             message_id=self.message.id,
         )
         return route

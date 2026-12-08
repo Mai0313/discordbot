@@ -15,6 +15,7 @@ from discordbot.cogs.gen_reply.recall import (
 )
 from discordbot.services.memory.store import user_scope
 from discordbot.cogs.gen_reply.prompts import ROUTE_RECALL_SECTION, route_prompt
+from discordbot.cogs.gen_reply.turn_state import dispatched_model
 
 from tests.helpers.casting import as_message
 from tests.helpers.llm_input import (
@@ -346,3 +347,91 @@ async def test_route_input_excludes_attachment_payloads() -> None:
     rendered = str(_recorded(cog).responses.parse_inputs[-1])
     assert "input_file" not in rendered
     assert "[attachment: file]" in rendered
+
+
+async def test_route_classifier_records_triage_telemetry_for_normal_and_fallback_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`last_telemetry` tracks model, elapsed time, fallback flag, and normalized route picks."""
+    cog = _cog()
+    triage_model = cog.toolkit.runtime_models.triage_model.name
+    _recorded(cog).responses.output_parsed = RecallRouteClassification(
+        decision="QA",
+        effort="medium",
+        watch_video=True,
+        link_context_sources=["twitter", "threads", "twitter"],
+        recall_user_ids=["99", "42", "99"],
+        select_tools=["web_search"],
+    )
+    classifier = _classifier(cog=cog, message=as_message(fake=FakeMessage()))
+
+    await classifier.classify(
+        reference_messages=_ROUTE_REFERENCE,
+        current_message=_ROUTE_CURRENT,
+        recall_candidates={42: RecallCandidate(prompt_label="Boss")},
+        server_memory_block=_ROUTE_SERVER_MEMORY,
+    )
+    normal = classifier.last_telemetry
+    assert normal is not None
+    assert dispatched_model.get() is None
+    assert normal.model == triage_model
+    assert normal.elapsed_seconds is not None
+    assert normal.elapsed_seconds >= 0
+    assert normal.fallback is False
+    assert normal.watch_video is True
+    assert normal.link_context_sources == ("threads", "twitter")
+    assert normal.recall_user_ids == ("42", "99")
+
+    # Empty parse output -> fallback=True and dispatched_model cleared.
+    _recorded(cog).responses.output_parsed = None
+    await classifier.classify(
+        reference_messages=_ROUTE_REFERENCE,
+        current_message=_ROUTE_CURRENT,
+        recall_candidates={},
+        server_memory_block=None,
+    )
+    empty_fallback = classifier.last_telemetry
+    assert empty_fallback is not None
+    assert dispatched_model.get() is None
+    assert empty_fallback.model == triage_model
+    assert empty_fallback.fallback is True
+    assert empty_fallback.watch_video is False
+    assert empty_fallback.link_context_sources == ()
+    assert empty_fallback.recall_user_ids == ()
+
+    # Retryable API error -> fallback=True + cleared; non-retryable -> raises keeping triage_model.
+    request = httpx2.Request(method="POST", url="http://proxy/v1/responses")
+    errors: list[Exception] = [
+        APIError(message="overloaded", request=request, body={"code": "503"}),
+        BadRequestError(
+            "bad", response=httpx2.Response(status_code=400, request=request, json={}), body=None
+        ),
+    ]
+
+    async def failing_parse(**kwargs: object) -> object:
+        del kwargs
+        raise errors.pop(0)
+
+    monkeypatch.setattr(_recorded(cog).responses, "parse", failing_parse)
+    await classifier.classify(
+        reference_messages=_ROUTE_REFERENCE,
+        current_message=_ROUTE_CURRENT,
+        recall_candidates={},
+        server_memory_block=None,
+    )
+    assert classifier.last_telemetry is not None
+    assert classifier.last_telemetry.fallback is True
+    assert dispatched_model.get() is None
+
+    try:
+        with pytest.raises(BadRequestError):
+            await classifier.classify(
+                reference_messages=_ROUTE_REFERENCE,
+                current_message=_ROUTE_CURRENT,
+                recall_candidates={},
+                server_memory_block=None,
+            )
+        assert classifier.last_telemetry is None
+        assert dispatched_model.get() == triage_model
+    finally:
+        dispatched_model.set(None)
