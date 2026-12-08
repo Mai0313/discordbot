@@ -297,6 +297,7 @@ class ReplyPipeline(BaseModel):
             question=self.user_prompt,
             regen=self.regen,
             slow_model=slow_model,
+            selected_tools=route.select_tools,
         )
 
     def _apply_route_overrides(self, route: "RouteClassification") -> "RouteClassification":
@@ -357,6 +358,7 @@ class ReplyPipeline(BaseModel):
                     recall_candidates=recall.optional_candidates,
                     server_memory_block=recall.server_memory_block,
                     fallback_effort=chosen_slow_model.effort,
+                    available_tools=chosen_slow_model.available_tool_names,
                 )
                 # Resolve before handing prep_task to a media route (finally stops cancelling it).
                 recall_picks.set_result(

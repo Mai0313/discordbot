@@ -9,6 +9,7 @@ from discordbot.cogs.gen_reply.prompts import (
     IMAGE_PROMPT,
     REPLY_PROMPT,
     VIDEO_PROMPT,
+    COMMON_PROMPT,
     PERSONA_CHOICES,
     ROUTE_RECALL_SECTION,
     route_prompt,
@@ -103,3 +104,28 @@ def test_persona_choices_and_reply_prompt_discourage_repetitive_openers() -> Non
     assert (
         "do not open replies by announcing or commenting on the current clock time" in REPLY_PROMPT
     )
+
+
+def test_route_prompt_renders_only_offered_answer_tools() -> None:
+    """`route_prompt` exposes only the tools supported by the turn's answer model."""
+    both = route_prompt(available_tools=("web_search", "url_fetch"))
+    assert "`web_search`" in both
+    assert "`url_fetch`" in both
+    assert "`select_tools`" in both
+
+    search_only = route_prompt(available_tools=("web_search",))
+    assert "`web_search`" in search_only
+    assert "url_fetch" not in search_only
+
+    none = route_prompt(available_tools=())
+    assert "leave it empty (`[]`)" in none
+    assert "`web_search`" not in none
+    assert "`url_fetch`" not in none
+
+
+def test_common_prompt_gates_tool_instructions_on_available_tools_context() -> None:
+    """`COMMON_PROMPT` stays static and points the model at `Available tools` in turn context."""
+    assert "Check `Available tools` in `Current Turn Context`" in COMMON_PROMPT
+    assert "When `web_search` is listed in `Available tools`" in COMMON_PROMPT
+    assert "When `url_fetch` is listed in `Available tools`" in COMMON_PROMPT
+    assert "When a tool is NOT listed in `Available tools`" in COMMON_PROMPT

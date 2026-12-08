@@ -95,6 +95,9 @@ async def test_route_classify_carries_decision_and_defaults_qa(
     assert fallback.decision == "QA"
     assert fallback.link_context_sources == []
     assert fallback.effort == cog.toolkit.runtime_models.slow_model.effort
+    assert fallback.select_tools == list(
+        cog.toolkit.runtime_models.slow_model.available_tool_names
+    )
     # Nothing raised, so this record is the only trace that the route was never read.
     assert [fields["message_id"] for _, fields in warned] == [message.id]
 
@@ -228,7 +231,9 @@ async def test_an_unparseable_route_falls_back_to_plain_qa_with_configured_fallb
 
     assert type(route) is RouteClassification
     assert route == RouteClassification(
-        decision="QA", effort=cog.toolkit.runtime_models.slow_model.effort
+        decision="QA",
+        effort=cog.toolkit.runtime_models.slow_model.effort,
+        select_tools=list(cog.toolkit.runtime_models.slow_model.available_tool_names),
     )
 
     explicit = await _classifier(cog=cog, message=as_message(fake=FakeMessage())).classify(
@@ -237,8 +242,11 @@ async def test_an_unparseable_route_falls_back_to_plain_qa_with_configured_fallb
         recall_candidates={},
         server_memory_block=None,
         fallback_effort="medium",
+        available_tools=("web_search",),
     )
-    assert explicit == RouteClassification(decision="QA", effort="medium")
+    assert explicit == RouteClassification(
+        decision="QA", effort="medium", select_tools=["web_search"]
+    )
 
 
 async def test_a_transient_route_failure_falls_back_but_a_refusal_still_raises(
@@ -280,9 +288,51 @@ async def test_a_transient_route_failure_falls_back_but_a_refusal_still_raises(
     for _ in range(2):
         route = await classify()
         assert type(route) is RouteClassification
-        assert route == RouteClassification(decision="QA", effort="medium")
+        assert route == RouteClassification(
+            decision="QA",
+            effort="medium",
+            select_tools=list(cog.toolkit.runtime_models.slow_model.available_tool_names),
+        )
     with pytest.raises(BadRequestError):
         await classify()
+
+
+async def test_route_normalizes_and_logs_selected_tools_for_offered_subset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`RouteClassifier.classify` prompts only `available_tools`, normalizes picks, and logs them."""
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+    cog = _cog()
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="QA", effort="medium", select_tools=["url_fetch", "web_search", "web_search"]
+    )
+    classifier = _classifier(cog=cog, message=as_message(fake=FakeMessage()))
+
+    full = await classifier.classify(
+        reference_messages=_ROUTE_REFERENCE,
+        current_message=_ROUTE_CURRENT,
+        recall_candidates={},
+        server_memory_block=None,
+        available_tools=("web_search", "url_fetch"),
+    )
+    search_only = await classifier.classify(
+        reference_messages=_ROUTE_REFERENCE,
+        current_message=_ROUTE_CURRENT,
+        recall_candidates={},
+        server_memory_block=None,
+        available_tools=("web_search",),
+    )
+
+    assert full.select_tools == ["web_search", "url_fetch"]
+    assert search_only.select_tools == ["web_search"]
+    assert _recorded(cog).responses.parse_instructions == [
+        route_prompt(available_tools=("web_search", "url_fetch")),
+        route_prompt(available_tools=("web_search",)),
+    ]
+    assert [fields["select_tools"] for msg, fields in logged if msg == "gen_reply route done"] == [
+        ["web_search", "url_fetch"],
+        ["web_search"],
+    ]
 
 
 async def test_route_input_excludes_attachment_payloads() -> None:

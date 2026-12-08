@@ -182,8 +182,12 @@ async def test_handle_message_reply_answers_with_builtins_and_deterministic_memo
     _install_streamer(monkeypatch=monkeypatch)
     monkeypatch.setattr("discordbot.cogs.gen_reply.answer.schedule_memory_update", fake_schedule)
 
-    # The route picks nobody for the optional alias. The author's memory is deterministic and
-    # must still be injected.
+    # The route picks nobody for the optional alias and keeps both built-in tools selected.
+    # The author's memory is deterministic and must still be injected.
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="QA",
+        select_tools=list(cog.toolkit.runtime_models.slow_model.available_tool_names),
+    )
     message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
     await _run_pipeline(cog=cog, message=message)
 

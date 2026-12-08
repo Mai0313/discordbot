@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from openai import APIError
+import httpx2
+from openai import APIError, AsyncOpenAI
 import pytest
 from nextcord.enums import InteractionContextType
 from openai.types.responses.response_input_param import EasyInputMessageParam
@@ -18,7 +20,12 @@ from openai.types.responses.response_input_image_param import ResponseInputImage
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import get_active_restriction, record_user_restriction
 from discordbot.typings.memory import MemoryCredits
-from discordbot.typings.models import ModelSettings, SlowModelSettings, RuntimeModelCatalog
+from discordbot.typings.models import (
+    ModelSettings,
+    AnswerToolName,
+    SlowModelSettings,
+    RuntimeModelCatalog,
+)
 from discordbot.utils.model_pricing import TokenPricing
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.cogs.gen_reply.answer import (
@@ -164,17 +171,18 @@ class _FakeInteractionsResource:
         input: list[object],  # noqa: A002 -- SDK parameter
         environment: str,
         generation_config: object,
-        tools: list[object],
         stream: bool,
+        tools: list[object] | None = None,
     ) -> AsyncIterator[ResponseStreamEvent]:
         """Records the call and returns the fake Interactions event stream."""
-        del environment, tools, stream
+        del environment, stream
         self.calls.append(
             SimpleNamespace(
                 model=model,
                 system_instruction=system_instruction,
                 input=input,
                 generation_config=generation_config,
+                tools=tools,
             )
         )
         return _stream_events_from(events=self._events)
@@ -1303,3 +1311,180 @@ async def test_combined_user_and_server_memory_turn_merges_both_footers_end_to_e
     assert MEMORY_PENDING_NOTE not in content
     assert "-# ✏️ 記下了 偏好繁體中文；群組記憶：週五都在聊炸雞" in content
     assert USAGE_FOOTER_RE.sub("", content) == "了解"
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "non-streaming"])
+@pytest.mark.usefixtures("no_memory_review")
+async def test_answer_turn_omits_empty_tools_and_injects_available_tools_into_turn_context(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    """`selected_tools` controls attached tools and `Available tools:` while keeping `instructions` static."""
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+    cog = _cog()
+    cog.config = _config_stub(gemini_api_key="test-key", answer_streaming_enabled=streaming)
+    model = SlowModelSettings(name="gemini-4-neon", effort="medium")
+    msg = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
+    turn_context = render_turn_context_block(message_created_at=msg.created_at, guild_id=123)
+    current = EasyInputMessageParam(role="user", content="hi")
+
+    cases: list[tuple[list[AnswerToolName] | None, list[object] | None, str, str]] = [
+        ([], None, "Available tools: none", "none"),
+        (["web_search"], [{"googleSearch": {}}], "Available tools: web_search", "web_search"),
+        (
+            ["url_fetch", "web_search"],
+            [{"googleSearch": {}}, {"urlContext": {}}],
+            "Available tools: web_search, url_fetch",
+            "web_search,url_fetch",
+        ),
+        (
+            None,
+            [{"googleSearch": {}}, {"urlContext": {}}],
+            "Available tools: web_search, url_fetch",
+            "web_search,url_fetch",
+        ),
+    ]
+    if not streaming:
+        for _ in cases:
+            _recorded(cog).responses.response_queue.append(
+                SimpleNamespace(
+                    status="completed",
+                    model=model.name,
+                    output=[
+                        SimpleNamespace(
+                            type="message",
+                            content=[
+                                SimpleNamespace(type="output_text", text="ok", annotations=[])
+                            ],
+                        )
+                    ],
+                    output_text="ok",
+                    usage=SimpleNamespace(
+                        input_tokens=5, output_tokens=3, input_tokens_details=None
+                    ),
+                    error=None,
+                    incomplete_details=None,
+                )
+            )
+
+    for selected_tools, _, _, _ in cases:
+        await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+            system_prompt="SYS",
+            context=ReplyContext(turn_context_block=turn_context, current_message=[current]),
+            allow_research=True,
+            slow_model=model,
+            selected_tools=selected_tools,
+        )
+
+    rec = _recorded(cog).responses
+    # Instructions never vary by selected tools (prefix caching).
+    assert len(set(rec.create_instructions)) == 1
+    assert rec.create_tools == [expected_tools for _, expected_tools, _, _ in cases]
+    dispatches = [fields for text, fields in logged if text == "gen_reply answer dispatch"]
+    assert [d["tools"] for d in dispatches] == [expected_log for _, _, _, expected_log in cases]
+    for idx, (_, _, expected_line, _) in enumerate(cases):
+        tc_parts = cast(
+            "list[dict[str, str]]",
+            cast("EasyInputMessageParam", rec.create_inputs[idx][-2])["content"],
+        )
+        assert "Deep research: available" in tc_parts[0]["text"]
+        assert expected_line in tc_parts[0]["text"]
+
+
+@pytest.mark.parametrize(
+    ("selected_tools", "expected_tools"),
+    [([], None), (["web_search"], [{"googleSearch": {}}])],
+    ids=["none", "web_search"],
+)
+@pytest.mark.usefixtures("no_memory_review")
+async def test_qa_response_serializes_no_tools_key_when_selected_tools_is_empty(
+    selected_tools: list[AnswerToolName], expected_tools: list[dict[str, object]] | None
+) -> None:
+    """An empty `selected_tools` omits the `tools` JSON field on the wire via `openai.omit`."""
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            status_code=200,
+            json={
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 0,
+                "model": "gemini-4-neon",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+                "usage": {
+                    "input_tokens": 1,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 1,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 2,
+                },
+            },
+        )
+
+    cog = _cog()
+    cog.config = _config_stub(answer_streaming_enabled=False)
+    cog.toolkit.__dict__["openai_client"] = AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler=handler)),
+    )
+    model = SlowModelSettings(name="gemini-4-neon", effort="low")
+    msg = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
+
+    await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(),
+        slow_model=model,
+        selected_tools=selected_tools,
+    )
+
+    assert len(bodies) == 1
+    if expected_tools is None:
+        assert "tools" not in bodies[0]
+    else:
+        assert bodies[0]["tools"] == expected_tools
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_youtube_qa_threads_selected_tools_into_interactions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """YouTube QA Interactions turns forward `selected_tools` and omit `tools` when empty."""
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-test", effort="high"),)),
+    )
+    cog = _cog()
+    cog.config = _config_stub(gemini_api_key="test-key")
+    interactions = _FakeInteractionsResource(events=interactions_turn_events())
+    cog.toolkit.__dict__["gemini_client"] = FakeGeminiClient(interactions=interactions)
+
+    url = "https://youtu.be/jNQXAC9IVRw"
+    message = FakeMessage(content=f"<@999> 總結這影片 {url}", author=FakeAuthor(user_id=1))
+    await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+        system_prompt="SYS", context=ReplyContext(), effort="medium", yt_url=url, selected_tools=[]
+    )
+    await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(),
+        effort="medium",
+        yt_url=url,
+        selected_tools=["web_search"],
+    )
+
+    assert interactions.calls[0].tools is None
+    assert interactions.calls[1].tools is not None
+    assert [tool.type for tool in interactions.calls[1].tools] == ["google_search"]

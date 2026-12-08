@@ -15,6 +15,7 @@ from google.genai.interactions import Step, StepParam
 from openai.types.shared.reasoning_effort import ReasoningEffort
 
 from discordbot.utils.llm import output_text_or_empty
+from discordbot.typings.models import AnswerToolName
 from discordbot.typings.timeouts import INTERACTIONS_ANSWER_TIMEOUT_SECONDS
 from discordbot.cogs.gen_reply.surface import WINDOW_EXPIRED_NOTICE
 from discordbot.cogs.gen_reply.streaming import (
@@ -203,12 +204,13 @@ async def complete_responses_answer(
     return await streamer.finalize_reply()
 
 
-async def create_interactions_answer(
+async def create_interactions_answer(  # noqa: PLR0913 -- mirrors interactions.create request inputs
     client: genai.Client,
     model: str,
     system_instruction: str,
     steps: list[StepParam],
     effort: ReasoningEffort,
+    selected_tools: Sequence[AnswerToolName] | None = None,
 ) -> object:
     """Issues one non-streaming YouTube QA request on the Gemini Interactions API.
 
@@ -218,16 +220,29 @@ async def create_interactions_answer(
         system_instruction (str): Runtime developer instructions for the turn.
         steps (list[StepParam]): Translated conversation and YouTube input steps.
         effort (ReasoningEffort): Reasoning effort grade (`"low"`, `"medium"`, or `"high"`).
+        selected_tools (Sequence[AnswerToolName] | None): Triage-selected built-in answer tools,
+            or None to attach both `url_fetch` and `web_search`.
     """
-    environment, generation_config, tools = interactions_answer_options(effort=effort)
+    environment, generation_config, tools = interactions_answer_options(
+        effort=effort, selected_tools=selected_tools
+    )
     async with asyncio.timeout(delay=INTERACTIONS_ANSWER_TIMEOUT_SECONDS):
+        if tools:
+            return await client.aio.interactions.create(
+                model=model,
+                system_instruction=system_instruction,
+                input=steps,
+                environment=environment,
+                generation_config=generation_config,
+                tools=tools,
+                stream=False,
+            )
         return await client.aio.interactions.create(
             model=model,
             system_instruction=system_instruction,
             input=steps,
             environment=environment,
             generation_config=generation_config,
-            tools=tools,
             stream=False,
         )
 

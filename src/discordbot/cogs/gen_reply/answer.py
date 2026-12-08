@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 import contextlib
 from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
+from openai import omit
 import logfire
 from nextcord import Message, AllowedMentions
 from pydantic import Field, BaseModel, ConfigDict
@@ -25,7 +26,7 @@ from openai.types.responses.response_input_image_param import ResponseInputImage
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import is_bot_owner, get_active_restriction, record_user_restriction
 from discordbot.typings.memory import MemoryWriteSummary
-from discordbot.typings.models import ModelSettings, SlowModelSettings
+from discordbot.typings.models import ModelSettings, AnswerToolName, SlowModelSettings
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.llm_transcript import (
     USAGE_FOOTER_RE,
@@ -226,32 +227,39 @@ def apply_anthropic_cache_control(
     return cast("ResponseInputParam", result)
 
 
-def _turn_context_with_research(
-    turn_context_block: EasyInputMessageParam | None, allow_research: bool
+def _turn_context_with_turn_status(
+    turn_context_block: EasyInputMessageParam | None,
+    available_tools: Sequence[AnswerToolName],
+    allow_research: bool | None = None,
 ) -> EasyInputMessageParam:
-    """Returns a non-mutating turn-context block carrying per-turn deep-research availability."""
-    status_line = (
-        "Deep research: available"
-        if allow_research
-        else "Deep research: unavailable in this channel"
-    )
+    """Returns a non-mutating turn-context block carrying per-turn tool and research status."""
+    lines: list[str] = []
+    if allow_research is not None:
+        lines.append(
+            "Deep research: available"
+            if allow_research
+            else "Deep research: unavailable in this channel"
+        )
+    tools_label = ", ".join(available_tools) if available_tools else "none"
+    lines.append(f"Available tools: {tools_label}")
+    status_text = "\n".join(lines)
     if turn_context_block is None:
-        return marker_block(text=f"==== Current Turn Context ====\n{status_line}")
+        return marker_block(text=f"==== Current Turn Context ====\n{status_text}")
     content = turn_context_block.get("content", "")
     if isinstance(content, str):
         return EasyInputMessageParam(
-            role=turn_context_block["role"], content=f"{content}\n{status_line}"
+            role=turn_context_block["role"], content=f"{content}\n{status_text}"
         )
     parts = list(content)
     if parts and parts[-1]["type"] == "input_text":
         last = parts[-1]
         parts[-1] = ResponseInputTextParam(
-            text=f"{last['text']}\n{status_line}", type="input_text"
+            text=f"{last['text']}\n{status_text}", type="input_text"
         )
         return EasyInputMessageParam(role=turn_context_block["role"], content=parts)
     return EasyInputMessageParam(
         role=turn_context_block["role"],
-        content=[*parts, ResponseInputTextParam(text=status_line, type="input_text")],
+        content=[*parts, ResponseInputTextParam(text=status_text, type="input_text")],
     )
 
 
@@ -790,11 +798,15 @@ class AnswerTurn(BaseModel):
         )
 
     async def _create_qa_stream(
-        self, model: ModelSettings, instructions: str, answer_input: ResponseInputParam
+        self,
+        model: ModelSettings,
+        instructions: str,
+        answer_input: ResponseInputParam,
+        selected_tools: Sequence[AnswerToolName],
     ) -> AsyncIterator[ResponseStreamEvent]:
         """Issues a streaming QA Responses call with provider-gated prompt caching."""
         headers = {"x-litellm-end-user-id": self.message.author.name}
-        tools = list(model.tools)
+        tools = model.tools_for(selected=selected_tools) or omit
         if model.is_claude:
             return await self.toolkit.openai_client.responses.create(
                 model=model.name,
@@ -831,11 +843,15 @@ class AnswerTurn(BaseModel):
         )
 
     async def _create_qa_response(
-        self, model: ModelSettings, instructions: str, answer_input: ResponseInputParam
+        self,
+        model: ModelSettings,
+        instructions: str,
+        answer_input: ResponseInputParam,
+        selected_tools: Sequence[AnswerToolName],
     ) -> Response:
         """Issues a non-streaming QA Responses call with provider-gated prompt caching."""
         headers = {"x-litellm-end-user-id": self.message.author.name}
-        tools = list(model.tools)
+        tools = model.tools_for(selected=selected_tools) or omit
         if model.is_claude:
             return await self.toolkit.openai_client.responses.create(
                 model=model.name,
@@ -871,13 +887,14 @@ class AnswerTurn(BaseModel):
             extra_headers=headers,
         )
 
-    async def _deliver_qa_answer(
+    async def _deliver_qa_answer(  # noqa: PLR0913 -- transports streamer, model, prompt, input, YouTube URL, and tools
         self,
         streamer: ResponseStreamer,
         slow_model: ModelSettings,
         instructions: str,
         answer_input: ResponseInputParam,
         yt_url: str | None,
+        selected_tools: Sequence[AnswerToolName],
     ) -> str:
         """Runs the QA answer request in streaming or non-streaming mode and finalizes `streamer`."""
         if self.config.answer_streaming_enabled:
@@ -892,9 +909,13 @@ class AnswerTurn(BaseModel):
                         steps=to_interactions_input(answer_input=answer_input, youtube_url=yt_url),
                         effort=slow_model.effort,
                         tool_use=streamer.tool_use,
+                        selected_tools=selected_tools,
                     )
                 return await self._create_qa_stream(
-                    model=slow_model, instructions=instructions, answer_input=answer_input
+                    model=slow_model,
+                    instructions=instructions,
+                    answer_input=answer_input,
+                    selected_tools=selected_tools,
                 )
 
             return await stream_answer(streamer=streamer, open_stream=open_stream)
@@ -908,6 +929,7 @@ class AnswerTurn(BaseModel):
                     system_instruction=instructions,
                     steps=to_interactions_input(answer_input=answer_input, youtube_url=yt_url),
                     effort=slow_model.effort,
+                    selected_tools=selected_tools,
                 )
 
             return await complete_interactions_answer(streamer=streamer, fetch=fetch_interaction)
@@ -915,7 +937,10 @@ class AnswerTurn(BaseModel):
         async def fetch_response() -> Response:
             """Issues the non-streaming Responses answer inside the delivery window."""
             return await self._create_qa_response(
-                model=slow_model, instructions=instructions, answer_input=answer_input
+                model=slow_model,
+                instructions=instructions,
+                answer_input=answer_input,
+                selected_tools=selected_tools,
             )
 
         return await complete_responses_answer(streamer=streamer, fetch=fetch_response)
@@ -930,6 +955,7 @@ class AnswerTurn(BaseModel):
         question: str = "",
         regen: RegenOptions | None = None,
         slow_model: SlowModelSettings | None = None,
+        selected_tools: Sequence[AnswerToolName] | None = None,
     ) -> int | None:
         """Streams the QA answer from `context`, launches any research brief, and schedules memory updates.
 
@@ -948,6 +974,8 @@ class AnswerTurn(BaseModel):
             regen (RegenOptions | None): Regeneration depth, parent reply id, and excluded models.
             slow_model (SlowModelSettings | None): Preselected QA candidate for this turn, or
                 None to sample from `runtime_models.slow_candidates`.
+            selected_tools (Sequence[AnswerToolName] | None): Triage-selected built-in answer
+                tools, or None to attach every tool supported by the chosen QA model.
 
         Returns:
             int | None: Discord message id of the final landed reply chunk, or None if not sent.
@@ -959,7 +987,8 @@ class AnswerTurn(BaseModel):
         video_generator = toolkit.video_generator if self.config.gemini_key_configured else None
         research_offered = allow_research and self.config.gemini_key_configured
         # Keep `instructions` 100% deployment-static across DM, `/ask`, threads, and guild
-        # channels for prefix caching; per-turn research eligibility rides in `turn_context_block`.
+        # channels for prefix caching; per-turn research eligibility and tool availability ride in
+        # `turn_context_block`.
         offered_markers = (
             ("voice", None, True, True),
             ("image", INLINE_IMAGE_INSTRUCTION, True, True),
@@ -993,18 +1022,22 @@ class AnswerTurn(BaseModel):
             excluded_models=excluded_models,
         )
         resolved_effort = resolved_slow_model.effort
-        dispatched_model.set(resolved_slow_model.name)
-        answer_context = (
-            context.model_copy(
-                update={
-                    "turn_context_block": _turn_context_with_research(
-                        turn_context_block=context.turn_context_block,
-                        allow_research=allow_research,
-                    )
-                }
+        resolved_tools = resolved_slow_model.normalize_selected_tools(
+            selected=(
+                resolved_slow_model.available_tool_names
+                if selected_tools is None
+                else selected_tools
             )
-            if self.config.gemini_key_configured
-            else context
+        )
+        dispatched_model.set(resolved_slow_model.name)
+        answer_context = context.model_copy(
+            update={
+                "turn_context_block": _turn_context_with_turn_status(
+                    turn_context_block=context.turn_context_block,
+                    available_tools=resolved_tools,
+                    allow_research=allow_research if self.config.gemini_key_configured else None,
+                )
+            }
         )
         answer_input = answer_context.answer_input(config=self.config)
 
@@ -1117,6 +1150,7 @@ class AnswerTurn(BaseModel):
             markers=",".join(
                 name for name, _instruction, _in_prompt, offered in offered_markers if offered
             ),
+            tools=",".join(resolved_tools) if resolved_tools else "none",
         )
         with logfire.span(
             "gen_reply answer",
@@ -1130,6 +1164,7 @@ class AnswerTurn(BaseModel):
                 instructions=system_prompt,
                 answer_input=answer_input,
                 yt_url=yt_url if use_interactions else None,
+                selected_tools=resolved_tools,
             )
         await self._sync_extra_reply_chunk_ids(streamer=streamer)
         await self._apply_cooldown_marker(

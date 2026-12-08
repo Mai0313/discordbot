@@ -162,7 +162,9 @@ async def test_gen_reply_on_message_dispatches_routes(  # noqa: PLR0915 -- orche
     cog.config.gemini_api_key = "test-key"
     # Distinctive non-fallback grade so the effort reaching the answer model is checked to
     # be the graded value, not the "high" default a failed parse would also produce.
-    _recorded(cog).responses.output_parsed = RouteClassification(decision=route, effort="low")
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision=route, effort="low", select_tools=["web_search"]
+    )
     calls: list[str] = []
     prompts: list[str] = []
     prep_requests: list[int] = []
@@ -202,6 +204,7 @@ async def test_gen_reply_on_message_dispatches_routes(  # noqa: PLR0915 -- orche
         calls.append("handle_video")
 
     effort_flags: list[str] = []
+    tool_picks: list[object] = []
     contexts: list[ReplyContext] = []
 
     async def fake_message_handler(  # noqa: PLR0913 -- stub mirrors AnswerTurn.stream_answer's signature
@@ -214,11 +217,13 @@ async def test_gen_reply_on_message_dispatches_routes(  # noqa: PLR0915 -- orche
         question: str = "",
         regen: object = None,
         slow_model: object = None,
+        selected_tools: object = None,
     ) -> int | None:
         """Records slow message handler dispatch."""
         del yt_url, allow_research, question, regen, slow_model
         calls.append("stream_answer")
         effort_flags.append(effort)
+        tool_picks.append(selected_tools)
         contexts.append(context)
         return None
 
@@ -242,9 +247,11 @@ async def test_gen_reply_on_message_dispatches_routes(  # noqa: PLR0915 -- orche
     if route in {"IMAGE", "VIDEO"}:
         assert prompts == ["hello"]
         assert effort_flags == []
+        assert tool_picks == []
     else:
-        # The route's grade flows end-to-end into the QA answer model.
+        # The route's grade and selected tools flow end-to-end into the QA answer model.
         assert effort_flags == ["low"]
+        assert tool_picks == [["web_search"]]
 
 
 async def test_a_reply_records_the_route_it_took(
@@ -523,6 +530,29 @@ async def test_on_message_does_not_start_incidental_link_context(
     assert not has_link_context_block(
         request=request_input(responses=_recorded(cog).responses), source=name
     )
+
+
+@pytest.mark.usefixtures("quiet_turn")
+async def test_pipeline_offers_only_chosen_model_tools_to_triage_and_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ReplyPipeline` scopes triage's `available_tools` and QA tools to the chosen `slow_model`."""
+    cog = _cog()
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gpt-5.4", effort="low"),)),
+    )
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="QA", effort="medium", select_tools=["url_fetch", "web_search"]
+    )
+
+    await cog.on_message(message=as_message(fake=_link_message(text="check https://example.test")))
+
+    rec = _recorded(cog).responses
+    assert "url_fetch" not in rec.parse_instructions[0]
+    assert "`web_search`" in rec.parse_instructions[0]
+    assert rec.create_tools == [[{"type": "web_search"}]]
 
 
 @pytest.mark.parametrize("name", _LINK_SOURCES)
