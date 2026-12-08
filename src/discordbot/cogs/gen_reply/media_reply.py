@@ -37,7 +37,7 @@ from discordbot.typings.context_budgets import (
 )
 from discordbot.cogs.gen_reply.files_api import upload_as_input_file
 from discordbot.cogs.gen_reply.references import replied_to_message
-from discordbot.cogs.gen_reply.turn_state import dispatched_model
+from discordbot.cogs.gen_reply.turn_state import dispatched_model, set_turn_diagnostics
 from discordbot.cogs.gen_reply.speculation import discard_task
 
 
@@ -219,6 +219,7 @@ class MediaReplyRoutes(BaseModel):
                 )
                 # Prompt refinement is best-effort; failures past here belong to image_model.
                 dispatched_model.set(toolkit.runtime_models.image_model.name)
+                set_turn_diagnostics(backend="responses")
                 image_bytes = await toolkit.image_generator.render(
                     prompt=refined_prompt,
                     end_user_id=message.author.name,
@@ -279,6 +280,7 @@ class MediaReplyRoutes(BaseModel):
                 )
                 # Prompt refinement is best-effort; failures past here belong to video_model.
                 dispatched_model.set(toolkit.runtime_models.video_model.name)
+                set_turn_diagnostics(backend="interactions")
                 if source_video is not None:
                     # task="edit" skips refinement (director sees images only) and drops reference
                     # images (omni takes one video input).

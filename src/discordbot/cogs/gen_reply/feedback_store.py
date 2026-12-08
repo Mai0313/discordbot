@@ -37,6 +37,7 @@ FeedbackReasonTag = DownvoteReasonTag | Literal["regen"]
 ReplyRoute = Literal["QA", "IMAGE", "VIDEO"]
 ReplySurface = Literal["gateway", "ask"]
 FeedbackAction = Literal["set", "change", "clear"]
+FAILURE_ERROR_MESSAGE_MAX_CHARS = 1000
 
 
 class Base(DeclarativeBase):
@@ -99,6 +100,18 @@ class ReplyTurnRow(Base):
     inline_music: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     inline_video: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     inline_research: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    selected_tools: Mapped[str | None] = mapped_column(Text, nullable=True)
+    triage_model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    triage_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    triage_fallback: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    watch_video: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    link_context_sources: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recall_user_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pre_answer_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cited_domains: Mapped[str | None] = mapped_column(Text, nullable=True)
+    inline_memory_writes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inline_memory_forgets: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inline_cooldown: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_database_now)
 
     __table_args__ = (
@@ -126,6 +139,40 @@ class ReplyFeedbackRow(Base):
     reason_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_database_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_database_now)
+
+
+class ReplyFailureRow(Base):
+    """One unhandled turn failure captured in `reply.db` for error-rate and outage diagnostics."""
+
+    __tablename__ = "reply_failure"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_message_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    guild_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    channel_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    author_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    author_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    author_display_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    surface: Mapped[str] = mapped_column(Text, nullable=False)
+    route: Mapped[str | None] = mapped_column(Text, nullable=True)
+    model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    effort: Mapped[str | None] = mapped_column(Text, nullable=True)
+    backend: Mapped[str | None] = mapped_column(Text, nullable=True)
+    streaming: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    selected_tools: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_type: Mapped[str] = mapped_column(Text, nullable=False)
+    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_message: Mapped[str] = mapped_column(Text, nullable=False)
+    elapsed_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    had_reasoning: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    had_content: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_database_now)
+
+    __table_args__ = (
+        Index("ix_reply_failure_created_at", "created_at"),
+        Index("ix_reply_failure_source_message_id", "source_message_id"),
+        Index("ix_reply_failure_author_created_at", "author_id", "created_at"),
+    )
 
 
 class FeedbackVoteLookup(BaseModel):
@@ -333,6 +380,54 @@ class ReplyTurnTelemetry(BaseModel):
     inline_research: bool | None = Field(
         default=None, description="Whether an inline deep-research launch was triggered."
     )
+    selected_tools: str | None = Field(
+        default=None,
+        description=(
+            "JSON array string of normalized tool names offered on this QA turn, or None on "
+            "non-QA routes."
+        ),
+    )
+    triage_model: str | None = Field(
+        default=None, description="Model name that ran the triage call for this turn."
+    )
+    triage_seconds: float | None = Field(
+        default=None, description="Elapsed seconds spent in the triage call."
+    )
+    triage_fallback: bool | None = Field(
+        default=None,
+        description=(
+            "True when triage fell back to default QA on empty, parse, or retryable API error, "
+            "False on normal triage."
+        ),
+    )
+    watch_video: bool | None = Field(
+        default=None, description="Triage `watch_video` decision for linked YouTube playback."
+    )
+    link_context_sources: str | None = Field(
+        default=None, description="JSON array string of triage-selected link context sources."
+    )
+    recall_user_ids: str | None = Field(
+        default=None, description="JSON array string of triage-selected oblique-recall user ids."
+    )
+    pre_answer_seconds: float | None = Field(
+        default=None,
+        description="Elapsed seconds from pipeline start to answer or media dispatch.",
+    )
+    cited_domains: str | None = Field(
+        default=None,
+        description="JSON array string of unique cited domains when reported by the backend.",
+    )
+    inline_memory_writes: int | None = Field(
+        default=None,
+        description="Count of personal plus eligible-server memory write notes emitted in the reply.",
+    )
+    inline_memory_forgets: int | None = Field(
+        default=None, description="Count of forget-memory notes emitted in the reply."
+    )
+    inline_cooldown: bool | None = Field(
+        default=None,
+        description="Whether `cooldown_enabled` was active and a `<cooldown>` marker was emitted.",
+    )
 
 
 def parse_reply_message_ids(raw: str | None, fallback_id: int) -> list[int]:
@@ -451,6 +546,90 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
                 inline_music=metrics.inline_music,
                 inline_video=metrics.inline_video,
                 inline_research=metrics.inline_research,
+                selected_tools=metrics.selected_tools,
+                triage_model=metrics.triage_model,
+                triage_seconds=metrics.triage_seconds,
+                triage_fallback=metrics.triage_fallback,
+                watch_video=metrics.watch_video,
+                link_context_sources=metrics.link_context_sources,
+                recall_user_ids=metrics.recall_user_ids,
+                pre_answer_seconds=metrics.pre_answer_seconds,
+                cited_domains=metrics.cited_domains,
+                inline_memory_writes=metrics.inline_memory_writes,
+                inline_memory_forgets=metrics.inline_memory_forgets,
+                inline_cooldown=metrics.inline_cooldown,
+            )
+        )
+
+
+async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full turn and error context
+    source_message_id: int,
+    guild_id: int | None,
+    channel_id: int,
+    author_id: int,
+    surface: ReplySurface,
+    streaming: bool,
+    error_type: str,
+    error_message: str,
+    elapsed_seconds: float,
+    had_reasoning: bool,
+    had_content: bool,
+    author_name: str | None = None,
+    author_display_name: str | None = None,
+    route: ReplyRoute | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    backend: str | None = None,
+    selected_tools: Sequence[str] | None = None,
+    status_code: int | None = None,
+) -> None:
+    """Persists one unhandled turn failure row in `reply.db` for error-rate diagnostics.
+
+    Args:
+        source_message_id (int): Triggering Discord message or `/ask` interaction id.
+        guild_id (int | None): Guild id from the turn surface, or None in a DM.
+        channel_id (int): Channel id where the turn ran.
+        author_id (int): Discord user id who asked the prompt.
+        surface (ReplySurface): `"gateway"` or `"ask"`.
+        streaming (bool): Whether live answer streaming was enabled for the turn.
+        error_type (str): Exception class name of the unhandled failure.
+        error_message (str): Raw exception string; truncated to `FAILURE_ERROR_MESSAGE_MAX_CHARS`.
+        elapsed_seconds (float): Elapsed seconds from turn start until failure.
+        had_reasoning (bool): Whether the active streamer had emitted reasoning before failing.
+        had_content (bool): Whether the active streamer had emitted content before failing.
+        author_name (str | None): Write-time username of the prompt author, if available.
+        author_display_name (str | None): Write-time display name or guild nick of the author.
+        route (ReplyRoute | None): Resolved route (`"QA"`, `"IMAGE"`, `"VIDEO"`), or None if unrouted.
+        model (str | None): Dispatched model at failure time, or None before dispatch.
+        effort (str | None): Reasoning effort at failure time, when resolved.
+        backend (str | None): Backend label (`"responses"` or `"interactions"`), when resolved.
+        selected_tools (Sequence[str] | None): Normalized QA tools when resolved, else None.
+        status_code (int | None): HTTP/LLM status code extracted from the error, if any.
+    """
+    serialized_tools = json.dumps(obj=list(selected_tools)) if selected_tools is not None else None
+    truncated_message = error_message[:FAILURE_ERROR_MESSAGE_MAX_CHARS]
+    async with open_session() as session, session.begin():
+        session.add(
+            instance=ReplyFailureRow(
+                source_message_id=source_message_id,
+                guild_id=guild_id,
+                channel_id=channel_id,
+                author_id=author_id,
+                author_name=author_name,
+                author_display_name=author_display_name,
+                surface=surface,
+                route=route,
+                model=model,
+                effort=effort,
+                backend=backend,
+                streaming=streaming,
+                selected_tools=serialized_tools,
+                error_type=error_type,
+                status_code=status_code,
+                error_message=truncated_message,
+                elapsed_seconds=elapsed_seconds,
+                had_reasoning=had_reasoning,
+                had_content=had_content,
             )
         )
 

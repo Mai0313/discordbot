@@ -55,9 +55,15 @@ from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
 from discordbot.services.memory.pipeline import resume_after_restart
-from discordbot.cogs.gen_reply.turn_state import dispatched_model, current_answer_streamer
+from discordbot.cogs.gen_reply.turn_state import (
+    TurnDiagnostics,
+    dispatched_model,
+    turn_diagnostics,
+    current_answer_streamer,
+)
 from discordbot.cogs.gen_reply.status_marks import FAILED_EMOJI, EMPTY_PROMPT_EMOJI
 from discordbot.services.memory.git_history import memory_git
+from discordbot.cogs.gen_reply.feedback_store import record_reply_failure
 from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView
 from discordbot.cogs.gen_reply.research_bridge import in_active_research_thread
 
@@ -210,6 +216,50 @@ class ReplyGeneratorCogs(commands.Cog):
             unparented_log="Source message deleted before failure notice; sending unparented",
         )
 
+    async def _record_turn_failure(  # noqa: PLR0913 -- maps turn context and failure details to reply_failure
+        self,
+        surface: TurnSurface,
+        exc: Exception,
+        model: str | None,
+        diagnostics: TurnDiagnostics | None,
+        status_code: int | None,
+        elapsed_seconds: float,
+        had_reasoning: bool,
+        had_content: bool,
+    ) -> None:
+        """Best-effort persists an unhandled turn failure to `reply.db`."""
+        message = surface.message
+        try:
+            await record_reply_failure(
+                source_message_id=message.id,
+                guild_id=surface.guild_id,
+                channel_id=message.channel.id,
+                author_id=message.author.id,
+                author_name=message.author.name,
+                author_display_name=message.author.display_name,
+                surface="ask" if surface.interaction is not None else "gateway",
+                route=diagnostics.route if diagnostics is not None else None,
+                model=model,
+                effort=diagnostics.effort if diagnostics is not None else None,
+                backend=diagnostics.backend if diagnostics is not None else None,
+                streaming=self.config.answer_streaming_enabled,
+                selected_tools=diagnostics.selected_tools if diagnostics is not None else None,
+                error_type=type(exc).__name__,
+                status_code=status_code,
+                error_message=str(exc),
+                elapsed_seconds=elapsed_seconds,
+                had_reasoning=had_reasoning,
+                had_content=had_content,
+            )
+        except Exception as record_error:
+            # Broad on purpose: best-effort failure telemetry must never escape `_run_turn`.
+            logfire.warn(
+                "Failed to record reply_failure telemetry",
+                message_id=message.id,
+                error_type=type(record_error).__name__,
+                _exc_info=record_error,
+            )
+
     async def _run_turn(self, surface: TurnSurface, content: str) -> None:
         """Runs one turn and delivers a last-resort failure notice if an unhandled error escapes."""
         started_at = time.monotonic()
@@ -217,16 +267,24 @@ class ReplyGeneratorCogs(commands.Cog):
         reactions = surface.status_chain(bot_user=self.bot.user)
         dispatched_model.set(None)
         current_answer_streamer.set(None)
+        turn_diagnostics.set(TurnDiagnostics())
         try:
             await self._start_turn(surface=surface, content=content, reactions=reactions)
         except Exception as e:
+            elapsed_seconds = time.monotonic() - started_at
+            status_code = llm_status_code(exc=e)
+            model = dispatched_model.get()
+            diagnostics = turn_diagnostics.get()
+            streamer = current_answer_streamer.get()
+            had_reasoning = bool(streamer.reasoning_content) if streamer is not None else False
+            had_content = streamer.content_started if streamer is not None else False
             logfire.error(
                 "gen_reply failed",
                 **_message_log_fields(surface=surface),
-                model=dispatched_model.get(),
+                model=model,
                 streaming=self.config.answer_streaming_enabled,
-                elapsed_seconds=time.monotonic() - started_at,
-                status_code=llm_status_code(exc=e),
+                elapsed_seconds=elapsed_seconds,
+                status_code=status_code,
                 error_type=type(e).__name__,
                 _exc_info=True,
             )
@@ -248,9 +306,20 @@ class ReplyGeneratorCogs(commands.Cog):
                     error_type=type(report_error).__name__,
                     _exc_info=report_error,
                 )
+            await self._record_turn_failure(
+                surface=surface,
+                exc=e,
+                model=model,
+                diagnostics=diagnostics,
+                status_code=status_code,
+                elapsed_seconds=elapsed_seconds,
+                had_reasoning=had_reasoning,
+                had_content=had_content,
+            )
         finally:
             dispatched_model.set(None)
             current_answer_streamer.set(None)
+            turn_diagnostics.set(None)
             await reactions.flush()
 
     async def _start_turn(

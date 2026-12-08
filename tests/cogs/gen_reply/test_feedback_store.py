@@ -1,11 +1,17 @@
 """Tests for the `reply_turn` and `reply_feedback` store in `reply.db`."""
 
+from pathlib import Path
+import sqlite3
+
 import pytest
+from alembic import command
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from discordbot.cogs.gen_reply.feedback_store import (
+    FAILURE_ERROR_MESSAGE_MAX_CHARS,
     ReplyTurnRow,
+    ReplyFailureRow,
     ReplyFeedbackRow,
     ReplyTurnTelemetry,
     open_session,
@@ -13,6 +19,7 @@ from discordbot.cogs.gen_reply.feedback_store import (
     record_reply_turn,
     clear_feedback_vote,
     set_feedback_reason,
+    record_reply_failure,
     toggle_feedback_vote,
     record_regen_feedback,
     load_regen_chain_state,
@@ -22,6 +29,8 @@ from discordbot.cogs.gen_reply.feedback_store import (
     record_downvote_with_reason,
     load_participant_feedback_summaries,
 )
+
+from tests.helpers.migrations import migration_config
 
 
 async def _seed_turn(reply_message_id: int = 9001, author_id: int = 100) -> None:
@@ -369,7 +378,7 @@ def test_parse_reply_message_ids_handles_legacy_malformed_and_missing_fallback()
 
 
 async def test_record_reply_turn_persists_all_telemetry_fields_and_defaults_none() -> None:
-    """`ReplyTurnTelemetry` round-trips all 26 telemetry columns, while omitted telemetry stores NULLs."""
+    """`ReplyTurnTelemetry` round-trips every telemetry column, while omitted telemetry stores NULLs."""
     telemetry = ReplyTurnTelemetry(
         requested_model="gemini-4-carbon",
         streaming=True,
@@ -397,6 +406,18 @@ async def test_record_reply_turn_persists_all_telemetry_fields_and_defaults_none
         inline_music=False,
         inline_video=True,
         inline_research=True,
+        selected_tools='["web_search", "url_fetch"]',
+        triage_model="gemini-4-hydrogen",
+        triage_seconds=0.42,
+        triage_fallback=False,
+        watch_video=True,
+        link_context_sources='["twitter"]',
+        recall_user_ids='["123"]',
+        pre_answer_seconds=0.95,
+        cited_domains='["example.com", "docs.python.org"]',
+        inline_memory_writes=2,
+        inline_memory_forgets=1,
+        inline_cooldown=True,
     )
     await record_reply_turn(
         reply_message_id=9501,
@@ -629,3 +650,168 @@ async def test_participant_feedback_summaries_isolate_scope_exclude_regen_and_ca
         )
         == []
     )
+
+
+async def test_record_reply_failure_persists_fields_truncates_error_and_distinguishes_empty_tools() -> (
+    None
+):
+    """`record_reply_failure` stores raw truncated errors and distinguishes `[]` from `None` tools."""
+    long_message = "upstream 503: " + ("x" * (FAILURE_ERROR_MESSAGE_MAX_CHARS + 250))
+    await record_reply_failure(
+        source_message_id=7001,
+        guild_id=500,
+        channel_id=600,
+        author_id=100,
+        author_name="asker",
+        author_display_name="Asker Nick",
+        surface="gateway",
+        route="QA",
+        model="gemini-4-neon",
+        effort="high",
+        backend="responses",
+        streaming=True,
+        selected_tools=(),
+        error_type="APIStatusError",
+        status_code=503,
+        error_message=long_message,
+        elapsed_seconds=12.5,
+        had_reasoning=True,
+        had_content=False,
+    )
+    await record_reply_failure(
+        source_message_id=7002,
+        guild_id=None,
+        channel_id=601,
+        author_id=101,
+        surface="ask",
+        streaming=False,
+        error_type="OpenAIError",
+        error_message="api key missing",
+        elapsed_seconds=0.05,
+        had_reasoning=False,
+        had_content=False,
+    )
+
+    async with open_session() as session:
+        rows = list(
+            (await session.execute(select(ReplyFailureRow).order_by(ReplyFailureRow.id))).scalars()
+        )
+    assert len(rows) == 2
+
+    qa_fail, pre_route_fail = rows
+    assert qa_fail.source_message_id == 7001
+    assert qa_fail.guild_id == 500
+    assert qa_fail.channel_id == 600
+    assert qa_fail.author_id == 100
+    assert qa_fail.author_name == "asker"
+    assert qa_fail.author_display_name == "Asker Nick"
+    assert qa_fail.surface == "gateway"
+    assert qa_fail.route == "QA"
+    assert qa_fail.model == "gemini-4-neon"
+    assert qa_fail.effort == "high"
+    assert qa_fail.backend == "responses"
+    assert qa_fail.streaming is True
+    assert qa_fail.selected_tools == "[]"
+    assert qa_fail.error_type == "APIStatusError"
+    assert qa_fail.status_code == 503
+    assert len(qa_fail.error_message) == FAILURE_ERROR_MESSAGE_MAX_CHARS
+    assert qa_fail.error_message == long_message[:FAILURE_ERROR_MESSAGE_MAX_CHARS]
+    assert qa_fail.elapsed_seconds == pytest.approx(expected=12.5)
+    assert qa_fail.had_reasoning is True
+    assert qa_fail.had_content is False
+    assert qa_fail.created_at is not None
+
+    assert pre_route_fail.source_message_id == 7002
+    assert pre_route_fail.guild_id is None
+    assert pre_route_fail.surface == "ask"
+    assert pre_route_fail.route is None
+    assert pre_route_fail.model is None
+    assert pre_route_fail.effort is None
+    assert pre_route_fail.backend is None
+    assert pre_route_fail.streaming is False
+    assert pre_route_fail.selected_tools is None
+    assert pre_route_fail.status_code is None
+    assert pre_route_fail.error_message == "api key missing"
+
+
+def test_reply_migration_from_e6f1a4b38d52_preserves_rows_and_adds_failure_table(
+    tmp_path: Path,
+) -> None:
+    """Upgrading from `e6f1a4b38d52` to head keeps existing `reply_turn` rows and adds `reply_failure`."""
+    db_path = tmp_path / "reply_upgrade.db"
+    cfg = migration_config(database="reply", db_path=db_path)
+    command.upgrade(config=cfg, revision="e6f1a4b38d52")
+
+    with sqlite3.connect(database=db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO reply_turn (
+                reply_message_id, source_message_id, guild_id, channel_id, author_id,
+                surface, route, model, effort, backend, question, answer, created_at
+            ) VALUES (
+                1001, 2001, 3001, 4001, 5001,
+                'gateway', 'QA', 'gemini-4-neon', 'medium', 'responses',
+                'hi', 'hello', '2026-12-08 12:00:00'
+            )
+            """
+        )
+        conn.commit()
+
+    command.upgrade(config=cfg, revision="head")
+
+    with sqlite3.connect(database=db_path) as conn:
+        turn_cols = {row[1] for row in conn.execute("PRAGMA table_info(reply_turn)").fetchall()}
+        failure_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(reply_failure)").fetchall()
+        }
+        failure_indexes = {
+            row[1] for row in conn.execute("PRAGMA index_list(reply_failure)").fetchall()
+        }
+        existing = conn.execute(
+            "SELECT reply_message_id, selected_tools, triage_fallback, cited_domains FROM reply_turn"
+        ).fetchall()
+
+    expected_turn_cols = {
+        "selected_tools",
+        "triage_model",
+        "triage_seconds",
+        "triage_fallback",
+        "watch_video",
+        "link_context_sources",
+        "recall_user_ids",
+        "pre_answer_seconds",
+        "cited_domains",
+        "inline_memory_writes",
+        "inline_memory_forgets",
+        "inline_cooldown",
+    }
+    assert expected_turn_cols <= turn_cols
+    assert {
+        "id",
+        "source_message_id",
+        "guild_id",
+        "channel_id",
+        "author_id",
+        "author_name",
+        "author_display_name",
+        "surface",
+        "route",
+        "model",
+        "effort",
+        "backend",
+        "streaming",
+        "selected_tools",
+        "error_type",
+        "status_code",
+        "error_message",
+        "elapsed_seconds",
+        "had_reasoning",
+        "had_content",
+        "created_at",
+    } == failure_cols
+    assert {
+        "ix_reply_failure_created_at",
+        "ix_reply_failure_source_message_id",
+        "ix_reply_failure_author_created_at",
+    } <= failure_indexes
+    assert existing == [(1001, None, None, None)]

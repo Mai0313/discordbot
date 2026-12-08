@@ -24,11 +24,12 @@ from discordbot.utils.media_delivery import MediaDeliveryPlanner
 from discordbot.cogs.gen_reply.answer import AnswerTurn, RegenOptions, select_slow_model
 from discordbot.cogs.gen_reply.context import MessageParts, ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.prompts import REPLY_PROMPT
-from discordbot.cogs.gen_reply.routing import RouteClassifier
+from discordbot.cogs.gen_reply.routing import RouteClassifier, TriageTelemetry
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.typings.context_budgets import HISTORY_ANCHOR_MESSAGE_LIMIT
 from discordbot.cogs.gen_reply.references import find_youtube_url, link_url_for_source
+from discordbot.cogs.gen_reply.turn_state import set_turn_diagnostics
 from discordbot.cogs.gen_reply.media_reply import MediaReplyRoutes
 from discordbot.cogs.gen_reply.speculation import (
     discard_task,
@@ -93,13 +94,17 @@ class ReplyPipeline(BaseModel):
         """Returns the message being answered."""
         return self.surface.message
 
-    def _answer_turn(self) -> AnswerTurn:
+    def _answer_turn(
+        self, triage: TriageTelemetry | None = None, pre_answer_seconds: float | None = None
+    ) -> AnswerTurn:
         """The streamer both the QA answer and the media persona replies run through."""
         return AnswerTurn(
             config=self.config,
             media_delivery=self.media_delivery,
             toolkit=self.toolkit,
             surface=self.surface,
+            triage=triage,
+            pre_answer_seconds=pre_answer_seconds,
         )
 
     async def _resolve_link_block(
@@ -259,10 +264,16 @@ class ReplyPipeline(BaseModel):
         return media_context_task, media_parts_task
 
     async def _dispatch_media(
-        self, decision: Literal["IMAGE", "VIDEO"], context_task: asyncio.Task[ReplyContext]
+        self,
+        decision: Literal["IMAGE", "VIDEO"],
+        context_task: asyncio.Task[ReplyContext],
+        triage: TriageTelemetry | None = None,
+        pre_answer_seconds: float | None = None,
     ) -> None:
         """Dispatches IMAGE or VIDEO, transferring `context_task` ownership to the handler."""
-        routes = MediaReplyRoutes(answer=self._answer_turn())
+        routes = MediaReplyRoutes(
+            answer=self._answer_turn(triage=triage, pre_answer_seconds=pre_answer_seconds)
+        )
         handler = routes.handle_image if decision == "IMAGE" else routes.handle_video
         await handler(user_prompt=self.user_prompt, context_task=context_task)
 
@@ -272,6 +283,7 @@ class ReplyPipeline(BaseModel):
         context: ReplyContext,
         pipeline_started: float,
         slow_model: SlowModelSettings,
+        triage: TriageTelemetry | None = None,
     ) -> int | None:
         """Streams the QA answer, watching a linked YouTube video when the router asked for one."""
         message = self.message
@@ -282,13 +294,16 @@ class ReplyPipeline(BaseModel):
                 "gen_reply watch_video requested but no YouTube URL was found",
                 message_id=message.id,
             )
+        pre_answer_seconds = time.monotonic() - pipeline_started
         logfire.info(
             "gen_reply pre-answer latency",
-            elapsed_seconds=time.monotonic() - pipeline_started,
+            elapsed_seconds=pre_answer_seconds,
             decision=route.decision,
             message_id=message.id,
         )
-        return await self._answer_turn().stream_answer(
+        return await self._answer_turn(
+            triage=triage, pre_answer_seconds=pre_answer_seconds
+        ).stream_answer(
             system_prompt=REPLY_PROMPT,
             context=context,
             effort=route.effort,
@@ -315,6 +330,40 @@ class ReplyPipeline(BaseModel):
             )
             return route.model_copy(update={"decision": "QA"})
         return route
+
+    def _finalize_route(
+        self,
+        classifier: RouteClassifier,
+        route: "RouteClassification",
+        recall_picks: asyncio.Future[list[str]],
+        chosen_slow_model: SlowModelSettings,
+    ) -> tuple["RouteClassification", TriageTelemetry]:
+        """Resolves recall picks, applies route overrides, builds `TriageTelemetry`, and sets diagnostics."""
+        recall_user_ids = (
+            route.recall_user_ids if isinstance(route, RecallRouteClassification) else []
+        )
+        recall_picks.set_result(recall_user_ids)
+        resolved = self._apply_route_overrides(route=route)
+        raw_triage = classifier.last_telemetry
+        triage = TriageTelemetry(
+            model=raw_triage.model if raw_triage is not None else None,
+            elapsed_seconds=raw_triage.elapsed_seconds if raw_triage is not None else None,
+            fallback=raw_triage.fallback if raw_triage is not None else None,
+            watch_video=resolved.watch_video,
+            link_context_sources=tuple(sorted(dict.fromkeys(resolved.link_context_sources))),
+            recall_user_ids=tuple(sorted(dict.fromkeys(recall_user_ids))),
+        )
+        if resolved.decision == "QA":
+            set_turn_diagnostics(
+                route="QA",
+                effort=resolved.effort,
+                selected_tools=chosen_slow_model.normalize_selected_tools(
+                    selected=resolved.select_tools
+                ),
+            )
+        else:
+            set_turn_diagnostics(route=resolved.decision)
+        return resolved, triage
 
     async def run(self) -> int | None:
         """Routes the message and dispatches the matching handler with speculative QA context."""
@@ -361,10 +410,12 @@ class ReplyPipeline(BaseModel):
                     available_tools=chosen_slow_model.available_tool_names,
                 )
                 # Resolve before handing prep_task to a media route (finally stops cancelling it).
-                recall_picks.set_result(
-                    route.recall_user_ids if isinstance(route, RecallRouteClassification) else []
+                route, triage = self._finalize_route(
+                    classifier=classifier,
+                    route=route,
+                    recall_picks=recall_picks,
+                    chosen_slow_model=chosen_slow_model,
                 )
-                route = self._apply_route_overrides(route=route)
                 route_decision = route.decision
                 pipeline_span.set_attribute(key="route", value=route.decision)
                 if route.decision in ("IMAGE", "VIDEO"):
@@ -381,7 +432,10 @@ class ReplyPipeline(BaseModel):
                         recall_picks=recall_picks,
                     )
                     await self._dispatch_media(
-                        decision=route.decision, context_task=media_context_task
+                        decision=route.decision,
+                        context_task=media_context_task,
+                        triage=triage,
+                        pre_answer_seconds=time.monotonic() - pipeline_started,
                     )
                 else:
                     # Assign before awaiting marks so finally drains tasks if marking raises/cancels.
@@ -405,6 +459,7 @@ class ReplyPipeline(BaseModel):
                         context=context,
                         pipeline_started=pipeline_started,
                         slow_model=chosen_slow_model,
+                        triage=triage,
                     )
                 self.reactions.advance(emoji=DONE_EMOJI)
                 # Log turn total explicitly because logfire's console exporter prints no span end.

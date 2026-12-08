@@ -6,6 +6,7 @@ media delivered by the `IMAGE` and `VIDEO` routes, without scheduling memory or 
 surface.
 """
 
+import json
 from typing import Literal, cast
 import asyncio
 import secrets
@@ -45,6 +46,7 @@ from discordbot.cogs.gen_reply.prompts import (
     DEEP_RESEARCH_INSTRUCTION,
     format_identity_model,
 )
+from discordbot.cogs.gen_reply.routing import TriageTelemetry
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.services.memory.writer import (
@@ -59,7 +61,7 @@ from discordbot.cogs.gen_reply.streaming import (
 )
 from discordbot.services.memory.pipeline import schedule_memory_update
 from discordbot.utils.channel_visibility import channel_is_public
-from discordbot.cogs.gen_reply.turn_state import dispatched_model
+from discordbot.cogs.gen_reply.turn_state import dispatched_model, set_turn_diagnostics
 from discordbot.cogs.gen_reply.interactions import (
     to_interactions_input,
     create_interactions_answer_stream,
@@ -413,6 +415,14 @@ class AnswerTurn(BaseModel):
     surface: TurnSurface = Field(
         ..., description="Where this turn's replies go, and which guild it is really happening in."
     )
+    triage: TriageTelemetry | None = Field(
+        default=None,
+        description="Optional triage telemetry from `ReplyPipeline` recorded onto `reply_turn`.",
+    )
+    pre_answer_seconds: float | None = Field(
+        default=None,
+        description="Elapsed seconds from pipeline start to answer or media dispatch, when measured.",
+    )
 
     @property
     def message(self) -> Message:
@@ -559,6 +569,13 @@ class AnswerTurn(BaseModel):
             )
 
             streaming = self.config.answer_streaming_enabled
+            triage = self.triage
+            serialized_link_sources = (
+                json.dumps(obj=list(triage.link_context_sources)) if triage is not None else None
+            )
+            serialized_recall_ids = (
+                json.dumps(obj=list(triage.recall_user_ids)) if triage is not None else None
+            )
             streamer = ResponseStreamer(
                 message=self.message,
                 surface=self.surface,
@@ -587,6 +604,13 @@ class AnswerTurn(BaseModel):
                         anchor_reused=context.anchor_reused,
                         has_user_memory=context.memory_block is not None,
                         has_tone=context.tone_block is not None,
+                        triage_model=triage.model if triage is not None else None,
+                        triage_seconds=triage.elapsed_seconds if triage is not None else None,
+                        triage_fallback=triage.fallback if triage is not None else None,
+                        watch_video=triage.watch_video if triage is not None else None,
+                        link_context_sources=serialized_link_sources,
+                        recall_user_ids=serialized_recall_ids,
+                        pre_answer_seconds=self.pre_answer_seconds,
                     ),
                 ),
             )
@@ -1054,6 +1078,9 @@ class AnswerTurn(BaseModel):
         backend: Literal["responses", "interactions"] = (
             "interactions" if use_interactions else "responses"
         )
+        set_turn_diagnostics(
+            route="QA", effort=resolved_effort, backend=backend, selected_tools=resolved_tools
+        )
         if decline_reason is not None:
             logfire.info(
                 "gen_reply youtube watch declined; answering on the responses backend",
@@ -1073,6 +1100,14 @@ class AnswerTurn(BaseModel):
         media_parts_count = count_media_parts(answer_input=answer_input)
         server_memory_enabled = channel_is_public(
             guild=self.message.guild, channel=self.message.channel
+        )
+        triage = self.triage
+        serialized_selected_tools = json.dumps(obj=list(resolved_tools))
+        serialized_link_sources = (
+            json.dumps(obj=list(triage.link_context_sources)) if triage is not None else None
+        )
+        serialized_recall_ids = (
+            json.dumps(obj=list(triage.recall_user_ids)) if triage is not None else None
         )
         streamer = ResponseStreamer(
             message=self.message,
@@ -1128,6 +1163,25 @@ class AnswerTurn(BaseModel):
                     inline_music=bool(active.markers.music_prompt),
                     inline_video=bool(active.markers.video_prompt),
                     inline_research=bool(research_offered and active.markers.research_brief),
+                    selected_tools=serialized_selected_tools,
+                    triage_model=triage.model if triage is not None else None,
+                    triage_seconds=triage.elapsed_seconds if triage is not None else None,
+                    triage_fallback=triage.fallback if triage is not None else None,
+                    watch_video=triage.watch_video if triage is not None else None,
+                    link_context_sources=serialized_link_sources,
+                    recall_user_ids=serialized_recall_ids,
+                    pre_answer_seconds=self.pre_answer_seconds,
+                    cited_domains=(
+                        json.dumps(obj=list(dict.fromkeys(active.tool_use.cited_domains)))
+                        if active.tool_use.cited_domains is not None
+                        else None
+                    ),
+                    inline_memory_writes=len(active.markers.memory_notes)
+                    + (len(active.markers.server_memory_notes) if server_memory_enabled else 0),
+                    inline_memory_forgets=len(active.markers.forget_notes),
+                    inline_cooldown=bool(
+                        self.config.cooldown_enabled and active.markers.cooldown is not None
+                    ),
                 ),
             ),
         )
