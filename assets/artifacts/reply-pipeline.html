@@ -529,7 +529,7 @@ footer.end{
 
           <!-- parallel -->
           <a class="n dx" href="#s11"><rect class="box" x="40" y="128" width="280" height="56" rx="6"/><rect class="pill" x="42" y="136" width="3" height="40" rx="1.5"/><text class="t" x="58" y="152">附件上傳</text><text class="d" x="58" y="171">Files API · 用到時才等</text></a>
-          <a class="n px" href="#s3"><rect class="box" x="360" y="128" width="280" height="56" rx="6"/><rect class="pill" x="362" y="136" width="3" height="40" rx="1.5"/><text class="t" x="378" y="152">路由分類</text><text class="d" x="378" y="171">路線 · 強度 · 要讀的連結與影片</text></a>
+          <a class="n px" href="#s3"><rect class="box" x="360" y="128" width="280" height="56" rx="6"/><rect class="pill" x="362" y="136" width="3" height="40" rx="1.5"/><text class="t" x="378" y="152">路由分類</text><text class="d" x="378" y="171">路線 · 強度 · 工具 · 要讀的連結與影片</text></a>
           <a class="n" href="#s2"><rect class="box" x="680" y="128" width="280" height="56" rx="6"/><rect class="pill" x="682" y="136" width="3" height="40" rx="1.5"/><text class="t" x="698" y="152">讀頻道歷史</text><text class="d" x="698" y="171">歷史 · 歷史裡的附件 · 語氣偏好</text></a>
 
           <!-- dispatch -->
@@ -681,8 +681,8 @@ footer.end{
         </div>
         <div class="node px">
           <span class="nlabel">線 B · Proxy · 一支呼叫</span>
-          <span class="ntitle">路由分類 ＋ 思考強度 ＋ 第三人記憶</span>
-          <span class="nbody">一支 triage 模型的 Responses 結構化輸出，也是唯一擋住分派的呼叫。強度只有 QA 會用。公開頻道的暱稱表裡有沒說話的成員時，同一支呼叫多帶伺服器記憶與候選清單，順便回答要讀誰的記憶；它不帶頻道歷史，所以從不等歷史讀完。</span>
+          <span class="ntitle">路由分類 ＋ 思考強度 ＋ 工具挑選 ＋ 第三人記憶</span>
+          <span class="nbody">一支 triage 模型的 Responses 結構化輸出，也是唯一擋住分派的呼叫。強度與工具挑選只有 QA 會用。公開頻道的暱稱表裡有沒說話的成員時，同一支呼叫多帶伺服器記憶與候選清單，順便回答要讀誰的記憶；它不帶頻道歷史，所以從不等歷史讀完。</span>
         </div>
         <div class="node">
           <span class="nlabel">線 C · 本地為主</span>
@@ -690,13 +690,13 @@ footer.end{
           <span class="nbody">頻道歷史（連同歷史裡的附件上傳）與語氣偏好，全部只讀不寫，所以走錯路線可以安全丟棄。伺服器記憶與程式端確定的參與者記憶在三條線開跑前就讀好了，因為分類那支呼叫要帶著它們。分類挑中的第三人，會在歷史與上傳都好了之後併進記憶區塊。</span>
         </div>
       </div>
-      <p class="lf-foot"><strong>會合點：</strong>分類一回來，它挑中的第三人就交給線 C。強度和挑人都是分類本身的欄位，所以沒有另外的寬限期要等；分類解析失敗或撞上暫時性錯誤時一起退回保守值：走 QA、強度退回該輪抽中候選模型在 <code>[global.models.slow].candidates</code> 裡各自的預設 <code>effort</code>、只保留程式端確定的那幾個人。</p>
+      <p class="lf-foot"><strong>會合點：</strong>分類一回來，它挑中的第三人就交給線 C。強度、工具和挑人都是分類本身的欄位，所以沒有另外的寬限期要等；分類解析失敗或撞上暫時性錯誤時一起退回保守值：走 QA、強度退回該輪抽中候選模型在 <code>[global.models.slow].candidates</code> 裡各自的預設 <code>effort</code>、掛回該模型支援的全套內建工具、只保留程式端確定的那幾個人。</p>
     </div>
 
     <ol class="flow" start="2">
       <li class="px">
         <span class="st">分類回來，決定這輪的形狀</span>
-        <span class="sd">分類同時吐出這一輪的形狀：走哪條路、思考強度、要不要看 YouTube、要不要讀哪些連結貼文，有候選人時再加上要讀誰的記憶。解析失敗或暫時性錯誤就退回 QA。若有選中的連結來源，此刻固定一個共用的 180 秒截止時間。</span>
+        <span class="sd">分類同時吐出這一輪的形狀：走哪條路、思考強度、要掛哪些內建工具、要不要看 YouTube、要不要讀哪些連結貼文，有候選人時再加上要讀誰的記憶。解析失敗或暫時性錯誤就退回 QA 與全套內建工具。若有選中的連結來源，此刻固定一個共用的 180 秒截止時間。</span>
       </li>
       <li>
         <span class="st">換表情，分派</span>
@@ -740,6 +740,12 @@ footer.end{
           <td class="nowrap">只有 QA</td>
         </tr>
         <tr>
+          <td class="nowrap"><b>內建工具</b></td>
+          <td class="m">web_search / url_fetch</td>
+          <td>只展示當輪答案模型支援的工具（Gemini 與 Claude 兩者皆有；OpenAI 與 Grok 只有 <code>web_search</code>）。需要即時資訊、查證具名人物／梗／產品／事件，或短追問指向路由看不到的上下文時選 <code>web_search</code>；有非社群網址要直接讀頁時才選 <code>url_fetch</code>。閒聊、翻譯、純記憶／歷史回顧與定型知識則留空，讓答案請求省略 <code>tools</code></td>
+          <td class="nowrap">只有 QA</td>
+        </tr>
+        <tr>
           <td class="nowrap"><b>思考強度</b></td>
           <td class="m">low / medium / high</td>
           <td><code>medium</code> 是常態，拿不準也給它。<code>low</code> 要爭取：什麼都不用查、不用算，看到的東西就能一行回完的閒聊。<code>high</code> 也要爭取：寫或除錯程式、數學與多步計算、多步分析或規劃，以及要求修改或延伸被回覆訊息裡的程式碼或計算。指著分類看不到的東西的短問句（「真的嗎」「這是什麼」）一律 <code>medium</code></td>
@@ -777,7 +783,7 @@ footer.end{
       <li><span class="st">語氣偏好</span><span class="sd">只讀發話者一個人的，每一則回覆都無條件帶上，不做選取。它會覆蓋預設的嘴賤人格——但只管「怎麼講」，不管「講什麼」。</span></li>
       <li><span class="st">被回覆的訊息</span><span class="sd">緊貼在記憶之後，附一段分隔說明：當前訊息指涉不明的東西就在這裡，包含它的附件。只會有一則，Discord 不會巢狀傳遞更上層的父訊息。</span></li>
       <li><span class="st">連結貼文區塊</span><span class="sd">被路由選中的來源才有，按註冊順序排。</span></li>
-      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、開啟 <code>feedback_enabled</code> 與 <code>feedback_context_enabled</code> 時嚴格限定本伺服器／本私訊且經白名單過濾的參與者回饋歷史（發言次數、明確 👍 / 👎 與最近淨化倒讚原因，不含模型名與總分）、公會回合中相關參與者的有效 AI 封鎖／冷卻狀態（<code>user_restriction</code>；採台北絕對時間戳記與淨化後的公開原因，不輸出 <code>comment</code> 與跨伺服器冷卻原因，無相符者時完全省略）、距離最後一則歷史超過 30 分鐘的間隔標記，以及當輪是否可發動深度研究的可用狀態。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、<code>/ask</code>、討論串與伺服器頻道維持 100% 部署靜態，對前綴快取零影響。</span></li>
+      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、開啟 <code>feedback_enabled</code> 與 <code>feedback_context_enabled</code> 時嚴格限定本伺服器／本私訊且經白名單過濾的參與者回饋歷史（發言次數、明確 👍 / 👎 與最近淨化倒讚原因，不含模型名與總分）、公會回合中相關參與者的有效 AI 封鎖／冷卻狀態（<code>user_restriction</code>；採台北絕對時間戳記與淨化後的公開原因，不輸出 <code>comment</code> 與跨伺服器冷卻原因，無相符者時完全省略）、距離最後一則歷史超過 30 分鐘的間隔標記、當輪是否可發動深度研究的可用狀態，以及當輪掛載的內建工具清單（<code>Available tools</code>）。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、<code>/ask</code>、討論串與伺服器頻道維持 100% 部署靜態，對前綴快取零影響。</span></li>
       <li><span class="st">當前訊息</span><span class="sd">永遠放最後，模型答的就是它。</span></li>
     </ol>
     <p class="mut">前綴快取按供應商分流：Claude 在 QA 的全域靜態 <code>capabilities</code>（<code>role="system"</code>）加上 1 小時 TTL（<code>{"type": "ephemeral", "ttl": "1h"}</code>），在 <code>server_memory_block</code>（若有）與最後一則非空 <code>hist_messages</code>（若有）加上 5 分鐘 <code>cache_control: ephemeral</code>，並在缺少伺服器記憶（私訊 / <code>/ask</code>）或無歷史而未滿 3 個項目級斷點時補給使用者記憶／語氣偏好尾端（項目級最多 3 個），搭配頂層 5 分鐘自動快取（共不超過 4 個）；媒體人格回話則最多在最後一則非空歷史與使用者記憶／語氣偏好尾端各加 1 個 5 分鐘斷點。OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
@@ -787,14 +793,14 @@ footer.end{
       <div class="branch-col">
         <header><b>預設後端</b><span class="chip proxy">Proxy</span></header>
         <div class="bc-body">
-          <p>由 <code>[global.models.slow].candidates</code> 定義候選池（預設為 <code>gemini-4-neon</code>，部署時可放多個模型並以 <code>weight</code> 加權抽樣，預設 <code>1</code>、<code>0</code> 可暫停該候選），每輪開頭抽好候選模型後，用路由給的強度（僅在路由失敗時退回該候選各自的預設 <code>effort</code>），開著 <code>googleSearch</code> 與 <code>urlContext</code> 兩個內建工具，串流。</p>
+          <p>由 <code>[global.models.slow].candidates</code> 定義候選池（預設為 <code>gemini-4-neon</code>，部署時可放多個模型並以 <code>weight</code> 加權抽樣，預設 <code>1</code>、<code>0</code> 可暫停該候選），每輪開頭抽好候選模型後，用路由給的強度（僅在路由失敗時退回該候選各自的預設 <code>effort</code>），依路由 <code>select_tools</code> 掛上對應供應商的內建工具（未選中時省略 <code>tools</code> 欄位，路由失敗退回全套），串流。</p>
           <p class="mut">這一輪不掛任何自訂 function tool，這是刻意的：一旦掛上，Gemini 那一輪會變成「呼叫工具就結束、正文空白」，接地引用歸零。</p>
         </div>
       </div>
       <div class="branch-col">
         <header><b>YouTube 後端</b><span class="chip direct">直連</span></header>
         <div class="bc-body">
-          <p>同一個模型、同一套系統指令、同樣的內建工具，只是改用 Interactions API 送出，讓 Gemini 自己去抓影片。</p>
+          <p>同一個模型、同一套系統指令、依路由 <code>select_tools</code> 掛上的內建工具（未選中時同樣省略 <code>tools</code>），只是改用 Interactions API 送出，讓 Gemini 自己去抓影片。</p>
           <p class="mut">事件流會被翻譯回 Responses 的形狀，所以預覽、頁尾、標記處理、記憶排程整套完全共用。詳見 <a href="#s8">08</a>。</p>
         </div>
       </div>
