@@ -36,6 +36,7 @@ from openai.types.shared.reasoning_effort import ReasoningEffort
 from openai.types.responses.response_input_param import ResponseInputParam, EasyInputMessageParam
 from openai.types.responses.response_input_content_param import ResponseInputContentParam
 
+from discordbot.typings.models import ANSWER_TOOL_NAMES, AnswerToolName
 from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
 
 if TYPE_CHECKING:
@@ -186,12 +187,14 @@ def interactions_api_error(failure: _InteractionFailure | None, fallback_message
 
 
 def interactions_answer_options(
-    effort: ReasoningEffort,
+    effort: ReasoningEffort, selected_tools: Sequence[AnswerToolName] | None = None
 ) -> tuple[EnvironmentParam, GenerationConfigParam, list[URLContext | GoogleSearch]]:
     """Returns shared `(environment, generation_config, tools)` for YouTube QA Interactions calls.
 
     Args:
         effort (ReasoningEffort): Reasoning effort grade (`"low"`, `"medium"`, or `"high"`).
+        selected_tools (Sequence[AnswerToolName] | None): Triage-selected built-in answer tools,
+            or None to include both `url_fetch` and `web_search`.
     """
     # Ad-hoc remote sandbox (a bare "remote" string is treated as an environment ID); "*"
     # allows server-side tools and YouTube fetches to reach any domain.
@@ -207,10 +210,12 @@ def interactions_answer_options(
         thinking_level=cast("ThinkingLevel", effort),
         thinking_summaries="auto",
     )
-    tools: list[URLContext | GoogleSearch] = [
-        URLContext(type="url_context"),
-        GoogleSearch(search_types=["web_search"], type="google_search"),
-    ]
+    active = ANSWER_TOOL_NAMES if selected_tools is None else tuple(dict.fromkeys(selected_tools))
+    tools: list[URLContext | GoogleSearch] = []
+    if "url_fetch" in active:
+        tools.append(URLContext(type="url_context"))
+    if "web_search" in active:
+        tools.append(GoogleSearch(search_types=["web_search"], type="google_search"))
     return environment, generation_config, tools
 
 
@@ -369,11 +374,12 @@ async def create_interactions_answer_stream(  # noqa: PLR0913 -- the request inp
     steps: list[StepParam],
     effort: ReasoningEffort,
     tool_use: AnswerToolUse,
+    selected_tools: Sequence[AnswerToolName] | None = None,
 ) -> AsyncIterator[ResponseStreamEvent]:
     """Yields adapted `ResponseStreamEvent` items for a YouTube-aware QA answer on the Gemini Interactions API.
 
-    Calls Gemini directly with `url_context` and `google_search` grounding tools and `effort`
-    mapped to `thinking_level`.
+    Calls Gemini directly with the selected `url_context` / `google_search` grounding tools (or
+    no `tools` field when none are selected) and `effort` mapped to `thinking_level`.
 
     Args:
         client (genai.Client): Direct-to-Google Gemini client.
@@ -382,17 +388,31 @@ async def create_interactions_answer_stream(  # noqa: PLR0913 -- the request inp
         steps (list[StepParam]): Translated conversation and YouTube input steps.
         effort (ReasoningEffort): Reasoning effort grade (`"low"`, `"medium"` or `"high"`).
         tool_use (AnswerToolUse): The streamer's record of the answer's tool use.
+        selected_tools (Sequence[AnswerToolName] | None): Triage-selected built-in answer tools,
+            or None to attach both `url_fetch` and `web_search`.
     """
-    environment, generation_config, tools = interactions_answer_options(effort=effort)
-    responses = await client.aio.interactions.create(
-        model=model,
-        system_instruction=system_instruction,
-        input=steps,
-        environment=environment,
-        generation_config=generation_config,
-        tools=tools,
-        stream=True,
+    environment, generation_config, tools = interactions_answer_options(
+        effort=effort, selected_tools=selected_tools
     )
+    if tools:
+        responses = await client.aio.interactions.create(
+            model=model,
+            system_instruction=system_instruction,
+            input=steps,
+            environment=environment,
+            generation_config=generation_config,
+            tools=tools,
+            stream=True,
+        )
+    else:
+        responses = await client.aio.interactions.create(
+            model=model,
+            system_instruction=system_instruction,
+            input=steps,
+            environment=environment,
+            generation_config=generation_config,
+            stream=True,
+        )
     # Overload still returns Interaction | AsyncStream even with stream=True.
     stream = cast("AsyncIterator[InteractionSSEEvent]", responses)
     async for event in adapt_interactions_stream(

@@ -105,7 +105,54 @@ def test_model_settings_and_catalog_helpers() -> None:
         {"type": "web_search_20260209", "name": "web_search"},
         {"type": "web_fetch_20260209", "name": "web_fetch"},
     ]
+    assert ModelSettings(name="grok-test").tools == [{"type": "web_search"}, {"type": "x_search"}]
     assert ModelSettings(name="openai-test").tools == [{"type": "web_search"}]
+
+
+def test_model_settings_tool_selection_maps_and_normalizes_per_provider() -> None:
+    """`available_tool_names`, `normalize_selected_tools`, and `tools_for` follow provider support."""
+    gemini = ModelSettings(name="gemini-4-neon")
+    claude = ModelSettings(name="claude-sonnet-5-5")
+    grok = ModelSettings(name="grok-4")
+    openai_model = ModelSettings(name="gpt-5.4")
+
+    assert gemini.available_tool_names == ("web_search", "url_fetch")
+    assert claude.available_tool_names == ("web_search", "url_fetch")
+    assert grok.available_tool_names == ("web_search",)
+    assert openai_model.available_tool_names == ("web_search",)
+
+    # Deduplicates, enforces canonical order, and silently drops unknown or unsupported tools.
+    messy = ["url_fetch", "unknown_tool", "web_search", "url_fetch"]
+    assert gemini.normalize_selected_tools(selected=messy) == ("web_search", "url_fetch")
+    assert claude.normalize_selected_tools(selected=messy) == ("web_search", "url_fetch")
+    assert grok.normalize_selected_tools(selected=messy) == ("web_search",)
+    assert openai_model.normalize_selected_tools(selected=messy) == ("web_search",)
+    assert openai_model.normalize_selected_tools(selected=["url_fetch"]) == ()
+
+    # Selective provider tool payloads and empty lists.
+    assert gemini.tools_for(selected=[]) == []
+    assert gemini.tools_for(selected=["web_search"]) == [{"googleSearch": {}}]
+    assert gemini.tools_for(selected=["url_fetch"]) == [{"urlContext": {}}]
+    assert gemini.tools_for(selected=["url_fetch", "web_search"]) == [
+        {"googleSearch": {}},
+        {"urlContext": {}},
+    ]
+    assert claude.tools_for(selected=[]) == []
+    assert claude.tools_for(selected=["web_search"]) == [
+        {"type": "web_search_20260209", "name": "web_search"}
+    ]
+    assert claude.tools_for(selected=["url_fetch"]) == [
+        {"type": "web_fetch_20260209", "name": "web_fetch"}
+    ]
+    assert grok.tools_for(selected=[]) == []
+    assert grok.tools_for(selected=["url_fetch"]) == []
+    assert grok.tools_for(selected=["web_search"]) == [
+        {"type": "web_search"},
+        {"type": "x_search"},
+    ]
+    assert openai_model.tools_for(selected=[]) == []
+    assert openai_model.tools_for(selected=["url_fetch"]) == []
+    assert openai_model.tools_for(selected=["web_search"]) == [{"type": "web_search"}]
 
 
 def test_the_catalog_exposes_the_tiers_under_test() -> None:
@@ -204,3 +251,17 @@ def test_the_route_schema_exposes_all_three_efforts_inline(
     assert effort_field["enum"] == ["low", "medium", "high"]
     for grade in ("low", "medium", "high"):
         assert route_shape.model_validate(obj={"decision": "QA", "effort": grade}).effort == grade
+
+
+@pytest.mark.parametrize("route_shape", [RouteClassification, RecallRouteClassification])
+def test_the_route_schema_exposes_select_tools_inline(
+    route_shape: type[RouteClassification],
+) -> None:
+    """`RouteClassification.select_tools` stays inline with no `$defs` and defaults to empty."""
+    schema = route_shape.model_json_schema()
+    tools_field = schema["properties"]["select_tools"]
+    assert "$defs" not in schema
+    assert "$ref" not in json.dumps(obj=tools_field)
+    assert tools_field["items"]["enum"] == ["web_search", "url_fetch"]
+    assert route_shape.model_validate(obj={"decision": "QA"}).select_tools == []
+    assert RecallRouteClassification.__doc__ is None

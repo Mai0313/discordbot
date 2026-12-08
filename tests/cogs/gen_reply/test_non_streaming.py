@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 import asyncio
 
+from google import genai
+import httpx2
 import pytest
+from google.genai import types
 from google.genai.errors import APIError
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.cogs.gen_reply import non_streaming as non_streaming_module
-from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
+from discordbot.typings.models import AnswerToolName, SlowModelSettings, RuntimeModelCatalog
 from discordbot.utils.llm_errors import HIGH_DEMAND_ERROR_NOTICE, extract_friendly_error
 from discordbot.utils.preview_editor import CadencePreviewEditor
 from discordbot.cogs.gen_reply.context import ReplyContext
@@ -45,7 +49,6 @@ from tests.helpers.link_sources import hosting_off_planner
 from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
-    from google import genai
     from openai.types.responses import Response
 
 _REDIRECT = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/"
@@ -677,3 +680,49 @@ async def test_cog_run_turn_logs_streaming_elapsed_and_status_on_failure(
     assert isinstance(failed[0]["elapsed_seconds"], float)
     assert failed[0]["elapsed_seconds"] >= 0.0
     assert failed[0]["status_code"] == expected_status
+
+
+@pytest.mark.parametrize(
+    ("selected_tools", "expected_types"),
+    [([], None), (["web_search"], ["google_search"]), (["url_fetch"], ["url_context"])],
+    ids=["none", "web_search", "url_fetch"],
+)
+async def test_create_interactions_answer_omits_empty_tools_and_attaches_selected(
+    selected_tools: list[AnswerToolName], expected_types: list[str] | None
+) -> None:
+    """Non-streaming YouTube Interactions omits `tools` when empty and attaches only chosen tools."""
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            status_code=200,
+            json={
+                "id": "i1",
+                "model": "gemini-3.1-pro-preview",
+                "status": "completed",
+                "steps": [],
+            },
+        )
+
+    client = genai.Client(
+        api_key="test",
+        http_options=types.HttpOptions(
+            httpx_async_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler=handler))
+        ),
+    )
+    await create_interactions_answer(
+        client=client,
+        model="gemini-3.1-pro-preview",
+        system_instruction="SYS",
+        steps=[],
+        effort="medium",
+        selected_tools=selected_tools,
+    )
+
+    assert len(bodies) == 1
+    if expected_types is None:
+        assert "tools" not in bodies[0]
+    else:
+        sent_tools = cast("list[dict[str, object]]", bodies[0]["tools"])
+        assert [tool["type"] for tool in sent_tools] == expected_types

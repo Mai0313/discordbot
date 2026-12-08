@@ -146,7 +146,7 @@ async def test_the_answer_and_the_persona_reply_read_the_context_in_order(
         "tone",
         "reference",
         "linked post",
-        "turn context",
+        "turn context\nAvailable tools: web_search, url_fetch",
         "current",
     ]
     assert [cast("EasyInputMessageParam", item)["content"] for item in persona_input[:-1]] == [

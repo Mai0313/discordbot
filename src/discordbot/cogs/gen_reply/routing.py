@@ -5,6 +5,7 @@ Runs on the critical path from text-only message renders without attachment uplo
 
 import time
 from typing import Literal, cast
+from collections.abc import Sequence
 
 from openai import APIError
 import logfire
@@ -12,7 +13,12 @@ from nextcord import Message
 from pydantic import Field, BaseModel, ConfigDict, SkipValidation, ValidationError
 from openai.types.responses.response_input_param import ResponseInputParam, EasyInputMessageParam
 
-from discordbot.typings.models import RouteClassification, RecallRouteClassification
+from discordbot.typings.models import (
+    ANSWER_TOOL_NAMES,
+    AnswerToolName,
+    RouteClassification,
+    RecallRouteClassification,
+)
 from discordbot.utils.llm_errors import llm_status_code, is_retryable_llm_error
 from discordbot.cogs.gen_reply.recall import RecallCandidate, render_callable_users_block
 from discordbot.cogs.gen_reply.prompts import ROUTE_RECALL_SECTION, route_prompt
@@ -34,15 +40,16 @@ class RouteClassifier(BaseModel):
     )
     message: SkipValidation[Message] = Field(..., description="The message being classified.")
 
-    async def classify(
+    async def classify(  # noqa: PLR0913 -- carries message context, recall candidates, and slow-model defaults
         self,
         reference_messages: list[EasyInputMessageParam],
         current_message: list[EasyInputMessageParam],
         recall_candidates: dict[int, RecallCandidate],
         server_memory_block: EasyInputMessageParam | None,
         fallback_effort: Literal["low", "medium", "high"] | None = None,
+        available_tools: Sequence[AnswerToolName] | None = None,
     ) -> RouteClassification:
-        """Returns the route, effort, link-read flags, and optional recall picks for one message.
+        """Returns the route, effort, link-read flags, tool picks, and optional recall picks.
 
         Reads text-only message parts without waiting on attachment uploads. When
         `recall_candidates` is non-empty, widens the schema to `RecallRouteClassification` and
@@ -60,14 +67,21 @@ class RouteClassifier(BaseModel):
                 carrying the `## 成員稱呼` table, or None.
             fallback_effort (Literal["low", "medium", "high"] | None): Reasoning effort used only
                 when the triage call fails; defaults to the primary slow model's configured effort.
+            available_tools (Sequence[AnswerToolName] | None): Built-in answer tools supported by
+                the turn's QA model; defaults to the primary slow model's supported tools.
         """
         default_effort: Literal["low", "medium", "high"] = (
             fallback_effort
             if fallback_effort is not None
             else self.toolkit.runtime_models.slow_model.effort
         )
+        allowed_tools: tuple[AnswerToolName, ...] = (
+            tuple(tool for tool in ANSWER_TOOL_NAMES if tool in set(available_tools))
+            if available_tools is not None
+            else self.toolkit.runtime_models.slow_model.available_tool_names
+        )
         message_list = [*reference_messages, *current_message]
-        instructions = route_prompt()
+        instructions = route_prompt(available_tools=allowed_tools)
         text_format: type[RouteClassification] = RouteClassification
         if recall_candidates:
             message_list = [
@@ -100,7 +114,15 @@ class RouteClassifier(BaseModel):
                     message_id=self.message.id,
                     model=triage_model.name,
                 )
-                route = RouteClassification(decision="QA", effort=default_effort)
+                route = RouteClassification(
+                    decision="QA", effort=default_effort, select_tools=list(allowed_tools)
+                )
+            else:
+                normalized_tools = [
+                    tool for tool in allowed_tools if tool in set(route.select_tools)
+                ]
+                if normalized_tools != route.select_tools:
+                    route = route.model_copy(update={"select_tools": normalized_tools})
         except ValidationError as exc:
             # ValidationError covers both empty output text and schema mismatches.
             logfire.warn(
@@ -109,7 +131,9 @@ class RouteClassifier(BaseModel):
                 model=triage_model.name,
                 _exc_info=exc,
             )
-            route = RouteClassification(decision="QA", effort=default_effort)
+            route = RouteClassification(
+                decision="QA", effort=default_effort, select_tools=list(allowed_tools)
+            )
         except APIError as exc:
             # Retryable provider errors degrade to QA; non-retryable errors propagate.
             if not is_retryable_llm_error(exc=exc):
@@ -122,7 +146,9 @@ class RouteClassifier(BaseModel):
                 error_type=type(exc).__name__,
                 _exc_info=exc,
             )
-            route = RouteClassification(decision="QA", effort=default_effort)
+            route = RouteClassification(
+                decision="QA", effort=default_effort, select_tools=list(allowed_tools)
+            )
         # Log elapsed_seconds explicitly; logfire's console exporter prints no span duration.
         logfire.info(
             "gen_reply route done",
@@ -130,6 +156,7 @@ class RouteClassifier(BaseModel):
             model=triage_model.name,
             decision=route.decision,
             effort=route.effort,
+            select_tools=list(route.select_tools),
             link_context_sources=route.link_context_sources,
             watch_video=route.watch_video,
             recall_candidates=len(recall_candidates),

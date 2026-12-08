@@ -12,7 +12,7 @@ import itertools
 
 from PIL import Image
 import httpx2
-from openai import APIError
+from openai import Omit, APIError
 import nextcord
 from nextcord import File, Embed, Message
 from openai.types.responses.response_input_param import EasyInputMessageParam
@@ -377,7 +377,7 @@ class FakeResponses:
         service_tier: str,
         extra_headers: dict[str, str],
         stream: bool = False,
-        tools: list[object] | None = None,
+        tools: list[object] | Omit | None = None,
         extra_body: dict[str, object] | None = None,
         prompt_cache_key: str | None = None,
     ) -> object:
@@ -388,7 +388,7 @@ class FakeResponses:
         self.create_instructions.append(instructions)
         self.create_inputs.append(input)
         self.create_streams.append(stream)
-        self.create_tools.append(tools)
+        self.create_tools.append(None if isinstance(tools, Omit) else tools)
         self.create_extra_bodies.append(extra_body)
         self.create_prompt_cache_keys.append(prompt_cache_key)
         if stream:

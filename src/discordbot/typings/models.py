@@ -1,6 +1,7 @@
 """The model tiers every runtime call dispatches on, and the shapes a triage call fills in."""
 
 from typing import Literal, cast
+from collections.abc import Sequence
 
 from pydantic import Field, BaseModel, ConfigDict
 from openai.types.responses.tool_param import ToolParam
@@ -9,6 +10,10 @@ from openai.types.shared_params.reasoning import Reasoning
 
 from discordbot.typings.config import ModelsConfig, load_bot_config
 from discordbot.typings.emojis import LinkSourceName
+
+# Plain alias rather than a `type` statement so `RouteClassification`'s JSON schema inlines.
+AnswerToolName = Literal["web_search", "url_fetch"]
+ANSWER_TOOL_NAMES: tuple[AnswerToolName, ...] = ("web_search", "url_fetch")
 
 
 class ModelSettings(BaseModel):
@@ -52,25 +57,50 @@ class ModelSettings(BaseModel):
         )
 
     @property
+    def available_tool_names(self) -> tuple[AnswerToolName, ...]:
+        """Returns the built-in answer tool names supported by this model's provider."""
+        if self.is_gemini or self.is_claude:
+            return ("web_search", "url_fetch")
+        return ("web_search",)
+
+    def normalize_selected_tools(self, selected: Sequence[str]) -> tuple[AnswerToolName, ...]:
+        """Returns the deduplicated subset of `selected` supported by this model in canonical order."""
+        requested = set(selected)
+        return tuple(tool for tool in self.available_tool_names if tool in requested)
+
+    def tools_for(self, selected: Sequence[str]) -> list[ToolParam]:
+        """Returns the built-in tool payloads for `selected` mapped to this model's provider.
+
+        Unknown or unsupported tool names are silently ignored. Code execution is never returned
+        because it conflicts with non-code attachment MIME types on Gemini and Claude.
+        """
+        normalized = self.normalize_selected_tools(selected=selected)
+        if not normalized:
+            return []
+        if self.is_gemini:
+            gemini_map: dict[AnswerToolName, dict[str, object]] = {
+                "web_search": {"googleSearch": {}},
+                "url_fetch": {"urlContext": {}},
+            }
+            return cast("list[ToolParam]", [gemini_map[tool] for tool in normalized])
+        if self.is_claude:
+            claude_map: dict[AnswerToolName, dict[str, object]] = {
+                "web_search": {"type": "web_search_20260209", "name": "web_search"},
+                "url_fetch": {"type": "web_fetch_20260209", "name": "web_fetch"},
+            }
+            return cast("list[ToolParam]", [claude_map[tool] for tool in normalized])
+        if "grok" in self.name:
+            return cast("list[ToolParam]", [{"type": "web_search"}, {"type": "x_search"}])
+        return [{"type": "web_search"}]
+
+    @property
     def tools(self) -> list[ToolParam]:
-        """Returns the built-in search and URL-grounding tool payloads for this model's provider.
+        """Returns all built-in search and URL-grounding tool payloads for this model's provider.
 
         Omits code execution, which conflicts with non-code attachment MIME types on Gemini and
         Claude.
         """
-        if self.is_gemini:
-            return cast("list[ToolParam]", [{"googleSearch": {}}, {"urlContext": {}}])
-        if self.is_claude:
-            return cast(
-                "list[ToolParam]",
-                [
-                    {"type": "web_search_20260209", "name": "web_search"},
-                    {"type": "web_fetch_20260209", "name": "web_fetch"},
-                ],
-            )
-        if "grok" in self.name:
-            return cast("list[ToolParam]", [{"type": "web_search"}, {"type": "x_search"}])
-        return [{"type": "web_search"}]
+        return self.tools_for(selected=self.available_tool_names)
 
 
 class SlowModelSettings(ModelSettings):
@@ -222,6 +252,17 @@ class RouteClassification(BaseModel):
             "Use high only for work that needs real reasoning: writing or debugging code, "
             "maths, or a multi-step analysis, comparison or plan, including a follow-up that "
             "asks to fix or extend code or a calculation you were shown."
+        ),
+    )
+    select_tools: list[AnswerToolName] = Field(
+        default_factory=list,
+        description=(
+            "Built-in answer tools to attach on the QA route. Include `web_search` when answering "
+            "may need live/recent facts, verifying or identifying a named person, handle, "
+            "nickname, meme, slang term, show, product, or event, fact-checking a claim, or a "
+            "short ambiguous follow-up pointing at unseen context; include `url_fetch` only when "
+            "a non-social webpage URL needs to be read directly. Empty when no external lookup is "
+            "needed; consumed only on the QA route."
         ),
     )
 

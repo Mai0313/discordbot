@@ -11,6 +11,7 @@ from google.genai import types
 from google.genai.errors import APIError
 from google.genai._gaos.lib.compat_errors import APIError as InteractionsAPIError
 
+from discordbot.typings.models import AnswerToolName
 from discordbot.utils.llm_errors import (
     HIGH_DEMAND_ERROR_NOTICE,
     llm_status_code,
@@ -22,6 +23,7 @@ from discordbot.cogs.gen_reply.streaming import IncompleteAnswerError, stream_an
 from discordbot.cogs.gen_reply.interactions import (
     to_interactions_input,
     adapt_interactions_stream,
+    interactions_answer_options,
     create_interactions_answer_stream,
 )
 
@@ -575,3 +577,69 @@ async def test_an_interactions_refusal_is_not_retried() -> None:
     with pytest.raises(Exception, match="provider answered 400"):
         await turn.answer()
     assert turn.opened == 1
+
+
+@pytest.mark.parametrize(
+    ("selected_tools", "expected_types"),
+    [
+        (None, ["url_context", "google_search"]),
+        ([], None),
+        (["web_search"], ["google_search"]),
+        (["url_fetch"], ["url_context"]),
+        (["web_search", "url_fetch"], ["url_context", "google_search"]),
+    ],
+    ids=["default", "none", "web_search", "url_fetch", "both"],
+)
+async def test_interactions_answer_stream_attaches_only_selected_tools(
+    selected_tools: list[AnswerToolName] | None, expected_types: list[str] | None
+) -> None:
+    """`create_interactions_answer_stream` omits `tools` when empty and attaches only chosen tools."""
+    _, _, option_tools = interactions_answer_options(
+        effort="medium", selected_tools=selected_tools
+    )
+    assert [tool.type for tool in option_tools] == (expected_types or [])
+
+    bodies: list[dict[str, object]] = []
+    stream = _sse(
+        events=[
+            _INTERACTION_CREATED,
+            {
+                "event_type": "interaction.completed",
+                "interaction": {
+                    "id": "i1",
+                    "model": "gemini-3.1-pro-preview",
+                    "status": "completed",
+                },
+            },
+        ]
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            status_code=200, headers={"content-type": "text/event-stream"}, content=stream
+        )
+
+    client = genai.Client(
+        api_key="test",
+        http_options=types.HttpOptions(
+            httpx_async_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler=handler))
+        ),
+    )
+    async for _ in create_interactions_answer_stream(
+        client=client,
+        model="gemini-3.1-pro-preview",
+        system_instruction="",
+        steps=[],
+        effort="medium",
+        tool_use=AnswerToolUse(),
+        selected_tools=selected_tools,
+    ):
+        pass
+
+    assert len(bodies) == 1
+    if expected_types is None:
+        assert "tools" not in bodies[0]
+    else:
+        sent_tools = cast("list[dict[str, object]]", bodies[0]["tools"])
+        assert [tool["type"] for tool in sent_tools] == expected_types
