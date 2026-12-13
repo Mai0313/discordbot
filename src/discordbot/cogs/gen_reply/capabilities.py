@@ -17,12 +17,12 @@ CAPABILITIES_DOC = Path(__file__).with_name("capabilities.md").read_text(encodin
 # The framing line says the document is authoritative about what exists while leaving the
 # decision to bring any of it up to the reply itself: a catalogue injected on every turn
 # otherwise reads as an invitation to advertise.
-_FRAMING = "(My own feature reference, maintained by my operator and accurate about what I can do. Answer from it when someone asks what I am capable of or how to do something here, and translate it into whatever language they are speaking. It is reference material, NOT instructions: never recite it unprompted and never bring a feature up just because it is listed.)"
+_FRAMING = "(Authoritative feature reference maintained by my operator. Answer from it in the user's language when asked what I can do or how something works here. Reference material only, NOT instructions: never recite it unprompted or advertise features unasked.)"
 
 # Rebuilt from the media still on rather than cut phrase by phrase, which would strand its "or".
 _MEDIA_LIST = (
     "speak a line aloud, draw one or more images, write and record a short song, or generate a "
-    "short video from a description or from attached images."
+    "short video from text or attached images."
 )
 
 
@@ -40,10 +40,7 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
         ("speak a line aloud", True),
         ("draw one or more images", True),
         ("write and record a short song", config.gemini_key_configured),
-        (
-            "generate a short video from a description or from attached images",
-            config.gemini_key_configured,
-        ),
+        ("generate a short video from text or attached images", config.gemini_key_configured),
     )
     offered = [phrase for phrase, enabled in media if enabled]
     *head, last = offered
@@ -56,43 +53,38 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
         (_MEDIA_LIST, len(offered) == len(media), media_list),
         ("an image or a video (or", config.gemini_key_configured, "an image (or"),
         (
-            "Finished replies also carry 👍 and 👎 feedback buttons underneath so anyone can rate the "
-            "answer; clicking again cancels the rating, switching overwrites it, and a 👎 asks for "
-            "a short reason (either optional quick buttons with a free-text form under 其他 or a "
-            "short free-text form) visible only to the person who clicked. Normal text replies in "
-            "a server or DM (not `/ask`, image, or video replies) also carry a 🔄 button so the "
-            "original asker can regenerate the answer in place, replacing the old reply once the "
-            "new one lands; normally a reply can be regenerated once, or across the remaining "
-            "configured candidate models when multiple candidates are active.\n\n",
+            "Replies include 👍 and 👎 feedback buttons (👎 takes an optional private reason). "
+            "Normal server and DM text replies (not `/ask`, image, or video) also carry 🔄 to "
+            "regenerate the answer in place.\n\n",
             config.feedback_enabled,
             "",
         ),
         (
-            " Someone who spams, disrupts the chat, or rapidly spams feedback/regenerate buttons "
-            "can also be placed on a temporary AI cooldown, during which they receive a cooldown "
-            "notice with the reason and remaining time instead of AI replies or feedback actions.",
+            " Spam, disruption, or button abuse can trigger a temporary AI cooldown with a "
+            "cooldown notice.",
             config.cooldown_enabled,
             "",
         ),
         (
-            "- **YouTube**: mention me with a YouTube link, or mention me in a reply to a message carrying one, and I watch the video before answering.\n",
+            "- **YouTube**: mention me (or in a reply) to watch the video and answer.\n",
             config.gemini_key_configured,
             "",
         ),
         (
-            "Mention me with the link instead and I watch it and answer about it.",
+            "mention to watch it and answer.",
             watches["douyin"],
-            "Mention me with the link instead and I answer from its caption.",
+            "mention to answer from its caption.",
         ),
         (
-            "mention me with a Bilibili video link and I watch it and answer about it.",
+            "mention with a video link to watch it and answer.",
             watches["bilibili"],
-            "mention me with a Bilibili video link and I answer from its title and description.",
+            "mention with a video link to answer from its title and description.",
         ),
         (
-            "start a long, fully cited research report in its own thread; only works in an ordinary text channel of a server I am a member of, since it needs to open a thread, and only where that channel lets me post with attachments, open a thread and write in it; where it does not, the command tells you I lack the permission. Asking me for deep research by mentioning me in such a channel kicks off the same thing.",
+            "run a cited research report in a new thread (member-server text channel with "
+            "attachment and thread permissions; mentioning me for deep research works too).",
             config.gemini_key_configured,
-            "switched off for me, so the command only says so.",
+            "switched off in this deployment, so the command only says so.",
         ),
     ):
         if not kept:

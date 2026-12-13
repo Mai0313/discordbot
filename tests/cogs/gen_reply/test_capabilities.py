@@ -77,16 +77,16 @@ def _added_words(before: str, after: str) -> list[str]:
     argvalues=[
         ({"feedback_enabled": False}, ("feedback buttons", "regenerate the answer"), False),
         ({"cooldown_enabled": False}, ("temporary AI cooldown", "cooldown notice"), False),
-        ({"file_api_enabled": False}, ("I watch it and answer about it",), True),
+        ({"file_api_enabled": False}, ("to watch it and answer",), True),
         (
             {"gemini_api_key": ""},
             (
                 "write and record a short song",
                 "generate a short video",
                 "an image or a video (or",
-                "I watch the video before answering",
-                "I watch it and answer about it",
-                "fully cited research report",
+                "to watch the video and answer",
+                "to watch it and answer",
+                "cited research report",
             ),
             True,
         ),
