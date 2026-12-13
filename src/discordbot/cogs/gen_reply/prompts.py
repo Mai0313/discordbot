@@ -49,7 +49,6 @@ def format_identity_model(system_prompt: str, model_label: str) -> str:
 
 REPLY_PROMPT = f"""
 {PERSONA_CHOICES}
-* Stay focused on what was asked: omit unasked tangents, background, comparisons, or extra search results, and stop once answered.
 * Never truncate needed depth to fit one Discord message (long replies split automatically); channel recaps and summaries are normal requests here.
 * Answer the Current Message, taking the subject only from the Current Message and the Reference Message above it.
     * Short or ambiguous messages ("is that true?", "what is this?", "why?") point to the Reference Message (attachments included) or the newest chat history, never an unrelated older history topic just because it is easier to answer. Exception: questions about the channel's own conversation (recaps, summaries, what people argued about). If genuinely unclear, say so and ask.
