@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from datetime import datetime
 
-    from nextcord import Interaction
+    from nextcord import User, Interaction
     from nextcord.ext import commands
     from nextcord.errors import ApplicationError
 
@@ -185,6 +185,105 @@ async def test_on_ready_does_not_overlap_in_flight_command_sync() -> None:
     assert stub._commands_synced is True
     assert stub._commands_syncing is False
     assert sync_calls == 1
+
+
+async def test_on_ready_populates_owner_id_from_team_owner_and_preserves_configured_owners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`on_ready` caches `team.owner_id` into `owner_id` without overwriting preset owner config."""
+
+    async def noop_sweep(**_kwargs: object) -> None:
+        return None
+
+    async def noop_sync() -> None:
+        return None
+
+    async def team_app_info() -> SimpleNamespace:
+        return SimpleNamespace(
+            id=999,
+            team=SimpleNamespace(
+                owner_id=101, members=[SimpleNamespace(id=101), SimpleNamespace(id=202)]
+            ),
+            owner=SimpleNamespace(id=999),
+        )
+
+    monkeypatch.setattr(cli, "delete_tracked_public_messages", noop_sweep)
+
+    fresh = on_ready_bot(started_at=database_now(), sync_all_application_commands=noop_sync)
+    fresh.application_info = team_app_info
+    await DiscordBot.on_ready(as_discord_bot(fake=fresh))
+    await asyncio.gather(*fresh._startup_tasks)
+    assert fresh.owner_id == 101
+    assert fresh.owner_ids == set()
+
+    preset_id = on_ready_bot(started_at=database_now(), sync_all_application_commands=noop_sync)
+    preset_id.owner_id = 555
+    preset_id.application_info = team_app_info
+    await DiscordBot.on_ready(as_discord_bot(fake=preset_id))
+    await asyncio.gather(*preset_id._startup_tasks)
+    assert preset_id.owner_id == 555
+    assert preset_id.owner_ids == set()
+
+    preset_ids = on_ready_bot(started_at=database_now(), sync_all_application_commands=noop_sync)
+    preset_ids.owner_ids = {777, 888}
+    preset_ids.application_info = team_app_info
+    await DiscordBot.on_ready(as_discord_bot(fake=preset_ids))
+    await asyncio.gather(*preset_ids._startup_tasks)
+    assert preset_ids.owner_id is None
+    assert preset_ids.owner_ids == {777, 888}
+
+
+async def test_is_owner_exempts_only_team_owner_and_never_populates_owner_ids() -> None:
+    """`DiscordBot.is_owner` resolves only `team.owner_id` and leaves `owner_ids` untouched."""
+    team_calls = 0
+
+    async def team_app_info() -> SimpleNamespace:
+        nonlocal team_calls
+        team_calls += 1
+        return SimpleNamespace(
+            id=999,
+            team=SimpleNamespace(
+                owner_id=101, members=[SimpleNamespace(id=101), SimpleNamespace(id=202)]
+            ),
+            owner=SimpleNamespace(id=999),
+        )
+
+    team_stub = SimpleNamespace(owner_id=None, owner_ids=set(), application_info=team_app_info)
+    team_bot = as_discord_bot(fake=team_stub)
+
+    assert await DiscordBot.is_owner(team_bot, user=cast("User", FakeUser(user_id=202))) is False
+    assert team_stub.owner_id == 101
+    assert team_stub.owner_ids == set()
+    assert team_calls == 1
+    assert await DiscordBot.is_owner(team_bot, user=cast("User", FakeUser(user_id=101))) is True
+    assert await DiscordBot.is_owner(team_bot, user=cast("User", FakeUser(user_id=999))) is False
+    assert team_calls == 1
+
+    async def solo_app_info() -> SimpleNamespace:
+        return SimpleNamespace(id=999, team=None, owner=SimpleNamespace(id=303))
+
+    solo_stub = SimpleNamespace(owner_id=None, owner_ids=set(), application_info=solo_app_info)
+    solo_bot = as_discord_bot(fake=solo_stub)
+
+    assert await DiscordBot.is_owner(solo_bot, user=cast("User", FakeUser(user_id=303))) is True
+    assert await DiscordBot.is_owner(solo_bot, user=cast("User", FakeUser(user_id=304))) is False
+    assert solo_stub.owner_id == 303
+    assert solo_stub.owner_ids == set()
+
+    async def forbid_app_info() -> SimpleNamespace:
+        raise AssertionError("application_info should not run when owner_ids is configured")
+
+    explicit_ids_bot = as_discord_bot(
+        fake=SimpleNamespace(owner_id=None, owner_ids={701, 702}, application_info=forbid_app_info)
+    )
+    assert (
+        await DiscordBot.is_owner(explicit_ids_bot, user=cast("User", FakeUser(user_id=701)))
+        is True
+    )
+    assert (
+        await DiscordBot.is_owner(explicit_ids_bot, user=cast("User", FakeUser(user_id=703)))
+        is False
+    )
 
 
 def _load_cogs_from(root: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], bool]]:

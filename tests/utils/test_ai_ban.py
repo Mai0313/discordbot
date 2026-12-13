@@ -28,6 +28,7 @@ from discordbot.utils.ai_ban import (
     revoke_user_restrictions,
     format_remaining_cooldown,
     render_restriction_notice,
+    resolve_application_owner_id,
     load_active_restrictions_for_users,
     reject_restricted_slash_interaction,
 )
@@ -113,6 +114,105 @@ async def test_is_bot_owner_checks_owner_id_owner_ids_is_owner_and_fails_safe(
     warnings = capture_logs(monkeypatch=monkeypatch, level="warn")
     bot_broken = as_bot(fake=SimpleNamespace(owner_id=None, owner_ids=None, is_owner=_boom))
     assert await is_bot_owner(bot=bot_broken, user_id=40) is True
+    assert len(warnings) == 1
+
+
+def test_resolve_application_owner_id_uses_team_owner_id_and_never_falls_back_to_synthetic_owner() -> (
+    None
+):
+    """Team apps resolve only `team.owner_id`; non-team apps resolve `app.owner.id`."""
+    team_app = SimpleNamespace(
+        team=SimpleNamespace(
+            owner_id=101, members=[SimpleNamespace(id=101), SimpleNamespace(id=202)]
+        ),
+        owner=SimpleNamespace(id=999),
+    )
+    assert resolve_application_owner_id(app_info=team_app) == 101
+
+    team_without_owner_id = SimpleNamespace(
+        team=SimpleNamespace(owner_id=None, members=[SimpleNamespace(id=202)]),
+        owner=SimpleNamespace(id=999),
+    )
+    assert resolve_application_owner_id(app_info=team_without_owner_id) is None
+
+    team_with_bool_owner = SimpleNamespace(team=SimpleNamespace(owner_id=True), owner=None)
+    assert resolve_application_owner_id(app_info=team_with_bool_owner) is None
+
+    solo_app = SimpleNamespace(team=None, owner=SimpleNamespace(id=303))
+    assert resolve_application_owner_id(app_info=solo_app) == 303
+
+    solo_missing_owner = SimpleNamespace(team=None, owner=None)
+    assert resolve_application_owner_id(app_info=solo_missing_owner) is None
+
+    solo_bool_owner = SimpleNamespace(team=None, owner=SimpleNamespace(id=True))
+    assert resolve_application_owner_id(app_info=solo_bool_owner) is None
+
+
+async def test_is_bot_owner_resolves_team_and_solo_apps_caches_owner_id_and_fails_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`is_bot_owner` exempts only `team.owner_id`, caches `owner_id`, and fails safe on errors."""
+    team_calls = 0
+
+    async def _team_app_info() -> SimpleNamespace:
+        nonlocal team_calls
+        team_calls += 1
+        return SimpleNamespace(
+            team=SimpleNamespace(
+                owner_id=101, members=[SimpleNamespace(id=101), SimpleNamespace(id=202)]
+            ),
+            owner=SimpleNamespace(id=999),
+        )
+
+    async def _forbid_is_owner(user: object) -> bool:
+        del user
+        raise AssertionError("is_owner should not run when application_info is available")
+
+    team_stub = SimpleNamespace(
+        owner_id=None, owner_ids=set(), application_info=_team_app_info, is_owner=_forbid_is_owner
+    )
+    team_bot = as_bot(fake=team_stub)
+
+    assert await is_bot_owner(bot=team_bot, user_id=202) is False
+    assert team_stub.owner_id == 101
+    assert team_stub.owner_ids == set()
+    assert team_calls == 1
+    assert await is_bot_owner(bot=team_bot, user_id=101) is True
+    assert await is_bot_owner(bot=team_bot, user_id=999) is False
+    assert team_calls == 1
+
+    solo_calls = 0
+
+    async def _solo_app_info() -> SimpleNamespace:
+        nonlocal solo_calls
+        solo_calls += 1
+        return SimpleNamespace(team=None, owner=SimpleNamespace(id=303))
+
+    solo_stub = SimpleNamespace(owner_id=None, owner_ids=set(), application_info=_solo_app_info)
+    solo_bot = as_bot(fake=solo_stub)
+
+    assert await is_bot_owner(bot=solo_bot, user_id=303) is True
+    assert await is_bot_owner(bot=solo_bot, user_id=304) is False
+    assert solo_stub.owner_id == 303
+    assert solo_stub.owner_ids == set()
+    assert solo_calls == 1
+
+    async def _forbid_app_info() -> SimpleNamespace:
+        raise AssertionError("application_info should not run once owner metadata is set")
+
+    cached_bot = as_bot(
+        fake=SimpleNamespace(owner_id=505, owner_ids=set(), application_info=_forbid_app_info)
+    )
+    assert await is_bot_owner(bot=cached_bot, user_id=506) is False
+
+    async def _broken_app_info() -> SimpleNamespace:
+        raise RuntimeError("discord unavailable")
+
+    warnings = capture_logs(monkeypatch=monkeypatch, level="warn")
+    broken_bot = as_bot(
+        fake=SimpleNamespace(owner_id=None, owner_ids=set(), application_info=_broken_app_info)
+    )
+    assert await is_bot_owner(bot=broken_bot, user_id=606) is True
     assert len(warnings) == 1
 
 
