@@ -8,14 +8,20 @@ import pytest
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.models import RuntimeModelCatalog
 from discordbot.cogs.gen_reply.context import ReplyContext
-from discordbot.cogs.gen_reply.markers import VOICE_OPEN
+from discordbot.cogs.gen_reply.markers import (
+    IMAGE_OPEN,
+    MUSIC_OPEN,
+    VIDEO_OPEN,
+    VOICE_OPEN,
+    DEEP_RESEARCH_OPEN,
+)
 from discordbot.cogs.gen_reply.prompts import (
     REPLY_PROMPT,
     MUSIC_INSTRUCTION,
     VIDEO_INSTRUCTION,
-    COOLDOWN_INSTRUCTION,
     INLINE_IMAGE_INSTRUCTION,
     DEEP_RESEARCH_INSTRUCTION,
+    inline_tags_section,
     format_identity_model,
 )
 from discordbot.cogs.gen_reply.capabilities import CAPABILITIES_DOC, render_capabilities_block
@@ -158,25 +164,35 @@ async def test_the_answer_is_told_only_what_the_deployment_can_run(has_key: bool
     (answer_input,) = _recorded(cog).responses.create_inputs
     reference = cast("EasyInputMessageParam", answer_input[0])["content"]
     assert isinstance(reference, str)
+    formatted_reply_prompt = format_identity_model(
+        system_prompt=REPLY_PROMPT, model_label=RuntimeModelCatalog().slow_model.name
+    )
+    turn_context = next(
+        text for _role, text in iter_text_blocks(request=answer_input) if "Available tags:" in text
+    )
+    available_tags_line = next(
+        line for line in turn_context.splitlines() if line.startswith("Available tags:")
+    )
     if has_key:
-        appended = (
-            INLINE_IMAGE_INSTRUCTION,
-            MUSIC_INSTRUCTION,
-            VIDEO_INSTRUCTION,
-            DEEP_RESEARCH_INSTRUCTION,
-            COOLDOWN_INSTRUCTION,
-        )
-        formatted_reply_prompt = format_identity_model(
-            system_prompt=REPLY_PROMPT, model_label=RuntimeModelCatalog().slow_model.name
-        )
-        assert instructions == "\n".join((formatted_reply_prompt, *appended))
+        expected_tags = inline_tags_section(gemini_key_configured=True, cooldown_enabled=True)
+        assert instructions == f"{formatted_reply_prompt}\n{expected_tags}"
         assert reference.endswith(CAPABILITIES_DOC)
+        assert MUSIC_OPEN in available_tags_line
+        assert VIDEO_OPEN in available_tags_line
+        assert DEEP_RESEARCH_OPEN in available_tags_line
     else:
+        expected_tags = inline_tags_section(gemini_key_configured=False, cooldown_enabled=True)
+        assert instructions == f"{formatted_reply_prompt}\n{expected_tags}"
         assert VOICE_OPEN in instructions
         assert INLINE_IMAGE_INSTRUCTION in instructions
         assert MUSIC_INSTRUCTION not in instructions
         assert VIDEO_INSTRUCTION not in instructions
         assert DEEP_RESEARCH_INSTRUCTION not in instructions
+        assert VOICE_OPEN in available_tags_line
+        assert IMAGE_OPEN in available_tags_line
+        assert MUSIC_OPEN not in available_tags_line
+        assert VIDEO_OPEN not in available_tags_line
+        assert DEEP_RESEARCH_OPEN not in available_tags_line
         assert reference == render_capabilities_block(config=cog.config)["content"]
         assert "write and record a short song" not in reference
 

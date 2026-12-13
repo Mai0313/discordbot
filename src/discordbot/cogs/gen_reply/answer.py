@@ -38,14 +38,18 @@ from discordbot.utils.llm_transcript import (
 from discordbot.utils.media_delivery import MediaItem, MediaDeliveryPlanner
 from discordbot.services.memory.store import user_scope, server_scope
 from discordbot.cogs.gen_reply.context import ReplyContext
-from discordbot.cogs.gen_reply.prompts import (
-    MUSIC_INSTRUCTION,
-    VIDEO_INSTRUCTION,
-    COOLDOWN_INSTRUCTION,
-    INLINE_IMAGE_INSTRUCTION,
-    DEEP_RESEARCH_INSTRUCTION,
-    format_identity_model,
+from discordbot.cogs.gen_reply.markers import (
+    IMAGE_OPEN,
+    MUSIC_OPEN,
+    VIDEO_OPEN,
+    VOICE_OPEN,
+    COOLDOWN_OPEN,
+    WRITE_MEMORY_OPEN,
+    DEEP_RESEARCH_OPEN,
+    FORGET_MEMORY_OPEN,
+    WRITE_SERVER_MEMORY_OPEN,
 )
+from discordbot.cogs.gen_reply.prompts import inline_tags_section, format_identity_model
 from discordbot.cogs.gen_reply.routing import TriageTelemetry
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
@@ -232,19 +236,12 @@ def apply_anthropic_cache_control(
 def _turn_context_with_turn_status(
     turn_context_block: EasyInputMessageParam | None,
     available_tools: Sequence[AnswerToolName],
-    allow_research: bool | None = None,
+    available_tags: Sequence[str] = (),
 ) -> EasyInputMessageParam:
-    """Returns a non-mutating turn-context block carrying per-turn tool and research status."""
-    lines: list[str] = []
-    if allow_research is not None:
-        lines.append(
-            "Deep research: available"
-            if allow_research
-            else "Deep research: unavailable in this channel"
-        )
+    """Returns a non-mutating turn-context block carrying per-turn tool and tag availability."""
     tools_label = ", ".join(available_tools) if available_tools else "none"
-    lines.append(f"Available tools: {tools_label}")
-    status_text = "\n".join(lines)
+    tags_label = ", ".join(available_tags) if available_tags else "none"
+    status_text = f"Available tools: {tools_label}\nAvailable tags: {tags_label}"
     if turn_context_block is None:
         return marker_block(text=f"==== Current Turn Context ====\n{status_text}")
     content = turn_context_block.get("content", "")
@@ -1010,32 +1007,32 @@ class AnswerTurn(BaseModel):
         music_generator = toolkit.music_generator if self.config.gemini_key_configured else None
         video_generator = toolkit.video_generator if self.config.gemini_key_configured else None
         research_offered = allow_research and self.config.gemini_key_configured
-        # Keep `instructions` 100% deployment-static across DM, `/ask`, threads, and guild
-        # channels for prefix caching; per-turn research eligibility and tool availability ride in
-        # `turn_context_block`.
-        offered_markers = (
-            ("voice", None, True, True),
-            ("image", INLINE_IMAGE_INSTRUCTION, True, True),
-            ("music", MUSIC_INSTRUCTION, music_generator is not None, music_generator is not None),
-            ("video", VIDEO_INSTRUCTION, video_generator is not None, video_generator is not None),
-            (
-                "research",
-                DEEP_RESEARCH_INSTRUCTION,
-                self.config.gemini_key_configured,
-                research_offered,
-            ),
-            (
-                "cooldown",
-                COOLDOWN_INSTRUCTION,
-                self.config.cooldown_enabled,
-                self.config.cooldown_enabled,
-            ),
+        server_memory_enabled = channel_is_public(
+            guild=self.message.guild, channel=self.message.channel
         )
-        # Disabled renderers still strip tags silently; optional media instructions are appended
-        # only when their backend is configured.
-        for _name, instruction, in_prompt, _offered in offered_markers:
-            if in_prompt and instruction is not None:
-                system_prompt = f"{system_prompt}\n{instruction}"
+        # Keep `instructions` 100% deployment-static across DM, `/ask`, threads, private channels,
+        # and public guild channels for prefix caching; per-turn tool and tag eligibility ride in
+        # `turn_context_block`.
+        tags_section = inline_tags_section(
+            gemini_key_configured=self.config.gemini_key_configured,
+            cooldown_enabled=self.config.cooldown_enabled,
+        )
+        system_prompt = f"{system_prompt}\n{tags_section}"
+        available_tags = tuple(
+            tag
+            for tag, offered in (
+                (VOICE_OPEN, True),
+                (IMAGE_OPEN, True),
+                (MUSIC_OPEN, music_generator is not None),
+                (VIDEO_OPEN, video_generator is not None),
+                (DEEP_RESEARCH_OPEN, research_offered),
+                (WRITE_MEMORY_OPEN, True),
+                (FORGET_MEMORY_OPEN, True),
+                (WRITE_SERVER_MEMORY_OPEN, server_memory_enabled),
+                (COOLDOWN_OPEN, self.config.cooldown_enabled),
+            )
+            if offered
+        )
         regen_count = regen.regen_count if regen is not None else 0
         regen_of_reply_message_id = regen.regen_of_reply_message_id if regen is not None else None
         excluded_models = regen.excluded_models if regen is not None else frozenset()
@@ -1059,7 +1056,7 @@ class AnswerTurn(BaseModel):
                 "turn_context_block": _turn_context_with_turn_status(
                     turn_context_block=context.turn_context_block,
                     available_tools=resolved_tools,
-                    allow_research=allow_research if self.config.gemini_key_configured else None,
+                    available_tags=available_tags,
                 )
             }
         )
@@ -1098,9 +1095,6 @@ class AnswerTurn(BaseModel):
         )
         streaming = self.config.answer_streaming_enabled
         media_parts_count = count_media_parts(answer_input=answer_input)
-        server_memory_enabled = channel_is_public(
-            guild=self.message.guild, channel=self.message.channel
-        )
         triage = self.triage
         serialized_selected_tools = json.dumps(obj=list(resolved_tools))
         serialized_link_sources = (
@@ -1201,8 +1195,8 @@ class AnswerTurn(BaseModel):
             user_memory=context.memory_block is not None,
             tone=context.tone_block is not None,
             # Joined string avoids multi-line list formatting in the console exporter.
-            markers=",".join(
-                name for name, _instruction, _in_prompt, offered in offered_markers if offered
+            markers=(
+                ",".join(tag.strip("<>") for tag in available_tags) if available_tags else "none"
             ),
             tools=",".join(resolved_tools) if resolved_tools else "none",
         )

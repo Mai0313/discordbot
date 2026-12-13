@@ -27,7 +27,7 @@ from google.antigravity.types import Text, Thought, ToolCall
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.timezone import TAIWAN_TIMEZONE
-from discordbot.cogs.gen_reply.prompts import COMMON_PROMPT, PERSONA_CHOICES, format_identity_model
+from discordbot.cogs.gen_reply.prompts import REPLY_PROMPT, PERSONA_CHOICES, format_identity_model
 
 console = Console()
 config = LLMConfig()
@@ -92,7 +92,9 @@ def build_agent_config(response_schema: type[BaseModel] | None = None) -> LocalA
         ).strip(),
         sections=[
             SystemInstructionSection(title="request_time", content=request_time),
-            SystemInstructionSection(title="common_rules", content=COMMON_PROMPT.strip()),
+            SystemInstructionSection(
+                title="common_rules", content=REPLY_PROMPT.replace(PERSONA_CHOICES, "", 1).strip()
+            ),
         ],
     )
     # `workspaces` defaults to the current working directory and scopes every file tool to it,
