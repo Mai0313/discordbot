@@ -14,7 +14,7 @@ from typing import Literal
 import asyncio
 import argparse
 from datetime import UTC, datetime, timedelta
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from rich.text import Text
 from rich.table import Table
@@ -29,6 +29,7 @@ from discordbot.utils.ai_ban import (
     revoke_user_restrictions,
 )
 from discordbot.utils.timezone import as_taipei
+from discordbot.utils.reply_users import ReplyUserProfile, load_reply_users
 from discordbot.utils.sqlite_config import DATABASE_DIR, ensure_database_upgraded
 
 console = Console()
@@ -149,7 +150,26 @@ def _print_revoked(user_id: int, kind: Literal["ban", "cooldown", "all"], count:
     console.print(f"kind: {kind}")
 
 
-def _print_list(restrictions: list[ActiveRestriction], include_all: bool) -> None:
+def _format_user_label(profile: ReplyUserProfile | None) -> str:
+    """Formats a `reply_user` profile as a human-readable label, or `'-'` when absent."""
+    if profile is None:
+        return "-"
+    if profile.global_name and profile.username:
+        if profile.global_name == profile.username:
+            return f"@{profile.username}"
+        return f"{profile.global_name} (@{profile.username})"
+    if profile.global_name:
+        return profile.global_name
+    if profile.username:
+        return f"@{profile.username}"
+    return "-"
+
+
+def _print_list(
+    restrictions: list[ActiveRestriction],
+    profiles: Mapping[int, ReplyUserProfile],
+    include_all: bool,
+) -> None:
     """Renders restrictions as a Rich table, or prints an empty-state message."""
     if not restrictions:
         console.print("No restrictions found." if include_all else "No active restrictions.")
@@ -157,6 +177,7 @@ def _print_list(restrictions: list[ActiveRestriction], include_all: bool) -> Non
     table = Table(title="All User Restrictions" if include_all else "Active User Restrictions")
     table.add_column("id", justify="right", no_wrap=True)
     table.add_column("user_id", justify="right", no_wrap=True)
+    table.add_column("user")
     table.add_column("kind", no_wrap=True)
     table.add_column("source", no_wrap=True)
     table.add_column("status", no_wrap=True)
@@ -168,6 +189,7 @@ def _print_list(restrictions: list[ActiveRestriction], include_all: bool) -> Non
         table.add_row(
             str(item.id),
             str(item.target_user_id),
+            Text(text=_format_user_label(profile=profiles.get(item.target_user_id))),
             item.kind,
             item.source,
             item.status,
@@ -211,7 +233,8 @@ async def _async_main(args: argparse.Namespace) -> None:
         return
 
     restrictions = await list_user_restrictions(include_inactive=args.include_all)
-    _print_list(restrictions=restrictions, include_all=args.include_all)
+    profiles = await load_reply_users(user_ids={item.target_user_id for item in restrictions})
+    _print_list(restrictions=restrictions, profiles=profiles, include_all=args.include_all)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
