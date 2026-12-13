@@ -15,7 +15,7 @@ from discordbot.cogs.gen_reply.answer import (
     memory_reports_for,
     render_memory_note,
 )
-from discordbot.cogs.gen_reply.prompts import REPLY_PROMPT
+from discordbot.cogs.gen_reply.prompts import inline_tags_section
 from discordbot.cogs.gen_reply.streaming import MEMORY_PENDING_NOTE
 from discordbot.cogs.gen_reply.references import message_link_texts, authored_link_texts
 from discordbot.cogs.gen_reply.inline_media import InlineMediaAttacher
@@ -532,8 +532,9 @@ async def test_dual_scope_reports_merge_cleanly_without_clobbering_or_premature_
 
 def test_reply_prompt_forbids_claiming_completed_memory_writes_in_prose() -> None:
     """The memory prompt section forbids claiming memory writes/deletes already succeeded in prose."""
-    assert "NEVER state in your reply prose that you have already remembered" in REPLY_PROMPT
-    assert "Acknowledging in persona what the user asked for is fine" not in REPLY_PROMPT
+    tags_prompt = inline_tags_section(gemini_key_configured=False, cooldown_enabled=False)
+    assert "NEVER state in your reply prose that you have already remembered" in tags_prompt
+    assert "Acknowledging in persona what the user asked for is fine" not in tags_prompt
     assert (
         render_memory_note(user=MemoryWriteSummary(private=2)) == "-# ✏️ 記下了 另外私下記了 2 則"
     )

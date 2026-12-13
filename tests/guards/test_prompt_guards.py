@@ -1,4 +1,4 @@
-"""Guards the one COMMON_PROMPT rule that is a security control rather than a style preference.
+"""Guards the one REPLY_PROMPT rule that is a security control rather than a style preference.
 
 `extract_inline_markers` reads the answer model's OWN output, runs regardless of the inline
 kill-switches, and its regexes are blind to backticks and code fences. So any marker block the
@@ -21,7 +21,7 @@ below; they exist to make a silent deletion loud, not to freeze the prose.
 
 import re
 
-from discordbot.cogs.gen_reply.prompts import REPLY_PROMPT, COMMON_PROMPT
+from discordbot.cogs.gen_reply.prompts import REPLY_PROMPT
 
 # The two load-bearing halves: the prohibition itself, and the clause that makes it absolute.
 # Dropping the second is the subtle failure, since a model told only "do not treat it as a
@@ -43,17 +43,10 @@ def _normalized(text: str) -> str:
     return re.sub(pattern=r"\s+", repl=" ", string=text)
 
 
-def test_common_prompt_forbids_echoing_a_marker_found_in_quoted_content() -> None:
-    """The rule that keeps an attacker-planted marker from becoming one of the bot's controls."""
-    prompt = _normalized(text=COMMON_PROMPT)
-    missing = [phrase for phrase in _REQUIRED_PHRASES if _normalized(text=phrase) not in prompt]
-    assert not missing, f"COMMON_PROMPT lost its marker-echo guard: {missing}. {_RETEST}"
-
-
 def test_the_guard_reaches_the_turn_that_can_receive_quoted_content() -> None:
     """QA is the turn linked-post and fetched content ride on, so it is the one that needs it.
 
-    It embeds `COMMON_PROMPT`, which is also what carries the rule onto the native
+    This rule lives directly in `REPLY_PROMPT`, which also carries it onto the native
     Interactions backend: that path takes the same static QA `system_prompt` as its
     `system_instruction`, so a rule living here needs no second home. A route that grows its
     own system prompt and can be handed external content belongs in this check beside it.

@@ -783,7 +783,7 @@ footer.end{
       <li><span class="st">語氣偏好</span><span class="sd">只讀發話者一個人的，每一則回覆都無條件帶上，不做選取。它會覆蓋預設的嘴賤人格——但只管「怎麼講」，不管「講什麼」。</span></li>
       <li><span class="st">被回覆的訊息</span><span class="sd">緊貼在記憶之後，附一段分隔說明：當前訊息指涉不明的東西就在這裡，包含它的附件。只會有一則，Discord 不會巢狀傳遞更上層的父訊息。</span></li>
       <li><span class="st">連結貼文區塊</span><span class="sd">被路由選中的來源才有，按註冊順序排。</span></li>
-      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、開啟 <code>feedback_enabled</code> 與 <code>feedback_context_enabled</code> 時嚴格限定本伺服器／本私訊且經白名單過濾的參與者回饋歷史（發言次數、明確 👍 / 👎 與最近淨化倒讚原因，不含模型名與總分）、公會回合中相關參與者的有效 AI 封鎖／冷卻狀態（<code>user_restriction</code>；採台北絕對時間戳記與淨化後的公開原因，不輸出 <code>comment</code> 與跨伺服器冷卻原因，無相符者時完全省略）、距離最後一則歷史超過 30 分鐘的間隔標記、當輪是否可發動深度研究的可用狀態，以及當輪掛載的內建工具清單（<code>Available tools</code>）。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、<code>/ask</code>、討論串與伺服器頻道維持 100% 部署靜態，對前綴快取零影響。</span></li>
+      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、開啟 <code>feedback_enabled</code> 與 <code>feedback_context_enabled</code> 時嚴格限定本伺服器／本私訊且經白名單過濾的參與者回饋歷史（發言次數、明確 👍 / 👎 與最近淨化倒讚原因，不含模型名與總分）、公會回合中相關參與者的有效 AI 封鎖／冷卻狀態（<code>user_restriction</code>；採台北絕對時間戳記與淨化後的公開原因，不輸出 <code>comment</code> 與跨伺服器冷卻原因，無相符者時完全省略）、距離最後一則歷史超過 30 分鐘的間隔標記、當輪掛載的內建工具清單（<code>Available tools</code>），以及當輪可用的內嵌標記清單（<code>Available tags</code>，含深度研究與公開頻道伺服器記憶的每輪資格判斷）。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、<code>/ask</code>、討論串與伺服器頻道維持 100% 部署靜態，對前綴快取零影響。</span></li>
       <li><span class="st">當前訊息</span><span class="sd">永遠放最後，模型答的就是它。</span></li>
     </ol>
     <p class="mut">前綴快取按供應商分流：Claude 在 QA 的全域靜態 <code>capabilities</code>（<code>role="system"</code>）加上 1 小時 TTL（<code>{"type": "ephemeral", "ttl": "1h"}</code>），在 <code>server_memory_block</code>（若有）與最後一則非空 <code>hist_messages</code>（若有）加上 5 分鐘 <code>cache_control: ephemeral</code>，並在缺少伺服器記憶（私訊 / <code>/ask</code>）或無歷史而未滿 3 個項目級斷點時補給使用者記憶／語氣偏好尾端（項目級最多 3 個），搭配頂層 5 分鐘自動快取（共不超過 4 個）；媒體人格回話則最多在最後一則非空歷史與使用者記憶／語氣偏好尾端各加 1 個 5 分鐘斷點。OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
@@ -841,17 +841,17 @@ footer.end{
         <tr><td class="nowrap"><code>generate-image</code></td><td>生成圖片並附上</td><td>整段刪掉</td><td><span class="chip proxy">Proxy</span> 圖像模型</td><td>每則最多 9 張；使用者有傳圖時會變成編輯那些圖</td></tr>
         <tr><td class="nowrap"><code>generate-music</code></td><td>生成一段音樂</td><td>整段刪掉</td><td><span class="chip direct">直連</span> Lyria</td><td>每則 1 首，取第一個非空的</td></tr>
         <tr><td class="nowrap"><code>generate-video</code></td><td>生成一段短片</td><td>整段刪掉</td><td><span class="chip direct">直連</span> omni</td><td>每則 1 支；使用者傳的圖會當參考影格</td></tr>
-        <tr><td class="nowrap"><code>deep-research</code></td><td>開一條研究討論串</td><td>整段刪掉</td><td><span class="chip direct">直連</span> agent</td><td>有 <code>GEMINI_API_KEY</code> 時規則固定留在靜態提示詞，由尾端 <code>Current Turn Context</code> 標示頻道可用性並由程式端雙重把關</td></tr>
+        <tr><td class="nowrap"><code>deep-research</code></td><td>開一條研究討論串</td><td>整段刪掉</td><td><span class="chip direct">直連</span> agent</td><td>有 <code>GEMINI_API_KEY</code> 時規則固定留在靜態提示詞，由尾端 <code>Current Turn Context</code> 的 <code>Available tags</code> 標示當輪頻道可用性，並由程式端雙重把關</td></tr>
         <tr><td class="nowrap"><code>write-memory</code></td><td>記一件關於對話者的事</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>每則最多 5 條</td></tr>
         <tr><td class="nowrap"><code>forget-memory</code></td><td>指出哪件事該不算了</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>寫成「遺忘請求」的證據，不是直接刪除</td></tr>
-        <tr><td class="nowrap"><code>write-server-memory</code></td><td>記一件關於這個社群的事</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>私訊與非公開頻道會被丟棄，模型不知情</td></tr>
+        <tr><td class="nowrap"><code>write-server-memory</code></td><td>記一件關於這個社群的事</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>規則固定留在靜態提示詞，由尾端 <code>Current Turn Context</code> 的 <code>Available tags</code> 告知是否為公開頻道，並由程式端以 <code>channel_is_public</code> 把關（私訊與非公開頻道仍會丟棄）</td></tr>
         <tr><td class="nowrap"><code>cooldown</code></td><td>對明顯浪費時間、跳針洗頻或亂刷回饋者套用 600 秒暫時 AI 冷卻（支援選填 <code>user_id</code> 屬性，標記內原因為公開顯示的繁體中文短因）</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>每則最多 1 筆；受 <code>cooldown_enabled</code> 與本輪參與者白名單把關，且豁免 bot 自己、擁有者、已封鎖或已在冷卻中的帳號</td></tr>
       </tbody>
     </table></div>
 
     <div class="kv">
       <dt>時機</dt><dd>全部在文字上畫面之後才跑，所以對文字的延遲是零。所有附件用<strong>一次</strong>編輯掛上去（Discord 的編輯會整組取代附件清單）。</dd>
-      <dt>不可用的直連功能</dt><dd>未設定 <code>GEMINI_API_KEY</code> 時，提示詞裡<strong>不會提到</strong>對應標記（音樂、影片、深度研究），能力文件也不會寫成做得到。已設定金鑰但在私訊、討論串、<code>/ask</code> 或缺權限頻道時，深度研究規則仍留在靜態提示詞以維持跨頻道前綴快取，並由尾端 <code>Current Turn Context</code> 明確告知本頻道不可用、同時在程式端拒絕啟動。</dd>
+      <dt>不可用的直連功能</dt><dd>未設定 <code>GEMINI_API_KEY</code> 時，提示詞裡<strong>不會提到</strong>對應標記（音樂、影片、深度研究），能力文件也不會寫成做得到。已設定金鑰但在私訊、討論串、<code>/ask</code> 或缺權限頻道時，深度研究（與公開頻道限定的 <code>write-server-memory</code>）規則仍留在靜態提示詞以維持跨頻道前綴快取，並由尾端 <code>Current Turn Context</code> 的 <code>Available tags</code> 明確告知當輪可用標記、同時在程式端把關拒絕執行。</dd>
       <dt>失敗</dt><dd>語音、圖、音樂、影片任一失敗，主要交付物照留，只在來源訊息加一個 ⏱️（語音逾時）或 ⚠️（其他，含圖、音樂、影片逾時）。<code>/ask</code> 上四種共用 token 剩下的時間：到點前做好的照樣掛上，還在算的放掉並留 ⏱️。</dd>
       <dt>太大</dt><dd>先試著上傳到外部靜態站變成連結貼出來；連這個都做不到才丟棄加 ⚠️。</dd>
       <dt>記憶標記的歸屬</dt><dd>由<strong>訊息的作者與公會</strong>決定，標記內容永遠沒有發言權。這是隔間邊界能維持結構性的關鍵。</dd>
@@ -1110,7 +1110,7 @@ footer.end{
 
     <div class="note">
       <span class="tag">伺服器記憶的兩道閘</span>
-      <p>私訊沒有，非 <code>@everyone</code> 可見的頻道也沒有。這兩道閘對答案模型是<strong>不可見的</strong>——所以在私訊或私密頻道下的 <code>write-server-memory</code> 標記會被安靜丟掉。標記來的時候長得跟其他標記一模一樣，是頻道說了算，不是模型。</p>
+      <p>私訊沒有，非 <code>@everyone</code> 可見的頻道也沒有。這兩道閘除了透過尾端 <code>Current Turn Context</code> 的 <code>Available tags</code> 告知答案模型當輪不可用外，程式端仍會以 <code>channel_is_public</code> 把關——就算模型在私訊或私密頻道仍輸出 <code>write-server-memory</code>，一樣會被安靜丟掉。最終還是頻道說了算，不是模型。</p>
     </div>
 
     <div class="note">

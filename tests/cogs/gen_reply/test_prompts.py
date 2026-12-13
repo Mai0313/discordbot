@@ -5,14 +5,25 @@ from __future__ import annotations
 import pytest
 
 from discordbot.cogs.gen_reply.recall import RecallCandidate
+from discordbot.cogs.gen_reply.markers import (
+    IMAGE_OPEN,
+    MUSIC_OPEN,
+    VIDEO_OPEN,
+    VOICE_OPEN,
+    COOLDOWN_OPEN,
+    WRITE_MEMORY_OPEN,
+    DEEP_RESEARCH_OPEN,
+    FORGET_MEMORY_OPEN,
+    WRITE_SERVER_MEMORY_OPEN,
+)
 from discordbot.cogs.gen_reply.prompts import (
     IMAGE_PROMPT,
     REPLY_PROMPT,
     VIDEO_PROMPT,
-    COMMON_PROMPT,
     PERSONA_CHOICES,
     ROUTE_RECALL_SECTION,
     route_prompt,
+    inline_tags_section,
 )
 from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
@@ -123,9 +134,37 @@ def test_route_prompt_renders_only_offered_answer_tools() -> None:
     assert "`url_fetch`" not in none
 
 
-def test_common_prompt_gates_tool_instructions_on_available_tools_context() -> None:
-    """`COMMON_PROMPT` stays static and points the model at `Available tools` in turn context."""
-    assert "Check `Available tools` in `Current Turn Context`" in COMMON_PROMPT
-    assert "When `web_search` is listed in `Available tools`" in COMMON_PROMPT
-    assert "When `url_fetch` is listed in `Available tools`" in COMMON_PROMPT
-    assert "When a tool is NOT listed in `Available tools`" in COMMON_PROMPT
+def test_reply_prompt_gates_tool_instructions_on_available_tools_context() -> None:
+    """`REPLY_PROMPT` stays static and points the model at `Available tools` in turn context."""
+    assert "Check `Available tools` in `Current Turn Context`" in REPLY_PROMPT
+    assert "When `web_search` is listed in `Available tools`" in REPLY_PROMPT
+    assert "When `url_fetch` is listed in `Available tools`" in REPLY_PROMPT
+    assert "When a tool is NOT listed in `Available tools`" in REPLY_PROMPT
+
+
+def test_inline_tags_section_gates_deployment_switches_statically() -> None:
+    """`inline_tags_section` unifies all 9 tags and gates only Gemini-key and cooldown switches."""
+    always_on = (
+        VOICE_OPEN,
+        IMAGE_OPEN,
+        WRITE_MEMORY_OPEN,
+        FORGET_MEMORY_OPEN,
+        WRITE_SERVER_MEMORY_OPEN,
+    )
+    gemini_tags = (MUSIC_OPEN, VIDEO_OPEN, DEEP_RESEARCH_OPEN)
+
+    all_on = inline_tags_section(gemini_key_configured=True, cooldown_enabled=True)
+    assert "Available tags" in all_on
+    for tag in (*always_on, *gemini_tags, COOLDOWN_OPEN):
+        assert tag in all_on
+
+    keyless = inline_tags_section(gemini_key_configured=False, cooldown_enabled=True)
+    for tag in (*always_on, COOLDOWN_OPEN):
+        assert tag in keyless
+    for tag in gemini_tags:
+        assert tag not in keyless
+
+    no_cooldown = inline_tags_section(gemini_key_configured=True, cooldown_enabled=False)
+    for tag in (*always_on, *gemini_tags):
+        assert tag in no_cooldown
+    assert COOLDOWN_OPEN not in no_cooldown

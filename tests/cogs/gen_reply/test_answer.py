@@ -156,7 +156,9 @@ async def test_answer_passes_inline_generators_for_configured_backends(
     assert (built[0]["video_generator"] is not None) is has_key
     dispatch = next(fields for text, fields in logged if text == "gen_reply answer dispatch")
     assert dispatch["markers"] == (
-        "voice,image,music,video,research,cooldown" if has_key else "voice,image,cooldown"
+        "generate-voice,generate-image,generate-music,generate-video,deep-research,write-memory,forget-memory,write-server-memory,cooldown"
+        if has_key
+        else "generate-voice,generate-image,write-memory,forget-memory,write-server-memory,cooldown"
     )
 
 
@@ -1022,7 +1024,8 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
 
     rec = _recorded(cog).responses
     assert rec.create_instructions[0] == rec.create_instructions[1]
-    assert "Deep research: available" in rec.create_instructions[0]
+    assert "<deep-research>" in rec.create_instructions[0]
+    assert "Available tags" in rec.create_instructions[0]
     # Original `turn_context_block` dict must not be mutated.
     assert cast("list[dict[str, str]]", turn_context["content"])[0]["text"] == (
         original_turn_context_text
@@ -1041,19 +1044,27 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
     assert len(avail_parts) == 1
     assert len(unavail_parts) == 1
     assert len(none_parts) == 1
-    assert "Deep research: available" in avail_parts[0]["text"]
-    assert "Active AI restrictions for relevant participants:" in avail_parts[0]["text"]
-    assert avail_parts[0]["text"].index("Active AI restrictions") < avail_parts[0]["text"].index(
-        "Deep research: available"
+    assert (
+        "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <cooldown>"
+        in avail_parts[0]["text"]
     )
-    assert "Deep research: unavailable in this channel" in unavail_parts[0]["text"]
-    assert "Deep research: unavailable in this channel" in none_parts[0]["text"]
+    assert "Active AI restrictions for relevant participants:" in avail_parts[0]["text"]
+    assert (
+        avail_parts[0]["text"].index("Active AI restrictions")
+        < avail_parts[0]["text"].index("Available tools:")
+        < avail_parts[0]["text"].index("Available tags:")
+    )
+    expected_without_research = "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <write-memory>, <forget-memory>, <write-server-memory>, <cooldown>"
+    assert expected_without_research in unavail_parts[0]["text"]
+    assert "<deep-research>" not in unavail_parts[0]["text"]
+    assert expected_without_research in none_parts[0]["text"]
+    assert "<deep-research>" not in none_parts[0]["text"]
 
     # Code-side launch gate and `markers` dispatch log still honor `allow_research`.
     assert launched == ["topic A"]
     dispatches = [fields for text, fields in logged if text == "gen_reply answer dispatch"]
-    assert "research" in str(dispatches[0]["markers"]).split(",")
-    assert "research" not in str(dispatches[1]["markers"]).split(",")
+    assert "deep-research" in str(dispatches[0]["markers"]).split(",")
+    assert "deep-research" not in str(dispatches[1]["markers"]).split(",")
 
 
 @pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "non-streaming"])
@@ -1192,6 +1203,7 @@ async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_a
         system_prompt="SYS", context=ReplyContext(scoped_user_ids=frozenset({55}))
     )
     assert COOLDOWN_INSTRUCTION not in _recorded(cog).responses.create_instructions[-1]
+    assert "<cooldown>" not in str(_recorded(cog).responses.create_inputs[-1])
     assert "<cooldown" not in (msg_off.replies[0].content or "")
     assert await get_active_restriction(user_id=55) is None
 
@@ -1242,6 +1254,11 @@ async def test_server_memory_only_turn_gates_pending_note_and_report_by_channel_
 
     expected_server = surface_kind == "public_guild"
     assert (MEMORY_PENDING_NOTE in reply_content) is expected_server
+    # Instructions stay deployment-static (`<write-server-memory>` always defined), while
+    # `Available tags` exposes it only on eligible public guild channels.
+    assert "<write-server-memory>" in _recorded(cog).responses.create_instructions[-1]
+    turn_ctx_text = str(_recorded(cog).responses.create_inputs[-1][-1])
+    assert ("<write-server-memory>" in turn_ctx_text) is expected_server
     server_calls = [call for call in scheduled if call["scope"] == server_scope(server_id=1)]
     assert bool(server_calls) is expected_server
     if expected_server:
@@ -1390,8 +1407,8 @@ async def test_answer_turn_omits_empty_tools_and_injects_available_tools_into_tu
             "list[dict[str, str]]",
             cast("EasyInputMessageParam", rec.create_inputs[idx][-2])["content"],
         )
-        assert "Deep research: available" in tc_parts[0]["text"]
-        assert expected_line in tc_parts[0]["text"]
+        expected_tags = "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <cooldown>"
+        assert f"{expected_line}\n{expected_tags}" in tc_parts[0]["text"]
 
 
 @pytest.mark.parametrize(
