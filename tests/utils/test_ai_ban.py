@@ -28,12 +28,14 @@ from discordbot.utils.ai_ban import (
     revoke_user_restrictions,
     format_remaining_cooldown,
     render_restriction_notice,
+    persist_button_spam_cooldown,
     resolve_application_owner_id,
     load_active_restrictions_for_users,
     reject_restricted_slash_interaction,
 )
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.utils.timezone import TAIWAN_TIMEZONE
+from discordbot.utils.reply_users import load_reply_users
 from discordbot.utils.sqlite_config import open_reply_session
 
 from tests.helpers.casting import as_bot, as_interaction
@@ -860,3 +862,78 @@ async def test_reject_restricted_slash_interaction_acks_before_recording_and_sur
     assert second.response.sent[0]["content"] == "nope\n-# 原因: 洗頻"
     assert second.response.sent[0]["ephemeral"] is True
     assert len(warnings) == 1
+
+
+async def test_access_denial_and_button_spam_upsert_reply_user_global_profile() -> None:
+    """`record_access_denial`, slash rejection, and button-spam persistence upsert global profiles."""
+    await record_access_denial(
+        restriction="ban",
+        surface="gateway",
+        user_id=911,
+        user_name="denied_user",
+        user_display_name="Server Nick",
+        user_global_name="Denied Global",
+        user_avatar_url="https://cdn.test/911.png",
+        channel_id=20,
+        notice_sent="public",
+    )
+
+    spam_interaction = FakeInteraction(
+        user=FakeUser(
+            user_id=912,
+            name="spammer",
+            display_name="Server Spammer",
+            global_name="Spammer Global",
+            avatar_url="https://cdn.test/912-global.png",
+            guild_avatar_url="https://cdn.test/912-guild.png",
+        ),
+        channel_id=50,
+        guild_id=60,
+    )
+    await persist_button_spam_cooldown(
+        interaction=as_interaction(fake=spam_interaction),
+        surface="feedback_button",
+        reply_message_id=555,
+        content="vote:down",
+        cooldown_seconds=600,
+    )
+
+    await record_user_restriction(
+        target_user_id=913, kind="ban", source="operator", reason="test", expires_at=None
+    )
+    slash_interaction = FakeInteraction(
+        user=FakeUser(
+            user_id=913,
+            name="slash_user",
+            display_name="Server Slash",
+            global_name="Slash Global",
+            avatar_url="https://cdn.test/913-global.png",
+            guild_avatar_url="https://cdn.test/913-guild.png",
+        ),
+        channel_id=51,
+        guild_id=60,
+    )
+    blocked = await reject_restricted_slash_interaction(
+        interaction=as_interaction(fake=slash_interaction),
+        config=LLMConfig.model_construct(banned_user_notice="blocked"),
+        log_event="test blocked",
+        surface="ask",
+    )
+    assert blocked is True
+
+    profiles = await load_reply_users(user_ids=[911, 912, 913])
+    assert (profiles[911].username, profiles[911].global_name, profiles[911].avatar_url) == (
+        "denied_user",
+        "Denied Global",
+        "https://cdn.test/911.png",
+    )
+    assert (profiles[912].username, profiles[912].global_name, profiles[912].avatar_url) == (
+        "spammer",
+        "Spammer Global",
+        "https://cdn.test/912-global.png",
+    )
+    assert (profiles[913].username, profiles[913].global_name, profiles[913].avatar_url) == (
+        "slash_user",
+        "Slash Global",
+        "https://cdn.test/913-global.png",
+    )

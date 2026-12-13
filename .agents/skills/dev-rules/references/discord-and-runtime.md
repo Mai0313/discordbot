@@ -27,4 +27,5 @@
 
 ## SQLAlchemy ORM Modules
 
-- **Omit `from __future__ import annotations` in SQLAlchemy ORM modules**: postponed evaluation causes ruff's `TC` rules to move annotation-only imports such as `datetime` under `TYPE_CHECKING`, breaking `Mapped[datetime]` mapper resolution at import time (`cogs/gen_reply/feedback_store.py`, `cogs/research/database.py`, `services/memory/database.py`, `utils/server_settings.py`).
+- **Omit `from __future__ import annotations` in SQLAlchemy ORM modules**: postponed evaluation causes ruff's `TC` rules to move annotation-only imports such as `datetime` under `TYPE_CHECKING`, breaking `Mapped[datetime]` mapper resolution at import time (`cogs/gen_reply/feedback_store.py`, `cogs/research/database.py`, `services/memory/database.py`, `utils/ai_ban.py`, `utils/reply_users.py`, `utils/server_settings.py`).
+- **Drop and recreate `reply_user_summary` around table-rebuilding `reply.db` migrations**: SQLite 3.25+ validates and rewrites VIEW definitions during `ALTER TABLE ... RENAME TO ...`, so any future `batch_alter_table` rebuild on a table referenced by `reply_user_summary` must run `DROP VIEW IF EXISTS reply_user_summary` before the batch block and recreate the view afterward (`tests/guards/test_migrations.py`).

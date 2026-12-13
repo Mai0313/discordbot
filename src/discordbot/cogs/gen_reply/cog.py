@@ -43,6 +43,7 @@ from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.usage_log import UsageRecorder
 from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
 from discordbot.utils.llm_errors import llm_status_code, extract_friendly_error
+from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.asyncio_locks import spawn_tracked
 from discordbot.utils.model_pricing import MODEL_INFO_REFRESH_MINUTES, refresh_model_info
 from discordbot.utils.sqlite_config import ensure_database_upgraded
@@ -229,6 +230,7 @@ class ReplyGeneratorCogs(commands.Cog):
     ) -> None:
         """Best-effort persists an unhandled turn failure to `reply.db`."""
         message = surface.message
+        author_identity = extract_reply_user_identity(user=message.author)
         try:
             await record_reply_failure(
                 source_message_id=message.id,
@@ -237,6 +239,8 @@ class ReplyGeneratorCogs(commands.Cog):
                 author_id=message.author.id,
                 author_name=message.author.name,
                 author_display_name=message.author.display_name,
+                author_global_name=author_identity.global_name,
+                author_avatar_url=author_identity.avatar_url,
                 surface="ask" if surface.interaction is not None else "gateway",
                 route=diagnostics.route if diagnostics is not None else None,
                 model=model,
@@ -498,12 +502,15 @@ class ReplyGeneratorCogs(commands.Cog):
                             channel_id=message.channel.id,
                             user_id=message.author.id,
                         )
+            author_identity = extract_reply_user_identity(user=message.author)
             await record_access_denial(
                 restriction=denial.kind,
                 surface="gateway",
                 user_id=message.author.id,
                 user_name=message.author.name,
                 user_display_name=message.author.display_name,
+                user_global_name=author_identity.global_name,
+                user_avatar_url=author_identity.avatar_url,
                 guild_id=message.guild.id if message.guild else None,
                 channel_id=message.channel.id,
                 source_message_id=message.id,

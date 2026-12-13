@@ -8,6 +8,7 @@ from alembic import command
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from discordbot.utils.reply_users import load_reply_users
 from discordbot.cogs.gen_reply.feedback_store import (
     FAILURE_ERROR_MESSAGE_MAX_CHARS,
     ReplyTurnRow,
@@ -815,3 +816,110 @@ def test_reply_migration_from_e6f1a4b38d52_preserves_rows_and_adds_failure_table
         "ix_reply_failure_author_created_at",
     } <= failure_indexes
     assert existing == [(1001, None, None, None)]
+
+
+async def test_feedback_store_writes_upsert_reply_user_and_skip_missing_turn() -> None:
+    """Turn, failure, vote, modal downvote, and regen writes upsert `reply_user` atomically."""
+    await record_reply_turn(
+        reply_message_id=9801,
+        source_message_id=8801,
+        guild_id=10,
+        channel_id=20,
+        author_id=401,
+        author_name="asker_one",
+        author_display_name="Server Nick",
+        author_global_name="Asker Global",
+        author_avatar_url="https://cdn.test/401.png",
+        surface="gateway",
+        route="QA",
+        model="m1",
+        effort="medium",
+        backend="responses",
+        question="hi",
+        answer="hello",
+    )
+    await record_reply_failure(
+        source_message_id=8802,
+        guild_id=10,
+        channel_id=20,
+        author_id=402,
+        author_name="fail_user",
+        author_global_name="Fail Global",
+        author_avatar_url="https://cdn.test/402.png",
+        surface="gateway",
+        streaming=True,
+        error_type="TimeoutError",
+        error_message="boom",
+        elapsed_seconds=1.0,
+        had_reasoning=False,
+        had_content=False,
+    )
+    await toggle_feedback_vote(
+        reply_message_id=9801,
+        user_id=403,
+        user_name="voter_up",
+        user_global_name="Voter Global",
+        user_avatar_url="https://cdn.test/403.png",
+        vote="up",
+    )
+    await record_downvote_with_reason(
+        reply_message_id=9801,
+        user_id=404,
+        user_name="voter_down",
+        user_global_name="Modal Global",
+        user_avatar_url="https://cdn.test/404.png",
+        reason_text="missing context",
+    )
+    await record_regen_feedback(
+        reply_message_id=9801,
+        user_id=405,
+        user_name="regen_user",
+        user_global_name="Regen Global",
+        user_avatar_url="https://cdn.test/405.png",
+    )
+    # Missing-turn calls return early without writing `reply_user`.
+    assert (
+        await toggle_feedback_vote(
+            reply_message_id=999999,
+            user_id=406,
+            user_name="ghost",
+            user_global_name="Ghost",
+            vote="up",
+        )
+        is None
+    )
+    assert (
+        await record_downvote_with_reason(
+            reply_message_id=999999, user_id=406, user_name="ghost", reason_text="nope"
+        )
+        is None
+    )
+    await record_regen_feedback(reply_message_id=999999, user_id=406, user_name="ghost")
+
+    profiles = await load_reply_users(user_ids=[401, 402, 403, 404, 405, 406])
+    assert set(profiles) == {401, 402, 403, 404, 405}
+    assert (profiles[401].username, profiles[401].global_name, profiles[401].avatar_url) == (
+        "asker_one",
+        "Asker Global",
+        "https://cdn.test/401.png",
+    )
+    assert (profiles[402].username, profiles[402].global_name, profiles[402].avatar_url) == (
+        "fail_user",
+        "Fail Global",
+        "https://cdn.test/402.png",
+    )
+    assert (profiles[403].username, profiles[403].global_name, profiles[403].avatar_url) == (
+        "voter_up",
+        "Voter Global",
+        "https://cdn.test/403.png",
+    )
+    assert (profiles[404].username, profiles[404].global_name, profiles[404].avatar_url) == (
+        "voter_down",
+        "Modal Global",
+        "https://cdn.test/404.png",
+    )
+    assert (profiles[405].username, profiles[405].global_name, profiles[405].avatar_url) == (
+        "regen_user",
+        "Regen Global",
+        "https://cdn.test/405.png",
+    )

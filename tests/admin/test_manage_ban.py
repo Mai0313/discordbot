@@ -13,6 +13,8 @@ from discordbot.utils.ai_ban import (
     list_user_restrictions,
     record_user_restriction,
 )
+from discordbot.utils.reply_users import upsert_reply_user_in_session
+from discordbot.utils.sqlite_config import open_reply_session
 
 
 def _capture_console(monkeypatch: pytest.MonkeyPatch) -> StringIO:
@@ -198,3 +200,32 @@ def test_main_upgrades_reply_database_and_exits_cleanly_on_operational_error(
     monkeypatch.setattr(target=manage_ban_script, name="_async_main", value=_boom)
     with pytest.raises(SystemExit, match="reply database is unreadable"):
         manage_ban_script.main(argv=["list"])
+
+
+async def test_manage_ban_list_renders_reply_user_profiles_safely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`list` displays `reply_user` names safely without Rich markup injection and falls back to `-`."""
+    buf = _capture_console(monkeypatch=monkeypatch)
+    async with open_reply_session() as session, session.begin():
+        await upsert_reply_user_in_session(
+            session=session, user_id=2001, username="alice", global_name="[bold]Alice[/bold]"
+        )
+        await upsert_reply_user_in_session(session=session, user_id=2002, username="bob_only")
+        await upsert_reply_user_in_session(session=session, user_id=2003, global_name="OnlyGlobal")
+        await upsert_reply_user_in_session(session=session, user_id=2004)
+
+    for uid in (2001, 2002, 2003, 2004, 2005):
+        await record_user_restriction(
+            target_user_id=uid, kind="ban", source="operator", reason="test", expires_at=None
+        )
+
+    await manage_ban_script._async_main(args=manage_ban_script._parse_args(argv=["list"]))
+    output = buf.getvalue()
+    assert "[bold]Alice[/bold] (@alice)" in output
+    assert "@bob_only" in output
+    assert "OnlyGlobal" in output
+    for uid in (2004, 2005):
+        matching_lines = [line for line in output.splitlines() if str(uid) in line]
+        assert len(matching_lines) == 1
+        assert "│ - " in matching_lines[0] or "│ -│" in matching_lines[0]

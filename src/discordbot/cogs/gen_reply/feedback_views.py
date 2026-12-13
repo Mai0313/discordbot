@@ -27,6 +27,7 @@ from discordbot.utils.ai_ban import (
 )
 from discordbot.typings.config import load_bot_config
 from discordbot.utils.logged_ui import LoggedView, LoggedModal
+from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.cogs.gen_reply.feedback_store import (
     FeedbackVote,
     DownvoteReasonTag,
@@ -205,6 +206,7 @@ class MandatoryDownvoteModal(LoggedModal):
         """Validates the submitted reason, persists the downvote, and replies ephemerally."""
         if interaction.user is None:
             return
+        user_identity = extract_reply_user_identity(user=interaction.user)
         denial = await check_ai_access_denial(user_id=interaction.user.id, config=self._config)
         if denial is not None:
             logfire.info(
@@ -227,6 +229,8 @@ class MandatoryDownvoteModal(LoggedModal):
                 user_id=interaction.user.id,
                 user_name=interaction.user.name,
                 user_display_name=interaction.user.display_name,
+                user_global_name=user_identity.global_name,
+                user_avatar_url=user_identity.avatar_url,
                 guild_id=interaction.guild_id,
                 channel_id=interaction_channel_id(interaction=interaction),
                 source_message_id=self.reply_message_id,
@@ -250,6 +254,8 @@ class MandatoryDownvoteModal(LoggedModal):
                 user_id=interaction.user.id,
                 user_name=interaction.user.name,
                 user_display_name=interaction.user.display_name,
+                user_global_name=user_identity.global_name,
+                user_avatar_url=user_identity.avatar_url,
                 reason_text=cleaned,
             )
             if result is None:
@@ -557,6 +563,7 @@ class ReplyFeedbackView(LoggedView):
         if interaction.message is None or interaction.user is None:
             return
         reply_message_id = interaction.message.id
+        user_identity = extract_reply_user_identity(user=interaction.user)
         denial = await check_ai_access_denial(user_id=interaction.user.id, config=self._config)
         if denial is not None:
             logfire.info(
@@ -581,6 +588,8 @@ class ReplyFeedbackView(LoggedView):
                 user_id=interaction.user.id,
                 user_name=interaction.user.name,
                 user_display_name=interaction.user.display_name,
+                user_global_name=user_identity.global_name,
+                user_avatar_url=user_identity.avatar_url,
                 guild_id=interaction.guild_id,
                 channel_id=interaction_channel_id(interaction=interaction),
                 source_message_id=reply_message_id,
@@ -606,6 +615,8 @@ class ReplyFeedbackView(LoggedView):
                 user_id=interaction.user.id,
                 user_name=interaction.user.name,
                 user_display_name=interaction.user.display_name,
+                user_global_name=user_identity.global_name,
+                user_avatar_url=user_identity.avatar_url,
                 vote=vote,
             )
             if result is None:

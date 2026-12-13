@@ -7,6 +7,7 @@ schema the code does not expect.
 import sys
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 
 import pytest
@@ -123,3 +124,38 @@ def test_reply_upgrade_survives_removed_optional_cogs(tmp_path: Path) -> None:
         cwd=REPO_ROOT,
     )
     assert db_path.is_file()
+
+
+def test_reply_user_summary_view_is_queryable(migrated_databases: dict[str, Path]) -> None:
+    """`reply_user_summary` stays queryable after every `reply.db` migration (catches batch rebuild breakage)."""
+    expected_columns = [
+        "user_id",
+        "username",
+        "global_name",
+        "avatar_url",
+        "first_seen_at",
+        "last_seen_at",
+        "updated_at",
+        "turn_count",
+        "qa_turn_count",
+        "image_turn_count",
+        "video_turn_count",
+        "research_count",
+        "failure_count",
+        "upvotes",
+        "downvotes",
+        "regens",
+        "denial_count",
+        "total_input_tokens",
+        "total_output_tokens",
+        "total_cached_tokens",
+        "total_cache_write_tokens",
+        "total_cost_usd",
+        "last_turn_at",
+        "last_research_at",
+    ]
+    with sqlite3.connect(database=migrated_databases["reply"]) as conn:
+        cursor = conn.execute("SELECT * FROM reply_user_summary LIMIT 1")
+        columns = [desc[0] for desc in cursor.description]
+        cursor.fetchall()
+    assert columns == expected_columns

@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from discordbot.utils.timezone import as_taipei as _as_taipei
 from discordbot.utils.timezone import database_now as _database_now
+from discordbot.utils.reply_users import upsert_reply_user_in_session
 from discordbot.utils.sqlite_config import open_reply_session
 
 # Persisted values for the phase column; values outside this set are ignored by queries.
@@ -111,6 +112,9 @@ async def insert_session(  # noqa: PLR0913 -- one row's columns are all per-call
     source_message_id: int,
     agent: str,
     brief: str,
+    owner_name: str | None = None,
+    owner_global_name: str | None = None,
+    owner_avatar_url: str | None = None,
 ) -> None:
     """Records a newly opened thread as `researching` before its interaction ID exists.
 
@@ -122,6 +126,9 @@ async def insert_session(  # noqa: PLR0913 -- one row's columns are all per-call
         source_message_id (int): Anchor message ID.
         agent (str): Gemini agent identifier.
         brief (str): Research brief text.
+        owner_name (str | None): Optional Discord username of the owner.
+        owner_global_name (str | None): Optional global display name of the owner.
+        owner_avatar_url (str | None): Optional global or default avatar URL of the owner.
     """
     now = _database_now()
     async with open_session() as session:
@@ -139,6 +146,14 @@ async def insert_session(  # noqa: PLR0913 -- one row's columns are all per-call
                 created_at=now,
                 updated_at=now,
             )
+        )
+        await upsert_reply_user_in_session(
+            session=session,
+            user_id=owner_id,
+            username=owner_name,
+            global_name=owner_global_name,
+            avatar_url=owner_avatar_url,
+            seen_at=now,
         )
         await session.commit()
 

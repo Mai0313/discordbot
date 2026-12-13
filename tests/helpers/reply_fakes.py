@@ -218,11 +218,14 @@ class FakeReply:
 class FakeAuthor:
     """Minimal stand-in for `Message.author` used by the streaming helper."""
 
-    def __init__(self, bot: bool = False, user_id: int = 12345) -> None:
+    def __init__(
+        self, bot: bool = False, user_id: int = 12345, global_name: str | None = None
+    ) -> None:
         """Initializes the fake author with stable id and name fields."""
         self.id = user_id
         self.name = "tester"
         self.display_name = "Tester"
+        self.global_name = global_name
         self.mention = f"<@{user_id}>"
         self.bot = bot
         self.display_avatar = SimpleNamespace(url="https://example.test/avatar.png")

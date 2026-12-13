@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 from discordbot.cogs.research import database as rdb
 from discordbot.utils.timezone import database_now
+from discordbot.utils.reply_users import load_reply_users
 
 if TYPE_CHECKING:
     from discordbot.cogs.research.database import ResearchPhase
@@ -145,3 +146,26 @@ async def test_set_phase_persists_research_usage_when_provided() -> None:
     assert row.output_tokens == 4000
     assert row.cached_tokens == 20000
     assert row.cost_usd == 0.42
+
+
+async def test_insert_session_upserts_reply_user_profile() -> None:
+    """`insert_session` atomically records the research owner's global profile in `reply_user`."""
+    await rdb.insert_session(
+        thread_id=80,
+        owner_id=81,
+        channel_id=1,
+        guild_id=1,
+        source_message_id=1,
+        agent="antigravity-preview-09-2026",
+        brief="research user profile test",
+        owner_name="researcher",
+        owner_global_name="Researcher Global",
+        owner_avatar_url="https://cdn.test/81.png",
+    )
+    profiles = await load_reply_users(user_ids=[81])
+    assert 81 in profiles
+    assert (profiles[81].username, profiles[81].global_name, profiles[81].avatar_url) == (
+        "researcher",
+        "Researcher Global",
+        "https://cdn.test/81.png",
+    )
