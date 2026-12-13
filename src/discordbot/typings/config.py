@@ -428,7 +428,7 @@ class ModelsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     image: str = Field(
-        default="gemini-nano-banana-2.1",
+        default="gemini-nano-banana-3",
         description="Model string for `images.generate` and `images.edit`.",
     )
     video: str = Field(

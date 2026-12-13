@@ -57,7 +57,7 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
         config.global_config.reply.temp_banned_user_notice
         == "好了啦下去 你已被暫時禁用 AI 功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
     )
-    assert config.global_config.models.image == "gemini-nano-banana-2.1"
+    assert config.global_config.models.image == "gemini-nano-banana-3"
     assert config.global_config.models.video == "gemini-omni-1.2-flash"
     assert config.global_config.models.music == "lyria-3.5"
     assert config.global_config.models.tts == "gemini-3.8-flash-tts"

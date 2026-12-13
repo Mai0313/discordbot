@@ -86,7 +86,7 @@ temp_banned_user_notice = """
 
 [global.models]
 # Media, TTS, and deep-research model identifiers (no reasoning effort).
-image = "gemini-nano-banana-2.1"
+image = "gemini-nano-banana-3"
 video = "gemini-omni-1.2-flash"
 music = "lyria-3.5"
 tts = "gemini-3.8-flash-tts"
