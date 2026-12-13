@@ -29,6 +29,7 @@ from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from discordbot.utils.timezone import database_now as _database_now
+from discordbot.utils.reply_users import upsert_reply_user_in_session
 from discordbot.utils.sqlite_config import open_reply_session
 
 FeedbackVote = Literal["up", "down"]
@@ -471,6 +472,8 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
     answer: str,
     author_name: str | None = None,
     author_display_name: str | None = None,
+    author_global_name: str | None = None,
+    author_avatar_url: str | None = None,
     reply_message_ids: Sequence[int] | None = None,
     regen_of_reply_message_id: int | None = None,
     answer_seconds: float | None = None,
@@ -493,6 +496,8 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
         answer (str): Snapshot of the finalized reply text without the usage footer.
         author_name (str | None): Write-time username of the prompt author, if available.
         author_display_name (str | None): Write-time display name or guild nick of the author.
+        author_global_name (str | None): Write-time global display name of the author, if available.
+        author_avatar_url (str | None): Write-time global or default avatar URL of the author.
         reply_message_ids (Sequence[int] | None): Ordered Discord chunk message ids for this reply.
         regen_of_reply_message_id (int | None): Parent reply message id replaced by this regen turn.
         answer_seconds (float | None): Total answer/media generation latency in seconds, if measured.
@@ -500,6 +505,7 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
     """
     serialized_ids = json.dumps(obj=list(reply_message_ids)) if reply_message_ids else None
     metrics = telemetry or ReplyTurnTelemetry()
+    now = _database_now()
     async with open_session() as session, session.begin():
         await session.merge(
             instance=ReplyTurnRow(
@@ -560,6 +566,14 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
                 inline_cooldown=metrics.inline_cooldown,
             )
         )
+        await upsert_reply_user_in_session(
+            session=session,
+            user_id=author_id,
+            username=author_name,
+            global_name=author_global_name,
+            avatar_url=author_avatar_url,
+            seen_at=now,
+        )
 
 
 async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full turn and error context
@@ -576,6 +590,8 @@ async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full tu
     had_content: bool,
     author_name: str | None = None,
     author_display_name: str | None = None,
+    author_global_name: str | None = None,
+    author_avatar_url: str | None = None,
     route: ReplyRoute | None = None,
     model: str | None = None,
     effort: str | None = None,
@@ -599,6 +615,8 @@ async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full tu
         had_content (bool): Whether the active streamer had emitted content before failing.
         author_name (str | None): Write-time username of the prompt author, if available.
         author_display_name (str | None): Write-time display name or guild nick of the author.
+        author_global_name (str | None): Write-time global display name of the author, if available.
+        author_avatar_url (str | None): Write-time global or default avatar URL of the author.
         route (ReplyRoute | None): Resolved route (`"QA"`, `"IMAGE"`, `"VIDEO"`), or None if unrouted.
         model (str | None): Dispatched model at failure time, or None before dispatch.
         effort (str | None): Reasoning effort at failure time, when resolved.
@@ -608,6 +626,7 @@ async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full tu
     """
     serialized_tools = json.dumps(obj=list(selected_tools)) if selected_tools is not None else None
     truncated_message = error_message[:FAILURE_ERROR_MESSAGE_MAX_CHARS]
+    now = _database_now()
     async with open_session() as session, session.begin():
         session.add(
             instance=ReplyFailureRow(
@@ -630,7 +649,16 @@ async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full tu
                 elapsed_seconds=elapsed_seconds,
                 had_reasoning=had_reasoning,
                 had_content=had_content,
+                created_at=now,
             )
+        )
+        await upsert_reply_user_in_session(
+            session=session,
+            user_id=author_id,
+            username=author_name,
+            global_name=author_global_name,
+            avatar_url=author_avatar_url,
+            seen_at=now,
         )
 
 
@@ -678,12 +706,14 @@ async def load_feedback_vote_context(
         return FeedbackVoteLookup(author_id=turn.author_id, existing_vote=existing_vote)
 
 
-async def record_downvote_with_reason(
+async def record_downvote_with_reason(  # noqa: PLR0913 -- maps downvote modal fields plus global user profile metadata
     reply_message_id: int,
     user_id: int,
     user_name: str,
     reason_text: str,
     user_display_name: str | None = None,
+    user_global_name: str | None = None,
+    user_avatar_url: str | None = None,
 ) -> FeedbackVoteResult | None:
     """Upserts an explicit `"down"` vote with `reason_tag="other"` and `reason_text`.
 
@@ -695,6 +725,8 @@ async def record_downvote_with_reason(
         user_name (str): Write-time username snapshot for reports.
         reason_text (str): Validated non-empty free-text downvote explanation.
         user_display_name (str | None): Write-time display name or guild nick of the voter.
+        user_global_name (str | None): Write-time global display name of the voter, if available.
+        user_avatar_url (str | None): Write-time global or default avatar URL of the voter.
     """
     cleaned = reason_text.strip()
     async with open_session() as session, session.begin():
@@ -727,6 +759,14 @@ async def record_downvote_with_reason(
             existing.reason_tag = "other"
             existing.reason_text = cleaned
             existing.updated_at = now
+        await upsert_reply_user_in_session(
+            session=session,
+            user_id=user_id,
+            username=user_name,
+            global_name=user_global_name,
+            avatar_url=user_avatar_url,
+            seen_at=now,
+        )
         return FeedbackVoteResult(
             action=action,
             vote="down",
@@ -922,8 +962,13 @@ async def load_regen_chain_state(reply_message_id: int) -> RegenChainState | Non
         )
 
 
-async def record_regen_feedback(
-    reply_message_id: int, user_id: int, user_name: str, user_display_name: str | None = None
+async def record_regen_feedback(  # noqa: PLR0913 -- maps regen feedback fields plus global user profile metadata
+    reply_message_id: int,
+    user_id: int,
+    user_name: str,
+    user_display_name: str | None = None,
+    user_global_name: str | None = None,
+    user_avatar_url: str | None = None,
 ) -> None:
     """Records implicit `reason_tag='regen'` downvote on a replaced reply without clobbering explicit downvotes.
 
@@ -957,14 +1002,24 @@ async def record_regen_feedback(
             existing.reason_tag = "regen"
             existing.reason_text = None
             existing.updated_at = now
+        await upsert_reply_user_in_session(
+            session=session,
+            user_id=user_id,
+            username=user_name,
+            global_name=user_global_name,
+            avatar_url=user_avatar_url,
+            seen_at=now,
+        )
 
 
-async def toggle_feedback_vote(
+async def toggle_feedback_vote(  # noqa: PLR0913 -- maps feedback vote fields plus global user profile metadata
     reply_message_id: int,
     user_id: int,
     user_name: str,
     vote: FeedbackVote,
     user_display_name: str | None = None,
+    user_global_name: str | None = None,
+    user_avatar_url: str | None = None,
 ) -> FeedbackVoteResult | None:
     """Creates, switches, or clears `user_id`'s vote on `reply_message_id`.
 
@@ -978,6 +1033,8 @@ async def toggle_feedback_vote(
         user_name (str): Write-time username snapshot for readability in reports.
         vote (FeedbackVote): `"up"` or `"down"`.
         user_display_name (str | None): Write-time display name or guild nick of the voter.
+        user_global_name (str | None): Write-time global display name of the voter, if available.
+        user_avatar_url (str | None): Write-time global or default avatar URL of the voter.
     """
     async with open_session() as session, session.begin():
         turn = await session.get(entity=ReplyTurnRow, ident=reply_message_id)
@@ -1014,6 +1071,14 @@ async def toggle_feedback_vote(
             existing.updated_at = now
             action = "change"
             resulting_vote = vote
+        await upsert_reply_user_in_session(
+            session=session,
+            user_id=user_id,
+            username=user_name,
+            global_name=user_global_name,
+            avatar_url=user_avatar_url,
+            seen_at=now,
+        )
         return FeedbackVoteResult(
             action=action,
             vote=resulting_vote,

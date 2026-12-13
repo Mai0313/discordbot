@@ -37,6 +37,7 @@ from discordbot.utils.ai_ban import (
 from discordbot.typings.models import SlowModelSettings
 from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.llm_errors import extract_friendly_error
+from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.asyncio_locks import KeyedLockManager
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.cogs.gen_reply.answer import RegenOptions, max_regens_for
@@ -159,12 +160,15 @@ class ReplyRegenerator(BaseModel):
                     guild_id=interaction.guild_id,
                 )
                 await interaction.edit_original_message(content=denial.notice)
+                user_identity = extract_reply_user_identity(user=interaction.user)
                 await record_access_denial(
                     restriction=denial.kind,
                     surface="regen_button",
                     user_id=interaction.user.id,
                     user_name=interaction.user.name,
                     user_display_name=interaction.user.display_name,
+                    user_global_name=user_identity.global_name,
+                    user_avatar_url=user_identity.avatar_url,
                     guild_id=interaction.guild_id,
                     channel_id=interaction_channel_id(interaction=interaction),
                     source_message_id=reply_message_id,
@@ -444,12 +448,15 @@ class ReplyRegenerator(BaseModel):
         if new_reply_message_id is None:
             return
 
+        user_identity = extract_reply_user_identity(user=user)
         try:
             await record_regen_feedback(
                 reply_message_id=reply_message_id,
                 user_id=user.id,
                 user_name=user.name,
                 user_display_name=user.display_name,
+                user_global_name=user_identity.global_name,
+                user_avatar_url=user_identity.avatar_url,
             )
         except Exception as exc:
             # Broad on purpose: best-effort implicit feedback must not block old cleanup.

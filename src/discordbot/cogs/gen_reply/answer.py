@@ -28,6 +28,7 @@ from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import is_bot_owner, get_active_restriction, record_user_restriction
 from discordbot.typings.memory import MemoryWriteSummary
 from discordbot.typings.models import ModelSettings, AnswerToolName, SlowModelSettings
+from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.llm_transcript import (
     USAGE_FOOTER_RE,
@@ -446,6 +447,7 @@ class AnswerTurn(BaseModel):
             recorded_question = "[attachment]"
         recorded_answer = USAGE_FOOTER_RE.sub(repl="", string=streamer.final_answer_text()).strip()
         chunk_ids = [msg.id for msg in streamer.reply_messages] or [streamer.last_reply.id]
+        author_identity = extract_reply_user_identity(user=self.message.author)
         try:
             await record_reply_turn(
                 reply_message_id=streamer.last_reply.id,
@@ -455,6 +457,8 @@ class AnswerTurn(BaseModel):
                 author_id=self.message.author.id,
                 author_name=self.message.author.name,
                 author_display_name=self.message.author.display_name,
+                author_global_name=author_identity.global_name,
+                author_avatar_url=author_identity.avatar_url,
                 surface="ask" if self.surface.interaction is not None else "gateway",
                 route=route,
                 model=model,

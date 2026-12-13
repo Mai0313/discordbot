@@ -46,6 +46,7 @@ from discordbot.utils.reactions import update_reaction
 from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
 from discordbot.typings.timeouts import THREAD_TITLE_TIMEOUT_SECONDS
 from discordbot.utils.llm_errors import extract_friendly_error
+from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.cogs.research.agent import (
     ResearchResult,
     stream_antigravity,
@@ -190,7 +191,7 @@ class ResearchCogs(commands.Cog):
         if not self.config.gemini_key_configured:
             return
         outcome, thread_id = await self._start_for(
-            owner_id=message.author.id, brief=brief, anchor=anchor or message
+            owner_id=message.author.id, brief=brief, anchor=anchor or message, owner=message.author
         )
         if outcome == "started":
             return
@@ -319,7 +320,7 @@ class ResearchCogs(commands.Cog):
             )
             return
         outcome, thread_id = await self._start_for(
-            owner_id=interaction.user.id, brief=topic, anchor=anchor
+            owner_id=interaction.user.id, brief=topic, anchor=anchor, owner=interaction.user
         )
         if outcome != "started":
             # Inert cleanup: the anchor announced a run that is not happening.
@@ -351,7 +352,7 @@ class ResearchCogs(commands.Cog):
         return None, None
 
     async def _start_for(
-        self, owner_id: int, brief: str, anchor: "Message"
+        self, owner_id: int, brief: str, anchor: "Message", owner: object | None = None
     ) -> tuple[StartOutcome, int | None]:
         """Claims `owner_id`'s slot, opens the thread, spawns the run, and returns `(outcome, thread_id)`."""
         denial = research_access_denial(channel=anchor.channel, guild=anchor.guild)
@@ -384,6 +385,7 @@ class ResearchCogs(commands.Cog):
                 )
                 return ("forbidden" if isinstance(exc, Forbidden) else "error"), None
             agent = self.runtime_models.antigravity_model.name
+            owner_identity = extract_reply_user_identity(user=owner) if owner is not None else None
             try:
                 await db.insert_session(
                     thread_id=thread.id,
@@ -393,6 +395,13 @@ class ResearchCogs(commands.Cog):
                     source_message_id=anchor.id,
                     agent=agent,
                     brief=brief,
+                    owner_name=owner_identity.username if owner_identity is not None else None,
+                    owner_global_name=(
+                        owner_identity.global_name if owner_identity is not None else None
+                    ),
+                    owner_avatar_url=(
+                        owner_identity.avatar_url if owner_identity is not None else None
+                    ),
                 )
             except Exception as exc:
                 # Broad: store failure aborts launch; delete the newly opened thread below.

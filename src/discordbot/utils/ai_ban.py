@@ -27,6 +27,7 @@ from discordbot.utils.lru import BoundedLRU
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.config import load_bot_config
 from discordbot.utils.timezone import database_now as _database_now
+from discordbot.utils.reply_users import extract_reply_user_identity, upsert_reply_user_in_session
 from discordbot.utils.sqlite_config import open_reply_session
 
 BAN_PUBLIC_NOTICE_COOLDOWN_SECONDS: Final[float] = 300.0
@@ -811,6 +812,8 @@ async def record_access_denial(  # noqa: PLR0913 -- maps directly to access_deni
     notice_sent: AccessDenialNotice,
     user_name: str | None = None,
     user_display_name: str | None = None,
+    user_global_name: str | None = None,
+    user_avatar_url: str | None = None,
     guild_id: int | None = None,
     source_message_id: int | None = None,
     content: str | None = None,
@@ -829,6 +832,8 @@ async def record_access_denial(  # noqa: PLR0913 -- maps directly to access_deni
         notice_sent (AccessDenialNotice): `"public"`, `"ephemeral"`, or `"suppressed"`.
         user_name (str | None): Discord username when available.
         user_display_name (str | None): Discord display name when available.
+        user_global_name (str | None): Discord global display name when available.
+        user_avatar_url (str | None): Global or default avatar URL when available.
         guild_id (int | None): Discord guild ID, or None in DM.
         source_message_id (int | None): Discord message ID (gateway/buttons) or interaction ID (slash).
         content (str | None): Attempted prompt or action token, clipped to 2000 characters.
@@ -853,6 +858,14 @@ async def record_access_denial(  # noqa: PLR0913 -- maps directly to access_deni
     try:
         async with open_reply_session() as session, session.begin():
             session.add(instance=row)
+            await upsert_reply_user_in_session(
+                session=session,
+                user_id=user_id,
+                username=user_name,
+                global_name=user_global_name,
+                avatar_url=user_avatar_url,
+                seen_at=row.created_at,
+            )
             await session.flush()
             return row.id
     except Exception as exc:
@@ -915,12 +928,15 @@ async def persist_button_spam_cooldown(  # noqa: PLR0913 -- carries interaction 
             error_type=type(exc).__name__,
             _exc_info=exc,
         )
+    user_identity = extract_reply_user_identity(user=user)
     await record_access_denial(
         restriction="cooldown",
         surface=surface,
         user_id=user.id,
         user_name=user.name,
         user_display_name=user.display_name,
+        user_global_name=user_identity.global_name,
+        user_avatar_url=user_identity.avatar_url,
         guild_id=interaction.guild_id,
         channel_id=channel_id,
         source_message_id=reply_message_id,
@@ -971,12 +987,15 @@ async def reject_restricted_slash_interaction(
     await interaction.response.send_message(
         content=denial.notice, ephemeral=not is_public, allowed_mentions=AllowedMentions.none()
     )
+    user_identity = extract_reply_user_identity(user=user)
     await record_access_denial(
         restriction=denial.kind,
         surface=surface,
         user_id=user.id,
         user_name=user.name,
         user_display_name=user.display_name,
+        user_global_name=user_identity.global_name,
+        user_avatar_url=user_identity.avatar_url,
         guild_id=interaction.guild_id,
         channel_id=channel_id,
         source_message_id=interaction.id,
