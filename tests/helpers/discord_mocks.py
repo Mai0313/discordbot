@@ -321,7 +321,7 @@ def on_ready_bot(
     """
 
     async def _application_info() -> SimpleNamespace:
-        return SimpleNamespace(id=999)
+        return SimpleNamespace(id=999, team=None, owner=None)
 
     return SimpleNamespace(
         _startup_sweeps_done=False,
@@ -329,6 +329,8 @@ def on_ready_bot(
         _commands_syncing=False,
         _startup_tasks=set(),
         _started_at=started_at,
+        owner_id=None,
+        owner_ids=set(),
         user=FakeUser(user_id=999, bot=True),
         _count_registered_commands=partial(asyncio.sleep, delay=0),
         sync_all_application_commands=sync_all_application_commands,

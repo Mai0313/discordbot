@@ -12,6 +12,7 @@ import math
 from time import monotonic
 from typing import Any, Final, Literal, cast
 from datetime import UTC, datetime, timedelta
+from contextlib import suppress
 from collections import deque
 from collections.abc import Collection
 
@@ -670,23 +671,58 @@ def reset_button_spam_tracker() -> None:
     _button_spam_tracker.clear()
 
 
-async def is_bot_owner(bot: commands.Bot, user_id: int) -> bool:
-    """Returns whether `user_id` is a bot owner, failing safe (True) if owner lookup raises.
+def resolve_application_owner_id(app_info: object) -> int | None:
+    """Returns the single bot-owner Discord user ID from an application-info object, or None.
 
     Args:
-        bot (commands.Bot): Bot instance carrying owner metadata and `is_owner`.
+        app_info (object): Result returned by `bot.application_info()`.
+    """
+    # Deliberately check only `team.owner_id` rather than `team.members` (unlike nextcord's
+    # default `Bot.is_owner()`), so non-owner Developer Team members stay subject to AI cooldowns
+    # and owner-only actions. Never fall back to `app_info.owner` when a team is present, because
+    # Discord populates it with a synthetic `team<id>` user.
+    # To restore whole-team exemption in the future, populate `bot.owner_ids` from `team.members`
+    # here and in `DiscordBot` (or remove the `DiscordBot.is_owner` override and delegate back to
+    # nextcord's default `Bot.is_owner()`).
+    team = getattr(app_info, "team", None)
+    if team is not None:
+        team_owner_id = getattr(team, "owner_id", None)
+        return (
+            team_owner_id
+            if isinstance(team_owner_id, int) and not isinstance(team_owner_id, bool)
+            else None
+        )
+    owner = getattr(app_info, "owner", None)
+    owner_id = getattr(owner, "id", None)
+    return owner_id if isinstance(owner_id, int) and not isinstance(owner_id, bool) else None
+
+
+async def is_bot_owner(bot: commands.Bot, user_id: int) -> bool:
+    """Returns whether `user_id` is the bot owner, failing safe (True) if owner lookup raises.
+
+    Args:
+        bot (commands.Bot): Bot instance carrying owner metadata, `application_info`, or `is_owner`.
         user_id (int): Discord user ID to check.
     """
     owner_id = getattr(bot, "owner_id", None)
-    if isinstance(owner_id, int) and not isinstance(owner_id, bool) and user_id == owner_id:
-        return True
     owner_ids = getattr(bot, "owner_ids", None)
-    if owner_ids and user_id in owner_ids:
-        return True
+    if isinstance(owner_id, int) and not isinstance(owner_id, bool):
+        return user_id == owner_id or bool(owner_ids and user_id in owner_ids)
+    if owner_ids:
+        return user_id in owner_ids
+
+    fetch_app_info = getattr(bot, "application_info", None)
     check_owner = getattr(bot, "is_owner", None)
-    if check_owner is None:
-        return False
     try:
+        if callable(fetch_app_info):
+            app_info = await fetch_app_info()
+            resolved = resolve_application_owner_id(app_info=app_info)
+            if resolved is not None:
+                with suppress(AttributeError, TypeError):
+                    bot.owner_id = resolved
+            return resolved is not None and user_id == resolved
+        if not callable(check_owner):
+            return False
         return bool(await check_owner(user=cast("User", Object(id=user_id))))
     except Exception as exc:
         # Broad on purpose: fail safe on lookup failure so a bot owner is never cooled down.

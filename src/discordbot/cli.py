@@ -7,15 +7,17 @@ from typing import TYPE_CHECKING, Any
 import logging
 from pathlib import Path
 import platform
+from collections.abc import Collection
 
 import logfire
 from logfire import LogfireLoggingHandler
 import nextcord
-from nextcord import Game, Intents, Interaction, HTTPException
+from nextcord import Game, User, Intents, Interaction, HTTPException
 from nextcord.ext import commands
 from nextcord.errors import ApplicationError
 
 from discordbot import setup_logging
+from discordbot.utils.ai_ban import resolve_application_owner_id
 from discordbot.typings.config import DiscordConfig, load_bot_config
 from discordbot.utils.timezone import database_now
 from discordbot.utils.asyncio_locks import spawn_tracked
@@ -103,6 +105,30 @@ class DiscordBot(commands.Bot):
             cls (type[Interaction[Any]]): Interaction class to instantiate.
         """
         return cls(data=data, state=self._connection)
+
+    async def is_owner(self, user: User) -> bool:
+        """Returns whether `user` is the single bot owner (or explicitly listed in `owner_ids`).
+
+        Args:
+            user (User): Discord user or member to check.
+        """
+        # Overrides nextcord's default `Bot.is_owner()`, which populates `self.owner_ids` with
+        # every member in `app.team.members` for Developer Team apps. See
+        # `resolve_application_owner_id` if whole-team exemption is ever wanted again.
+        owner_ids = self.owner_ids if isinstance(self.owner_ids, Collection) else ()
+        if isinstance(self.owner_id, int) and not isinstance(self.owner_id, bool):
+            if user.id == self.owner_id:
+                return True
+            return user.id in owner_ids
+        if owner_ids:
+            return user.id in owner_ids
+
+        app_info = await self.application_info()
+        resolved_owner_id = resolve_application_owner_id(app_info=app_info)
+        if resolved_owner_id is None:
+            return False
+        self.owner_id = resolved_owner_id
+        return user.id == resolved_owner_id
 
     async def on_connect(self) -> None:
         """Restores the local application-command registry on connect.
@@ -202,6 +228,11 @@ class DiscordBot(commands.Bot):
             )
 
             app_info = await self.application_info()
+            owner_ids = self.owner_ids if isinstance(self.owner_ids, Collection) else ()
+            if self.owner_id is None and not owner_ids:
+                resolved_owner_id = resolve_application_owner_id(app_info=app_info)
+                if resolved_owner_id is not None:
+                    self.owner_id = resolved_owner_id
             # Omit `scope`/`permissions` so Discord uses Developer Portal Default Install Settings;
             # hardcoding `scope=bot` drops the user-install ("add to my apps") option.
             invite_url = f"https://discord.com/oauth2/authorize?client_id={app_info.id}"
