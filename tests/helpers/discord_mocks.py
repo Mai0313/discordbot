@@ -72,6 +72,7 @@ class FakeUser:
         bot: bool = False,
         avatar_url: str = "https://example.test/avatar.png",
         guild_avatar_url: str | None = None,
+        global_name: str | None = None,
     ) -> None:
         """Initializes identity, avatar, bot flag, and account-age fields.
 
@@ -81,8 +82,10 @@ class FakeUser:
         self.id = user_id
         self.name = name
         self.display_name = display_name
+        self.global_name = global_name
         self.bot = bot
         self.mention = f"<@{user_id}>"
+        self.avatar = SimpleNamespace(url=avatar_url)
         self.guild_avatar = (
             None if guild_avatar_url is None else SimpleNamespace(url=guild_avatar_url)
         )

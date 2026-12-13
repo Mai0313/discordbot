@@ -1,10 +1,11 @@
 """Tests for guild-aware Discord avatar selection."""
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from nextcord import User, Member
 
-from discordbot.utils.avatars import guild_avatar_url
+from discordbot.utils.avatars import guild_avatar_url, global_avatar_url
 
 from tests.helpers.casting import as_guild, as_avatar_user
 from tests.helpers.discord_mocks import FakeUser, FakeGuild
@@ -21,15 +22,17 @@ class _MemberState:
         return User(state=self, data=data)  # ty: ignore[invalid-argument-type] -- the state slice a user reads
 
 
-def _discord_member(user_id: int, guild: FakeGuild, guild_avatar: str) -> Member:
-    """Builds a real `nextcord.Member`, since `guild_avatar_url` checks for one by type."""
+def _discord_member(
+    user_id: int, guild: FakeGuild, guild_avatar: str, user_avatar: str | None = None
+) -> Member:
+    """Builds a real `nextcord.Member`, since avatar helpers inspect real member attributes."""
     return Member(
         data={
             "user": {
                 "id": str(user_id),
                 "username": "tester",
                 "discriminator": "0",
-                "avatar": None,
+                "avatar": user_avatar,
             },
             "roles": [],
             "joined_at": "2020-01-01T00:00:00+00:00",
@@ -105,3 +108,38 @@ async def test_a_member_without_a_guild_avatar_falls_back_to_global_avatar() -> 
 
     assert avatar_url == "https://cdn.test/global.png"
     assert guild.fetch_count == 0
+
+
+def test_global_avatar_url_prefers_global_or_default_avatar_on_real_member() -> None:
+    """`global_avatar_url` never returns a real `Member`'s guild avatar."""
+    guild = FakeGuild()
+    custom_member = _discord_member(
+        user_id=7, guild=guild, guild_avatar="guildhash", user_avatar="globalhash"
+    )
+    default_only_member = _discord_member(
+        user_id=8, guild=guild, guild_avatar="guildhash", user_avatar=None
+    )
+
+    assert custom_member.avatar is not None
+    assert global_avatar_url(user=custom_member) == custom_member.avatar.url
+    assert global_avatar_url(user=custom_member) != custom_member.display_avatar.url
+
+    assert default_only_member.avatar is None
+    assert global_avatar_url(user=default_only_member) == default_only_member.default_avatar.url
+    assert global_avatar_url(user=default_only_member) != default_only_member.display_avatar.url
+
+
+def test_global_avatar_url_stub_fallback_and_blank_guard() -> None:
+    """Falls back to `display_avatar` only for minimal stubs without a guild avatar."""
+    minimal_stub = SimpleNamespace(display_avatar=SimpleNamespace(url="https://cdn.test/stub.png"))
+    guild_only_stub = SimpleNamespace(
+        guild_avatar=SimpleNamespace(url="https://cdn.test/server.png"),
+        display_avatar=SimpleNamespace(url="https://cdn.test/server.png"),
+    )
+    blank_stub = SimpleNamespace(avatar=SimpleNamespace(url="   "), default_avatar=None)
+    missing_stub = SimpleNamespace()
+
+    assert global_avatar_url(user=minimal_stub) == "https://cdn.test/stub.png"
+    assert global_avatar_url(user=guild_only_stub) is None
+    assert global_avatar_url(user=blank_stub) is None
+    assert global_avatar_url(user=missing_stub) is None
