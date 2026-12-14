@@ -169,7 +169,9 @@ class InlineMediaAttacher(BaseModel):
             return []
         try:
             return await self.input_builder.get_turn_image_sources(
-                message=self.message, replied_to=replied_to_message(message=self.message)
+                message=self.message,
+                replied_to=replied_to_message(message=self.message),
+                guild_id=self.surface.guild_id,
             )
         except Exception as exc:  # Broad: best-effort source load; degrade to fresh generation.
             logfire.warn(

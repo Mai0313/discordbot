@@ -91,7 +91,9 @@ class InlineRenderer(AttachmentRenderer):
         loaded = await self._load_source_bytes(
             cache_key=source.cache_key,
             filename=source.filename,
-            load_data=lambda: load_image_bytes(source=source.handle),
+            load_data=lambda: load_image_bytes(
+                source=source.handle, archive_meta=source.archive_meta
+            ),
             allow_dead_cache=False,
         )
         if loaded is None:
@@ -127,7 +129,9 @@ class InlineRenderer(AttachmentRenderer):
         loaded = await self._load_source_bytes(
             cache_key=source.cache_key,
             filename=source.filename,
-            load_data=lambda: load_attachment_bytes(attachment=attachment),
+            load_data=lambda: load_attachment_bytes(
+                attachment=attachment, archive_meta=source.archive_meta
+            ),
             allow_dead_cache=False,
         )
         if loaded is None:

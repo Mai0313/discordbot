@@ -72,6 +72,42 @@ class UsageLogConfig(BaseModel):
     )
 
 
+class AttachmentArchiveConfig(BaseModel):
+    """Local content-addressed archiving settings loaded from `[global.attachment_archive]`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether AI-seen Discord image and video attachments are archived locally and indexed "
+            "in `reply.db`."
+        ),
+        examples=[True],
+    )
+    directory: str = Field(
+        default="./data/attachments",
+        description="Root directory where content-addressed attachment blobs are stored.",
+        examples=["./data/attachments"],
+    )
+    archive_images: bool = Field(
+        default=True,
+        description="Whether AI-seen Discord image attachments are archived when archiving is enabled.",
+        examples=[True],
+    )
+    archive_videos: bool = Field(
+        default=True,
+        description="Whether AI-seen Discord video attachments are archived when archiving is enabled.",
+        examples=[True],
+    )
+
+    @field_validator("directory")
+    @classmethod
+    def _validate_directory(cls, value: str) -> str:
+        """Strips surrounding whitespace and rejects blank archive directory paths."""
+        return _require_non_blank(value=value)
+
+
 class MemoryConfig(BaseModel):
     """Deployment settings for long-term memory storage loaded from `[global.memory]`."""
 
@@ -499,6 +535,10 @@ class GlobalConfig(BaseModel):
     )
     usage: UsageLogConfig = Field(
         default_factory=UsageLogConfig, description="Append-only monthly usage-recording settings."
+    )
+    attachment_archive: AttachmentArchiveConfig = Field(
+        default_factory=AttachmentArchiveConfig,
+        description="Local archiving settings for AI-seen Discord image and video attachments.",
     )
     memory: MemoryConfig = Field(
         default_factory=MemoryConfig, description="Long-term memory deployment settings."

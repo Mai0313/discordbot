@@ -199,7 +199,9 @@ class MediaReplyRoutes(BaseModel):
                 image_bytes_list = [
                     loaded.data
                     for loaded in await toolkit.input_builder.get_turn_image_sources(
-                        message=message, replied_to=replied_to_message(message=message)
+                        message=message,
+                        replied_to=replied_to_message(message=message),
+                        guild_id=self.answer.surface.guild_id,
                     )
                 ]
                 # Logged after loading sources so has_source_images reflects edit vs fresh render.
@@ -276,7 +278,7 @@ class MediaReplyRoutes(BaseModel):
                 replied_to = replied_to_message(message=message)
                 # Check for a source video first (current, then replied-to) before fetching images.
                 source_video = await toolkit.input_builder.get_turn_video_source(
-                    message=message, replied_to=replied_to
+                    message=message, replied_to=replied_to, guild_id=self.answer.surface.guild_id
                 )
                 # Prompt refinement is best-effort; failures past here belong to video_model.
                 dispatched_model.set(toolkit.runtime_models.video_model.name)
@@ -292,7 +294,9 @@ class MediaReplyRoutes(BaseModel):
                     # passed to render.
                     images = (
                         await toolkit.input_builder.get_turn_image_sources(
-                            message=message, replied_to=replied_to
+                            message=message,
+                            replied_to=replied_to,
+                            guild_id=self.answer.surface.guild_id,
                         )
                     )[:MAX_VIDEO_REFERENCE_IMAGES]
                     conversation_context = await self._load_refine_context()

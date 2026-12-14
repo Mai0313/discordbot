@@ -14,6 +14,7 @@ from openai.types.responses.response_input_image_param import ResponseInputImage
 from discordbot.utils.lru import BoundedLRU
 from discordbot.typings.media import LoadedMedia, UploadedFile, RenderedAttachment
 from discordbot.utils.asyncio_locks import LoopLocalSemaphore
+from discordbot.cogs.gen_reply.attachment.archive import AttachmentArchiveMeta
 from discordbot.cogs.gen_reply.attachment.loaders import load_image_bytes, load_attachment_bytes
 
 if TYPE_CHECKING:
@@ -92,6 +93,13 @@ class AttachmentSource(BaseModel):
         description=(
             "Bytes Discord reports for an attachment; None for a sticker or an embed image, "
             "which report none."
+        ),
+    )
+    archive_meta: AttachmentArchiveMeta | None = Field(
+        default=None,
+        description=(
+            "Metadata for locally archiving this Discord image or video attachment on first read, "
+            "or None when excluded (stickers, embeds, non-media files, or bot messages)."
         ),
     )
 
@@ -214,7 +222,9 @@ class FileUploadRenderer(AttachmentRenderer):
         uploaded = await self._resolve_file_upload(
             cache_key=source.cache_key,
             filename=source.filename,
-            load_data=lambda: load_image_bytes(source=source.handle),
+            load_data=lambda: load_image_bytes(
+                source=source.handle, archive_meta=source.archive_meta
+            ),
             kind="image",
             allow_dead_cache=allow_dead_cache,
         )
@@ -237,7 +247,9 @@ class FileUploadRenderer(AttachmentRenderer):
         uploaded = await self._resolve_file_upload(
             cache_key=source.cache_key,
             filename=source.filename,
-            load_data=lambda: load_attachment_bytes(attachment=attachment),
+            load_data=lambda: load_attachment_bytes(
+                attachment=attachment, archive_meta=source.archive_meta
+            ),
             kind="file",
             allow_dead_cache=allow_dead_cache,
         )

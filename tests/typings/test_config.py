@@ -40,6 +40,10 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     assert config.global_config.logging.level == "debug"
     assert config.global_config.usage.enabled is True
     assert config.global_config.usage.directory == "./data/usage"
+    assert config.global_config.attachment_archive.enabled is True
+    assert config.global_config.attachment_archive.directory == "./data/attachments"
+    assert config.global_config.attachment_archive.archive_images is True
+    assert config.global_config.attachment_archive.archive_videos is True
     assert config.global_config.memory.git_enabled is True
     assert config.global_config.media_hosting.enabled is True
     assert config.global_config.media_hosting.available is False
@@ -95,6 +99,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
             '[global.bot]\nactivity = "破貓上線"\n\n'
             '[global.logging]\nlevel = "info"\n\n'
             "[global.usage]\nenabled = false\n\n"
+            '[global.attachment_archive]\ndirectory = "./custom/att"\narchive_videos = false\n\n'
             "[global.memory]\ngit_enabled = false\n\n"
             '[global.media_hosting]\nbase_url = "https://media.example"\nserve_dir = "/srv/media"\n\n'
             "[global.economy]\nallow_central_bank_self_approval = true\n\n"
@@ -118,6 +123,10 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
     assert config.global_config.logging.level == "info"
     assert config.global_config.usage.enabled is False
     assert config.global_config.usage.directory == "./data/usage"
+    assert config.global_config.attachment_archive.enabled is True
+    assert config.global_config.attachment_archive.directory == "./custom/att"
+    assert config.global_config.attachment_archive.archive_images is True
+    assert config.global_config.attachment_archive.archive_videos is False
     assert config.global_config.memory.git_enabled is False
     assert config.global_config.media_hosting.available is True
     assert config.global_config.media_hosting.max_bytes == 8 * 1024**3
@@ -151,6 +160,9 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "[global.bot]\nunknown_bot = true\n",
         "[global.logging]\nunknown_logging = true\n",
         "[global.usage]\nunknown_usage = true\n",
+        "[global.attachment_archive]\nunknown_archive = true\n",
+        '[global.attachment_archive]\ndirectory = ""\n',
+        '[global.attachment_archive]\ndirectory = "   "\n',
         "[global.memory]\nunknown_memory = true\n",
         "[global.media_hosting]\nunknown_host = true\n",
         "[global.economy]\nunknown_economy = true\n",
@@ -187,6 +199,9 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "bot",
         "logging",
         "usage",
+        "attachment-archive-extra",
+        "attachment-archive-empty-dir",
+        "attachment-archive-blank-dir",
         "memory",
         "media-hosting",
         "economy",

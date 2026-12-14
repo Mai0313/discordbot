@@ -104,7 +104,9 @@ class GeminiFileUploader(FileUploadRenderer):
         uploaded = await self._resolve_file_upload(
             cache_key=source.cache_key,
             filename=source.filename,
-            load_data=lambda: load_image_bytes(source=source.handle),
+            load_data=lambda: load_image_bytes(
+                source=source.handle, archive_meta=source.archive_meta
+            ),
             kind="image",
             allow_dead_cache=allow_dead_cache,
         )

@@ -867,13 +867,16 @@ class ReplyContextBuilder(BaseModel):
         input_builder: MessageInputBuilder,
         messages: list[Message],
         supported_by_id: dict[int, list[AttachmentSource]],
+        guild_id: int | None = None,
     ) -> None:
         """Populates `supported_by_id` in place for messages not yet classified."""
         for m in messages:
             if m.id in supported_by_id:
                 continue
             try:
-                supported_by_id[m.id] = input_builder.supported_sources(message=m)
+                supported_by_id[m.id] = input_builder.supported_sources(
+                    message=m, guild_id=guild_id
+                )
             except Exception:  # noqa: S112
                 # Broad on purpose: runs inside `build`'s unguarded gather, so an unexpected nextcord
                 # shape must not abort the reply. Silent (S112) because omitting `m.id` lets
@@ -899,12 +902,13 @@ class ReplyContextBuilder(BaseModel):
         return spent
 
     @staticmethod
-    async def _render_history_messages(
+    async def _render_history_messages(  # noqa: PLR0913 -- renders one history slice with fixed sets
         input_builder: MessageInputBuilder,
         messages: list[Message],
         shortened_ids: frozenset[int],
         degraded_media_ids: frozenset[int],
         supported_by_id: dict[int, list[AttachmentSource]],
+        guild_id: int | None = None,
     ) -> list[EasyInputMessageParam]:
         """Renders `messages` concurrently with fixed shortening and media-degradation sets."""
         tasks: list[Awaitable[EasyInputMessageParam]] = []
@@ -916,6 +920,7 @@ class ReplyContextBuilder(BaseModel):
                     allow_dead_cache=True,
                     shorten=m.id in shortened_ids,
                     supported_sources=supported_by_id.get(m.id),
+                    guild_id=guild_id,
                 )
             )
         return await asyncio.gather(*tasks)
@@ -940,7 +945,10 @@ class ReplyContextBuilder(BaseModel):
         ):
             return None
         self._classify_supported_sources(
-            input_builder=input_builder, messages=anchored, supported_by_id=supported_by_id
+            input_builder=input_builder,
+            messages=anchored,
+            supported_by_id=supported_by_id,
+            guild_id=self.surface.guild_id,
         )
         active_counts = [
             len(supported_by_id.get(m.id, ()))
@@ -957,6 +965,7 @@ class ReplyContextBuilder(BaseModel):
             shortened_ids=existing.shortened_ids,
             degraded_media_ids=existing.degraded_media_ids,
             supported_by_id=supported_by_id,
+            guild_id=self.surface.guild_id,
         )
         if history_payload_overflow(rendered=candidate_processed) > 0:
             return None
@@ -981,7 +990,10 @@ class ReplyContextBuilder(BaseModel):
             current_at=self.message.created_at,
         )
         self._classify_supported_sources(
-            input_builder=input_builder, messages=kept, supported_by_id=supported_by_id
+            input_builder=input_builder,
+            messages=kept,
+            supported_by_id=supported_by_id,
+            guild_id=self.surface.guild_id,
         )
         over_budget = history_media_over_budget(
             builder=input_builder, hist_messages=kept, supported_by_id=supported_by_id
@@ -996,6 +1008,7 @@ class ReplyContextBuilder(BaseModel):
             shortened_ids=shortened,
             degraded_media_ids=frozenset(over_budget),
             supported_by_id=supported_by_id,
+            guild_id=self.surface.guild_id,
         )
         payload_capped = [
             index
@@ -1008,6 +1021,7 @@ class ReplyContextBuilder(BaseModel):
                 text_only=True,
                 shorten=kept[index].id in shortened,
                 supported_sources=supported_by_id.get(kept[index].id),
+                guild_id=self.surface.guild_id,
             )
         new_anchor = HistoryWindowAnchor(
             anchor_message_id=kept[0].id,
@@ -1125,7 +1139,7 @@ class ReplyContextBuilder(BaseModel):
             return []
         input_builder = self._input_builder
         processed = await input_builder.process_single_message(
-            message=replied_to, text_only=text_only
+            message=replied_to, text_only=text_only, guild_id=self.surface.guild_id
         )
         return [reference_header(ref=replied_to), processed]
 
@@ -1141,7 +1155,7 @@ class ReplyContextBuilder(BaseModel):
         ]
         input_builder = self._input_builder
         current_msg = await input_builder.process_single_message(
-            message=self.message, text_only=text_only
+            message=self.message, text_only=text_only, guild_id=self.surface.guild_id
         )
         messages.append(current_msg)
         return messages

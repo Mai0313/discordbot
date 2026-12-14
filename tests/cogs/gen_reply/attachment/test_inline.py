@@ -39,9 +39,9 @@ async def test_inline_renderer_drops_a_source_that_fails_to_load(
 ) -> None:
     """A failed fetch drops only that part, and the renderer remembers nothing of it."""
 
-    async def fail(attachment: object) -> LoadedMedia:
+    async def fail(attachment: object, archive_meta: object = None) -> LoadedMedia:
         """Fails the download the way an expired CDN url does."""
-        del attachment
+        del attachment, archive_meta
         raise RuntimeError("cdn expired")
 
     monkeypatch.setattr("discordbot.cogs.gen_reply.attachment.inline.load_attachment_bytes", fail)
@@ -123,8 +123,8 @@ async def test_inline_renderer_bounds_loads_with_media_semaphore(
     monkeypatch.setattr("discordbot.cogs.gen_reply.attachment.base.MEDIA_CONCURRENCY", 2)
     state = {"active": 0, "peak": 0}
 
-    async def slow_load_image(source: object) -> LoadedMedia:
-        del source
+    async def slow_load_image(source: object, archive_meta: object = None) -> LoadedMedia:
+        del source, archive_meta
         state["active"] += 1
         state["peak"] = max(state["peak"], state["active"])
         await asyncio.sleep(0.01)

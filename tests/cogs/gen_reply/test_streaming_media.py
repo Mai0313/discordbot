@@ -698,9 +698,11 @@ async def test_image_marker_edits_uploaded_image_with_source_bytes() -> None:
     message = FakeMessage()
     generator = _FakeImageGenerator()
 
-    async def _load(message: object, replied_to: object) -> list[LoadedMedia]:
+    async def _load(
+        message: object, replied_to: object, guild_id: int | None = None
+    ) -> list[LoadedMedia]:
         """Stands in for the input builder loading the message's uploaded image."""
-        del message, replied_to
+        del message, replied_to, guild_id
         return [LoadedMedia(data=b"uploaded-bytes", mime_type="image/png")]
 
     builder = SimpleNamespace(get_turn_image_sources=_load)
@@ -1018,9 +1020,11 @@ async def test_video_marker_uses_uploaded_image_as_reference() -> None:
     message = FakeMessage()
     generator = _FakeVideoGenerator()
 
-    async def _load(message: object, replied_to: object) -> list[LoadedMedia]:
+    async def _load(
+        message: object, replied_to: object, guild_id: int | None = None
+    ) -> list[LoadedMedia]:
         """Stands in for the input builder loading the message's uploaded image."""
-        del message, replied_to
+        del message, replied_to, guild_id
         return [LoadedMedia(data=b"uploaded-bytes", mime_type="image/png")]
 
     builder = SimpleNamespace(get_turn_image_sources=_load)

@@ -395,10 +395,10 @@ async def test_handle_video_reply_skips_persona_upload_when_file_api_disabled() 
 
 
 async def _one_source_clip(
-    builder: object, message: object, replied_to: object
+    builder: object, message: object, replied_to: object, guild_id: object = None
 ) -> LoadedMedia | None:
     """Stands in for `get_turn_video_source`: the turn carries one raw source clip."""
-    del builder, message, replied_to
+    del builder, message, replied_to, guild_id
     return LoadedMedia(data=b"clip", mime_type="video/mp4")
 
 

@@ -753,9 +753,9 @@ async def test_a_timed_out_ingest_still_names_the_quoted_posts_media(
     )
     _stub_media(monkeypatch, uploads=FakeUploads())
 
-    async def never_returns(source: str) -> LoadedMedia:
+    async def never_returns(source: str, archive_meta: object = None) -> LoadedMedia:
         """Outlasts the bound, so the whole ingest degrades."""
-        del source
+        del source, archive_meta
         await asyncio.sleep(delay=5)
         raise AssertionError("the bound should have fired first")
 
@@ -796,9 +796,9 @@ async def test_a_slow_read_still_returns_the_post_inside_the_build_deadline(
         time.sleep(0.5)
         return conversation
 
-    async def never_returns(source: str) -> LoadedMedia:
+    async def never_returns(source: str, archive_meta: object = None) -> LoadedMedia:
         """Stalls the image fetch, so only a bound can end the media step."""
-        del source
+        del source, archive_meta
         await asyncio.sleep(delay=5)
         raise AssertionError("the bound should have fired first")
 

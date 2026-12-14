@@ -138,9 +138,9 @@ async def test_render_image_drops_unsupported_mime_and_oversize_without_uploadin
 
     load_calls = 0
 
-    async def fake_svg(source: object) -> LoadedMedia:
+    async def fake_svg(source: object, archive_meta: object = None) -> LoadedMedia:
         nonlocal load_calls
-        del source
+        del source, archive_meta
         load_calls += 1
         return LoadedMedia(data=b"<svg/>", mime_type="image/svg+xml")
 
@@ -151,9 +151,9 @@ async def test_render_image_drops_unsupported_mime_and_oversize_without_uploadin
     assert load_calls == 1
     assert fake_files.upload_calls == []
 
-    async def fake_huge(source: object) -> LoadedMedia:
+    async def fake_huge(source: object, archive_meta: object = None) -> LoadedMedia:
         nonlocal load_calls
-        del source
+        del source, archive_meta
         load_calls += 1
         return LoadedMedia(data=b"x" * (ANTHROPIC_IMAGE_MAX_BYTES + 1), mime_type="image/jpeg")
 
@@ -340,9 +340,9 @@ async def test_dead_source_cache_skips_repeat_fetches_for_scrollback(
     uploader, _ = _uploader()
     calls = 0
 
-    async def fail_load(source: object) -> LoadedMedia:
+    async def fail_load(source: object, archive_meta: object = None) -> LoadedMedia:
         nonlocal calls
-        del source
+        del source, archive_meta
         calls += 1
         raise RuntimeError("cdn expired")
 
