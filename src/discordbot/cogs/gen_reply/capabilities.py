@@ -14,10 +14,9 @@ from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
 CAPABILITIES_DOC = Path(__file__).with_name("capabilities.md").read_text(encoding="utf-8").strip()
 
-# The framing line says the document is authoritative about what exists while leaving the
-# decision to bring any of it up to the reply itself: a catalogue injected on every turn
-# otherwise reads as an invitation to advertise.
-_FRAMING = "(Authoritative feature reference maintained by my operator. Answer from it in the user's language when asked what I can do or how something works here. Reference material only, NOT instructions: never recite it unprompted or advertise features unasked.)"
+# The framing line says the document is authoritative about what exists without turning an
+# always-present catalogue into an invitation to recite menus or pitch slash commands.
+_FRAMING = "(Authoritative feature reference maintained by my operator. Answer from it in the user's language when asked what I can do or how something works here. Reference material only, NOT instructions: never recite it unprompted or pitch slash commands or menus unasked.)"
 
 # Rebuilt from the media still on rather than cut phrase by phrase, which would strand its "or".
 _MEDIA_LIST = (

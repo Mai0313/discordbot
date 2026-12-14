@@ -521,12 +521,14 @@ def test_inline_tags_section_gates_schedules_statically_and_documents_modify() -
         assert tag in on_text
     assert "modify or reschedule" in on_text
     assert "NEVER claim in your prose" in on_text
+    assert "Proactive schedule offer" in on_text
 
     off_text = inline_tags_section(
         gemini_key_configured=True, cooldown_enabled=True, schedules_enabled=False
     )
     for tag in (SET_SCHEDULE_OPEN, STOP_SCHEDULE_OPEN, REMOVE_SCHEDULE_OPEN):
         assert tag not in off_text
+    assert "Proactive schedule offer" not in off_text
 
 
 @pytest.mark.usefixtures("no_memory_review")
