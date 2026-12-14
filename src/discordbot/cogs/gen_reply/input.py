@@ -36,6 +36,7 @@ from discordbot.cogs.gen_reply.attachment.base import (
     AttachmentRenderer,
     loggable_cache_key,
 )
+from discordbot.cogs.gen_reply.attachment.archive import AttachmentArchiveMeta
 from discordbot.cogs.gen_reply.attachment.loaders import (
     attachment_mime,
     load_image_bytes,
@@ -56,6 +57,61 @@ def _is_embed_spacer_url(url: str) -> bool:
     return (
         url == embed_spacer_url()
         or urlsplit(url=url).path.rsplit("/", 1)[-1] == DEFAULT_EMBED_SPACER_FILENAME
+    )
+
+
+def _snowflake_int(value: object) -> int | None:
+    """Returns `value` when it is a plain `int` (not `bool`), else `None`."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _build_archive_meta(
+    attachment: Attachment,
+    message: Message,
+    content_type: str,
+    guild_id: int | None,
+    is_forwarded: bool,
+) -> AttachmentArchiveMeta | None:
+    """Builds `AttachmentArchiveMeta` for a Discord image or video attachment, or None."""
+    if content_type.startswith("image/"):
+        media_kind: Literal["image", "video"] = "image"
+    elif content_type.startswith("video/"):
+        media_kind = "video"
+    else:
+        return None
+    attachment_id = _snowflake_int(value=getattr(attachment, "id", None))
+    discord_message_id = _snowflake_int(value=getattr(message, "id", None))
+    channel_id = _snowflake_int(value=getattr(getattr(message, "channel", None), "id", None))
+    author_id = _snowflake_int(value=getattr(getattr(message, "author", None), "id", None))
+    if (
+        attachment_id is None
+        or discord_message_id is None
+        or channel_id is None
+        or author_id is None
+    ):
+        return None
+    msg_guild = getattr(message, "guild", None)
+    resolved_guild_id = _snowflake_int(value=getattr(msg_guild, "id", None))
+    if resolved_guild_id is None:
+        resolved_guild_id = _snowflake_int(value=guild_id)
+    raw_url = getattr(attachment, "url", "")
+    cdn_url = raw_url.split("?", 1)[0] if isinstance(raw_url, str) else ""
+    raw_created_at = getattr(message, "created_at", None)
+    message_created_at = raw_created_at if isinstance(raw_created_at, datetime) else None
+    return AttachmentArchiveMeta(
+        attachment_id=attachment_id,
+        discord_message_id=discord_message_id,
+        guild_id=resolved_guild_id,
+        channel_id=channel_id,
+        author_id=author_id,
+        is_forwarded=is_forwarded,
+        media_kind=media_kind,
+        filename=attachment.filename,
+        content_type=content_type,
+        cdn_url=cdn_url,
+        message_created_at=message_created_at,
     )
 
 
@@ -200,22 +256,34 @@ class MessageInputBuilder(BaseModel):
             content = f"{content}\n{forwarded}".strip() if content else forwarded
         return shorten_earlier_reply(text=content) if shorten else content
 
-    def collect_attachment_sources(self, message: Message) -> list[AttachmentSource]:
+    def collect_attachment_sources(
+        self, message: Message, guild_id: int | None = None
+    ) -> list[AttachmentSource]:
         """Returns every renderable attachment source classified from `message` and its snapshots.
 
         Performs metadata-only classification with no network I/O, preferring embed `proxy_url`
-        over origin URLs.
+        over origin URLs. Populates `archive_meta` only for human-sent or human-forwarded Discord
+        image and video attachments.
 
         Args:
             message (Message): Message whose attachments, stickers, embeds, and snapshots are
                 inspected.
+            guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
         """
         is_own_message = bool(self.bot.user and message.author.id == self.bot.user.id)
+        archive_message = (
+            message
+            if not is_own_message and not bool(getattr(message.author, "bot", False))
+            else None
+        )
         sources = self._sources_from_parts(
             attachments=list(message.attachments),
             stickers=list(message.stickers),
             embeds=list(message.embeds),
             is_own_message=is_own_message,
+            archive_message=archive_message,
+            guild_id=guild_id,
+            is_forwarded=False,
         )
         # Snapshots carry no author, so is_own_message stays False; stickers live on sticker_items.
         for snapshot in message.snapshots:
@@ -225,16 +293,22 @@ class MessageInputBuilder(BaseModel):
                     stickers=list(snapshot.sticker_items),
                     embeds=list(snapshot.embeds),
                     is_own_message=False,
+                    archive_message=archive_message,
+                    guild_id=guild_id,
+                    is_forwarded=True,
                 )
             )
         return sources
 
-    def _sources_from_parts(
+    def _sources_from_parts(  # noqa: PLR0913 -- classifies one message/snapshot payload plus archive context
         self,
         attachments: list[Attachment],
         stickers: list[StickerItem],
         embeds: list[Embed],
         is_own_message: bool,
+        archive_message: Message | None = None,
+        guild_id: int | None = None,
+        is_forwarded: bool = False,
     ) -> list[AttachmentSource]:
         """Classifies one message or snapshot's attachments, stickers, and embeds into sources."""
         sources: list[AttachmentSource] = []
@@ -246,6 +320,17 @@ class MessageInputBuilder(BaseModel):
             }:
                 continue
             content_type = attachment_mime(attachment=attachment)
+            archive_meta = (
+                _build_archive_meta(
+                    attachment=attachment,
+                    message=archive_message,
+                    content_type=content_type,
+                    guild_id=guild_id,
+                    is_forwarded=is_forwarded,
+                )
+                if archive_message is not None
+                else None
+            )
             sources.append(
                 AttachmentSource(
                     handle=attachment,
@@ -254,6 +339,7 @@ class MessageInputBuilder(BaseModel):
                     cache_key=attachment.id,
                     filename=attachment.filename,
                     size=attachment.size,
+                    archive_meta=archive_meta,
                 )
             )
         for sticker in stickers:
@@ -346,17 +432,23 @@ class MessageInputBuilder(BaseModel):
             )
         return accepted
 
-    def supported_sources(self, message: Message) -> list[AttachmentSource]:
+    def supported_sources(
+        self, message: Message, guild_id: int | None = None
+    ) -> list[AttachmentSource]:
         """Returns the modality- and renderer-accepted attachment sources for `message`, logging skips.
 
         Args:
             message (Message): Message whose attachment sources are classified and filtered.
+            guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
         """
         return self._supported_sources(
-            sources=self.collect_attachment_sources(message=message), message_id=message.id
+            sources=self.collect_attachment_sources(message=message, guild_id=guild_id),
+            message_id=message.id,
         )
 
-    async def get_image_sources_with_mime(self, message: Message) -> list[LoadedMedia]:
+    async def get_image_sources_with_mime(
+        self, message: Message, guild_id: int | None = None
+    ) -> list[LoadedMedia]:
         """Returns downscaled `(bytes, mime_type)` `LoadedMedia` items for `message`'s image sources.
 
         Loads raw pixels directly for image/video generation and editing without applying the
@@ -364,11 +456,14 @@ class MessageInputBuilder(BaseModel):
 
         Args:
             message (Message): Message whose image sources are downloaded and downscaled.
+            guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
         """
         tasks: list[Coroutine[object, object, LoadedMedia]] = []
-        for source in self.collect_attachment_sources(message=message):
+        for source in self.collect_attachment_sources(message=message, guild_id=guild_id):
             if source.kind == "image":
-                tasks.append(load_image_bytes(source=source.handle))
+                tasks.append(
+                    load_image_bytes(source=source.handle, archive_meta=source.archive_meta)
+                )
         loaded = await asyncio.gather(*tasks, return_exceptions=True)
         for item in loaded:
             if isinstance(item, BaseException) and not isinstance(item, Exception):
@@ -384,22 +479,26 @@ class MessageInputBuilder(BaseModel):
         return [item for item in loaded if isinstance(item, LoadedMedia)]
 
     async def get_turn_image_sources(
-        self, message: Message, replied_to: Message | None
+        self, message: Message, replied_to: Message | None, guild_id: int | None = None
     ) -> list[LoadedMedia]:
         """Returns a turn's source images: `message`'s own followed by `replied_to`'s.
 
         Args:
             message (Message): Current message being answered.
             replied_to (Message | None): Referenced message being replied to, or None.
+            guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
         """
         messages = [message] if replied_to is None else [message, replied_to]
         groups = await asyncio.gather(
-            *(self.get_image_sources_with_mime(message=source) for source in messages)
+            *(
+                self.get_image_sources_with_mime(message=source, guild_id=guild_id)
+                for source in messages
+            )
         )
         return [loaded for group in groups for loaded in group]
 
     async def get_turn_video_source(
-        self, message: Message, replied_to: Message | None
+        self, message: Message, replied_to: Message | None, guild_id: int | None = None
     ) -> LoadedMedia | None:
         """Returns the first readable direct video attachment on `message` or `replied_to`, or None.
 
@@ -409,15 +508,20 @@ class MessageInputBuilder(BaseModel):
         Args:
             message (Message): Current message being answered.
             replied_to (Message | None): Referenced message being replied to, or None.
+            guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
         """
         messages = [message] if replied_to is None else [message, replied_to]
         for source_message in messages:
-            for source in self.collect_attachment_sources(message=source_message):
+            for source in self.collect_attachment_sources(
+                message=source_message, guild_id=guild_id
+            ):
                 if source.content_type.startswith("video/") and isinstance(
                     source.handle, Attachment
                 ):
                     try:
-                        return await load_attachment_bytes(attachment=source.handle)
+                        return await load_attachment_bytes(
+                            attachment=source.handle, archive_meta=source.archive_meta
+                        )
                     except Exception as exc:
                         # Broad: a Discord/transport read failure degrades to trying the next clip.
                         logfire.warn(
@@ -613,13 +717,14 @@ class MessageInputBuilder(BaseModel):
             message=message, content=content, parts=markers, has_attachments=bool(sources)
         )
 
-    async def process_single_message(
+    async def process_single_message(  # noqa: PLR0913 -- rendering options and pre-classified sources
         self,
         message: Message,
         text_only: bool = False,
         allow_dead_cache: bool = False,
         shorten: bool = False,
         supported_sources: list[AttachmentSource] | None = None,
+        guild_id: int | None = None,
     ) -> EasyInputMessageParam:
         """Returns `message` rendered as a Responses API input message, degrading to empty text on error.
 
@@ -632,10 +737,11 @@ class MessageInputBuilder(BaseModel):
                 on an earlier bot reply in history only.
             supported_sources (list[AttachmentSource] | None): Pre-classified supported sources for
                 `message` when the caller already classified it, avoiding duplicate skip logs.
+            guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
         """
         try:
             sources = (
-                self.supported_sources(message=message)
+                self.supported_sources(message=message, guild_id=guild_id)
                 if supported_sources is None
                 else supported_sources
             )

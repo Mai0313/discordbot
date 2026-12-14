@@ -29,6 +29,7 @@ from discordbot.cogs.log_msg import cog as log_msg_cog
 from discordbot.services.memory import database as memory_database
 from discordbot.services.economy import database as economy_database
 from discordbot.cogs.parse_facebook.cog import FacebookCogs
+from discordbot.cogs.gen_reply.attachment import archive as attachment_archive
 
 import tests.conftest as root_conftest
 from tests.helpers.source_tree import REPO_ROOT
@@ -90,6 +91,14 @@ def _assert_button_spam_tracker_reset(tmp_path: Path) -> None:
 def _assert_usage_log_isolated(tmp_path: Path) -> None:
     """Checks `usage_log_isolated_dir` redirects default usage writes into `tmp_path`."""
     assert Path(usage_log.default_usage_log_config().directory) == tmp_path / "usage"
+
+
+def _assert_attachment_archive_isolated(tmp_path: Path) -> None:
+    """Checks `attachment_archive_isolated_dir` redirects default archive writes into `tmp_path`."""
+    assert (
+        Path(attachment_archive.default_attachment_archive_config().directory)
+        == tmp_path / "attachments"
+    )
 
 
 def _assert_model_price_mirror_isolated(tmp_path: Path) -> None:
@@ -163,6 +172,7 @@ _AUTOUSE_CHECKS: dict[str, Callable[[Path], None]] = {
     "ban_notice_cooldown_reset": _assert_ban_notice_cooldown_reset,
     "button_spam_tracker_reset": _assert_button_spam_tracker_reset,
     "usage_log_isolated_dir": _assert_usage_log_isolated,
+    "attachment_archive_isolated_dir": _assert_attachment_archive_isolated,
     "model_price_mirror_isolated": _assert_model_price_mirror_isolated,
     "upgraded_sections_reset": _assert_upgraded_sections_reset,
     "git_environment_isolated": _assert_git_environment_isolated,

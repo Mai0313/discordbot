@@ -561,10 +561,12 @@ async def test_render_history_survives_a_message_the_collector_chokes_on(
     # setattr of anything that is not one of its fields.
     collect = MessageInputBuilder.collect_attachment_sources
 
-    def explode(self: MessageInputBuilder, message: Message) -> object:
+    def explode(
+        self: MessageInputBuilder, message: Message, guild_id: int | None = None
+    ) -> object:
         if message.id == posts[0].id:
             raise RuntimeError("unexpected nextcord shape")
-        return collect(self, message=message)
+        return collect(self, message=message, guild_id=guild_id)
 
     monkeypatch.setattr(MessageInputBuilder, "collect_attachment_sources", explode)
 
@@ -1104,8 +1106,8 @@ async def test_get_image_sources_with_mime_propagates_cancellation(
         FakeAttachment(filename="a.png", content_type="image/png", attachment_id=1)
     ]
 
-    async def cancelled(source: object) -> object:
-        del source
+    async def cancelled(source: object, archive_meta: object = None) -> object:
+        del source, archive_meta
         raise asyncio.CancelledError
 
     monkeypatch.setattr("discordbot.cogs.gen_reply.input.load_image_bytes", cancelled)

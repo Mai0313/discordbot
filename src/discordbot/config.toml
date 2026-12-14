@@ -14,6 +14,13 @@ level = "debug"
 enabled = true
 directory = "./data/usage"
 
+[global.attachment_archive]
+# Local content-addressed archive of AI-seen Discord image and video attachments (indexed in reply.db).
+enabled = true
+directory = "./data/attachments"
+archive_images = true
+archive_videos = true
+
 [global.memory]
 # Commit memory changes to ./data/memories/.git when an operator initialized a git repo there.
 git_enabled = true

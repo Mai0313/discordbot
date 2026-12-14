@@ -593,8 +593,9 @@ def accept_image_uploads(
     """
     fetched: list[str] = []
 
-    async def load_image_bytes(source: object) -> LoadedMedia:
+    async def load_image_bytes(source: object, archive_meta: object = None) -> LoadedMedia:
         """Pretends the CDN answered, unless this source is one it refuses."""
+        del archive_meta
         source_key = str(source)
         fetched.append(source_key)
         if refused is not None and refused(source_key):

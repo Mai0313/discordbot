@@ -294,6 +294,21 @@ def usage_log_isolated_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
 
 
 @pytest.fixture(autouse=True)
+def attachment_archive_isolated_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Points local AI-seen attachment archive writes at a throwaway directory.
+
+    Autouse because attachment loaders archive human image and video attachments best-effort on
+    first read, so any test exercising `gen_reply` attachment loading would otherwise write blobs
+    into the live `data/attachments` directory.
+    """
+    archive_dir = tmp_path / "attachments"
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.attachment.archive._DEFAULT_ARCHIVE_DIR_OVERRIDE", archive_dir
+    )
+    return archive_dir
+
+
+@pytest.fixture(autouse=True)
 def card_images_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fails every expansion card image download, so a card keeps linking its images.
 
