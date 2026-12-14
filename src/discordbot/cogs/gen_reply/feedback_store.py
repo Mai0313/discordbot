@@ -36,7 +36,7 @@ FeedbackVote = Literal["up", "down"]
 DownvoteReasonTag = Literal["off_topic", "inaccurate", "tone", "verbose", "other"]
 FeedbackReasonTag = DownvoteReasonTag | Literal["regen"]
 ReplyRoute = Literal["QA", "IMAGE", "VIDEO"]
-ReplySurface = Literal["gateway", "ask"]
+ReplySurface = Literal["gateway", "ask", "scheduled"]
 FeedbackAction = Literal["set", "change", "clear"]
 FAILURE_ERROR_MESSAGE_MAX_CHARS = 1000
 
@@ -487,7 +487,7 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
         guild_id (int | None): Guild id from the turn surface, or None in a DM.
         channel_id (int): Channel id where the turn ran.
         author_id (int): Discord user id who asked the prompt.
-        surface (ReplySurface): `"gateway"` or `"ask"`.
+        surface (ReplySurface): `"gateway"`, `"ask"`, or `"scheduled"`.
         route (ReplyRoute): `"QA"`, `"IMAGE"`, or `"VIDEO"`.
         model (str): Actual model name (post-fallback for QA; media generator for IMAGE/VIDEO).
         effort (str): Reasoning effort string, or empty for non-reasoning media routes.
@@ -606,7 +606,7 @@ async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full tu
         guild_id (int | None): Guild id from the turn surface, or None in a DM.
         channel_id (int): Channel id where the turn ran.
         author_id (int): Discord user id who asked the prompt.
-        surface (ReplySurface): `"gateway"` or `"ask"`.
+        surface (ReplySurface): `"gateway"`, `"ask"`, or `"scheduled"`.
         streaming (bool): Whether live answer streaming was enabled for the turn.
         error_type (str): Exception class name of the unhandled failure.
         error_message (str): Raw exception string; truncated to `FAILURE_ERROR_MESSAGE_MAX_CHARS`.

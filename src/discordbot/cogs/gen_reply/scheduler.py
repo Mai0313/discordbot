@@ -1,0 +1,479 @@
+"""Background scheduler, synthetic scheduled-turn builder, and status-footer formatter.
+
+Drives due `scheduled_task` rows through the full QA reply pipeline while enforcing `ai_ban`,
+guild membership and channel permissions, downtime catch-up rules, and `403`/`404` auto-stops.
+"""
+
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+import asyncio
+from datetime import datetime
+from collections.abc import Sequence
+
+import logfire
+from nextcord import (
+    User,
+    Member,
+    Thread,
+    Message,
+    NotFound,
+    Forbidden,
+    HTTPException,
+    ClientException,
+)
+from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
+from nextcord.ext import commands
+from nextcord.utils import time_snowflake
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from discordbot.typings.llm import LLMConfig
+from discordbot.utils.ai_ban import check_ai_access_denial
+from discordbot.utils.timezone import as_taipei, database_now
+from discordbot.utils.asyncio_locks import LoopLocalRegistry, spawn_tracked
+from discordbot.utils.discord_errors import report_discord_failure
+from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
+from discordbot.cogs.gen_reply.status_marks import SCHEDULE_EMOJI
+from discordbot.cogs.gen_reply.schedule_spec import (
+    ONCE_DELAY_NOTICE_SECONDS,
+    ONCE_CATCHUP_WINDOW_SECONDS,
+    OnceSchedule,
+    compute_next_run,
+    format_taipei_short,
+    format_schedule_english,
+)
+from discordbot.cogs.gen_reply.schedule_store import (
+    ScheduledTask,
+    ScheduleStatus,
+    ScheduleOpOutcome,
+    list_due_schedules,
+    stop_schedule_by_system,
+    update_schedule_after_fire,
+)
+from discordbot.cogs.gen_reply.research_bridge import in_active_research_thread
+
+if TYPE_CHECKING:
+    from nextcord.abc import MessageableChannel
+    from nextcord.types.message import Message as MessagePayload
+
+# Polling cadence for `ReplyGeneratorCogs.scheduler_task` (seconds).
+SCHEDULER_POLL_INTERVAL_SECONDS: Final[int] = 15
+
+
+class ScheduledTurnRunner(Protocol):
+    """Callback executing one scheduled task through `ReplyGeneratorCogs`."""
+
+    async def __call__(self, surface: TurnSurface, content: str, task_id: int) -> None: ...
+
+
+def format_schedule_outcomes_note(outcomes: Sequence[ScheduleOpOutcome]) -> str:
+    """Formats inline schedule operation outcomes as `-# ⏰ ...` subtext lines.
+
+    Every line begins with `-# ⏰ ` so `utils/llm_transcript.py::USAGE_FOOTER_RE` strips the whole
+    block cleanly before later turns re-read assistant history.
+
+    Args:
+        outcomes (Sequence[ScheduleOpOutcome]): Ordered results from `apply_schedule_batch`.
+    """
+    lines: list[str] = []
+    for outcome in outcomes:
+        if not outcome.ok:
+            lines.append(f"-# {SCHEDULE_EMOJI} 排程操作失敗：{outcome.error_reason}")
+            continue
+        if outcome.action == "create":
+            if outcome.schedule_label.startswith("單次") or outcome.next_run_at is None:
+                lines.append(
+                    f"-# {SCHEDULE_EMOJI} 已排程 #{outcome.task_id}（{outcome.schedule_label}）"
+                )
+            else:
+                next_str = format_taipei_short(dt=outcome.next_run_at)
+                lines.append(
+                    f"-# {SCHEDULE_EMOJI} 已排程 #{outcome.task_id}（{outcome.schedule_label}，下次 {next_str}）"
+                )
+        elif outcome.action == "resume":
+            if outcome.next_run_at is None:
+                lines.append(
+                    f"-# {SCHEDULE_EMOJI} 已恢復排程 #{outcome.task_id}（{outcome.schedule_label}）"
+                )
+            else:
+                next_str = format_taipei_short(dt=outcome.next_run_at)
+                lines.append(
+                    f"-# {SCHEDULE_EMOJI} 已恢復排程 #{outcome.task_id}（{outcome.schedule_label}，下次 {next_str}）"
+                )
+        elif outcome.action == "stop":
+            lines.append(f"-# {SCHEDULE_EMOJI} 已暫停排程 #{outcome.task_id}")
+        else:
+            lines.append(f"-# {SCHEDULE_EMOJI} 已刪除排程 #{outcome.task_id}")
+    return "\n".join(lines)
+
+
+def build_scheduled_message(
+    bot: commands.Bot, channel: object, author: User | Member, prompt: str, now: datetime
+) -> Message:
+    """Synthesizes a `nextcord.Message` representing one scheduled trigger for `ReplyPipeline`.
+
+    Stamps `id` via `time_snowflake(dt=now, high=True)` so `Message.created_at` matches `now` and
+    `channel.history(limit=..., before=message)` paginates cleanly in nextcord.
+
+    Args:
+        bot (commands.Bot): Bot owning the Discord connection state.
+        channel (object): Target Discord channel (`TextChannel`, `Thread`, or `DMChannel`).
+        author (User | Member): Resolved task owner (`Member` in guilds, `User` in DMs).
+        prompt (str): Standalone task prompt stored on the schedule.
+        now (datetime): Trigger wall-clock timestamp.
+    """
+    message_id = time_snowflake(dt=now, high=True)
+    channel_id = getattr(channel, "id", 0)
+    payload: dict[str, Any] = {
+        "id": str(message_id),
+        "channel_id": str(channel_id),
+        "content": prompt,
+        "edited_timestamp": None,
+        "type": 0,
+        "pinned": False,
+        "mention_everyone": False,
+        "tts": False,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+    }
+    guild = getattr(channel, "guild", None)
+    if guild is not None:
+        payload["guild_id"] = str(guild.id)
+    message = Message(
+        state=bot._connection,  # noqa: SLF001 -- mirrors ask_message.py synthesis over the live connection state
+        channel=cast("MessageableChannel", channel),
+        data=cast("MessagePayload", payload),
+    )
+    message.author = author
+    return message
+
+
+class TaskScheduler(BaseModel):
+    """Polls due `scheduled_task` rows and dispatches them through the full QA pipeline."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    bot: SkipValidation[commands.Bot] = Field(
+        ..., description="Discord bot used to resolve target guilds, channels, members, and DMs."
+    )
+    config: LLMConfig = Field(
+        ..., description="Runtime LLM config checked for `schedules_enabled` and `ai_ban` gates."
+    )
+    run_scheduled_turn: SkipValidation[ScheduledTurnRunner] = Field(
+        ..., description="Callback executing one scheduled `TurnSurface` through the QA pipeline."
+    )
+    engine: SkipValidation[AsyncEngine | None] = Field(
+        default=None, description="Optional SQLite engine override for isolated tests."
+    )
+
+    _in_flight: LoopLocalRegistry[int, bool] = PrivateAttr(default_factory=LoopLocalRegistry)
+    _tasks: set[asyncio.Task[None]] = PrivateAttr(default_factory=set)
+
+    async def poll_once(self, now: datetime | None = None, await_tasks: bool = False) -> int:
+        """Polls due schedules once and dispatches every eligible task not already in flight.
+
+        Args:
+            now (datetime | None): Reference timestamp (defaults to current Asia/Taipei time).
+            await_tasks (bool): When True, awaits dispatched tasks before returning (for tests).
+
+        Returns:
+            int: Number of due tasks dispatched during this poll.
+        """
+        if not self.config.schedules_enabled:
+            return 0
+        now_taipei = as_taipei(dt=now) if now is not None else database_now()
+        due_tasks = await list_due_schedules(now=now_taipei, engine=self.engine)
+        dispatched = 0
+        pending: list[asyncio.Task[None]] = []
+        for task in due_tasks:
+            if self._in_flight.get(key=task.id):
+                continue
+            self._in_flight.set(key=task.id, value=True)
+            dispatched += 1
+            if await_tasks:
+                pending.append(
+                    asyncio.create_task(
+                        coro=self._run_guarded(task=task, now=now_taipei),
+                        name=f"scheduled-task-{task.id}",
+                    )
+                )
+            else:
+                spawn_tracked(
+                    coro=self._run_guarded(task=task, now=now_taipei),
+                    tasks=self._tasks,
+                    name=f"scheduled-task-{task.id}",
+                )
+        if pending:
+            await asyncio.gather(*pending)
+        return dispatched
+
+    async def _run_guarded(self, task: ScheduledTask, now: datetime) -> None:
+        """Processes `task` and always releases its in-flight guard."""
+        try:
+            await self._process_due_task(task=task, now=now)
+        finally:
+            self._in_flight.pop(key=task.id)
+
+    async def _member_can_post_in_guild_channel(
+        self, channel: object, member: Member
+    ) -> bool | None:
+        """Returns whether `member` can view and post in `channel`, or None on unresolvable parent."""
+        if isinstance(channel, Thread):
+            parent: object | None = channel.parent
+            if parent is None and channel.parent_id is not None:
+                parent = self.bot.get_channel(channel.parent_id)
+                if parent is None:
+                    parent = await self.bot.fetch_channel(channel.parent_id)
+            perm_target: object = parent if parent is not None else channel
+            permissions_for = getattr(perm_target, "permissions_for", None)
+            if permissions_for is None:
+                return None
+            try:
+                perms = permissions_for(member)
+            except ClientException:
+                return None
+            return bool(
+                perms.view_channel
+                and perms.send_messages_in_threads
+                and (not channel.locked or perms.manage_threads)
+            )
+        permissions_for = getattr(channel, "permissions_for", None)
+        if permissions_for is None:
+            return None
+        try:
+            perms = permissions_for(member)
+        except ClientException:
+            return None
+        return bool(perms.view_channel and perms.send_messages)
+
+    async def _resolve_guild_target(
+        self, task: ScheduledTask, now: datetime
+    ) -> tuple[object, User | Member, int | None, bool] | None:
+        """Resolves guild channel, member, and permissions; defers on outage, auto-stops on revoke."""
+        channel = self.bot.get_channel(task.channel_id)
+        if channel is None:
+            channel = await self.bot.fetch_channel(task.channel_id)
+        guild = getattr(channel, "guild", None) or (
+            self.bot.get_guild(task.guild_id) if task.guild_id is not None else None
+        )
+        if (
+            guild is None
+            or not hasattr(guild, "get_member")
+            or getattr(guild, "unavailable", False)
+        ):
+            # Transient reconnect or Discord guild outage (`fetch_channel` attaches a bare
+            # `nextcord.Object`): defer without permanently stopping the schedule.
+            logfire.warn(
+                "gen_reply scheduled task deferred: guild unavailable or uncached",
+                task_id=task.id,
+                user_id=task.user_id,
+                guild_id=task.guild_id,
+                channel_id=task.channel_id,
+            )
+            return None
+        if guild.id != task.guild_id:
+            logfire.warn(
+                "gen_reply scheduled task auto-stopped: guild mismatch",
+                task_id=task.id,
+                user_id=task.user_id,
+                guild_id=task.guild_id,
+                channel_id=task.channel_id,
+            )
+            await stop_schedule_by_system(
+                task_id=task.id, status="stopped", updated_at=now, engine=self.engine
+            )
+            return None
+        member = guild.get_member(task.user_id)
+        if member is None:
+            member = await guild.fetch_member(task.user_id)
+        allowed = await self._member_can_post_in_guild_channel(channel=channel, member=member)
+        if allowed is None:
+            logfire.warn(
+                "gen_reply scheduled task auto-stopped: target channel lacks permission checks",
+                task_id=task.id,
+                user_id=task.user_id,
+                guild_id=task.guild_id,
+                channel_id=task.channel_id,
+            )
+            await stop_schedule_by_system(
+                task_id=task.id, status="stopped", updated_at=now, engine=self.engine
+            )
+            return None
+        if not allowed:
+            logfire.warn(
+                "gen_reply scheduled task auto-stopped: owner lost channel permissions",
+                task_id=task.id,
+                user_id=task.user_id,
+                guild_id=task.guild_id,
+                channel_id=task.channel_id,
+            )
+            await stop_schedule_by_system(
+                task_id=task.id, status="stopped", updated_at=now, engine=self.engine
+            )
+            return None
+        return channel, member, guild.id, False
+
+    async def _resolve_target(
+        self, task: ScheduledTask, now: datetime
+    ) -> tuple[object, User | Member, int | None, bool] | None:
+        """Resolves `(channel, author, guild_id, is_direct_message)` or auto-stops on 403/404."""
+        try:
+            if task.guild_id is not None:
+                return await self._resolve_guild_target(task=task, now=now)
+            user = self.bot.get_user(task.user_id)
+            if user is None:
+                user = await self.bot.fetch_user(task.user_id)
+            dm_channel = user.dm_channel or await user.create_dm()
+            return dm_channel, user, None, True
+        except (Forbidden, NotFound) as exc:
+            report_discord_failure(
+                error=exc,
+                not_found_message="gen_reply scheduled task target not found; auto-stopping",
+                not_found_level="warn",
+                not_found_exc_info=False,
+                forbidden_message="gen_reply scheduled task missing access; auto-stopping",
+                other_message="gen_reply scheduled task target resolution failed",
+                task_id=task.id,
+                user_id=task.user_id,
+                guild_id=task.guild_id,
+                channel_id=task.channel_id,
+            )
+            await stop_schedule_by_system(
+                task_id=task.id, status="stopped", updated_at=now, engine=self.engine
+            )
+            return None
+        except HTTPException as exc:
+            logfire.warn(
+                "gen_reply scheduled task target lookup hit transient Discord error",
+                task_id=task.id,
+                user_id=task.user_id,
+                guild_id=task.guild_id,
+                channel_id=task.channel_id,
+                status=exc.status,
+                code=exc.code,
+                _exc_info=exc,
+            )
+            return None
+
+    async def _process_due_task(self, task: ScheduledTask, now: datetime) -> None:
+        """Applies staleness, research-thread, ban, permission, and claim checks before firing."""
+        due_at = task.next_run_at or now
+        if (
+            isinstance(task.spec, OnceSchedule)
+            and (now - due_at).total_seconds() > ONCE_CATCHUP_WINDOW_SECONDS
+        ):
+            await stop_schedule_by_system(
+                task_id=task.id, status="completed", updated_at=now, engine=self.engine
+            )
+            logfire.info(
+                "gen_reply stale one-shot schedule expired without firing",
+                task_id=task.id,
+                user_id=task.user_id,
+                scheduled_for=due_at.isoformat(timespec="seconds"),
+            )
+            return
+
+        if in_active_research_thread(bot=self.bot, channel_id=task.channel_id):
+            logfire.debug(
+                "gen_reply scheduled task deferred: active research thread",
+                task_id=task.id,
+                channel_id=task.channel_id,
+            )
+            return
+
+        denial = await check_ai_access_denial(user_id=task.user_id, config=self.config)
+        if denial is not None:
+            if denial.kind == "ban" or isinstance(task.spec, OnceSchedule):
+                await stop_schedule_by_system(
+                    task_id=task.id, status="stopped", updated_at=now, engine=self.engine
+                )
+                logfire.info(
+                    "gen_reply scheduled task stopped due to active AI restriction",
+                    task_id=task.id,
+                    user_id=task.user_id,
+                    restriction=denial.kind,
+                )
+            else:
+                next_future = compute_next_run(spec=task.spec, after=now)
+                next_status: ScheduleStatus = "active" if next_future is not None else "completed"
+                await update_schedule_after_fire(
+                    task_id=task.id,
+                    status=next_status,
+                    next_run_at=next_future,
+                    last_run_at=None,
+                    run_count=task.run_count,
+                    updated_at=now,
+                    engine=self.engine,
+                )
+                logfire.info(
+                    "gen_reply recurring scheduled task skipped due to active cooldown",
+                    task_id=task.id,
+                    user_id=task.user_id,
+                    next_run_at=(
+                        next_future.isoformat(timespec="seconds")
+                        if next_future is not None
+                        else None
+                    ),
+                )
+            return
+
+        resolved = await self._resolve_target(task=task, now=now)
+        if resolved is None:
+            return
+        channel, author, guild_id, is_direct_message = resolved
+
+        next_run_count = task.run_count + 1
+        if isinstance(task.spec, OnceSchedule):
+            post_status: ScheduleStatus = "completed"
+            post_next_run: datetime | None = None
+        elif task.spec.max_runs is not None and next_run_count >= task.spec.max_runs:
+            post_status = "completed"
+            post_next_run = None
+        else:
+            post_next_run = compute_next_run(spec=task.spec, after=now)
+            post_status = "active" if post_next_run is not None else "completed"
+
+        claimed = await update_schedule_after_fire(
+            task_id=task.id,
+            status=post_status,
+            next_run_at=post_next_run,
+            last_run_at=now,
+            run_count=next_run_count,
+            updated_at=now,
+            engine=self.engine,
+        )
+        if not claimed:
+            return
+
+        delayed = (
+            isinstance(task.spec, OnceSchedule)
+            and (now - due_at).total_seconds() > ONCE_DELAY_NOTICE_SECONDS
+        )
+        trigger = ScheduledTurnTrigger(
+            task_id=task.id,
+            owner_id=task.user_id,
+            schedule_summary=format_schedule_english(spec=task.spec),
+            scheduled_for=due_at,
+            delayed=delayed,
+        )
+        synthetic_message = build_scheduled_message(
+            bot=self.bot, channel=channel, author=author, prompt=task.prompt, now=now
+        )
+        surface = TurnSurface.for_scheduled(
+            message=synthetic_message,
+            trigger=trigger,
+            guild_id=guild_id,
+            is_direct_message=is_direct_message,
+        )
+        logfire.info(
+            "gen_reply scheduled task firing",
+            task_id=task.id,
+            user_id=task.user_id,
+            guild_id=guild_id,
+            channel_id=getattr(channel, "id", task.channel_id),
+            run_count=next_run_count,
+            delayed=delayed,
+            prompt_chars=len(task.prompt),
+            next_status=post_status,
+        )
+        await self.run_scheduled_turn(surface=surface, content=task.prompt, task_id=task.id)

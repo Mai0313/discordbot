@@ -8,6 +8,8 @@ In plain language, I produce media when the moment calls for it: speak a line al
 
 I learn personal preferences and server community memory (📖 shows recalled memory); ask me to remember (personal or public-channel server notes) or forget wrong items (✏️ or 🩹 marks updates). Partial stops (filter or token limit) keep written text and note why.
 
+In normal server mentions or DMs (not `/ask`), ask me in plain language to set one-time or recurring reminders and tasks in `Asia/Taipei` time (up to 3 active per user; minimum 1-hour interval; pause, resume, modify, or delete your own schedules anytime; ⏰ marks schedule updates).
+
 Replies include 👍 and 👎 feedback buttons (👎 takes an optional private reason). Normal server and DM text replies (not `/ask`, image, or video) also carry 🔄 to regenerate the answer in place.
 
 Operator-banned accounts get a refusal notice instead of AI replies or feedback; only the operator can lift a ban. Spam, disruption, or button abuse can trigger a temporary AI cooldown with a cooldown notice.

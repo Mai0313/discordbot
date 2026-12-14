@@ -25,10 +25,11 @@ MUSIC_EMOJI: Final[str] = "🎵"
 TIMEOUT_HINT_EMOJI: Final[str] = "⏱️"
 DROPPED_HINT_EMOJI: Final[str] = "⚠️"
 
-# Memory footnote symbols; utils/llm_transcript.py::USAGE_FOOTER_RE matches write and forget too.
+# Memory and schedule footnote symbols; utils/llm_transcript.py::USAGE_FOOTER_RE matches them too.
 MEMORY_READ_EMOJI: Final[str] = "📖"
 MEMORY_WRITE_EMOJI: Final[str] = "✏️"
 MEMORY_FORGET_EMOJI: Final[str] = "🩹"
+SCHEDULE_EMOJI: Final[str] = "⏰"
 
 __all__ = [
     "ANSWER_EMOJI",
@@ -42,6 +43,7 @@ __all__ = [
     "MEMORY_WRITE_EMOJI",
     "MUSIC_EMOJI",
     "ROUTING_EMOJI",
+    "SCHEDULE_EMOJI",
     "TIMEOUT_HINT_EMOJI",
     "VIDEO_EMOJI",
     "VOICE_EMOJI",

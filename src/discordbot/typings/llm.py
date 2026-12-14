@@ -115,6 +115,16 @@ class LLMConfig(BaseModel):
             "persisting or enforcing cooldowns."
         ),
     )
+    schedules_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether inline scheduled tasks (`<set-schedule>`, `<stop-schedule>`, "
+            "`<remove-schedule>`) are offered in QA replies and executed by the background "
+            "scheduler; when false schedule tag instructions, turn-context schedule summaries, "
+            "marker writes, and background task dispatch are all skipped while schedule tags "
+            "remain stripped silently."
+        ),
+    )
     cooldown_seconds: int = Field(
         default=DEFAULT_COOLDOWN_SECONDS,
         ge=1,
@@ -192,6 +202,7 @@ class LLMConfig(BaseModel):
             "feedback_enabled": reply.feedback_enabled,
             "feedback_context_enabled": reply.feedback_context_enabled,
             "cooldown_enabled": reply.cooldown_enabled,
+            "schedules_enabled": reply.schedules_enabled,
             "cooldown_seconds": reply.cooldown_seconds,
             "cooldown_notice": reply.cooldown_notice,
             "file_api_enabled": reply.file_api_enabled,

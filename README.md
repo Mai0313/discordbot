@@ -28,7 +28,7 @@ Ask it to animate that same picture and it returns a short video.
 
 ```mermaid
 flowchart TD
-    U(["@mention · DM · /ask"]) --> UP & RT & CX
+    U(["@mention · DM · /ask · schedule"]) --> UP & RT & CX
 
     UP["Upload attachments"]
     RT["Route + effort + tools + recall"]
@@ -40,7 +40,7 @@ flowchart TD
     LF --> Y{"Asking about a<br/>linked YouTube video?"}
     Y -->|yes| YT["Interactions stream:<br/>Gemini watches the video"]
     Y -->|no| QS["Responses stream"]
-    YT & QS --> Q2["Inline markers:<br/>voice · image · music<br/>video · research · memory"]
+    YT & QS --> Q2["Inline markers:<br/>voice · image · music<br/>video · research · memory · schedule"]
 
     R -->|IMAGE| I1["Refine the prompt,<br/>render or edit the image"]
     I1 --> I2["Send it,<br/>then reply in character"]
@@ -51,6 +51,8 @@ flowchart TD
     Q2 & I2 & V3 --> OUT(["Reply on screen<br/>👍 · 👎 · 🔄"])
     Q2 -.->|"memory marker"| MM["Background: memory review"]
     Q2 -.->|"research marker"| DR["Deep research thread"]
+    Q2 -.->|"schedule marker"| SC["Background: scheduler loop"]
+    SC -.->|"due (QA)"| U
     OUT -.->|"🔄 regen (QA)"| U
 
     classDef proxy fill:#12607a,stroke:#12607a,color:#ffffff

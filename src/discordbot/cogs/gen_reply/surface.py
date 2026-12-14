@@ -6,7 +6,8 @@ dropped-media emojis for `take_hints` instead. `send_or_unparented` handles the 
 fallback, accepting fresh-file factories or rewinding seekable `nextcord.File` payloads on retry.
 """
 
-from typing import Any
+from typing import Any, Literal
+from datetime import datetime
 from collections.abc import Callable
 
 import logfire
@@ -30,6 +31,31 @@ from discordbot.utils.reactions import ReactionStatusChain, update_reaction
 from discordbot.typings.timeouts import INTERACTION_DELIVERY_MARGIN_SECONDS
 from discordbot.utils.discord_errors import is_reply_target_gone
 from discordbot.cogs.gen_reply.ask_message import build_ask_message
+
+TurnSurfaceKind = Literal["gateway", "ask", "scheduled"]
+
+
+class ScheduledTurnTrigger(BaseModel):
+    """Metadata describing the scheduled task that triggered a proactive QA turn."""
+
+    model_config = ConfigDict(frozen=True)
+
+    task_id: int = Field(..., description="Primary key of the triggered `scheduled_task` row.")
+    owner_id: int = Field(..., description="Discord user ID who owns the scheduled task.")
+    schedule_summary: str = Field(
+        ..., description="Concise English description of the task's timing specification."
+    )
+    scheduled_for: datetime = Field(
+        ..., description="Originally scheduled Asia/Taipei execution timestamp for this firing."
+    )
+    delayed: bool = Field(
+        default=False,
+        description=(
+            "True when a one-shot task fired late during downtime recovery and the model should "
+            "briefly note the delay."
+        ),
+    )
+
 
 # Discord caps user-installed app follow-up POSTs at 5 per interaction outside bot guilds;
 # editing the original response or existing follow-ups is uncapped.
@@ -85,11 +111,29 @@ class TurnSurface(BaseModel):
     is_direct_message: bool = Field(
         default=False, description="Whether this is a 1:1 DM between the author and the bot."
     )
+    scheduled_trigger: ScheduledTurnTrigger | None = Field(
+        default=None,
+        description="Scheduled-task metadata when this turn was triggered by the background scheduler.",
+    )
 
     # First /ask send edits the deferred response; later sends consume follow-up slots.
     _original_consumed: bool = PrivateAttr(default=False)
     _followups_spent: int = PrivateAttr(default=0)
     _hints: list[str] = PrivateAttr(default_factory=list)
+
+    @property
+    def is_scheduled(self) -> bool:
+        """Returns whether this turn was triggered by the background scheduler."""
+        return self.scheduled_trigger is not None
+
+    @property
+    def kind(self) -> TurnSurfaceKind:
+        """Returns the normalized surface category (`gateway`, `ask`, or `scheduled`)."""
+        if self.interaction is not None:
+            return "ask"
+        if self.scheduled_trigger is not None:
+            return "scheduled"
+        return "gateway"
 
     def answer_capacity(self, has_landed_reply: bool) -> int | None:
         """Returns how many messages one answer may occupy on this surface, or None when unbounded.
@@ -156,6 +200,37 @@ class TurnSurface(BaseModel):
             is_direct_message=interaction.context is InteractionContextType.bot_dm,
         )
 
+    @classmethod
+    def for_scheduled(
+        cls,
+        message: Message,
+        trigger: ScheduledTurnTrigger,
+        guild_id: int | None,
+        is_direct_message: bool,
+    ) -> "TurnSurface":
+        """Returns a scheduler-triggered `TurnSurface` backed by a synthesized source message.
+
+        Args:
+            message (Message): Synthesized source message carrying the real channel and author.
+            trigger (ScheduledTurnTrigger): Trigger metadata for `Current Turn Context`.
+            guild_id (int | None): Guild ID where the task fires, or None in a 1:1 DM.
+            is_direct_message (bool): Whether the target channel is a 1:1 DM with the task owner.
+        """
+        return cls(
+            message=message,
+            guild_id=guild_id,
+            is_direct_message=is_direct_message,
+            scheduled_trigger=trigger,
+        )
+
+    def _effective_allowed_mentions(
+        self, allowed_mentions: AllowedMentions | None
+    ) -> AllowedMentions | None:
+        """Restricts scheduled sends to user mentions only so `@everyone`/roles cannot fire."""
+        if allowed_mentions is not None or not self.is_scheduled:
+            return allowed_mentions
+        return AllowedMentions(everyone=False, roles=False, users=True)
+
     async def send(  # noqa: PLR0913 -- mirrors Discord send/edit fields
         self,
         content: str | None = None,
@@ -165,7 +240,7 @@ class TurnSurface(BaseModel):
         allowed_mentions: AllowedMentions | None = None,
         view: View | None = None,
     ) -> Message:
-        """Returns the sent message, replying to `message` on the gateway or editing/following up on `/ask`.
+        """Returns the sent message, replying on gateway, posting unparented on scheduled, or editing/following up on `/ask`.
 
         Args:
             content (str | None): Message text content.
@@ -180,9 +255,11 @@ class TurnSurface(BaseModel):
             embed=embed,
             file=file,
             files=files,
-            allowed_mentions=allowed_mentions,
+            allowed_mentions=self._effective_allowed_mentions(allowed_mentions=allowed_mentions),
             view=view,
         )
+        if self.is_scheduled:
+            return await self.message.channel.send(**payload)
         if self.interaction is None:
             return await self.message.reply(**payload)
         if not self._original_consumed:
@@ -219,7 +296,7 @@ class TurnSurface(BaseModel):
             embed=embed,
             file=file,
             files=files,
-            allowed_mentions=allowed_mentions,
+            allowed_mentions=self._effective_allowed_mentions(allowed_mentions=allowed_mentions),
             view=view,
         )
         if self.interaction is not None:
@@ -297,7 +374,7 @@ class TurnSurface(BaseModel):
             embed=None,
             file=None,
             files=None,
-            allowed_mentions=allowed_mentions,
+            allowed_mentions=self._effective_allowed_mentions(allowed_mentions=allowed_mentions),
             view=view,
         )
         if self.interaction is None:
@@ -322,35 +399,38 @@ class TurnSurface(BaseModel):
         return history
 
     def status_chain(self, bot_user: ClientUser | None) -> ReactionStatusChain:
-        """Returns the turn's status-reaction chain, disabled when running on `/ask`.
+        """Returns the turn's status-reaction chain, enabled only on real gateway messages.
 
         Args:
             bot_user (ClientUser | None): The bot's own user for removing prior status reactions.
         """
         return ReactionStatusChain(
-            message=self.message, bot_user=bot_user, enabled=self.interaction is None
+            message=self.message, bot_user=bot_user, enabled=self.kind == "gateway"
         )
 
     async def mark(self, emoji: str) -> None:
         """Adds a status or provenance reaction `emoji` to `message` on the gateway path.
 
-        No-op on `/ask`, where the synthesized message does not exist on Discord.
+        No-op on `/ask` and scheduled turns, where the synthesized message does not exist on Discord.
 
         Args:
             emoji (str): Reaction emoji to add.
         """
-        if self.interaction is not None:
+        if self.kind != "gateway":
             return
         await update_reaction(message=self.message, bot_user=None, emoji=emoji)
 
     async def hint(self, emoji: str) -> None:
         """Records a best-effort dropped-media hint `emoji` as a reaction or queued `/ask` subtext.
 
-        Reacts on `message` on the gateway path, and queues `emoji` for `take_hints` on `/ask`.
+        Reacts on `message` on the gateway path, queues `emoji` for `take_hints` on `/ask`, and
+        no-ops on scheduled turns where no source message exists.
 
         Args:
             emoji (str): Hint emoji to record.
         """
+        if self.is_scheduled:
+            return
         if self.interaction is None:
             await update_reaction(message=self.message, bot_user=None, emoji=emoji)
             return

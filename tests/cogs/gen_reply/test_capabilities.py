@@ -77,6 +77,11 @@ def _added_words(before: str, after: str) -> list[str]:
     argvalues=[
         ({"feedback_enabled": False}, ("feedback buttons", "regenerate the answer"), False),
         ({"cooldown_enabled": False}, ("temporary AI cooldown", "cooldown notice"), False),
+        (
+            {"schedules_enabled": False},
+            ("recurring reminders and tasks", "minimum 1-hour interval"),
+            False,
+        ),
         ({"file_api_enabled": False}, ("to watch it and answer",), True),
         (
             {"gemini_api_key": ""},
@@ -91,7 +96,7 @@ def _added_words(before: str, after: str) -> list[str]:
             True,
         ),
     ],
-    ids=["feedback", "cooldown", "file-api", "keyless"],
+    ids=["feedback", "cooldown", "schedules", "file-api", "keyless"],
 )
 def test_capabilities_block_drops_each_promise_its_switch_turns_off(
     switched_off: dict[str, object], promises: tuple[str, ...], says_instead: bool

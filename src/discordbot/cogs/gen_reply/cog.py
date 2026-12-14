@@ -20,6 +20,7 @@ from nextcord import (
     Locale,
     Message,
     NotFound,
+    Forbidden,
     Attachment,
     Interaction,
     SlashOption,
@@ -55,6 +56,7 @@ from discordbot.cogs.gen_reply.answer import RegenOptions
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
+from discordbot.cogs.gen_reply.scheduler import SCHEDULER_POLL_INTERVAL_SECONDS, TaskScheduler
 from discordbot.services.memory.pipeline import resume_after_restart
 from discordbot.cogs.gen_reply.turn_state import (
     TurnDiagnostics,
@@ -66,6 +68,7 @@ from discordbot.cogs.gen_reply.status_marks import FAILED_EMOJI, EMPTY_PROMPT_EM
 from discordbot.services.memory.git_history import memory_git
 from discordbot.cogs.gen_reply.feedback_store import record_reply_failure
 from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView
+from discordbot.cogs.gen_reply.schedule_store import stop_schedule_by_system
 from discordbot.cogs.gen_reply.research_bridge import in_active_research_thread
 
 
@@ -146,9 +149,16 @@ class ReplyGeneratorCogs(commands.Cog):
             start_turn=self._start_turn,
         )
 
+    @cached_property
+    def scheduler(self) -> TaskScheduler:
+        """Returns the process-wide `TaskScheduler` polling due inline scheduled tasks."""
+        return TaskScheduler(
+            bot=self.bot, config=self.config, run_scheduled_turn=self._run_scheduled_turn
+        )
+
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        """Registers persistent feedback views, starts price-table refreshes, and resumes memory."""
+        """Registers persistent feedback views, starts background loops, and resumes memory."""
         if self._resume_started:
             return
         # Register once regardless of `feedback_enabled` so buttons on earlier replies keep working.
@@ -163,6 +173,8 @@ class ReplyGeneratorCogs(commands.Cog):
         memory_git.start()
         if not self.price_table_task.is_running():
             self.price_table_task.start()
+        if not self.scheduler_task.is_running():
+            self.scheduler_task.start()
         self._resume_started = True
         spawn_tracked(
             coro=resume_after_restart(
@@ -175,11 +187,26 @@ class ReplyGeneratorCogs(commands.Cog):
         )
 
     def cog_unload(self) -> None:
-        """Stops the price-table refresh loop and stops git history if no memory cog remains."""
+        """Stops background loops and stops git history if no memory cog remains."""
         self.price_table_task.cancel()
+        self.scheduler_task.cancel()
         get_cog = getattr(self.bot, "get_cog", None)
         if memory_git.is_running and (get_cog is None or get_cog("MemoryCogs") is None):
             spawn_tracked(coro=memory_git.stop(), tasks=self._tasks, name="memory-git-stop")
+
+    @tasks.loop(seconds=SCHEDULER_POLL_INTERVAL_SECONDS)
+    async def scheduler_task(self) -> None:
+        """Polls due scheduled tasks and dispatches them through the QA reply pipeline."""
+        try:
+            await self.scheduler.poll_once()
+        except Exception as exc:
+            # Broad on purpose: an uncaught exception stops the tasks.loop permanently, and
+            # nextcord's bound `_error` crashes silently on class methods (`_injected` arg).
+            logfire.error(
+                "scheduled task poll failed; retrying next pass",
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
 
     @tasks.loop(minutes=MODEL_INFO_REFRESH_MINUTES)
     async def price_table_task(self) -> None:
@@ -241,7 +268,7 @@ class ReplyGeneratorCogs(commands.Cog):
                 author_display_name=message.author.display_name,
                 author_global_name=author_identity.global_name,
                 author_avatar_url=author_identity.avatar_url,
-                surface="ask" if surface.interaction is not None else "gateway",
+                surface=surface.kind,
                 route=diagnostics.route if diagnostics is not None else None,
                 model=model,
                 effort=diagnostics.effort if diagnostics is not None else None,
@@ -313,6 +340,62 @@ class ReplyGeneratorCogs(commands.Cog):
             await self._record_turn_failure(
                 surface=surface,
                 exc=e,
+                model=model,
+                diagnostics=diagnostics,
+                status_code=status_code,
+                elapsed_seconds=elapsed_seconds,
+                had_reasoning=had_reasoning,
+                had_content=had_content,
+            )
+        finally:
+            dispatched_model.set(None)
+            current_answer_streamer.set(None)
+            turn_diagnostics.set(None)
+            await reactions.flush()
+
+    async def _run_scheduled_turn(self, surface: TurnSurface, content: str, task_id: int) -> None:
+        """Runs one scheduled QA turn, auto-stopping on `403`/`404` without posting error embeds."""
+        started_at = time.monotonic()
+        reactions = surface.status_chain(bot_user=self.bot.user)
+        dispatched_model.set(None)
+        current_answer_streamer.set(None)
+        turn_diagnostics.set(TurnDiagnostics())
+        try:
+            await self._start_turn(surface=surface, content=content, reactions=reactions)
+        except (Forbidden, NotFound) as exc:
+            report_discord_failure(
+                error=exc,
+                not_found_message="gen_reply scheduled delivery target not found; auto-stopping",
+                not_found_level="warn",
+                not_found_exc_info=False,
+                forbidden_message="gen_reply scheduled delivery missing access; auto-stopping",
+                other_message="gen_reply scheduled delivery failed",
+                task_id=task_id,
+                **_message_log_fields(surface=surface),
+            )
+            await stop_schedule_by_system(task_id=task_id, status="stopped")
+        except Exception as exc:
+            elapsed_seconds = time.monotonic() - started_at
+            status_code = llm_status_code(exc=exc)
+            model = dispatched_model.get()
+            diagnostics = turn_diagnostics.get()
+            streamer = current_answer_streamer.get()
+            had_reasoning = bool(streamer.reasoning_content) if streamer is not None else False
+            had_content = streamer.content_started if streamer is not None else False
+            logfire.error(
+                "gen_reply scheduled turn failed",
+                task_id=task_id,
+                **_message_log_fields(surface=surface),
+                model=model,
+                streaming=False,
+                elapsed_seconds=elapsed_seconds,
+                status_code=status_code,
+                error_type=type(exc).__name__,
+                _exc_info=True,
+            )
+            await self._record_turn_failure(
+                surface=surface,
+                exc=exc,
                 model=model,
                 diagnostics=diagnostics,
                 status_code=status_code,

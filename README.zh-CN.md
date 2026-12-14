@@ -28,7 +28,7 @@
 
 ```mermaid
 flowchart TD
-    U(["标记机器人 · DM · /ask"]) --> UP & RT & CX
+    U(["标记机器人 · DM · /ask · 排程"]) --> UP & RT & CX
 
     UP["上传附件"]
     RT["路由 + 思考强度 + 工具 + 记忆挑选"]
@@ -40,7 +40,7 @@ flowchart TD
     LF --> Y{"在问贴上的 YouTube 视频？"}
     Y -->|是| YT["Interactions 流式：<br/>Gemini 自己看视频"]
     Y -->|否| QS["Responses 流式"]
-    YT & QS --> Q2["内嵌标记：<br/>语音 · 图片 · 音乐<br/>视频 · 研究 · 记忆"]
+    YT & QS --> Q2["内嵌标记：<br/>语音 · 图片 · 音乐<br/>视频 · 研究 · 记忆 · 排程"]
 
     R -->|IMAGE| I1["扩写提示词，<br/>生成或编辑图片"]
     I1 --> I2["先发出，<br/>再以自己的语气回复"]
@@ -51,6 +51,8 @@ flowchart TD
     Q2 & I2 & V3 --> OUT(["回复上屏<br/>👍 · 👎 · 🔄"])
     Q2 -.->|"记忆标记"| MM["后台：整理记忆"]
     Q2 -.->|"研究标记"| DR["深度研究讨论串"]
+    Q2 -.->|"排程标记"| SC["后台：排程器循环"]
+    SC -.->|"到期 (QA)"| U
     OUT -.->|"🔄 重新生成 (QA)"| U
 
     classDef proxy fill:#12607a,stroke:#12607a,color:#ffffff

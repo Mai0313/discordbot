@@ -175,6 +175,13 @@ class ResponseStreamer(BaseModel):
             "guild channels only), gating the pending memory note."
         ),
     )
+    memory_writes_allowed: bool = Field(
+        default=True,
+        description=(
+            "Whether personal `<write-memory>` / `<forget-memory>` notes from this turn will be "
+            "scheduled (False on schedule-triggered turns), gating the pending memory note."
+        ),
+    )
     displayed_content: str = Field(
         default="", description="The text last written to the Discord reply."
     )
@@ -299,6 +306,8 @@ class ResponseStreamer(BaseModel):
     _usage_footer: str = PrivateAttr(default="")
     # Active memory footnote on reply, replaced in place and stripped from returned text.
     _memory_note: str = PrivateAttr(default="")
+    # Active schedule status footnote on reply, replaced in place and stripped from returned text.
+    _schedule_note: str = PrivateAttr(default="")
     # Active dropped-media hint line, stripped from returned text like _memory_note.
     _hint_line: str = PrivateAttr(default="")
     # True if reply was deleted mid-stream, suppressing dropped-media hints.
@@ -687,17 +696,19 @@ class ResponseStreamer(BaseModel):
         )
         return self.final_answer_text()
 
-    def _render_reply_content(
+    def _render_reply_content(  # noqa: PLR0913 -- mirrors the independent footnote slots on a reply
         self,
         hosted_block: str | None = None,
         hint_line: str | None = None,
+        schedule_note: str | None = None,
         memory_note: str | None = None,
         include_added_lines: bool = True,
         include_footer: bool = True,
     ) -> str:
-        """Renders reply text from `_body_text`, hosted links, hint, memory note, and footer."""
+        """Renders reply text from `_body_text`, hosted links, hint, schedule/memory notes, and footer."""
         hosted = self._hosted_block if hosted_block is None else hosted_block
         hint = self._hint_line if hint_line is None else hint_line
+        schedule = self._schedule_note if schedule_note is None else schedule_note
         memory = self._memory_note if memory_note is None else memory_note
         text = self._body_text
         if hosted:
@@ -705,6 +716,8 @@ class ResponseStreamer(BaseModel):
         if include_added_lines:
             if hint:
                 text = f"{text}\n{hint}"
+            if schedule:
+                text = f"{text}\n{schedule}"
             if memory:
                 text = f"{text}\n{memory}"
         if include_footer:
@@ -719,7 +732,9 @@ class ResponseStreamer(BaseModel):
         """Returns whether `reply` should show `MEMORY_PENDING_NOTE` within Discord's cap."""
         if not self.carries_turn_notices:
             return False
-        has_personal = bool(self.markers.memory_notes or self.markers.forget_notes)
+        has_personal = self.memory_writes_allowed and bool(
+            self.markers.memory_notes or self.markers.forget_notes
+        )
         has_server = self.server_memory_enabled and bool(self.markers.server_memory_notes)
         if not (has_personal or has_server):
             return False
@@ -752,6 +767,31 @@ class ResponseStreamer(BaseModel):
             # Keep prior _memory_note recorded on failed edit so a later edit still replaces it.
             return
         self._memory_note = line
+
+    async def set_schedule_note(self, line: str) -> None:
+        """Writes or updates the schedule status line on `reply` above `_usage_footer`.
+
+        No-ops when `reply` is absent, `line` matches the current note, or adding it would exceed
+        `DISCORD_MESSAGE_LIMIT`.
+
+        Args:
+            line (str): Formatted schedule subtext line(s), each prefixed with `-# ⏰ `.
+        """
+        if self.reply is None or not self._usage_footer or line == self._schedule_note:
+            return
+        updated = self._render_reply_content(schedule_note=line)
+        if len(updated) > DISCORD_MESSAGE_LIMIT:
+            if not self._schedule_note:
+                return
+            line = ""
+            updated = self._render_reply_content(schedule_note="")
+        if not await self._edit_reply_text(
+            reply=self.reply,
+            content=updated,
+            failure="Failed to write the schedule note onto the reply",
+        ):
+            return
+        self._schedule_note = line
 
     async def _edit_reply_text(self, reply: Message, content: str, failure: str) -> bool:
         """Edits `reply` to `content` best-effort, updating `stored_content` if it lands."""

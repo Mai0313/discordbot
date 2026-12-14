@@ -28,7 +28,7 @@ tag bot 並問它會做什麼。這裡沒有 help 指令，它會用你發問的
 
 ```mermaid
 flowchart TD
-    U(["tag bot · DM · /ask"]) --> UP & RT & CX
+    U(["tag bot · DM · /ask · 排程"]) --> UP & RT & CX
 
     UP["上傳附件"]
     RT["路由 + 思考強度 + 工具 + 記憶挑選"]
@@ -40,7 +40,7 @@ flowchart TD
     LF --> Y{"在問貼上的 YouTube 影片？"}
     Y -->|是| YT["Interactions 串流：<br/>Gemini 自己看影片"]
     Y -->|否| QS["Responses 串流"]
-    YT & QS --> Q2["內嵌標記：<br/>語音 · 圖片 · 音樂<br/>影片 · 研究 · 記憶"]
+    YT & QS --> Q2["內嵌標記：<br/>語音 · 圖片 · 音樂<br/>影片 · 研究 · 記憶 · 排程"]
 
     R -->|IMAGE| I1["擴寫提示詞，<br/>生成或編輯圖片"]
     I1 --> I2["先送出，<br/>再以自己的語氣回覆"]
@@ -51,6 +51,8 @@ flowchart TD
     Q2 & I2 & V3 --> OUT(["回覆上畫面<br/>👍 · 👎 · 🔄"])
     Q2 -.->|"記憶標記"| MM["背景：整理記憶"]
     Q2 -.->|"研究標記"| DR["深度研究討論串"]
+    Q2 -.->|"排程標記"| SC["背景：排程器迴圈"]
+    SC -.->|"到期 (QA)"| U
     OUT -.->|"🔄 重新生成 (QA)"| U
 
     classDef proxy fill:#12607a,stroke:#12607a,color:#ffffff
