@@ -1,12 +1,12 @@
 """Inline-marker media synthesis and attachment onto streamed Discord replies."""
 
-from typing import TypedDict
+from typing import Final, TypedDict
 import asyncio
 from collections.abc import Callable
 
 import logfire
 from nextcord import File, Message, AllowedMentions
-from pydantic import Field, BaseModel, ConfigDict, SkipValidation
+from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
 
 from discordbot.typings.media import (
     VOICE_REPLY_FILENAME,
@@ -38,9 +38,18 @@ from discordbot.cogs.gen_reply.status_marks import (
     MUSIC_EMOJI,
     VIDEO_EMOJI,
     VOICE_EMOJI,
-    DROPPED_HINT_EMOJI,
-    TIMEOUT_HINT_EMOJI,
 )
+
+VOICE_TIMEOUT_NOTICE: Final[str] = "語音生成逾時"
+VOICE_FAILURE_NOTICE: Final[str] = "語音生成失敗"
+IMAGE_TIMEOUT_NOTICE: Final[str] = "圖片生成逾時"
+IMAGE_FAILURE_NOTICE: Final[str] = "圖片生成失敗"
+MUSIC_TIMEOUT_NOTICE: Final[str] = "音樂生成逾時"
+MUSIC_FAILURE_NOTICE: Final[str] = "音樂生成失敗"
+VIDEO_TIMEOUT_NOTICE: Final[str] = "影片生成逾時"
+VIDEO_FAILURE_NOTICE: Final[str] = "影片生成失敗"
+MEDIA_ATTACH_FAILURE_NOTICE: Final[str] = "媒體附加失敗"
+MEDIA_OVERSIZE_FAILURE_NOTICE: Final[str] = "媒體過大無法傳送"
 
 
 class _MediaEditKwargs(TypedDict, total=False):
@@ -72,6 +81,10 @@ class InlineMediaResult(BaseModel):
         default=None,
         description="Follow-up message carrying hosted URLs when they did not fit the main reply.",
     )
+    failure_notices: list[str] = Field(
+        default_factory=list,
+        description="Deduplicated Traditional Chinese notices for failed, timed-out, or dropped media.",
+    )
 
 
 class InlineMediaAttacher(BaseModel):
@@ -88,7 +101,7 @@ class InlineMediaAttacher(BaseModel):
         ..., description="Triggering Discord message providing author, guild, and log correlation."
     )
     surface: TurnSurface = Field(
-        ..., description="Turn surface carrying status reactions, hints, budget, and follow-ups."
+        ..., description="Turn surface carrying status reactions, budget, and follow-ups."
     )
     markers: InlineMarkers = Field(
         ..., description="Extracted inline markers deciding which media types to generate."
@@ -115,9 +128,15 @@ class InlineMediaAttacher(BaseModel):
     video_generator: SkipValidation[VideoGenerator | None] = Field(
         default=None, description="Inline-video renderer; None disables `<generate-video>`."
     )
+    _failure_notices: list[str] = PrivateAttr(default_factory=list)
+
+    def _record_failure(self, notice: str) -> None:
+        """Records `notice` once while preserving first-seen order."""
+        if notice not in self._failure_notices:
+            self._failure_notices.append(notice)
 
     async def _build_voice_candidate(self) -> MediaItem | None:
-        """Synthesizes `<generate-voice>` to a WAV `MediaItem`, hinting on failure."""
+        """Synthesizes `<generate-voice>` to a WAV `MediaItem`, recording a failure notice on error."""
         if not self.markers.voice_requested:
             logfire.debug("Voice not requested by the answer model", message_id=self.message.id)
             return None
@@ -137,10 +156,10 @@ class InlineMediaAttacher(BaseModel):
         if clip.outcome == "empty":
             return None
         if clip.outcome == "timeout":
-            await self.surface.hint(emoji=TIMEOUT_HINT_EMOJI)
+            self._record_failure(notice=VOICE_TIMEOUT_NOTICE)
             return None
         if clip.audio is None:
-            await self.surface.hint(emoji=DROPPED_HINT_EMOJI)
+            self._record_failure(notice=VOICE_FAILURE_NOTICE)
             return None
         return MediaItem(source=clip.audio, filename=VOICE_REPLY_FILENAME)
 
@@ -212,11 +231,11 @@ class InlineMediaAttacher(BaseModel):
             )
             candidates.append(MediaItem(source=image, filename=filename))
         if dropped:
-            await self.surface.hint(emoji=DROPPED_HINT_EMOJI)
+            self._record_failure(notice=IMAGE_FAILURE_NOTICE)
         return candidates
 
     async def _build_music_candidate(self) -> MediaItem | None:
-        """Renders `<generate-music>` to an audio `MediaItem`, hinting on failure."""
+        """Renders `<generate-music>` to an audio `MediaItem`, recording a failure notice on error."""
         if self.markers.music_prompt is None:
             logfire.debug("Music not requested by the answer model", message_id=self.message.id)
             return None
@@ -230,14 +249,14 @@ class InlineMediaAttacher(BaseModel):
         logfire.info("Generating inline music reply", message_id=self.message.id)
         clip = await self.music_generator.generate(user_prompt=self.markers.music_prompt)
         if clip is None:
-            await self.surface.hint(emoji=DROPPED_HINT_EMOJI)
+            self._record_failure(notice=MUSIC_FAILURE_NOTICE)
             return None
         return MediaItem(source=clip.audio, filename=music_filename(mime_type=clip.mime_type))
 
     async def _build_video_candidate(
         self, source_images_task: asyncio.Task[list[LoadedMedia]] | None
     ) -> MediaItem | None:
-        """Renders `<generate-video>` to an MP4 `MediaItem`, hinting on failure."""
+        """Renders `<generate-video>` to an MP4 `MediaItem`, recording a failure notice on error."""
         if self.markers.video_prompt is None:
             logfire.debug("Video not requested by the answer model", message_id=self.message.id)
             return None
@@ -254,18 +273,23 @@ class InlineMediaAttacher(BaseModel):
             user_prompt=self.markers.video_prompt, reference_image_sources=source_images or None
         )
         if video_bytes is None:
-            await self.surface.hint(emoji=DROPPED_HINT_EMOJI)
+            self._record_failure(notice=VIDEO_FAILURE_NOTICE)
             return None
         return MediaItem(source=video_bytes, filename=INLINE_VIDEO_FILENAME)
 
     def _take_media_result[ResultT](
-        self, task: asyncio.Task[ResultT], completed: bool, default: ResultT, media: str
-    ) -> tuple[ResultT, bool]:
-        """Extracts one finished media task's result, logging unexpected exceptions as dropped."""
+        self,
+        task: asyncio.Task[ResultT],
+        completed: bool,
+        default: ResultT,
+        media: str,
+        failure_notice: str,
+    ) -> ResultT:
+        """Extracts one finished media task's result, recording `failure_notice` on unexpected error."""
         if not completed:
-            return default, False
+            return default
         try:
-            return task.result(), False
+            return task.result()
         except Exception as exc:
             # Broad: best-effort inline media builders must not escape `finalize_reply`.
             logfire.warn(
@@ -275,7 +299,8 @@ class InlineMediaAttacher(BaseModel):
                 error_type=type(exc).__name__,
                 _exc_info=exc,
             )
-            return default, True
+            self._record_failure(notice=failure_notice)
+            return default
 
     async def _collect_generated_media(self) -> list[MediaItem]:
         """Runs inline media builders under the surface budget, cancelling stragglers on exit."""
@@ -294,7 +319,7 @@ class InlineMediaAttacher(BaseModel):
         image_task = asyncio.ensure_future(
             self._build_image_candidates(source_images_task=source_images_task)
         )
-        # Bound builders to /ask's budget so timed-out media still leaves room for a ⏱️ hint;
+        # Bound builders to /ask's budget so timed-out media still leaves room to write notices;
         # cancel and drain pending builds and `source_images_task` in finally because
         # `asyncio.wait` does not cancel on outer cancellation.
         builds: set[asyncio.Task[MediaItem | None] | asyncio.Task[list[MediaItem]]] = {
@@ -311,12 +336,11 @@ class InlineMediaAttacher(BaseModel):
             to_drain: list[asyncio.Task[object]] = []
             for task in builds:
                 if not task.done():
-                    to_drain.append(task)
-            if source_images_task is not None:
-                to_drain.append(source_images_task)
-            for task in to_drain:
-                if not task.done():
                     task.cancel()
+                    to_drain.append(task)
+            if source_images_task is not None and not source_images_task.done():
+                source_images_task.cancel()
+                to_drain.append(source_images_task)
             if to_drain:
                 await asyncio.gather(*to_drain, return_exceptions=True)
         if pending:
@@ -325,21 +349,42 @@ class InlineMediaAttacher(BaseModel):
                 message_id=self.message.id,
                 pending=len(pending),
             )
-            await self.surface.hint(emoji=TIMEOUT_HINT_EMOJI)
-        voice_candidate, voice_failed = self._take_media_result(
-            task=voice_task, completed=voice_task in done, default=None, media="voice"
+            for task, notice in (
+                (voice_task, VOICE_TIMEOUT_NOTICE),
+                (music_task, MUSIC_TIMEOUT_NOTICE),
+                (video_task, VIDEO_TIMEOUT_NOTICE),
+                (image_task, IMAGE_TIMEOUT_NOTICE),
+            ):
+                if task in pending:
+                    self._record_failure(notice=notice)
+        voice_candidate = self._take_media_result(
+            task=voice_task,
+            completed=voice_task in done,
+            default=None,
+            media="voice",
+            failure_notice=VOICE_FAILURE_NOTICE,
         )
-        music_candidate, music_failed = self._take_media_result(
-            task=music_task, completed=music_task in done, default=None, media="music"
+        music_candidate = self._take_media_result(
+            task=music_task,
+            completed=music_task in done,
+            default=None,
+            media="music",
+            failure_notice=MUSIC_FAILURE_NOTICE,
         )
-        video_candidate, video_failed = self._take_media_result(
-            task=video_task, completed=video_task in done, default=None, media="video"
+        video_candidate = self._take_media_result(
+            task=video_task,
+            completed=video_task in done,
+            default=None,
+            media="video",
+            failure_notice=VIDEO_FAILURE_NOTICE,
         )
-        image_candidates, image_failed = self._take_media_result(
-            task=image_task, completed=image_task in done, default=[], media="image"
+        image_candidates = self._take_media_result(
+            task=image_task,
+            completed=image_task in done,
+            default=[],
+            media="image",
+            failure_notice=IMAGE_FAILURE_NOTICE,
         )
-        if voice_failed or music_failed or video_failed or image_failed:
-            await self.surface.hint(emoji=DROPPED_HINT_EMOJI)
         return [
             item
             for item in (voice_candidate, music_candidate, video_candidate, *image_candidates)
@@ -367,7 +412,7 @@ class InlineMediaAttacher(BaseModel):
                 hosted_url_count=hosted_count,
                 file_count=file_count,
             )
-            await self.surface.hint(emoji=DROPPED_HINT_EMOJI)
+            self._record_failure(notice=MEDIA_ATTACH_FAILURE_NOTICE)
             return None
 
     async def apply_media_edit(
@@ -384,10 +429,10 @@ class InlineMediaAttacher(BaseModel):
             files (list[File]): Native Discord file attachments to upload.
             hosted_urls (list[str]): Hosted media URLs for oversized items.
             render_with_hosted (Callable[[str], str]): Renders the full reply text with a candidate
-                hosted-URL block spliced above hint, memory note, and usage footer.
+                hosted-URL block spliced above failure notices, schedule/memory notes, and footer.
         """
         if not files and not hosted_urls:
-            return InlineMediaResult()
+            return InlineMediaResult(failure_notices=list(self._failure_notices))
         hosted_block = ""
         content: str | None = None
         follow_up: str | None = None
@@ -419,8 +464,8 @@ class InlineMediaAttacher(BaseModel):
                     file_count=len(files),
                     hosted_count=len(hosted_urls),
                 )
-                await self.surface.hint(emoji=DROPPED_HINT_EMOJI)
-                return InlineMediaResult(landed=False)
+                self._record_failure(notice=MEDIA_ATTACH_FAILURE_NOTICE)
+                return InlineMediaResult(landed=False, failure_notices=list(self._failure_notices))
         follow_up_message: Message | None = None
         if follow_up is not None:
             follow_up_message = await self._send_hosted_follow_up(
@@ -430,12 +475,13 @@ class InlineMediaAttacher(BaseModel):
                 file_count=len(files),
             )
             if follow_up_message is None:
-                return InlineMediaResult(landed=False)
+                return InlineMediaResult(landed=False, failure_notices=list(self._failure_notices))
         return InlineMediaResult(
             landed=True,
             hosted_block=hosted_block if content is not None else None,
             updated_content=content,
             follow_up_message=follow_up_message,
+            failure_notices=list(self._failure_notices),
         )
 
     async def attach(
@@ -448,8 +494,9 @@ class InlineMediaAttacher(BaseModel):
             reply_deleted (bool): Whether the user deleted `reply` mid-stream.
             render_with_hosted (Callable[[str], str]): Renders reply content with a hosted-URL block.
         """
+        self._failure_notices.clear()
         if reply_deleted:
-            # User deleted the reply; skip dropped-media hints.
+            # User deleted the reply; skip inline media and failure notices.
             return InlineMediaResult()
         if reply is None:
             if self.markers.media_requested:
@@ -457,11 +504,10 @@ class InlineMediaAttacher(BaseModel):
                     "Media requested but the reply was never sent; dropping it",
                     message_id=self.message.id,
                 )
-                await self.surface.hint(emoji=DROPPED_HINT_EMOJI)
             return InlineMediaResult()
         items = await self._collect_generated_media()
         if not items:
-            return InlineMediaResult()
+            return InlineMediaResult(failure_notices=list(self._failure_notices))
         plan = await self.media_delivery.plan(
             items=items,
             upload_limit=upload_limit_for(
@@ -469,6 +515,8 @@ class InlineMediaAttacher(BaseModel):
             ),
             envelope_margin=MEDIA_ENVELOPE_MARGIN,
         )
+        if plan.dropped_items or plan.clamped_items:
+            self._record_failure(notice=MEDIA_OVERSIZE_FAILURE_NOTICE)
         files = [item.to_file() for item in plan.native]
         result = await self.apply_media_edit(
             reply=reply,
@@ -478,12 +526,11 @@ class InlineMediaAttacher(BaseModel):
         )
         if not result.landed:
             return result
-        if plan.dropped_items or plan.clamped_items:
-            await self.surface.hint(emoji=DROPPED_HINT_EMOJI)
-        logfire.info(
-            "Generated media attached",
-            message_id=self.message.id,
-            file_count=len(files),
-            hosted_count=len(plan.hosted_urls),
-        )
+        if files or plan.hosted_urls:
+            logfire.info(
+                "Generated media attached",
+                message_id=self.message.id,
+                file_count=len(files),
+                hosted_count=len(plan.hosted_urls),
+            )
         return result

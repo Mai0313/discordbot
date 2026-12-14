@@ -55,3 +55,16 @@ def test_usage_footer_re_strips_memory_credit_and_policy_lines() -> None:
     # A footer with no trailing lines strips cleanly too.
     single = "\n\n-# model · ⬆ 1 ⬇ 2 · $0.00000000"
     assert USAGE_FOOTER_RE.sub("", f"{body}{single}") == body
+
+
+def test_usage_footer_re_preserves_media_failure_notice_above_notes_and_footer() -> None:
+    """Plain -# media failure notices survive footer stripping while ✏️/🩹/⏰ notes strip away."""
+    content = (
+        "幫你畫好了\n"
+        "-# 圖片生成失敗\n"
+        "-# ⏰ 已建立排程 #1\n"
+        "-# ✏️ 記下了 喜歡貓"
+        "\n\n-# model · ⬆ 1 ⬇ 2 · $0.00000000"
+        "\n-# 📖 讀了 Tester (tester) 的記憶"
+    )
+    assert USAGE_FOOTER_RE.sub("", content) == "幫你畫好了\n-# 圖片生成失敗"

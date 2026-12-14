@@ -21,7 +21,7 @@ from discordbot.cogs.gen_reply.streaming import (
     REASONING_PREVIEW_MAX_LINES,
     ResponseStreamer,
 )
-from discordbot.cogs.gen_reply.status_marks import ANSWER_EMOJI, DROPPED_HINT_EMOJI
+from discordbot.cogs.gen_reply.status_marks import ANSWER_EMOJI
 
 from tests.helpers.casting import (
     as_message,
@@ -549,7 +549,7 @@ async def test_streamer_footer_shows_a_cost_only_for_a_model_the_table_lists(
 
 
 async def test_the_hint_line_lands_on_the_reply_but_not_in_the_transcript() -> None:
-    """It has to show, and it has to stay out of what the bot is later told it said."""
+    """Failure notices show as plain -# subtext on the reply and stay out of `final_answer_text()`."""
     interaction = _interaction()
     surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
     footer = "\n\n-# model · ⬆ 1 ⬇ 1 · $0.00000000"
@@ -560,15 +560,15 @@ async def test_the_hint_line_lands_on_the_reply_but_not_in_the_transcript() -> N
     streamer._body_text = "答案"
     streamer.stored_content = f"答案{footer}"
     streamer._usage_footer = footer
-    await surface.hint(emoji="⚠️")
 
-    await streamer._write_hint_line()
+    await streamer._write_hint_line(notices=["圖片生成失敗", "圖片生成失敗", "語音生成逾時"])
 
     (written,) = reply.edits
-    assert written.startswith("答案")
-    assert written.endswith(footer)
-    assert DROPPED_HINT_EMOJI in written
+    assert written == f"答案\n-# 圖片生成失敗\n-# 語音生成逾時{footer}"
+    assert "⚠️" not in written
+    assert "⏱️" not in written
     assert streamer.final_answer_text() == f"答案{footer}"
+    assert USAGE_FOOTER_RE.sub("", written) == "答案\n-# 圖片生成失敗\n-# 語音生成逾時"
 
 
 def test_citation_domain_handles_malformed_and_redirect_urls() -> None:

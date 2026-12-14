@@ -5,7 +5,7 @@ from http import HTTPStatus
 import time
 from typing import Literal, NoReturn, TypedDict
 import asyncio
-from collections.abc import Callable, Awaitable, AsyncIterator
+from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
 import logfire
 from nextcord import Embed, Message, NotFound, HTTPException, AllowedMentions
@@ -130,8 +130,7 @@ class ResponseStreamer(BaseModel):
         ..., description="The Discord message being answered and replied to."
     )
     surface: TurnSurface = Field(
-        ...,
-        description="Where this reply goes, and where its reactions and dropped-media hints land.",
+        ..., description="Where this reply goes, and where its status reactions land."
     )
     stored_content: str = Field(default="", description="The accumulated reply text.")
     reasoning_content: str = Field(
@@ -308,9 +307,9 @@ class ResponseStreamer(BaseModel):
     _memory_note: str = PrivateAttr(default="")
     # Active schedule status footnote on reply, replaced in place and stripped from returned text.
     _schedule_note: str = PrivateAttr(default="")
-    # Active dropped-media hint line, stripped from returned text like _memory_note.
+    # Active inline-media failure notice lines, stripped from returned text like _memory_note.
     _hint_line: str = PrivateAttr(default="")
-    # True if reply was deleted mid-stream, suppressing dropped-media hints.
+    # True if reply was deleted mid-stream, suppressing inline-media attachment and notices.
     _reply_deleted: bool = PrivateAttr(default=False)
     _answer_seconds: float = PrivateAttr(default=0.0)
 
@@ -658,8 +657,8 @@ class ResponseStreamer(BaseModel):
         if self.carries_turn_notices:
             current_answer_streamer.set(None)
 
-        await self._attach_generated_media()
-        await self._write_hint_line()
+        failure_notices = await self._attach_generated_media()
+        await self._write_hint_line(notices=failure_notices)
         domains = self.tool_use.cited_domains
         shown_domains = 10
         logfire.info(
@@ -725,7 +724,7 @@ class ResponseStreamer(BaseModel):
         return text
 
     def final_answer_text(self) -> str:
-        """Returns the finalized reply text with memory notes and dropped-media hints stripped."""
+        """Returns the finalized reply text with memory, schedule, and media failure notes stripped."""
         return self._render_reply_content(include_added_lines=False)
 
     def _wants_pending_memory_note(self, footer_chars: int) -> bool:
@@ -826,29 +825,29 @@ class ResponseStreamer(BaseModel):
         channel = guild.get_channel(target_id)
         return getattr(channel, "name", None) if channel is not None else None
 
-    async def _write_hint_line(self) -> None:
-        """Writes queued `/ask` dropped-media hints onto `reply` above the footer."""
-        hints = self.surface.take_hints()
-        if not hints or self.reply is None or not self._usage_footer:
+    async def _write_hint_line(self, notices: Sequence[str]) -> None:
+        """Writes inline-media failure notices onto `reply` above schedule/memory notes and footer."""
+        unique = list(dict.fromkeys(notice for notice in notices if notice))
+        if not unique or self.reply is None or not self._usage_footer:
             return
-        line = f"-# {''.join(hints)}"
+        line = "\n".join(f"-# {notice}" for notice in unique)
         updated = self._render_reply_content(hint_line=line)
         if len(updated) > DISCORD_MESSAGE_LIMIT:
             logfire.warn(
-                "No room left on the reply for the dropped-media hints",
+                "No room left on the reply for the media failure notices",
                 message_id=self.message.id,
-                hints="".join(hints),
+                notices=", ".join(unique),
             )
             return
         if await self._edit_reply_text(
             reply=self.reply,
             content=updated,
-            failure="Failed to write the dropped-media hints onto the reply",
+            failure="Failed to write the media failure notices onto the reply",
         ):
             self._hint_line = line
 
-    async def _attach_generated_media(self) -> None:
-        """Builds inline media within the surface budget and attaches or hosts them in one edit."""
+    async def _attach_generated_media(self) -> list[str]:
+        """Builds inline media within the surface budget, attaches or hosts it, and returns failure notices."""
         result = await InlineMediaAttacher(
             message=self.message,
             surface=self.surface,
@@ -872,6 +871,7 @@ class ResponseStreamer(BaseModel):
             self.stored_content = result.updated_content
         if result.follow_up_message is not None:
             self.reply_messages.append(result.follow_up_message)
+        return result.failure_notices
 
     async def consume(self, responses: AsyncIterator[ResponseStreamEvent]) -> None:
         """Consumes `responses` into this streamer and stops the live preview editor when done.

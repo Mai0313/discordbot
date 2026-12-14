@@ -128,36 +128,12 @@ async def test_a_follow_up_never_replies_into_a_channel_the_bot_is_not_in() -> N
     assert [sent["content"] for sent in interaction.followup.sent] == ["tail"]
 
 
-async def test_a_dropped_clip_is_written_where_it_cannot_be_reacted() -> None:
-    """The ⏱️ / ⚠️ is the only trace a dropped clip leaves, so it must survive having no message."""
-    interaction = _interaction()
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-
-    await surface.hint(emoji="⚠️")
-    await surface.hint(emoji="⚠️")
-    await surface.hint(emoji="⏱️")
-
-    assert surface.take_hints() == ["⚠️", "⏱️"]
-    assert surface.take_hints() == []
-
-
 async def test_ask_surface_fetch_history_returns_empty() -> None:
     """`/ask` is single-turn: `fetch_history` returns `[]` without reading channel history."""
     interaction = _interaction()
     surface = TurnSurface.for_interaction(interaction=interaction, question="你叫什麼")
 
     assert await surface.fetch_history(limit=500) == []
-
-
-async def test_a_gateway_surface_still_reacts_instead_of_collecting() -> None:
-    """Nothing about the `on_message` path changes: the hint is the reaction it always was."""
-    message = FakeMessage()
-    surface = TurnSurface.for_message(message=as_message(fake=message))
-
-    await surface.hint(emoji="⚠️")
-
-    assert message.added_reactions == ["⚠️"]
-    assert surface.take_hints() == []
 
 
 def test_a_gateway_turn_has_nothing_running_out() -> None:
