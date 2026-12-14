@@ -12,17 +12,19 @@ with `enable_foreign_keys=True`. The schema itself comes only from the Alembic m
 
 from typing import Any, Final
 from pathlib import Path
+from weakref import WeakSet
 import contextlib
 from collections.abc import AsyncGenerator
 
 from alembic import command
-from pydantic import Field, BaseModel
+from pydantic import Field, BaseModel, PrivateAttr
 from sqlalchemy import event
 from alembic.config import Config
 from sqlalchemy.pool import ConnectionPoolEntry
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
 from discordbot.typings.timeouts import SQLITE_BUSY_TIMEOUT_SECONDS
+from discordbot.utils.asyncio_locks import LoopLocalLock
 from discordbot.utils.stored_integer import configure_sqlite_stored_integer_functions
 
 DATABASE_DIR: Final[Path] = Path("./data/database")
@@ -60,16 +62,19 @@ def configure_sqlite_connection(
     dbapi_connection: Any,  # noqa: ANN401 -- SQLAlchemy connection type depends on the driver
     enable_foreign_keys: bool = False,
 ) -> None:
-    """Applies standard SQLite PRAGMAs (`WAL`, `synchronous=NORMAL`, `busy_timeout`) and UDFs.
+    """Applies standard SQLite PRAGMAs (`busy_timeout`, `WAL`, `synchronous=NORMAL`) and UDFs.
+
+    Sets `busy_timeout` first so lock-acquiring PRAGMAs wait up to the configured deadline instead
+    of failing immediately.
 
     Args:
         dbapi_connection (Any): Freshly opened DBAPI connection.
         enable_foreign_keys (bool): Whether to enable `PRAGMA foreign_keys=ON`.
     """
     with contextlib.closing(dbapi_connection.cursor()) as cursor:
+        cursor.execute(f"PRAGMA busy_timeout={int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}")
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.execute(f"PRAGMA busy_timeout={int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}")
         if enable_foreign_keys:
             cursor.execute("PRAGMA foreign_keys=ON")
     configure_sqlite_stored_integer_functions(dbapi_connection=dbapi_connection)
@@ -85,6 +90,8 @@ class SqliteBootstrap(BaseModel):
     enable_foreign_keys: bool = Field(
         default=False, description="Whether new connections turn on `PRAGMA foreign_keys`."
     )
+    _wal_ready: WeakSet[AsyncEngine] = PrivateAttr(default_factory=WeakSet)
+    _init_lock: LoopLocalLock = PrivateAttr(default_factory=LoopLocalLock)
 
     def _on_checkout(
         self,
@@ -120,10 +127,19 @@ class SqliteBootstrap(BaseModel):
     async def open_session(self, engine: AsyncEngine) -> AsyncGenerator[AsyncSession]:
         """Yields an `AsyncSession` bound to `engine`, its connection hooks installed first.
 
+        Serializes the first connection per engine so concurrent opens of a fresh `DELETE`-mode
+        database finish transitioning the file header to WAL before parallel sessions connect.
+
         Args:
             engine (AsyncEngine): The module's current engine.
         """
         self.install_hooks(engine=engine)
+        if engine not in self._wal_ready:
+            async with self._init_lock.get():
+                if engine not in self._wal_ready:
+                    async with engine.connect():
+                        pass
+                    self._wal_ready.add(engine)
         async with AsyncSession(bind=engine, expire_on_commit=False) as session:
             yield session
 

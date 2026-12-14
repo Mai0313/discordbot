@@ -4,13 +4,18 @@ Each runs on a throwaway schema and engine of its own, so no project database's 
 seed rows decide the outcome.
 """
 
+from typing import Any
+import asyncio
 from pathlib import Path
+import sqlite3
+import contextlib
 from collections import Counter
 
 import pytest
 from sqlalchemy import text, insert, select, update
 from alembic.config import Config
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
+from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from discordbot.utils import sqlite_config, message_cleanup, server_settings, expansion_placeholder
@@ -20,12 +25,14 @@ from discordbot.cogs.research import database as research_database
 from discordbot.cogs.gen_reply import feedback_store
 from discordbot.services.memory import database as memory_database
 from discordbot.services.economy import database as economy_database
+from discordbot.typings.timeouts import SQLITE_BUSY_TIMEOUT_SECONDS
 from discordbot.utils.sqlite_config import (
     DATABASE_DIR,
     SqliteBootstrap,
     sqlite_url,
     open_reply_session,
     ensure_database_upgraded,
+    configure_sqlite_connection,
 )
 from discordbot.utils.stored_integer import StoredInteger
 
@@ -156,3 +163,93 @@ async def test_open_reply_session_enables_foreign_keys() -> None:
     """The unified `reply.db` engine enforces foreign keys for `feedback_store` constraints."""
     async with open_reply_session() as session:
         assert await session.scalar(statement=text(text="PRAGMA foreign_keys")) == 1
+
+
+def test_configure_sqlite_connection_sets_busy_timeout_before_wal(tmp_path: Path) -> None:
+    """`configure_sqlite_connection` executes `PRAGMA busy_timeout` before `PRAGMA journal_mode=WAL`."""
+    executed: list[str] = []
+    with contextlib.closing(sqlite3.connect(database=tmp_path / "pragmas.db")) as conn:
+        conn.set_trace_callback(trace_callback=executed.append)
+        configure_sqlite_connection(dbapi_connection=conn, enable_foreign_keys=True)
+
+    expected_busy_timeout = f"PRAGMA busy_timeout={int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}"
+    assert executed == [
+        expected_busy_timeout,
+        "PRAGMA journal_mode=WAL",
+        "PRAGMA synchronous=NORMAL",
+        "PRAGMA foreign_keys=ON",
+    ]
+
+
+async def test_concurrent_first_open_session_serializes_wal_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent first `open_session` calls serialize the initial `DELETE -> WAL` transition."""
+    db_path = tmp_path / "concurrent_wal.db"
+    with contextlib.closing(sqlite3.connect(database=db_path)) as seed_conn:
+        seed_conn.execute(
+            "CREATE TABLE counter (counter_id INTEGER PRIMARY KEY, amount TEXT NOT NULL)"
+        )
+        mode_row = seed_conn.execute("PRAGMA journal_mode").fetchone()
+        assert mode_row is not None
+        assert str(mode_row[0]).lower() == "delete"
+
+    observed_entries: list[tuple[str, int]] = []
+    active_delete_configs = 0
+    real_configure = sqlite_config.configure_sqlite_connection
+
+    def recording_configure(
+        dbapi_connection: Any,  # noqa: ANN401 -- SQLAlchemy connection type depends on the driver
+        enable_foreign_keys: bool = False,
+    ) -> None:
+        nonlocal active_delete_configs
+        with contextlib.closing(dbapi_connection.cursor()) as cursor:
+            cursor.execute("PRAGMA journal_mode")
+            row = cursor.fetchone()
+        mode_before = str(row[0]).lower() if row is not None else ""
+        observed_entries.append((mode_before, active_delete_configs))
+        is_delete = mode_before == "delete"
+        if is_delete:
+            active_delete_configs += 1
+        try:
+            real_configure(
+                dbapi_connection=dbapi_connection, enable_foreign_keys=enable_foreign_keys
+            )
+        finally:
+            if is_delete:
+                active_delete_configs -= 1
+
+    monkeypatch.setattr(
+        target=sqlite_config, name="configure_sqlite_connection", value=recording_configure
+    )
+
+    worker_count = 8
+    engine = create_async_engine(url=f"sqlite+aiosqlite:///{db_path}", poolclass=NullPool)
+    bootstrap = SqliteBootstrap()
+
+    async def write_counter(worker_id: int) -> None:
+        async with bootstrap.open_session(engine=engine) as session:
+            session.add(_Counter(counter_id=worker_id, amount=worker_id))
+            await session.commit()
+
+    try:
+        tasks = []
+        for worker_id in range(1, worker_count + 1):
+            tasks.append(write_counter(worker_id=worker_id))
+        await asyncio.gather(*tasks)
+
+        assert Counter(mode for mode, _ in observed_entries) == Counter({
+            "delete": 1,
+            "wal": worker_count,
+        })
+        assert all(concurrent == 0 for mode, concurrent in observed_entries if mode == "delete")
+
+        async with bootstrap.open_session(engine=engine) as session:
+            journal_mode = await session.scalar(statement=text(text="PRAGMA journal_mode"))
+            rows = (
+                await session.execute(statement=select(_Counter.counter_id, _Counter.amount))
+            ).all()
+        assert str(journal_mode).lower() == "wal"
+        assert dict(rows) == {worker_id: worker_id for worker_id in range(1, worker_count + 1)}
+    finally:
+        await engine.dispose()
