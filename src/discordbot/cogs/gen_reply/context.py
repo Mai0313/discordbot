@@ -1323,8 +1323,14 @@ class ReplyContextBuilder(BaseModel):
 
         raw_history = await self.fetch_history(limit=history_limit)
 
-        author_tone = read_tone(scope=user_scope(user_id=self.message.author.id))
-        tone_block = render_tone_block(tone=author_tone) if author_tone else None
+        author_scope = user_scope(user_id=self.message.author.id)
+        author_tone = read_tone(scope=author_scope)
+        dm_tone = read_tone(scope=author_scope, dm=True) if self.surface.is_direct_message else ""
+        tone_block = (
+            render_tone_block(tone=author_tone, dm_tone=dm_tone)
+            if (author_tone or dm_tone)
+            else None
+        )
 
         # Cancelling `build` cancels `parts_task`; safe only while nothing else awaits it.
         with logfire.span("gen_reply context build", message_id=self.message.id):

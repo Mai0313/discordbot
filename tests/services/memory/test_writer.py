@@ -825,3 +825,79 @@ async def test_server_observations_skip_personal_sharing_tightening() -> None:
         "alias.55": "global",
         "recent.event": "global",
     }
+
+
+async def test_dm_observations_confine_facts_and_patterns_structurally_while_keeping_global_tone() -> (
+    None
+):
+    """DM personal facts and recurring patterns are forced `source_only`; general DM preferences stay `global`.
+
+    This keeps DM life facts out of `global/` without a Chinese pronoun/relation lexicon, while
+    letting ordinary users' cross-context delivery preferences apply across DMs and guilds.
+    """
+    writer, fake_client = _writer()
+    fake_client.responses.output_parsed = RawMemoryDraft(
+        has_signal=True,
+        observations=(
+            _observation(
+                summary="使用者今年 17 歲讀高二在飲料店打工",
+                normalized_key="fact.school_job",
+                category="stable_fact",
+                evidence_kind="stable_fact",
+                sharing="global",
+                evidence_quote="我高二晚上在飲料店打工",
+            ),
+            _observation(
+                summary="使用者每天半夜都會找機器人聊天",
+                normalized_key="pattern.late_night",
+                category="recurring_pattern",
+                evidence_kind="recurring_pattern",
+                sharing="global",
+                evidence_quote="我半夜都會來聊",
+            ),
+            _observation(
+                summary="使用者偏好繁體中文且回覆簡短",
+                normalized_key="preference.reply_concise",
+                category="stable_preference",
+                evidence_kind="explicit_preference",
+                sharing="global",
+                evidence_quote="用繁中回短一點",
+            ),
+            _observation(
+                summary="使用者希望語氣溫和不要罵人",
+                normalized_key="style.gentle",
+                category="interaction_style",
+                evidence_kind="explicit_preference",
+                sharing="global",
+                evidence_quote="請溫和一點不要嗆我",
+            ),
+            _observation(
+                summary="使用者喜歡私訊裡互稱老婆老公",
+                normalized_key="style.intimate_roleplay",
+                category="interaction_style",
+                evidence_kind="explicit_preference",
+                sharing="source_only",
+                evidence_quote="叫我老婆",
+            ),
+        ),
+    )
+
+    draft = await _evaluate(writer=writer, subject=user_subject(user_id=USER_ID, guild_id=None))
+
+    assert draft is not None
+    assert {obs.normalized_key: obs.sharing for obs in draft.observations} == {
+        "fact.school_job": "source_only",
+        "pattern.late_night": "source_only",
+        "preference.reply_concise": "global",
+        "style.gentle": "global",
+        "style.intimate_roleplay": "source_only",
+    }
+
+    # In a guild, a harmless `stable_fact` with `sharing="global"` is not forcibly confined.
+    guild_draft = await _evaluate(
+        writer=writer, subject=user_subject(user_id=USER_ID, guild_id=42)
+    )
+    assert guild_draft is not None
+    assert {obs.normalized_key: obs.sharing for obs in guild_draft.observations}[
+        "fact.school_job"
+    ] == "global"

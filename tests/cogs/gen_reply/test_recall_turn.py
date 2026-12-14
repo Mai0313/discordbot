@@ -164,6 +164,73 @@ async def test_reply_context_always_injects_the_author_tone_block() -> None:
     assert "語氣輕鬆" in tone
 
 
+@pytest.mark.parametrize(
+    ("where", "expect_dm_tone"),
+    [
+        pytest.param("guild", False, id="guild-blocks-dm-tone"),
+        pytest.param("group-dm", False, id="group-dm-blocks-dm-tone"),
+        pytest.param("dm", True, id="direct-message-includes-dm-tone"),
+    ],
+)
+@pytest.mark.usefixtures("no_memory_review")
+async def test_dm_tone_overlay_is_injected_only_in_direct_messages(
+    where: str, expect_dm_tone: bool
+) -> None:
+    """`dm_tone.md` loads ONLY when `is_direct_message=True`; `tone.md` still loads everywhere."""
+    cog = _cog()
+    write_tone(scope=user_scope(user_id=1), content="## 語氣偏好\n* 回答簡短")
+    write_tone(scope=user_scope(user_id=1), content="## 語氣偏好\n* 私訊裡互稱笨蛋老公", dm=True)
+
+    message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
+    if where != "guild":
+        message.guild = None
+    if where == "dm":
+        dm_channel = MagicMock(spec=nextcord.DMChannel)
+        dm_channel.id = 555
+        dm_channel.history = message._history
+        message.channel = dm_channel
+    _recorded(cog).responses.stream_queue = [
+        [_text_event(delta="好"), _completed_event(input_tokens=1, output_tokens=1)]
+    ]
+
+    await _run_pipeline(cog=cog, message=message)
+
+    answer = request_input(responses=_recorded(cog).responses)
+    tone = extract_tone_block(request=answer)
+    assert tone is not None
+    assert "回答簡短" in tone
+    assert ("笨蛋老公" in tone) is expect_dm_tone
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_dm_tone_only_user_gets_tone_in_dm_and_none_in_guild() -> None:
+    """A user with only `dm_tone.md` gets a tone block in 1:1 DMs and none in public guilds."""
+    cog = _cog()
+    write_tone(scope=user_scope(user_id=1), content="## 語氣偏好\n* 私訊專屬暱稱", dm=True)
+
+    guild_message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
+    _recorded(cog).responses.stream_queue = [
+        [_text_event(delta="好"), _completed_event(input_tokens=1, output_tokens=1)]
+    ]
+    await _run_pipeline(cog=cog, message=guild_message)
+    assert extract_tone_block(request=request_input(responses=_recorded(cog).responses)) is None
+
+    dm_cog = _cog()
+    dm_message = FakeMessage(content="hi", author=FakeAuthor(user_id=1))
+    dm_message.guild = None
+    dm_channel = MagicMock(spec=nextcord.DMChannel)
+    dm_channel.id = 556
+    dm_channel.history = dm_message._history
+    dm_message.channel = dm_channel
+    _recorded(dm_cog).responses.stream_queue = [
+        [_text_event(delta="好"), _completed_event(input_tokens=1, output_tokens=1)]
+    ]
+    await _run_pipeline(cog=dm_cog, message=dm_message)
+    dm_tone = extract_tone_block(request=request_input(responses=_recorded(dm_cog).responses))
+    assert dm_tone is not None
+    assert "私訊專屬暱稱" in dm_tone
+
+
 async def test_handle_message_reply_answers_with_builtins_and_deterministic_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

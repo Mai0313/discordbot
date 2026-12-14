@@ -396,11 +396,224 @@ async def test_consolidate_if_needed_server_scope_never_writes_tone(
     assert not (memory_isolated_dir / scope / "tone.md").exists()
 
 
-def test_tone_evidence_ignores_compartments() -> None:
-    """Tone must see the whole batch, or it stops updating for half of all conversations."""
-    evidence = tone_evidence_from_raw(raw_text=_RAW_BATCH)
-    assert "私訊祕密" in evidence
-    assert "全域偏好" in evidence
+def test_tone_evidence_partitions_dm_private_tone_from_global_tone() -> None:
+    """DM `source_only` tone stays isolated to `dm_tone.md`; guild tone and DM `global` tone stay in `tone.md`."""
+    dm_global = (
+        "## 2026-07-02T00:00:00+00:00\n"
+        "### interaction_style\n"
+        "- normalized_key: style.dm_general\n"
+        "- evidence_kind: explicit_preference\n"
+        "- source: dm\n"
+        "- sharing: global\n"
+        "- summary_zh: 私訊提到喜歡溫和語氣\n"
+        "\n"
+        "### stable_preference\n"
+        "- normalized_key: pref.guild_source_only\n"
+        "- evidence_kind: explicit_preference\n"
+        "- source: guild 222\n"
+        "- sharing: source_only\n"
+        "- summary_zh: 公會提到偏好簡短\n"
+    )
+    corpus = f"{_RAW_BATCH}\n\n{dm_global}"
+    global_evidence = tone_evidence_from_raw(raw_text=corpus, dm=False)
+    dm_evidence = tone_evidence_from_raw(raw_text=corpus, dm=True)
+
+    assert "全域偏好" in global_evidence
+    assert "私訊提到喜歡溫和語氣" in global_evidence
+    assert "公會提到偏好簡短" in global_evidence
+    assert "私訊祕密" not in global_evidence
+
+    assert "私訊祕密" in dm_evidence
+    assert "全域偏好" not in dm_evidence
+    assert "私訊提到喜歡溫和語氣" not in dm_evidence
+    assert "公會提到偏好簡短" not in dm_evidence
+
+
+async def test_dm_private_tone_updates_only_dm_tone_and_keeps_global_tone_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DM `source_only` tone writes `dm_tone.md` only and never leaks into `tone.md`."""
+    _consolidate_at(monkeypatch=monkeypatch, entries=1)
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 回答簡潔")
+    _stage_raw_observation(
+        summary="私訊裡喜歡互稱笨蛋老公和老婆",
+        key="style.dm_pet_name",
+        sharing="source_only",
+        source="dm",
+        category="interaction_style",
+        evidence_kind="explicit_preference",
+    )
+    writer, fake_client = _writer()
+    fake_client.responses.answer = _answers(
+        tone=_no_change(tone="## 語氣偏好\n* 私訊裡可互稱笨蛋老公/老婆")
+    )
+
+    await consolidation.consolidate_if_needed(scope=USER_SCOPE, writer=writer, identity=IDENTITY)
+
+    assert read_tone(scope=USER_SCOPE) == "## 語氣偏好\n* 回答簡潔"
+    assert read_tone(scope=USER_SCOPE, dm=True) == "## 語氣偏好\n* 私訊裡可互稱笨蛋老公/老婆"
+    tone_calls = [body for body in fake_client.responses.parse_bodies if "<tone_evidence>" in body]
+    assert len(tone_calls) == 1
+    assert "1:1 DM-only" in tone_calls[0]
+    assert "私訊裡喜歡互稱笨蛋老公和老婆" in tone_calls[0]
+
+
+async def test_dm_global_tone_updates_global_tone_without_double_training(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordinary general delivery preferences stated in DM update `tone.md`, not `dm_tone.md`."""
+    _consolidate_at(monkeypatch=monkeypatch, entries=1)
+    _stage_raw_observation(
+        summary="希望語氣溫和、回覆簡短",
+        key="style.gentle",
+        sharing="global",
+        source="dm",
+        category="interaction_style",
+        evidence_kind="explicit_preference",
+    )
+    writer, fake_client = _writer()
+    fake_client.responses.answer = _answers(tone=_no_change(tone="## 語氣偏好\n* 語氣溫和、簡短"))
+
+    await consolidation.consolidate_if_needed(scope=USER_SCOPE, writer=writer, identity=IDENTITY)
+
+    assert read_tone(scope=USER_SCOPE) == "## 語氣偏好\n* 語氣溫和、簡短"
+    assert read_tone(scope=USER_SCOPE, dm=True) == ""
+
+
+async def test_mixed_tone_update_is_atomic_when_dm_tier_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When both tone tiers have evidence and the DM call fails, neither file changes and raw stays."""
+    _consolidate_at(monkeypatch=monkeypatch, entries=1)
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 舊全域語氣")
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 舊私訊語氣", dm=True)
+    _stage_raw_observation(
+        summary="偏好條列回答",
+        key="pref.bullets",
+        sharing="global",
+        source="guild 222",
+        category="stable_preference",
+        evidence_kind="explicit_preference",
+    )
+    _stage_raw_observation(
+        summary="私訊裡喜歡撒嬌稱呼",
+        key="style.dm_affection",
+        sharing="source_only",
+        source="dm",
+        category="interaction_style",
+        evidence_kind="explicit_preference",
+    )
+    writer, fake_client = _writer()
+
+    async def answer(body: str, text_format: type[BaseModel]) -> BaseModel | None:
+        del text_format
+        if "<tone_evidence>" not in body:
+            return _no_change()
+        if "1:1 DM-only" in body:
+            return None
+        assert "私訊裡喜歡撒嬌稱呼" not in body
+        return _no_change(tone="## 語氣偏好\n* 新全域語氣")
+
+    fake_client.responses.answer = answer
+
+    await consolidation.consolidate_if_needed(scope=USER_SCOPE, writer=writer, identity=IDENTITY)
+
+    assert read_tone(scope=USER_SCOPE) == "## 語氣偏好\n* 舊全域語氣"
+    assert read_tone(scope=USER_SCOPE, dm=True) == "## 語氣偏好\n* 舊私訊語氣"
+    assert count_raw_entries(scope=USER_SCOPE) == 2
+
+
+async def test_guild_forget_never_reaches_dm_tone_while_dm_forget_reaches_both() -> None:
+    """A guild forget sees only `tone.md`; a DM forget reaches both `tone.md` and `dm_tone.md`."""
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n- 回答要簡潔")
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n- 私訊裡叫老婆", dm=True)
+    dm_obs = _ROAST.model_copy(
+        update={
+            "normalized_key": "style.dm_wife",
+            "sharing": "source_only",
+            "summary_zh": "私訊裡要求叫老婆",
+        }
+    )
+    append_detail(
+        scope=USER_SCOPE,
+        text="\n\n".join([
+            _entry("2026-09-01T00:00:00+00:00", _TERSE, source="guild 42"),
+            _entry("2026-09-01T00:01:00+00:00", dm_obs, source="dm"),
+        ]),
+    )
+    writer, fake_client = _writer()
+    fake_client.responses.answer = _tone_forget_answer(answer=ToneForget())
+    run = start_run(
+        scope=USER_SCOPE, writer=writer, identity=IDENTITY, started_at=time.monotonic()
+    )
+
+    guild_forgets = _forget_entry(
+        "2026-09-02T00:00:00+00:00", note="別再叫我老婆", source="guild 42"
+    )
+    guild_outcome = await tone.forget_tone(run=run, forgets=guild_forgets)
+    assert guild_outcome.completed is True
+    assert guild_outcome.deleted == 0
+    assert len(fake_client.responses.parse_bodies) == 1
+    assert "老婆" not in fake_client.responses.parse_bodies[0].split("<tone_note>")[1]
+    assert read_tone(scope=USER_SCOPE, dm=True) == "## 語氣偏好\n- 私訊裡叫老婆"
+
+    fake_client.responses.parse_bodies.clear()
+    fake_client.responses.answer = _tone_forget_answer(
+        answer=ToneForget(drop_lines=(1,), drop_evidence=(1,))
+    )
+    dm_forgets = _forget_entry("2026-09-02T00:00:00+00:00", note="清除全部語氣", source="dm")
+    dm_outcome = await tone.forget_tone(run=run, forgets=dm_forgets)
+    assert dm_outcome.completed is True
+    assert dm_outcome.deleted == 4
+    assert len(fake_client.responses.parse_bodies) == 2
+    assert read_tone(scope=USER_SCOPE) == ""
+    assert read_tone(scope=USER_SCOPE, dm=True) == ""
+    detail = read_detail_tail(scope=USER_SCOPE, max_chars=100_000)
+    assert "preference.terse" not in detail
+    assert "style.dm_wife" not in detail
+
+
+async def test_mixed_source_forget_segment_uses_per_tier_cutoff_and_is_atomic() -> None:
+    """In a mixed forget segment, DM forget uses only the DM forget stamp, and failure keeps disk clean."""
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n- 回答要簡潔")
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n- 私訊裡叫老婆", dm=True)
+    dm_restated = _ROAST.model_copy(
+        update={
+            "normalized_key": "style.dm_restated",
+            "sharing": "source_only",
+            "summary_zh": "私訊重申叫老婆",
+        }
+    )
+    append_detail(
+        scope=USER_SCOPE, text=_entry("2026-09-02T00:00:00+00:00", dm_restated, source="dm")
+    )
+    forgets = "\n\n".join([
+        _forget_entry("2026-09-01T00:00:00+00:00", note="忘記私訊稱呼", source="dm"),
+        _forget_entry("2026-09-03T00:00:00+00:00", note="忘記簡短", source="guild 42"),
+    ])
+    writer, fake_client = _writer()
+    seen_bodies: list[str] = []
+
+    async def fail_dm(body: str, text_format: type[BaseModel]) -> BaseModel | None:
+        del text_format
+        seen_bodies.append(body)
+        if "私訊裡叫老婆" in body:
+            return None
+        return ToneForget(drop_lines=(1,))
+
+    fake_client.responses.answer = fail_dm
+    run = start_run(
+        scope=USER_SCOPE, writer=writer, identity=IDENTITY, started_at=time.monotonic()
+    )
+    outcome = await tone.forget_tone(run=run, forgets=forgets)
+
+    assert outcome.completed is False
+    # Failure on the second (DM) call leaves global `tone.md` intact too.
+    assert read_tone(scope=USER_SCOPE) == "## 語氣偏好\n- 回答要簡潔"
+    assert read_tone(scope=USER_SCOPE, dm=True) == "## 語氣偏好\n- 私訊裡叫老婆"
+    dm_body = next(body for body in seen_bodies if "私訊裡叫老婆" in body)
+    # Post-DM-forget restatement (09-02) is newer than the DM forget (09-01), despite guild forget (09-03).
+    assert "私訊重申叫老婆" not in dm_body
 
 
 def test_tone_evidence_carries_the_evidence_kind() -> None:

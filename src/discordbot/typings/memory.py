@@ -58,8 +58,12 @@ type MemoryDeltaAction = Literal["create", "update", "delete"]
 # readers never treat a forget instruction as a stored observation.
 FORGET_REQUEST_CATEGORY = "forget_request"
 
-# Required leading header for `tone.md`; rewrites lacking it are rejected.
+# Required leading header for `tone.md` and `dm_tone.md`; rewrites lacking it are rejected.
 TONE_HEADER = "## 語氣偏好"
+
+# Observation categories that carry tone/delivery preferences and are eligible for cross-context
+# `sharing="global"` even when learned in a 1:1 DM.
+TONE_CATEGORIES: frozenset[MemoryCategory] = frozenset({"interaction_style", "stable_preference"})
 
 
 class MemoryOwner(BaseModel):

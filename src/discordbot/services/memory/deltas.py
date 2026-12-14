@@ -14,7 +14,13 @@ from datetime import UTC, datetime, timedelta
 import logfire
 from pydantic import Field, BaseModel, ConfigDict
 
-from discordbot.typings.memory import MemoryFact, MemoryOwner, MemoryFlavor, MemorySection
+from discordbot.typings.memory import (
+    TONE_CATEGORIES,
+    MemoryFact,
+    MemoryOwner,
+    MemoryFlavor,
+    MemorySection,
+)
 from discordbot.services.memory.facts import (
     FACT_ID_RE,
     utc_now,
@@ -47,6 +53,7 @@ from discordbot.services.memory.raw_entries import (
     is_forget_request,
     iter_observations,
     render_file_entries,
+    observation_category,
 )
 
 
@@ -204,10 +211,18 @@ def _is_released(
     """Whether one observation is evidence a forget released; see `drop_released_evidence`."""
     if is_forget_request(block=block):
         return False
+    fields = fields_of(block=block)
+    key = fields.get("normalized_key")
     compartment = _compartment_for_block(block=block)
+    if key in released.get(compartment, ()) and timestamp < cutoffs[compartment]:
+        return True
+    # Historical `source: dm` facts stamped `sharing: global` now route to `dm/`, so a forget
+    # deleting the pre-existing `global/` fact must still purge that legacy evidence.
     return (
-        fields_of(block=block).get("normalized_key") in released.get(compartment, ())
-        and timestamp < cutoffs[compartment]
+        compartment != GLOBAL_COMPARTMENT
+        and fields.get("sharing") != "source_only"
+        and key in released.get(GLOBAL_COMPARTMENT, ())
+        and timestamp < cutoffs[GLOBAL_COMPARTMENT]
     )
 
 
@@ -574,10 +589,14 @@ def sweep_stale_facts(scope: str, compartment: str, today: datetime) -> int:
 def _compartment_for_block(block: str) -> str:
     """Routes one observation block to its compartment from its stamped fields."""
     fields = fields_of(block=block)
+    source = fields.get("source", "")
+    # Confine DM non-preference observations (personal facts, patterns, recent context) to `dm/`
+    # structurally even if older evidence stamped `sharing: global`.
+    if source == "dm" and observation_category(block=block) not in TONE_CATEGORIES:
+        return DM_COMPARTMENT
     if fields.get("sharing") != "source_only":
         # Missing or non-source_only sharing defaults to global.
         return GLOBAL_COMPARTMENT
-    source = fields.get("source", "")
     if source == "dm":
         return DM_COMPARTMENT
     guild_id = source_guild_id(source=source)

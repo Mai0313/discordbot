@@ -408,9 +408,14 @@ def test_read_tone_missing_file_returns_empty() -> None:
 
 def test_write_tone_roundtrip(memory_isolated_dir: Path) -> None:
     write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 偏好禮貌\n")
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 私訊裡叫老婆\n", dm=True)
     assert read_tone(scope=USER_SCOPE) == "## 語氣偏好\n* 偏好禮貌"
+    assert read_tone(scope=USER_SCOPE, dm=True) == "## 語氣偏好\n* 私訊裡叫老婆"
     leftovers = list((memory_isolated_dir / str(USER_ID)).glob("*.tmp"))
     assert leftovers == []
+    assert delete_memory_files(scope=USER_SCOPE) is True
+    assert read_tone(scope=USER_SCOPE) == ""
+    assert read_tone(scope=USER_SCOPE, dm=True) == ""
 
 
 def test_write_tone_truncates_past_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -554,6 +559,11 @@ _BOTH_FLAVORS = (user_scope(user_id=111), server_scope(server_id=500))
             lambda scope: write_tone(scope=scope, content="## 語氣偏好\n* 簡短"),
             (user_scope(user_id=111),),
             id="tone",
+        ),
+        pytest.param(
+            lambda scope: write_tone(scope=scope, content="## 語氣偏好\n* 私訊親暱", dm=True),
+            (user_scope(user_id=111),),
+            id="dm-tone",
         ),
         pytest.param(
             lambda scope: write_fact(scope=scope, fact=_fact()), _BOTH_FLAVORS, id="fact"

@@ -27,7 +27,7 @@ import pytest
 
 from discordbot.typings.memory import TONE_HEADER, MemoryFlavor
 from discordbot.services.memory.facts import sections_for_flavor
-from discordbot.services.memory.writer import ConsolidatedMemory
+from discordbot.services.memory.writer import MemoryObservation, ConsolidatedMemory
 from discordbot.services.memory.prompts import (
     PHASE2_PROMPT,
     PHASE1_EVALUATOR_PROMPT,
@@ -179,11 +179,18 @@ def test_the_forget_block_offers_nothing_but_a_delete() -> None:
 def test_prompts_cover_sharing_classification() -> None:
     """The note review authors `sharing`, so the classification rules live with it.
 
-    What has to be in the prompt is the default and the third-party rule, which
-    `_sanitize_observation` mirrors deterministically on the code side.
+    What has to be in the prompt is the default, the third-party rule, and the DM privacy rules
+    limiting `source: dm` global sharing to community-safe delivery preferences.
     """
     assert "When unsure, choose `source_only`" in PHASE1_EVALUATOR_PROMPT
     assert "ANY person other than the target user" in PHASE1_EVALUATOR_PROMPT
+    assert "In `source: dm`: ALL personal life facts" in PHASE1_EVALUATOR_PROMPT
+    assert "personal tastes, hobbies, or fetishes" in PHASE1_EVALUATOR_PROMPT
+    assert "partner roleplay, couple pet names, or DM-only nicknames" in PHASE1_EVALUATOR_PROMPT
+    sharing_description = MemoryObservation.model_fields["sharing"].description
+    assert sharing_description is not None
+    assert "source: dm" in sharing_description
+    assert "partner roleplay" in sharing_description
 
 
 def test_phase2_prompt_binds_the_model_to_one_compartment() -> None:
