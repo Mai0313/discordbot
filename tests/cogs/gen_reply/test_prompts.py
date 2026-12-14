@@ -117,6 +117,16 @@ def test_persona_choices_and_reply_prompt_discourage_repetitive_openers() -> Non
     )
 
 
+def test_persona_choices_overrides_banter_with_warmth_on_genuine_vulnerability() -> None:
+    """Empathy guidance lives in `PERSONA_CHOICES`, overrides tone-note banter, and avoids disclaimers."""
+    for prompt in (PERSONA_CHOICES, REPLY_PROMPT):
+        assert "genuinely hurting, lonely, struggling, or expressing hopelessness" in prompt
+        assert "set harsh banter, sarcasm, and roasting aside" in prompt
+        assert "even if their tone note asks for teasing or profanity" in prompt
+        assert "steady, authentic warmth" in prompt
+        assert "canned disclaimers" in prompt
+
+
 def test_route_prompt_renders_only_offered_answer_tools() -> None:
     """`route_prompt` exposes only the tools supported by the turn's answer model."""
     both = route_prompt(available_tools=("web_search", "url_fetch"))
