@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 import asyncio
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from collections import Counter
 
 import pytest
@@ -27,7 +27,7 @@ from discordbot.utils.media_delivery import (
     MediaDeliveryPlanner,
 )
 from discordbot.cogs.gen_reply.markers import MAX_INLINE_IMAGES, InlineMarkers
-from discordbot.cogs.gen_reply.surface import TurnSurface
+from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.cogs.gen_reply.streaming import ResponseStreamer, stream_answer
 from discordbot.cogs.gen_reply.generation import (
     MusicClip,
@@ -38,14 +38,24 @@ from discordbot.cogs.gen_reply.generation import (
     VideoGenerator,
     VoiceGenerator,
 )
-from discordbot.cogs.gen_reply.inline_media import InlineMediaAttacher
+from discordbot.cogs.gen_reply.inline_media import (
+    IMAGE_FAILURE_NOTICE,
+    IMAGE_TIMEOUT_NOTICE,
+    MUSIC_FAILURE_NOTICE,
+    MUSIC_TIMEOUT_NOTICE,
+    VIDEO_FAILURE_NOTICE,
+    VIDEO_TIMEOUT_NOTICE,
+    VOICE_FAILURE_NOTICE,
+    VOICE_TIMEOUT_NOTICE,
+    MEDIA_ATTACH_FAILURE_NOTICE,
+    MEDIA_OVERSIZE_FAILURE_NOTICE,
+    InlineMediaAttacher,
+)
 from discordbot.cogs.gen_reply.status_marks import (
     IMAGE_EMOJI,
     MUSIC_EMOJI,
     VIDEO_EMOJI,
     VOICE_EMOJI,
-    DROPPED_HINT_EMOJI,
-    TIMEOUT_HINT_EMOJI,
 )
 
 from tests.helpers.casting import as_message, make_forbidden, make_not_found
@@ -77,7 +87,7 @@ if TYPE_CHECKING:
 
 
 async def test_deleted_reply_skips_media_attach_without_hint() -> None:
-    """Media requested on a since-deleted reply is dropped silently, with no ⚠️ on the source."""
+    """Media requested on a since-deleted reply is dropped silently, with no notice or reaction."""
     message = FakeMessage()
     reply = FakeReply()
     reply.edit_error = make_not_found()
@@ -95,7 +105,7 @@ async def test_deleted_reply_skips_media_attach_without_hint() -> None:
 
 
 @pytest.mark.parametrize(
-    argnames=("markers", "hinted"),
+    argnames=("markers", "warned"),
     argvalues=[
         (InlineMarkers(cleaned_text="", voice_requested=True), True),
         (InlineMarkers(cleaned_text="", image_prompts=["a cat"]), True),
@@ -105,17 +115,20 @@ async def test_deleted_reply_skips_media_attach_without_hint() -> None:
     ],
     ids=["voice", "image", "music", "video", "none"],
 )
-async def test_media_a_never_sent_reply_asked_for_leaves_a_hint(
-    markers: InlineMarkers, hinted: bool
+async def test_media_a_never_sent_reply_asked_for_logs_without_reactions(
+    monkeypatch: pytest.MonkeyPatch, markers: InlineMarkers, warned: bool
 ) -> None:
-    """With no reply to attach to, any requested media is dropped with a ⚠️; none, no hint."""
+    """With no reply to attach to, requested media logs a warning and adds no reactions."""
     message = FakeMessage()
     streamer = _streamer(message=message)
     streamer.markers = markers
+    warns = capture_logs(monkeypatch=monkeypatch, level="warn")
 
-    await streamer._attach_generated_media()
+    notices = await streamer._attach_generated_media()
 
-    assert message.added_reactions == ([DROPPED_HINT_EMOJI] if hinted else [])
+    assert notices == []
+    assert message.added_reactions == []
+    assert bool(warns) is warned
 
 
 # ---- voice (spoken reply) ----
@@ -208,7 +221,7 @@ async def test_voice_disabled_still_strips_marker() -> None:
 
 
 async def test_voice_synthesis_failure_leaves_text_reply() -> None:
-    """A synthesis error leaves a clean text reply, no file, and hints with a warning emoji."""
+    """A synthesis error leaves a clean text reply with a plain -# notice and no warning reaction."""
     message = FakeMessage()
     synthesizer = _FakeVoiceGenerator(audio=None, outcome="error")
 
@@ -218,13 +231,17 @@ async def test_voice_synthesis_failure_leaves_text_reply() -> None:
     )
 
     _assert_no_voice_tags(result)
+    reply_content = message.replies[0].content or ""
     assert message.replies[0].file is None
-    # The voice marker is added before synth; a non-timeout failure then hints with the warning.
-    assert message.added_reactions == [VOICE_EMOJI, DROPPED_HINT_EMOJI]
+    assert message.added_reactions == [VOICE_EMOJI]
+    assert f"-# {VOICE_FAILURE_NOTICE}" in reply_content
+    assert "⚠️" not in reply_content
+    assert "⏱️" not in reply_content
+    assert VOICE_FAILURE_NOTICE not in result
 
 
-async def test_voice_synthesis_timeout_hints_with_clock() -> None:
-    """A synthesis timeout leaves a text reply and hints with the clock emoji, staying silent."""
+async def test_voice_synthesis_timeout_writes_timeout_subtext() -> None:
+    """A synthesis timeout leaves a text reply with plain -# timeout subtext and no clock reaction."""
     message = FakeMessage()
     synthesizer = _FakeVoiceGenerator(audio=None, outcome="timeout")
 
@@ -234,12 +251,16 @@ async def test_voice_synthesis_timeout_hints_with_clock() -> None:
     )
 
     _assert_no_voice_tags(result)
+    reply_content = message.replies[0].content or ""
     assert message.replies[0].file is None
-    assert message.added_reactions == [VOICE_EMOJI, TIMEOUT_HINT_EMOJI]
+    assert message.added_reactions == [VOICE_EMOJI]
+    assert f"-# {VOICE_TIMEOUT_NOTICE}" in reply_content
+    assert "⏱️" not in reply_content
+    assert VOICE_TIMEOUT_NOTICE not in result
 
 
 async def test_voice_with_nothing_to_say_leaves_no_hint() -> None:
-    """An empty clip is not a failure: no file attaches and nothing follows the voice mark."""
+    """An empty clip is not a failure: no file attaches and no failure notice is written."""
     message = FakeMessage()
     synthesizer = _FakeVoiceGenerator(audio=None, outcome="empty")
 
@@ -248,8 +269,11 @@ async def test_voice_with_nothing_to_say_leaves_no_hint() -> None:
         responses=_stream_events_from(events=_voice_marker_events()),
     )
 
+    reply_content = message.replies[0].content or ""
     assert message.replies[0].file is None
     assert message.added_reactions == [VOICE_EMOJI]
+    assert VOICE_FAILURE_NOTICE not in reply_content
+    assert VOICE_TIMEOUT_NOTICE not in reply_content
 
 
 async def test_voice_too_big_falls_back_to_hosted_url(tmp_path: Path) -> None:
@@ -319,8 +343,8 @@ async def test_finalize_media_edit_posts_followup_when_content_would_overflow(
     assert reply.allowed_mentions_seen[-1] is not None
 
 
-async def test_finalize_media_edit_hints_when_the_hosted_followup_fails() -> None:
-    """A follow-up that never lands is the whole clip, so it earns the ⚠️ hint, not silence."""
+async def test_finalize_media_edit_reports_notice_when_the_hosted_followup_fails() -> None:
+    """A follow-up that never lands reports an attach failure notice instead of reacting."""
     message = FakeMessage()
     streamer = _streamer(message=message)
     reply = FakeReply()
@@ -345,8 +369,9 @@ async def test_finalize_media_edit_hints_when_the_hosted_followup_fails() -> Non
     )
 
     assert result.landed is False
+    assert result.failure_notices == [MEDIA_ATTACH_FAILURE_NOTICE]
     assert reply.replies == []
-    assert DROPPED_HINT_EMOJI in message.added_reactions
+    assert message.added_reactions == []
 
 
 async def test_finalize_media_edit_keeps_state_clean_when_edit_fails(
@@ -376,11 +401,12 @@ async def test_finalize_media_edit_keeps_state_clean_when_edit_fails(
     monkeypatch.setattr(InlineMediaAttacher, "_collect_generated_media", fake_collect)
     monkeypatch.setattr(MediaDeliveryPlanner, "plan", fake_plan)
 
-    await streamer._attach_generated_media()
+    notices = await streamer._attach_generated_media()
 
     assert streamer.stored_content == before
     assert "never-landed.mp4" not in streamer.final_answer_text()
-    assert DROPPED_HINT_EMOJI in message.added_reactions
+    assert notices == [MEDIA_ATTACH_FAILURE_NOTICE]
+    assert message.added_reactions == []
 
     reply.edit_error = None
     await streamer.set_memory_note(line="-# ✏️ 記下了 測試")
@@ -410,9 +436,10 @@ async def test_only_a_landed_media_attach_is_logged_as_attached(
     monkeypatch.setattr(InlineMediaAttacher, "_build_voice_candidate", voice_clip)
     logged = capture_logs(monkeypatch=monkeypatch, level="info")
 
-    await streamer._attach_generated_media()
+    notices = await streamer._attach_generated_media()
 
-    assert (DROPPED_HINT_EMOJI in message.added_reactions) is refused
+    assert notices == ([MEDIA_ATTACH_FAILURE_NOTICE] if refused else [])
+    assert message.added_reactions == []
     assert any("file_count" in fields for _, fields in logged) is not refused
 
 
@@ -510,19 +537,20 @@ async def test_media_past_the_attachment_cap_earns_the_dropped_hint(
     )
     monkeypatch.setattr(InlineMediaAttacher, "_build_image_candidates", images)
 
-    await streamer._attach_generated_media()
+    notices = await streamer._attach_generated_media()
 
     assert reply.files is not None
     assert len(reply.files) == DISCORD_ATTACHMENT_LIMIT
-    assert DROPPED_HINT_EMOJI in message.added_reactions
+    assert notices == [MEDIA_OVERSIZE_FAILURE_NOTICE]
+    assert message.added_reactions == []
 
 
-async def test_ask_media_still_rendering_when_the_window_ends_is_dropped_with_a_hint(
+async def test_ask_media_still_rendering_when_the_window_ends_is_dropped_with_a_notice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A clip still rendering when `/ask` runs out is given up while the ⏱️ can still be written.
+    """A clip still rendering when `/ask` runs out is given up while the timeout notice can land.
 
-    Past the token both the attach edit and the hint line 404, so a render left running loses the
+    Past the token both the attach edit and the notice edit 404, so a render left running loses the
     clip with nothing to say it was ever coming (#628). What finished in time still goes out.
     """
     message = FakeMessage()
@@ -549,11 +577,11 @@ async def test_ask_media_still_rendering_when_the_window_ends_is_dropped_with_a_
     monkeypatch.setattr(InlineMediaAttacher, "_build_voice_candidate", voice_clip)
     monkeypatch.setattr(InlineMediaAttacher, "_build_video_candidate", never_finishes)
 
-    await asyncio.wait_for(streamer._attach_generated_media(), timeout=5)
+    notices = await asyncio.wait_for(streamer._attach_generated_media(), timeout=5)
 
     assert reply.files is not None
     assert [file.filename for file in reply.files] == ["reply.wav"]
-    assert surface.take_hints() == [TIMEOUT_HINT_EMOJI]
+    assert notices == [VIDEO_TIMEOUT_NOTICE]
 
 
 async def test_a_cancelled_turn_takes_its_inline_media_renders_with_it(
@@ -710,8 +738,8 @@ async def test_image_disabled_still_strips_marker() -> None:
     assert message.added_reactions == []
 
 
-async def test_image_generation_failure_hints() -> None:
-    """A failed render leaves a clean text reply with no file and a warning hint."""
+async def test_image_generation_failure_writes_plain_subtext_without_warning_reaction() -> None:
+    """A failed render writes plain -# image failure subtext on the reply and adds no ⚠️ reaction."""
     message = FakeMessage()
     generator = _FakeImageGenerator(image=None)
 
@@ -720,9 +748,79 @@ async def test_image_generation_failure_hints() -> None:
         responses=_stream_events_from(events=_image_marker_events()),
     )
 
+    reply_content = message.replies[0].content or ""
     assert "a cute black cat" not in result
     assert message.replies[0].file is None
-    assert message.added_reactions == [IMAGE_EMOJI, DROPPED_HINT_EMOJI]
+    assert message.added_reactions == [IMAGE_EMOJI]
+    assert f"-# {IMAGE_FAILURE_NOTICE}" in reply_content
+    assert "⚠️" not in reply_content
+    assert IMAGE_FAILURE_NOTICE not in result
+
+
+async def test_partial_image_success_attaches_image_and_writes_failure_subtext() -> None:
+    """When one inline image succeeds and another fails, the attachment stays and -# notice lands."""
+    message = FakeMessage()
+    outcomes: list[bytes | None] = [b"\x89PNG-ok", None]
+
+    class _PartialImageGenerator:
+        async def generate(
+            self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
+        ) -> bytes | None:
+            del user_prompt, end_user_id, image_bytes_list
+            return outcomes.pop(0)
+
+    result = await _stream(
+        streamer=_streamer(
+            message=message, image_generator=cast("ImageGenerator", _PartialImageGenerator())
+        ),
+        responses=_stream_events_from(
+            events=[
+                _text_event(delta="兩張圖 "),
+                _text_event(
+                    delta=(
+                        "<generate-image>first cat</generate-image>"
+                        "<generate-image>second dog</generate-image>"
+                    )
+                ),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+
+    reply = message.replies[0]
+    reply_content = reply.content or ""
+    assert reply.files is not None
+    assert len(reply.files) == 1
+    assert reply.files[0].filename == "generated_1.png"
+    assert reply_content.count(f"-# {IMAGE_FAILURE_NOTICE}") == 1
+    assert reply_content.index(f"-# {IMAGE_FAILURE_NOTICE}") < reply_content.index("\n\n-# ")
+    assert message.added_reactions == [IMAGE_EMOJI]
+    assert IMAGE_FAILURE_NOTICE not in result
+
+
+async def test_multiple_failed_images_deduplicate_to_one_notice_line() -> None:
+    """Several failed <generate-image> blocks collapse into one -# 圖片生成失敗 line."""
+    message = FakeMessage()
+    generator = _FakeImageGenerator(image=None)
+
+    await _stream(
+        streamer=_streamer(message=message, image_generator=cast("ImageGenerator", generator)),
+        responses=_stream_events_from(
+            events=[
+                _text_event(delta="兩張都失敗 "),
+                _text_event(
+                    delta=(
+                        "<generate-image>cat</generate-image><generate-image>dog</generate-image>"
+                    )
+                ),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+
+    reply_content = message.replies[0].content or ""
+    assert reply_content.count(f"-# {IMAGE_FAILURE_NOTICE}") == 1
+    assert message.added_reactions == [IMAGE_EMOJI]
 
 
 async def test_multiple_image_markers_attach_distinct_files() -> None:
@@ -842,8 +940,8 @@ async def test_music_disabled_still_strips_marker() -> None:
     assert message.added_reactions == []
 
 
-async def test_music_generation_failure_hints() -> None:
-    """A failed render leaves a clean text reply with no file and a warning hint."""
+async def test_music_generation_failure_writes_plain_subtext() -> None:
+    """A failed music render writes plain -# music failure subtext on the reply with no ⚠️ reaction."""
     message = FakeMessage()
     generator = _FakeMusicGenerator(audio=None)
 
@@ -852,9 +950,13 @@ async def test_music_generation_failure_hints() -> None:
         responses=_stream_events_from(events=_music_marker_events()),
     )
 
+    reply_content = message.replies[0].content or ""
     assert "anime" not in result
     assert message.replies[0].file is None
-    assert message.added_reactions == [MUSIC_EMOJI, DROPPED_HINT_EMOJI]
+    assert message.added_reactions == [MUSIC_EMOJI]
+    assert f"-# {MUSIC_FAILURE_NOTICE}" in reply_content
+    assert "⚠️" not in reply_content
+    assert MUSIC_FAILURE_NOTICE not in result
 
 
 # ---- inline video (<generate-video>) ----
@@ -956,8 +1058,8 @@ async def test_video_disabled_still_strips_marker() -> None:
     assert message.added_reactions == []
 
 
-async def test_video_generation_failure_hints() -> None:
-    """A failed render leaves a clean text reply with no file and a warning hint."""
+async def test_video_generation_failure_writes_plain_subtext() -> None:
+    """A failed video render writes plain -# video failure subtext on the reply with no ⚠️ reaction."""
     message = FakeMessage()
     generator = _FakeVideoGenerator(video=None)
 
@@ -966,9 +1068,13 @@ async def test_video_generation_failure_hints() -> None:
         responses=_stream_events_from(events=_video_marker_events()),
     )
 
+    reply_content = message.replies[0].content or ""
     assert "wave" not in result
     assert message.replies[0].file is None
-    assert message.added_reactions == [VIDEO_EMOJI, DROPPED_HINT_EMOJI]
+    assert message.added_reactions == [VIDEO_EMOJI]
+    assert f"-# {VIDEO_FAILURE_NOTICE}" in reply_content
+    assert "⚠️" not in reply_content
+    assert VIDEO_FAILURE_NOTICE not in result
 
 
 async def test_voice_music_video_image_attach_in_one_edit() -> None:
@@ -1016,7 +1122,7 @@ async def test_voice_music_video_image_attach_in_one_edit() -> None:
 
 
 async def test_voice_oversized_clip_not_attached() -> None:
-    """A clip past the guild's upload limit is dropped, leaving a text-only reply."""
+    """A clip past the guild's upload limit is dropped and writes -# oversize notice on the reply."""
     message = FakeMessage()
     message.guild = FakeGuild(filesize_limit=8)
     synthesizer = _FakeVoiceGenerator(audio=b"x" * 16)
@@ -1027,9 +1133,12 @@ async def test_voice_oversized_clip_not_attached() -> None:
     )
 
     _assert_no_voice_tags(result)
+    reply_content = message.replies[0].content or ""
     assert message.replies[0].file is None
-    # An oversized clip is dropped for a non-timeout reason, so it hints with the warning emoji.
-    assert message.added_reactions == [VOICE_EMOJI, DROPPED_HINT_EMOJI]
+    assert message.added_reactions == [VOICE_EMOJI]
+    assert f"-# {MEDIA_OVERSIZE_FAILURE_NOTICE}" in reply_content
+    assert "⚠️" not in reply_content
+    assert MEDIA_OVERSIZE_FAILURE_NOTICE not in result
 
 
 async def test_a_late_clip_on_a_finished_ask_answer_costs_the_clip_not_the_answer(
@@ -1037,8 +1146,8 @@ async def test_a_late_clip_on_a_finished_ask_answer_costs_the_clip_not_the_answe
 ) -> None:
     """Finalizing runs outside the answer's window, so its media's own bound gets to answer.
 
-    Inside it, the window would cancel the clip and the ⏱️ edit with it and report the whole
-    finished answer as a command that ran out of time.
+    Inside it, the window would cancel the clip and the timeout notice edit with it and report the
+    whole finished answer as a command that ran out of time.
     """
     message = FakeMessage()
     reply = FakeReply()
@@ -1067,7 +1176,9 @@ async def test_a_late_clip_on_a_finished_ask_answer_costs_the_clip_not_the_answe
 
     assert answer.startswith("hello from stream")
     assert reply.content is not None
-    assert TIMEOUT_HINT_EMOJI in reply.content
+    assert f"-# {VOICE_TIMEOUT_NOTICE}" in reply.content
+    assert "⏱️" not in reply.content
+    assert VOICE_TIMEOUT_NOTICE not in answer
 
 
 async def test_attach_generated_media_cancels_and_drains_source_images_task_on_timeout(
@@ -1107,17 +1218,17 @@ async def test_attach_generated_media_cancels_and_drains_source_images_task_on_t
     monkeypatch.setattr(InlineMediaAttacher, "_load_marker_source_images", slow_sources)
     monkeypatch.setattr(InlineMediaAttacher, "_build_image_candidates", slow_image_builder)
 
-    await asyncio.wait_for(streamer._attach_generated_media(), timeout=5)
+    notices = await asyncio.wait_for(streamer._attach_generated_media(), timeout=5)
 
     assert source_started.is_set()
     assert source_drained.is_set()
-    assert surface.take_hints() == [TIMEOUT_HINT_EMOJI]
+    assert notices == [IMAGE_TIMEOUT_NOTICE]
 
 
 async def test_attach_generated_media_catches_unexpected_builder_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unexpected builder exception logs + hints ⚠️ instead of escaping `finalize_reply()`."""
+    """An unexpected builder exception logs + reports its failure notice instead of escaping."""
     message = FakeMessage()
     reply = FakeReply()
     streamer = _streamer(message=message, reply=as_message(fake=reply))
@@ -1134,11 +1245,12 @@ async def test_attach_generated_media_catches_unexpected_builder_exception(
     monkeypatch.setattr(InlineMediaAttacher, "_build_voice_candidate", explode_voice)
     monkeypatch.setattr(InlineMediaAttacher, "_build_music_candidate", ok_music)
 
-    await streamer._attach_generated_media()
+    notices = await streamer._attach_generated_media()
 
     assert reply.files is not None
     assert [file.filename for file in reply.files] == ["song.mp3"]
-    assert DROPPED_HINT_EMOJI in message.added_reactions
+    assert notices == [VOICE_FAILURE_NOTICE]
+    assert message.added_reactions == []
     assert any(
         fields.get("media") == "voice" and fields.get("error_type") == "RuntimeError"
         for _, fields in warns
@@ -1225,3 +1337,135 @@ async def test_send_hosted_follow_up_drops_forbidden_trace_and_keeps_not_found_t
     assert fields["error_type"] == type(failure).__name__
     assert "code" in fields
     assert ("_exc_info" in fields) is expected_trace
+
+
+async def test_scheduled_surface_writes_plain_media_failure_subtext() -> None:
+    """Scheduled turns also write plain -# failure subtext onto the sent reply with no reactions."""
+    message = FakeMessage()
+    trigger = ScheduledTurnTrigger(
+        task_id=7,
+        owner_id=message.author.id,
+        schedule_summary="daily at 09:00",
+        scheduled_for=datetime(2026, 12, 14, 9, 0, tzinfo=UTC),
+    )
+    surface = TurnSurface.for_scheduled(
+        message=as_message(fake=message), trigger=trigger, guild_id=None, is_direct_message=True
+    )
+    streamer = ResponseStreamer(
+        message=as_message(fake=message),
+        surface=surface,
+        media_delivery=hosting_off_planner(),
+        image_generator=cast("ImageGenerator", _FakeImageGenerator(image=None)),
+    )
+
+    result = await _stream(
+        streamer=streamer, responses=_stream_events_from(events=_image_marker_events())
+    )
+
+    assert len(message.channel.sent) == 1
+    sent_content = message.channel.sent[0].content or ""
+    assert f"-# {IMAGE_FAILURE_NOTICE}" in sent_content
+    assert "⚠️" not in sent_content
+    assert message.added_reactions == []
+    assert IMAGE_FAILURE_NOTICE not in result
+
+
+async def test_ask_budget_timeout_writes_per_pending_media_notices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `/ask` expires with multiple media pending, each pending media gets its own -# line."""
+    message = FakeMessage()
+    reply = FakeReply()
+    streamer = ResponseStreamer(
+        message=message,
+        surface=_expiring_surface(message=as_message(fake=message), seconds_left=0.2),
+        media_delivery=hosting_off_planner(),
+        reply=as_message(fake=reply),
+    )
+
+    async def ok_voice(self: InlineMediaAttacher) -> MediaItem:
+        del self
+        return MediaItem(source=b"RIFF", filename="reply.wav")
+
+    async def slow_music(self: InlineMediaAttacher) -> MediaItem:
+        del self
+        await asyncio.sleep(60)
+        return MediaItem(source=b"mp3", filename="song.mp3")
+
+    async def slow_image(self: InlineMediaAttacher, source_images_task: object) -> list[MediaItem]:
+        del self, source_images_task
+        await asyncio.sleep(60)
+        return [MediaItem(source=b"png", filename="generated.png")]
+
+    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
+        return _stream_events()
+
+    monkeypatch.setattr(InlineMediaAttacher, "_build_voice_candidate", ok_voice)
+    monkeypatch.setattr(InlineMediaAttacher, "_build_music_candidate", slow_music)
+    monkeypatch.setattr(InlineMediaAttacher, "_build_image_candidates", slow_image)
+
+    answer = await asyncio.wait_for(
+        stream_answer(streamer=streamer, open_stream=open_stream), timeout=5
+    )
+
+    assert reply.files is not None
+    assert [file.filename for file in reply.files] == ["reply.wav"]
+    assert reply.content is not None
+    assert f"-# {MUSIC_TIMEOUT_NOTICE}" in reply.content
+    assert f"-# {IMAGE_TIMEOUT_NOTICE}" in reply.content
+    assert "⏱️" not in reply.content
+    assert MUSIC_TIMEOUT_NOTICE not in answer
+    assert IMAGE_TIMEOUT_NOTICE not in answer
+
+
+async def test_attach_failure_writes_media_attach_failure_subtext(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When uploading files to the reply fails, a text-only edit writes -# 媒體附加失敗."""
+    message = FakeMessage()
+    reply = FakeReply()
+    original_edit = reply.edit
+
+    async def reject_files_only(**kwargs: Any) -> None:  # noqa: ANN401 -- FakeReply.edit kwargs
+        if kwargs.get("files"):
+            raise RuntimeError("upload rejected")
+        await original_edit(**kwargs)
+
+    monkeypatch.setattr(reply, "edit", reject_files_only)
+    generator = _FakeImageGenerator()
+
+    result = await _stream(
+        streamer=_streamer(
+            message=message,
+            reply=as_message(fake=reply),
+            image_generator=cast("ImageGenerator", generator),
+        ),
+        responses=_stream_events_from(events=_image_marker_events()),
+    )
+
+    reply_content = reply.content or ""
+    assert reply.files is None
+    assert f"-# {MEDIA_ATTACH_FAILURE_NOTICE}" in reply_content
+    assert MEDIA_ATTACH_FAILURE_NOTICE not in result
+    assert message.added_reactions == [IMAGE_EMOJI]
+
+
+async def test_failure_subtext_survives_memory_and_schedule_notes_and_footer_stripping() -> None:
+    """Failure subtext stays above schedule/memory notes and survives USAGE_FOOTER_RE stripping."""
+    message = FakeMessage()
+    streamer = _streamer(
+        message=message, image_generator=cast("ImageGenerator", _FakeImageGenerator(image=None))
+    )
+
+    result = await _stream(
+        streamer=streamer, responses=_stream_events_from(events=_image_marker_events())
+    )
+    await streamer.set_schedule_note(line="-# ⏰ 已建立排程 #1")
+    await streamer.set_memory_note(line="-# ✏️ 記下了 喜歡黑貓")
+
+    content = message.replies[0].content or ""
+    assert content.index(f"-# {IMAGE_FAILURE_NOTICE}") < content.index("-# ⏰ 已建立排程 #1")
+    assert content.index("-# ⏰ 已建立排程 #1") < content.index("-# ✏️ 記下了 喜歡黑貓")
+    assert content.index("-# ✏️ 記下了 喜歡黑貓") < content.index("\n\n-# ")
+    assert USAGE_FOOTER_RE.sub("", content) == f"這是你要的圖\n-# {IMAGE_FAILURE_NOTICE}"
+    assert IMAGE_FAILURE_NOTICE not in result

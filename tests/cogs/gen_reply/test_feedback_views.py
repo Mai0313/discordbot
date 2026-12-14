@@ -580,13 +580,14 @@ async def test_reply_turn_persists_before_inline_media_attaches(
         completed.response.model = "gemini-4-neon"
         return _stream_events_from(events=[_text_event(delta="從前從前"), completed])
 
-    async def fake_attach_media(self: ResponseStreamer) -> None:
+    async def fake_attach_media(self: ResponseStreamer) -> list[str]:
         assert self.last_reply is not None
         vote_during_media.append(
             await toggle_feedback_vote(
                 reply_message_id=self.last_reply.id, user_id=12345, user_name="tester", vote="up"
             )
         )
+        return []
 
     monkeypatch.setattr(cog.openai_client.responses, "create", fake_create)
     monkeypatch.setattr(ResponseStreamer, "_attach_generated_media", fake_attach_media)

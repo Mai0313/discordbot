@@ -651,7 +651,7 @@ footer.end{
         <tr><td class="nowrap"><b>歷史來源</b></td><td>直接走頻道歷史</td><td>無（單輪對話；bot 不在頻道裡、沒有讀取歷史權限，也不另外留存對話紀錄，但個人長期記憶與語氣偏好仍會套用）</td></tr>
         <tr><td class="nowrap"><b>狀態表情</b></td><td>有，一整串</td><td>沒有。合成出來的訊息在 Discord 上不存在，加表情只會 404。改由 Discord 自己的「思考中」狀態和就地串流的回覆來代替</td></tr>
         <tr><td class="nowrap"><b>訊息額度</b></td><td>無上限</td><td>編輯原始回應不限次，但<strong>只能再發 5 則 follow-up</strong>。超過大約一萬二千字的答案會被截斷並註明</td></tr>
-        <tr><td class="nowrap"><b>時間額度</b></td><td>無</td><td>互動 token <strong>15 分鐘</strong>後失效，之後連失敗通知都送不出去。所以 IMAGE / VIDEO 生成、QA 答案串流與 QA 回覆的內嵌媒體都被綁在「token 剩餘時間扣掉 60 秒」之內：生成或答案來不及就說明 Discord 視窗關了，內嵌媒體來不及就丟掉並留 ⏱️。IMAGE / VIDEO 交付後的人格回話刻意不綁，它沒有失敗通知需要留這段餘裕；VIDEO 人格回話看片用的 Files 上傳與記憶結果那行的事後編輯也沒綁</td></tr>
+        <tr><td class="nowrap"><b>時間額度</b></td><td>無</td><td>互動 token <strong>15 分鐘</strong>後失效，之後連失敗通知都送不出去。所以 IMAGE / VIDEO 生成、QA 答案串流與 QA 回覆的內嵌媒體都被綁在「token 剩餘時間扣掉 60 秒」之內：生成或答案來不及就說明 Discord 視窗關了，內嵌媒體來不及就丟掉並在回覆文末寫上對應的「生成逾時」小字。IMAGE / VIDEO 交付後的人格回話刻意不綁，它沒有失敗通知需要留這段餘裕；VIDEO 人格回話看片用的 Files 上傳與記憶結果那行的事後編輯也沒綁</td></tr>
         <tr><td class="nowrap"><b>伺服器記憶</b></td><td>會讀也會寫（限公開頻道）</td><td>完全不碰。bot 不在頻道裡，判斷不了誰看得到，寫得進去卻讀不回來的社群記憶只會默默過期</td></tr>
         <tr><td class="nowrap"><b>回饋與重抽按鈕</b></td><td>開啟 <code>global.reply.feedback_enabled</code> 時附帶 👍 / 👎；QA 回覆在未達重抽上限前另附 🔄</td><td>開啟 <code>global.reply.feedback_enabled</code> 時附帶 👍 / 👎，但不提供 🔄（沒有可重抓的來源訊息）</td></tr>
         <tr><td class="nowrap"><b>封鎖與暫時冷卻</b></td><td>統一查 <code>reply.db</code> 的 <code>user_restriction</code>（永久封鎖 &gt; 暫時封鎖 &gt; <code>cooldown_enabled</code> 開啟時的暫時冷卻），於路由前直接擋下並帶出 <code>{reason}</code>／<code>{remaining}</code>：同頻道每 5 分鐘最多公開回覆一次提示，其餘靜音；點擊 👍 / 👎 / 🔄 一律以僅本人可見拒絕且不寫入資料庫，非擁有者於 60 秒內狂戳超過 6 次按鈕則自動套用 600 秒冷卻</td><td>在 <code>defer()</code> 前即擋下：同頻道 5 分鐘冷卻外公開回覆封鎖或冷卻提示，冷卻內改為僅本人可見回覆（與 Gateway、<code>/deep_research</code>、<code>/memory regenerate</code>、<code>/memory server catchup</code> 共用同一個每頻道 5 分鐘防洗版視窗）</td></tr>
@@ -855,8 +855,8 @@ footer.end{
     <div class="kv">
       <dt>時機</dt><dd>全部在文字上畫面之後才跑，所以對文字的延遲是零。所有附件用<strong>一次</strong>編輯掛上去（Discord 的編輯會整組取代附件清單）。</dd>
       <dt>不可用的直連功能</dt><dd>未設定 <code>GEMINI_API_KEY</code> 時，提示詞裡<strong>不會提到</strong>對應標記（音樂、影片、深度研究），能力文件也不會寫成做得到。已設定金鑰但在私訊、討論串、<code>/ask</code> 或缺權限頻道時，深度研究（與公開頻道限定的 <code>write-server-memory</code>）規則仍留在靜態提示詞以維持跨頻道前綴快取，並由尾端 <code>Current Turn Context</code> 的 <code>Available tags</code> 明確告知當輪可用標記、同時在程式端把關拒絕執行。</dd>
-      <dt>失敗</dt><dd>語音、圖、音樂、影片任一失敗，主要交付物照留，只在來源訊息加一個 ⏱️（語音逾時）或 ⚠️（其他，含圖、音樂、影片逾時）。<code>/ask</code> 上四種共用 token 剩下的時間：到點前做好的照樣掛上，還在算的放掉並留 ⏱️。</dd>
-      <dt>太大</dt><dd>先試著上傳到外部靜態站變成連結貼出來；連這個都做不到才丟棄加 ⚠️。</dd>
+      <dt>失敗</dt><dd>語音、圖、音樂、影片任一失敗或逾時（或附件掛載／託管連結發送失敗），主要交付物照留，統一在 bot 回覆文末（用量頁尾之前）寫上純文字小字（如 <code>-# 圖片生成失敗</code>、<code>-# 語音生成逾時</code>、<code>-# 媒體附加失敗</code>；不含 ⏱️ / ⚠️ 表情，gateway、<code>/ask</code> 與排程回合一致）。<code>/ask</code> 上四種共用 token 剩下的時間：到點前做好的照樣掛上，還在算的放掉並各自標註對應的「生成逾時」小字。</dd>
+      <dt>太大</dt><dd>先試著上傳到外部靜態站變成連結貼出來；連這個都做不到或超過單則附件上限被裁切時，才丟棄並在回覆文末加上 <code>-# 媒體過大無法傳送</code>。</dd>
       <dt>記憶標記的歸屬</dt><dd>由<strong>訊息的作者與公會</strong>決定，標記內容永遠沒有發言權。這是隔間邊界能維持結構性的關鍵。</dd>
     </div>
   </section>
@@ -1179,7 +1179,7 @@ footer.end{
   <!-- ══════════════════════════════════════════════ 15 -->
   <section id="s15">
     <div class="s-head"><span class="s-num">15</span><h2>使用者在畫面上會看到的訊號</h2></div>
-    <p class="lede">狀態表情是有序的一條鏈，後面的會取代前面的。常駐標記則是額外加的，不會被鏈清掉，所以 ✅ 之後仍然留在那裡。狀態鏈、連結來源、YouTube（▶️）、研究（🔬）與語音（🗣️）預設為 Unicode，部署時可透過 <code>./data/config.toml</code> 的 <code>[global.emojis]</code> 覆寫為自訂應用程式表情；其餘提示標記（音樂 🎵、⏱️、⚠️、❓）為固定 Unicode。</p>
+    <p class="lede">狀態表情是有序的一條鏈，後面的會取代前面的。常駐標記則是額外加的，不會被鏈清掉，所以 ✅ 之後仍然留在那裡。狀態鏈、連結來源、YouTube（▶️）、研究（🔬）與語音（🗣️）預設為 Unicode，部署時可透過 <code>./data/config.toml</code> 的 <code>[global.emojis]</code> 覆寫為自訂應用程式表情；其餘提示標記（音樂 🎵、❓）為固定 Unicode。</p>
 
     <h4>狀態鏈（會被下一個取代）</h4>
     <div class="signals">
@@ -1202,8 +1202,6 @@ footer.end{
       <div class="sig"><span class="ic">▶️</span><span><span class="sn">YouTube</span><span class="sx">這則回覆是真的看過影片</span></span></div>
       <div class="sig"><span class="ic">🔬</span><span><span class="sn">研究</span><span class="sx">開了一條深度研究討論串</span></span></div>
       <div class="sig"><span class="ic">🗣️🖼️🎬🎵</span><span><span class="sn">生成中</span><span class="sx">語音、圖、片、音樂正在算</span></span></div>
-      <div class="sig"><span class="ic">⏱️</span><span><span class="sn">碼表</span><span class="sx">語音算太久，被放掉了（其他媒體逾時是 ⚠️）；<code>/ask</code> 視窗到期時還沒做好的任何媒體也標這個</span></span></div>
-      <div class="sig"><span class="ic">⚠️</span><span><span class="sn">警告</span><span class="sx">語音以外的附加媒體沒生出來，逾時也算（<code>/ask</code> 視窗到期除外，那是 ⏱️）</span></span></div>
       <div class="sig"><span class="ic">❓</span><span><span class="sn">問號</span><span class="sx">訊息是空的，只回了一個 <code>?</code></span></span></div>
     </div>
 
@@ -1214,11 +1212,12 @@ footer.end{
       <dt>📖 讀了</dt><dd>這則回覆讀了誰的記憶。超過兩個人會收斂成「等 N 人」。</dd>
       <dt>✏️ 記下了 / 🩹 不再記得</dt><dd>背景審查完（或遺忘強制整併完成後）才會出現，換掉那句「正在整理記憶⋯」。個人與公開頻道的伺服器記憶（「群組記憶：⋯」）會合併成同一組狀態行；遺忘只有在實際刪除事實或語氣偏好時才顯示「不再記得」，否則如實回報未找到對應記憶或未刪除任何記憶，且這些狀態行不會進入之後的對話歷史。</dd>
       <dt>媒體過大，改用連結</dt><dd>附件超過該處的上傳上限，改成託管網址。放在用量頁尾<strong>之前</strong>，否則之後的歷史渲染會把頁尾當成回覆內容的一部分。</dd>
+      <dt>媒體失敗小字</dt><dd>內嵌語音、圖片、音樂、影片生成失敗或逾時，或超過大小／附件上限無法送出、附件掛載失敗時，以純文字小字（如 <code>-# 圖片生成失敗</code>、<code>-# 語音生成逾時</code>、<code>-# 媒體過大無法傳送</code>、<code>-# 媒體附加失敗</code>）去重後寫在用量頁尾<strong>之前</strong>（不加 ⏱️ / ⚠️ 表情），跨 gateway、<code>/ask</code> 與排程回合一致。不會進入當輪回傳給記憶審查的文字，但會留在 Discord 對話歷史中，讓後續回合如實得知該媒體未送出。</dd>
     </div>
 
     <div class="note">
       <span class="tag">/ask 上沒有表情</span>
-      <p>合成訊息在 Discord 上不存在，所以整條狀態鏈與所有常駐標記全部無聲跳過。唯一不能就這樣丟掉的是<strong>失敗提示</strong>（⏱️ / ⚠️）——照慣例那是被放掉的媒體唯一的痕跡，所以它們會被收集起來，在媒體步驟結束時寫成回覆上的一行。視窗快到期時還在算的媒體會被提早放掉，留下的那段餘裕就是用來寫這一行的。</p>
+      <p>合成訊息在 Discord 上不存在，所以整條狀態鏈與所有常駐標記全部無聲跳過；至於內嵌媒體的<strong>失敗與逾時提示</strong>，原本就統一以純文字小字寫在回覆文末（不依賴來源訊息表情）。視窗快到期時還在算的媒體會被提早放掉，留下的那段餘裕就是用來把這些逾時小字寫上去的。</p>
     </div>
   </section>
 

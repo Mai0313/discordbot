@@ -1,9 +1,9 @@
 """Discord surface abstraction separating gateway message replies from `/ask` interactions.
 
 `TurnSurface` encapsulates message sending, overflow follow-ups, history loading, reactions, and
-guild/DM identity across both paths. Progress reactions are no-ops on `/ask`; `hint` queues
-dropped-media emojis for `take_hints` instead. `send_or_unparented` handles the deleted-target
-fallback, accepting fresh-file factories or rewinding seekable `nextcord.File` payloads on retry.
+guild/DM identity across both paths. Progress reactions are no-ops on `/ask` and scheduled turns.
+`send_or_unparented` handles the deleted-target fallback, accepting fresh-file factories or
+rewinding seekable `nextcord.File` payloads on retry.
 """
 
 from typing import Any, Literal
@@ -119,7 +119,6 @@ class TurnSurface(BaseModel):
     # First /ask send edits the deferred response; later sends consume follow-up slots.
     _original_consumed: bool = PrivateAttr(default=False)
     _followups_spent: int = PrivateAttr(default=0)
-    _hints: list[str] = PrivateAttr(default_factory=list)
 
     @property
     def is_scheduled(self) -> bool:
@@ -419,26 +418,3 @@ class TurnSurface(BaseModel):
         if self.kind != "gateway":
             return
         await update_reaction(message=self.message, bot_user=None, emoji=emoji)
-
-    async def hint(self, emoji: str) -> None:
-        """Records a best-effort dropped-media hint `emoji` as a reaction or queued `/ask` subtext.
-
-        Reacts on `message` on the gateway path, queues `emoji` for `take_hints` on `/ask`, and
-        no-ops on scheduled turns where no source message exists.
-
-        Args:
-            emoji (str): Hint emoji to record.
-        """
-        if self.is_scheduled:
-            return
-        if self.interaction is None:
-            await update_reaction(message=self.message, bot_user=None, emoji=emoji)
-            return
-        if emoji not in self._hints:
-            self._hints.append(emoji)
-
-    def take_hints(self) -> list[str]:
-        """Returns and clears the queued `/ask` failure-hint emojis."""
-        hints = list(self._hints)
-        self._hints.clear()
-        return hints

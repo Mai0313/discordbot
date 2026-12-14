@@ -22,6 +22,7 @@ from discordbot.cogs.gen_reply.prompts import (
     VIDEO_PROMPT,
     PERSONA_CHOICES,
     ROUTE_RECALL_SECTION,
+    INLINE_IMAGE_INSTRUCTION,
     route_prompt,
     inline_tags_section,
 )
@@ -178,3 +179,26 @@ def test_inline_tags_section_gates_deployment_switches_statically() -> None:
     for tag in (*always_on, *gemini_tags):
         assert tag in no_cooldown
     assert COOLDOWN_OPEN not in no_cooldown
+
+
+def test_route_prompt_covers_terse_image_edits_and_format_conversions() -> None:
+    """Terse image-edit follow-ups route to IMAGE; format conversions route to QA; animations to VIDEO."""
+    prompt = route_prompt()
+
+    assert "[attachment: image]" in prompt
+    assert "terse visual adjustment or refinement follow-ups" in prompt
+    assert "Mixed turns that also ask a substantive text question" in prompt
+    assert "轉成gif" in prompt
+    assert "must NEVER route to VIDEO" in prompt
+    assert "cannot transcode formats" in prompt
+    assert "animate still image(s)" in prompt
+    assert "belongs to VIDEO, not IMAGE" in prompt
+
+
+def test_inline_image_instruction_forbids_claiming_completion_as_accomplished_fact() -> None:
+    """Inline images render asynchronously, so prose must never claim they are already delivered."""
+    assert "render asynchronously after your text reply" in INLINE_IMAGE_INSTRUCTION
+    assert "never claim in prose that the image is already finished or delivered" in (
+        INLINE_IMAGE_INSTRUCTION
+    )
+    assert INLINE_IMAGE_INSTRUCTION in inline_tags_section()
