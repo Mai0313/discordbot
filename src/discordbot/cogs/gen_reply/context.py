@@ -57,7 +57,7 @@ from discordbot.services.memory.store import (
     server_scope,
     read_memory_document,
 )
-from discordbot.cogs.gen_reply.surface import TurnSurface
+from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit, HistoryWindowAnchor
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
@@ -70,15 +70,18 @@ from discordbot.typings.context_budgets import (
     MAX_RESTRICTION_REASON_CHARS,
     MAX_RESTRICTION_CONTEXT_USERS,
     MAX_HISTORY_ANCHOR_MEDIA_PARTS,
+    MAX_SCHEDULE_PROMPT_CONTEXT_CHARS,
 )
 from discordbot.utils.channel_visibility import channel_is_public
 from discordbot.cogs.gen_reply.references import replied_to_message
 from discordbot.cogs.gen_reply.capabilities import render_capabilities_block
 from discordbot.cogs.gen_reply.link_sources import defuse_markers
+from discordbot.cogs.gen_reply.schedule_spec import format_schedule_english
 from discordbot.cogs.gen_reply.feedback_store import (
     ParticipantFeedbackSummary,
     load_participant_feedback_summaries,
 )
+from discordbot.cogs.gen_reply.schedule_store import ScheduledTask, list_user_schedules
 from discordbot.cogs.gen_reply.attachment.base import AttachmentSource
 
 if TYPE_CHECKING:
@@ -687,18 +690,71 @@ def format_participant_feedback_lines(
     return lines
 
 
-def render_turn_context_block(
+def format_user_schedule_lines(tasks: "Sequence[ScheduledTask]") -> list[str]:
+    """Formats the current speaker's active/stopped schedules for `Current Turn Context`.
+
+    Returns an empty list when `tasks` is empty so users with no schedules incur zero extra tokens.
+
+    Args:
+        tasks (Sequence[ScheduledTask]): Active or stopped schedules owned by the current speaker.
+    """
+    if not tasks:
+        return []
+    lines = [
+        "Current speaker's scheduled tasks (Asia/Taipei; max 3 active, stopped do not count):"
+    ]
+    for task in tasks:
+        timing = format_schedule_english(spec=task.spec)
+        next_part = (
+            f" | next {task.next_run_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(timespec='minutes')}"
+            if task.next_run_at is not None
+            else ""
+        )
+        snippet = _sanitize_turn_context_snippet(
+            text=task.prompt, max_chars=MAX_SCHEDULE_PROMPT_CONTEXT_CHARS
+        )
+        lines.append(f"- #{task.id} [{task.status}] {timing}{next_part} | prompt: {snippet}")
+    return lines
+
+
+def format_scheduled_trigger_lines(trigger: ScheduledTurnTrigger) -> list[str]:
+    """Formats the scheduled-task trigger framing injected into `Current Turn Context`.
+
+    Args:
+        trigger (ScheduledTurnTrigger): Metadata for the scheduled task firing this turn.
+    """
+    lines = [
+        (
+            f"Scheduled task trigger: task #{trigger.task_id} ({trigger.schedule_summary}) "
+            f"owned by <@{trigger.owner_id}>."
+        ),
+        (
+            f"Deliver the requested reminder/task below naturally in your voice and mention "
+            f"<@{trigger.owner_id}> unless the task explicitly targets another <@USER_ID>."
+        ),
+    ]
+    if trigger.delayed:
+        orig = trigger.scheduled_for.astimezone(tz=TAIWAN_TIMEZONE).isoformat(timespec="minutes")
+        lines.append(
+            f"This one-time task was originally scheduled for {orig} and fired late after bot "
+            "downtime; briefly mention the delay."
+        )
+    return lines
+
+
+def render_turn_context_block(  # noqa: PLR0913 -- combines per-turn context sections cleanly
     message_created_at: datetime,
     guild_id: int | None,
     trailing_gap: str | None = None,
     feedback_lines: "Sequence[str]" = (),
     restriction_lines: "Sequence[str]" = (),
+    schedule_lines: "Sequence[str]" = (),
 ) -> EasyInputMessageParam:
-    """Returns the per-turn location, time, trailing-gap, feedback, and restriction marker block.
+    """Returns the per-turn location, time, trailing-gap, feedback, restriction, and schedule block.
 
-    Keeping per-turn location, timestamp, trailing gap, participant feedback history, and active
-    AI restrictions out of `instructions` and `hist_messages` preserves prefix caching across
-    turns. Location is id-only (never guild name).
+    Keeping per-turn location, timestamp, trailing gap, participant feedback history, active AI
+    restrictions, and speaker schedule summaries out of `instructions` and `hist_messages`
+    preserves prefix caching across turns. Location is id-only (never guild name).
 
     Args:
         message_created_at (datetime): Creation timestamp of the message being answered.
@@ -706,6 +762,7 @@ def render_turn_context_block(
         trailing_gap (str | None): Gap separator from the last history message to this turn, if any.
         feedback_lines (Sequence[str]): Optional sanitized per-participant feedback history lines.
         restriction_lines (Sequence[str]): Optional sanitized active AI restriction lines.
+        schedule_lines (Sequence[str]): Optional speaker schedule summary or trigger lines.
     """
     if guild_id is not None:
         conversation_location = f"a Discord server (guild id {guild_id})"
@@ -724,6 +781,8 @@ def render_turn_context_block(
         lines.extend(feedback_lines)
     if restriction_lines:
         lines.extend(restriction_lines)
+    if schedule_lines:
+        lines.extend(schedule_lines)
     if trailing_gap is not None:
         lines.append(trailing_gap)
     return marker_block(text="\n".join(lines))
@@ -1299,6 +1358,32 @@ class ReplyContextBuilder(BaseModel):
         )
         return scoped_user_ids, restriction_lines
 
+    async def _load_schedule_context(self) -> list[str]:
+        """Returns schedule trigger framing or compartment-scoped speaker schedules for turn context."""
+        if self.surface.scheduled_trigger is not None:
+            return format_scheduled_trigger_lines(trigger=self.surface.scheduled_trigger)
+        if not self.toolkit.config.schedules_enabled:
+            return []
+        if not self.surface.is_direct_message and self.surface.guild_id is None:
+            return []
+        try:
+            user_schedules = await list_user_schedules(
+                user_id=self.message.author.id,
+                guild_id=self.surface.guild_id,
+                include_all_compartments=self.surface.is_direct_message,
+            )
+        except Exception as exc:
+            # Broad on purpose: best-effort schedule context must never fail a reply turn.
+            logfire.warn(
+                "Failed to load speaker scheduled tasks context",
+                message_id=self.message.id,
+                user_id=self.message.author.id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            return []
+        return format_user_schedule_lines(tasks=user_schedules)
+
     async def build(
         self,
         history_limit: int,
@@ -1399,12 +1484,15 @@ class ReplyContextBuilder(BaseModel):
                     _exc_info=exc,
                 )
 
+        schedule_lines = await self._load_schedule_context()
+
         turn_context_block = render_turn_context_block(
             message_created_at=self.message.created_at,
             guild_id=self.surface.guild_id,
             trailing_gap=trailing_gap,
             feedback_lines=feedback_lines,
             restriction_lines=restriction_lines,
+            schedule_lines=schedule_lines,
         )
         return ReplyContext(
             hist_messages=hist_messages,

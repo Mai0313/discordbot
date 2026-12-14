@@ -150,6 +150,9 @@ MAX_RESTRICTION_CONTEXT_USERS: Final[int] = 10
 # Per-reason char cap for sanitized active restriction reasons in `Current Turn Context`.
 MAX_RESTRICTION_REASON_CHARS: Final[int] = 100
 
+# Per-task prompt snippet char cap for speaker schedules injected into `Current Turn Context`.
+MAX_SCHEDULE_PROMPT_CONTEXT_CHARS: Final[int] = 120
+
 # --------------------------------------------------------------------------------------
 # Requests that are not the reply
 # --------------------------------------------------------------------------------------

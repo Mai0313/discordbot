@@ -156,9 +156,9 @@ async def test_answer_passes_inline_generators_for_configured_backends(
     assert (built[0]["video_generator"] is not None) is has_key
     dispatch = next(fields for text, fields in logged if text == "gen_reply answer dispatch")
     assert dispatch["markers"] == (
-        "generate-voice,generate-image,generate-music,generate-video,deep-research,write-memory,forget-memory,write-server-memory,cooldown"
+        "generate-voice,generate-image,generate-music,generate-video,deep-research,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown"
         if has_key
-        else "generate-voice,generate-image,write-memory,forget-memory,write-server-memory,cooldown"
+        else "generate-voice,generate-image,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown"
     )
 
 
@@ -1045,7 +1045,7 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
     assert len(unavail_parts) == 1
     assert len(none_parts) == 1
     assert (
-        "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <cooldown>"
+        "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
         in avail_parts[0]["text"]
     )
     assert "Active AI restrictions for relevant participants:" in avail_parts[0]["text"]
@@ -1054,7 +1054,7 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
         < avail_parts[0]["text"].index("Available tools:")
         < avail_parts[0]["text"].index("Available tags:")
     )
-    expected_without_research = "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <write-memory>, <forget-memory>, <write-server-memory>, <cooldown>"
+    expected_without_research = "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
     assert expected_without_research in unavail_parts[0]["text"]
     assert "<deep-research>" not in unavail_parts[0]["text"]
     assert expected_without_research in none_parts[0]["text"]
@@ -1407,7 +1407,7 @@ async def test_answer_turn_omits_empty_tools_and_injects_available_tools_into_tu
             "list[dict[str, str]]",
             cast("EasyInputMessageParam", rec.create_inputs[idx][-2])["content"],
         )
-        expected_tags = "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <cooldown>"
+        expected_tags = "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
         assert f"{expected_line}\n{expected_tags}" in tc_parts[0]["text"]
 
 

@@ -61,6 +61,8 @@ feedback_enabled = true
 feedback_context_enabled = true
 # When false, omits the <cooldown> marker instruction and skips active cooldown checks.
 cooldown_enabled = true
+# When false, omits inline schedule markers, context summaries, and background scheduled-task firing.
+schedules_enabled = true
 # Duration in seconds of a model-triggered temporary AI cooldown.
 cooldown_seconds = 600
 # Notice shown to users under an active temporary AI cooldown (`{reason}` and `{remaining}` are substituted at send time).

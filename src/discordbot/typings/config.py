@@ -294,6 +294,15 @@ class ReplyGlobalConfig(BaseModel):
             "active temporary cooldowns; when false cooldown instructions and checks are skipped."
         ),
     )
+    schedules_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether inline scheduled tasks (`<set-schedule>`, `<stop-schedule>`, "
+            "`<remove-schedule>`) are offered and executed by the background scheduler; when false "
+            "schedule tags are omitted from prompts, stripped silently without DB writes, skipped "
+            "in turn context, and the scheduler loop does not fire tasks."
+        ),
+    )
     cooldown_seconds: int = Field(
         default=DEFAULT_COOLDOWN_SECONDS,
         ge=1,

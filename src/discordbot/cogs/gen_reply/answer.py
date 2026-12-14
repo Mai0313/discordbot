@@ -45,9 +45,12 @@ from discordbot.cogs.gen_reply.markers import (
     VIDEO_OPEN,
     VOICE_OPEN,
     COOLDOWN_OPEN,
+    SET_SCHEDULE_OPEN,
     WRITE_MEMORY_OPEN,
     DEEP_RESEARCH_OPEN,
     FORGET_MEMORY_OPEN,
+    STOP_SCHEDULE_OPEN,
+    REMOVE_SCHEDULE_OPEN,
     WRITE_SERVER_MEMORY_OPEN,
 )
 from discordbot.cogs.gen_reply.prompts import inline_tags_section, format_identity_model
@@ -59,6 +62,7 @@ from discordbot.services.memory.writer import (
     server_subject,
     target_centered_memory_messages,
 )
+from discordbot.cogs.gen_reply.scheduler import format_schedule_outcomes_note
 from discordbot.cogs.gen_reply.streaming import (
     MEMORY_PENDING_NOTE,
     ResponseStreamer,
@@ -88,6 +92,7 @@ from discordbot.cogs.gen_reply.feedback_store import (
     update_reply_message_ids,
 )
 from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView
+from discordbot.cogs.gen_reply.schedule_store import apply_schedule_batch
 from discordbot.cogs.gen_reply.research_bridge import maybe_launch_research
 
 
@@ -459,7 +464,7 @@ class AnswerTurn(BaseModel):
                 author_display_name=self.message.author.display_name,
                 author_global_name=author_identity.global_name,
                 author_avatar_url=author_identity.avatar_url,
-                surface="ask" if self.surface.interaction is not None else "gateway",
+                surface=self.surface.kind,
                 route=route,
                 model=model,
                 effort=effort,
@@ -922,7 +927,7 @@ class AnswerTurn(BaseModel):
         selected_tools: Sequence[AnswerToolName],
     ) -> str:
         """Runs the QA answer request in streaming or non-streaming mode and finalizes `streamer`."""
-        if self.config.answer_streaming_enabled:
+        if self.config.answer_streaming_enabled and not self.surface.is_scheduled:
 
             async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
                 """Issues the answer request inside the `/ask` delivery window."""
@@ -970,6 +975,36 @@ class AnswerTurn(BaseModel):
 
         return await complete_responses_answer(streamer=streamer, fetch=fetch_response)
 
+    def _qa_available_tags(  # noqa: PLR0913 -- combines per-turn marker eligibility flags
+        self,
+        music_enabled: bool,
+        video_enabled: bool,
+        research_offered: bool,
+        memory_writes_allowed: bool,
+        server_memory_enabled: bool,
+        schedules_offered: bool,
+        cooldown_offered: bool,
+    ) -> tuple[str, ...]:
+        """Returns the ordered `Available tags:` list for one QA turn."""
+        return tuple(
+            tag
+            for tag, offered in (
+                (VOICE_OPEN, True),
+                (IMAGE_OPEN, True),
+                (MUSIC_OPEN, music_enabled),
+                (VIDEO_OPEN, video_enabled),
+                (DEEP_RESEARCH_OPEN, research_offered),
+                (WRITE_MEMORY_OPEN, memory_writes_allowed),
+                (FORGET_MEMORY_OPEN, memory_writes_allowed),
+                (WRITE_SERVER_MEMORY_OPEN, server_memory_enabled),
+                (SET_SCHEDULE_OPEN, schedules_offered),
+                (STOP_SCHEDULE_OPEN, schedules_offered),
+                (REMOVE_SCHEDULE_OPEN, schedules_offered),
+                (COOLDOWN_OPEN, cooldown_offered),
+            )
+            if offered
+        )
+
     async def stream_answer(  # noqa: PLR0913 -- QA turn parameters from pipeline
         self,
         system_prompt: str,
@@ -1010,32 +1045,33 @@ class AnswerTurn(BaseModel):
         image_generator = toolkit.image_generator
         music_generator = toolkit.music_generator if self.config.gemini_key_configured else None
         video_generator = toolkit.video_generator if self.config.gemini_key_configured else None
-        research_offered = allow_research and self.config.gemini_key_configured
-        server_memory_enabled = channel_is_public(
+        is_scheduled = self.surface.is_scheduled
+        research_offered = (
+            not is_scheduled and allow_research and self.config.gemini_key_configured
+        )
+        memory_writes_allowed = not is_scheduled
+        server_memory_enabled = not is_scheduled and channel_is_public(
             guild=self.message.guild, channel=self.message.channel
         )
-        # Keep `instructions` 100% deployment-static across DM, `/ask`, threads, private channels,
-        # and public guild channels for prefix caching; per-turn tool and tag eligibility ride in
-        # `turn_context_block`.
+        cooldown_offered = self.config.cooldown_enabled and not is_scheduled
+        schedules_offered = self.config.schedules_enabled and self.surface.kind == "gateway"
+        # Keep `instructions` 100% deployment-static across DM, `/ask`, scheduled turns, threads,
+        # private channels, and public guild channels for prefix caching; per-turn tool and tag
+        # eligibility ride in `turn_context_block`.
         tags_section = inline_tags_section(
             gemini_key_configured=self.config.gemini_key_configured,
             cooldown_enabled=self.config.cooldown_enabled,
+            schedules_enabled=self.config.schedules_enabled,
         )
         system_prompt = f"{system_prompt}\n{tags_section}"
-        available_tags = tuple(
-            tag
-            for tag, offered in (
-                (VOICE_OPEN, True),
-                (IMAGE_OPEN, True),
-                (MUSIC_OPEN, music_generator is not None),
-                (VIDEO_OPEN, video_generator is not None),
-                (DEEP_RESEARCH_OPEN, research_offered),
-                (WRITE_MEMORY_OPEN, True),
-                (FORGET_MEMORY_OPEN, True),
-                (WRITE_SERVER_MEMORY_OPEN, server_memory_enabled),
-                (COOLDOWN_OPEN, self.config.cooldown_enabled),
-            )
-            if offered
+        available_tags = self._qa_available_tags(
+            music_enabled=music_generator is not None,
+            video_enabled=video_generator is not None,
+            research_offered=research_offered,
+            memory_writes_allowed=memory_writes_allowed,
+            server_memory_enabled=server_memory_enabled,
+            schedules_offered=schedules_offered,
+            cooldown_offered=cooldown_offered,
         )
         regen_count = regen.regen_count if regen is not None else 0
         regen_of_reply_message_id = regen.regen_of_reply_message_id if regen is not None else None
@@ -1046,7 +1082,6 @@ class AnswerTurn(BaseModel):
             slow_model=slow_model,
             excluded_models=excluded_models,
         )
-        resolved_effort = resolved_slow_model.effort
         resolved_tools = resolved_slow_model.normalize_selected_tools(
             selected=(
                 resolved_slow_model.available_tool_names
@@ -1080,7 +1115,10 @@ class AnswerTurn(BaseModel):
             "interactions" if use_interactions else "responses"
         )
         set_turn_diagnostics(
-            route="QA", effort=resolved_effort, backend=backend, selected_tools=resolved_tools
+            route="QA",
+            effort=resolved_slow_model.effort,
+            backend=backend,
+            selected_tools=resolved_tools,
         )
         if decline_reason is not None:
             logfire.info(
@@ -1094,26 +1132,22 @@ class AnswerTurn(BaseModel):
             # this REST round trip does not inflate answer latency measured from `created_at`.
             await self.surface.mark(emoji=YOUTUBE_EMOJI)
 
-        allow_regen = self.surface.interaction is None and regen_count < max_regens_for(
+        allow_regen = self.surface.kind == "gateway" and regen_count < max_regens_for(
             candidates=toolkit.runtime_models.slow_candidates
         )
-        streaming = self.config.answer_streaming_enabled
+        # Suppress live preview edits on scheduled turns so `<@user_id>` mentions land on the
+        # initial `channel.send` (Discord never fires mention notifications on message edits).
+        streaming = self.config.answer_streaming_enabled and not is_scheduled
         media_parts_count = count_media_parts(answer_input=answer_input)
         triage = self.triage
-        serialized_selected_tools = json.dumps(obj=list(resolved_tools))
-        serialized_link_sources = (
-            json.dumps(obj=list(triage.link_context_sources)) if triage is not None else None
-        )
-        serialized_recall_ids = (
-            json.dumps(obj=list(triage.recall_user_ids)) if triage is not None else None
-        )
         streamer = ResponseStreamer(
             message=self.message,
             surface=self.surface,
             server_memory_enabled=server_memory_enabled,
+            memory_writes_allowed=memory_writes_allowed,
             memory_lookups=context.memory_credits,
             model_display_name=model_display_name,
-            model_effort=resolved_effort,
+            model_effort=resolved_slow_model.effort,
             backend=backend,
             streaming=streaming,
             voice_generator=voice_generator,
@@ -1130,7 +1164,7 @@ class AnswerTurn(BaseModel):
             on_final_message=self._feedback_hook(
                 route="QA",
                 default_model=resolved_slow_model.name,
-                effort=resolved_effort,
+                effort=resolved_slow_model.effort,
                 backend=backend,
                 question=question,
                 regen_of_reply_message_id=regen_of_reply_message_id,
@@ -1161,25 +1195,35 @@ class AnswerTurn(BaseModel):
                     inline_music=bool(active.markers.music_prompt),
                     inline_video=bool(active.markers.video_prompt),
                     inline_research=bool(research_offered and active.markers.research_brief),
-                    selected_tools=serialized_selected_tools,
+                    selected_tools=json.dumps(obj=list(resolved_tools)),
                     triage_model=triage.model if triage is not None else None,
                     triage_seconds=triage.elapsed_seconds if triage is not None else None,
                     triage_fallback=triage.fallback if triage is not None else None,
                     watch_video=triage.watch_video if triage is not None else None,
-                    link_context_sources=serialized_link_sources,
-                    recall_user_ids=serialized_recall_ids,
+                    link_context_sources=(
+                        json.dumps(obj=list(triage.link_context_sources))
+                        if triage is not None
+                        else None
+                    ),
+                    recall_user_ids=(
+                        json.dumps(obj=list(triage.recall_user_ids))
+                        if triage is not None
+                        else None
+                    ),
                     pre_answer_seconds=self.pre_answer_seconds,
                     cited_domains=(
                         json.dumps(obj=list(dict.fromkeys(active.tool_use.cited_domains)))
                         if active.tool_use.cited_domains is not None
                         else None
                     ),
-                    inline_memory_writes=len(active.markers.memory_notes)
-                    + (len(active.markers.server_memory_notes) if server_memory_enabled else 0),
-                    inline_memory_forgets=len(active.markers.forget_notes),
-                    inline_cooldown=bool(
-                        self.config.cooldown_enabled and active.markers.cooldown is not None
+                    inline_memory_writes=(
+                        (len(active.markers.memory_notes) if memory_writes_allowed else 0)
+                        + (len(active.markers.server_memory_notes) if server_memory_enabled else 0)
                     ),
+                    inline_memory_forgets=(
+                        len(active.markers.forget_notes) if memory_writes_allowed else 0
+                    ),
+                    inline_cooldown=bool(cooldown_offered and active.markers.cooldown is not None),
                 ),
             ),
         )
@@ -1189,7 +1233,7 @@ class AnswerTurn(BaseModel):
             model=resolved_slow_model.name,
             backend=backend,
             streaming=streaming,
-            effort=resolved_effort,
+            effort=resolved_slow_model.effort,
             input_blocks=len(answer_input),
             history=len(context.hist_messages),
             reference=len(context.reference_messages),
@@ -1219,11 +1263,14 @@ class AnswerTurn(BaseModel):
                 selected_tools=resolved_tools,
             )
         await self._sync_extra_reply_chunk_ids(streamer=streamer)
-        await self._apply_cooldown_marker(
-            context=context,
-            streamer=streamer,
-            model_name=streamer.model_name or resolved_slow_model.name,
-        )
+        if schedules_offered:
+            await self._apply_schedule_markers(streamer=streamer)
+        if cooldown_offered:
+            await self._apply_cooldown_marker(
+                context=context,
+                streamer=streamer,
+                model_name=streamer.model_name or resolved_slow_model.name,
+            )
         # Launch after streaming finishes so thread creation never races the reply's media edit.
         if research_offered and streamer.markers.research_brief:
             await maybe_launch_research(
@@ -1232,8 +1279,50 @@ class AnswerTurn(BaseModel):
                 anchor=streamer.reply,
                 brief=streamer.markers.research_brief,
             )
-        self._schedule_memory_updates(context=context, full_reply=full_reply, streamer=streamer)
+        if memory_writes_allowed:
+            self._schedule_memory_updates(
+                context=context, full_reply=full_reply, streamer=streamer
+            )
         return streamer.last_reply.id if streamer.last_reply is not None else None
+
+    async def _apply_schedule_markers(self, streamer: ResponseStreamer) -> None:
+        """Persists inline schedule markers after QA finalization and writes the `⏰` status footer."""
+        markers = streamer.markers
+        if not (markers.set_schedules or markers.stop_schedules or markers.remove_schedules):
+            return
+        try:
+            outcomes = await apply_schedule_batch(
+                user_id=self.message.author.id,
+                guild_id=self.surface.guild_id,
+                channel_id=self.message.channel.id,
+                source_message_id=self.message.id,
+                remove_raws=markers.remove_schedules,
+                stop_raws=markers.stop_schedules,
+                set_raws=markers.set_schedules,
+                allow_all_compartments=self.surface.is_direct_message,
+            )
+        except Exception as exc:
+            # Broad on purpose: best-effort schedule persistence must never fail a delivered reply.
+            logfire.warn(
+                "Failed to apply inline schedule markers",
+                message_id=self.message.id,
+                user_id=self.message.author.id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            return
+        note = format_schedule_outcomes_note(outcomes=outcomes)
+        if note:
+            await streamer.set_schedule_note(line=note)
+        logfire.info(
+            "gen_reply schedule markers applied",
+            message_id=self.message.id,
+            user_id=self.message.author.id,
+            guild_id=self.surface.guild_id,
+            channel_id=self.message.channel.id,
+            succeeded=sum(1 for item in outcomes if item.ok),
+            failed=sum(1 for item in outcomes if not item.ok),
+        )
 
     async def _apply_cooldown_marker(
         self, context: ReplyContext, streamer: ResponseStreamer, model_name: str

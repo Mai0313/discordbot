@@ -307,7 +307,9 @@ class ReplyPipeline(BaseModel):
             system_prompt=REPLY_PROMPT,
             context=context,
             effort=route.effort,
-            allow_research=can_launch_research(message=message),
+            allow_research=(
+                not self.surface.is_scheduled and can_launch_research(message=message)
+            ),
             yt_url=yt_url,
             question=self.user_prompt,
             regen=self.regen,
@@ -316,12 +318,14 @@ class ReplyPipeline(BaseModel):
         )
 
     def _apply_route_overrides(self, route: "RouteClassification") -> "RouteClassification":
-        """Applies regeneration overrides (forced QA + preserved effort) and keyless VIDEO downgrade."""
+        """Applies regeneration, scheduled-turn QA forcing, and keyless VIDEO downgrade."""
         if self.regen is not None:
             overrides: dict[str, object] = {"decision": "QA"}
             if self.regen.forced_effort is not None:
                 overrides["effort"] = self.regen.forced_effort
             return route.model_copy(update=overrides)
+        if self.surface.is_scheduled:
+            return route.model_copy(update={"decision": "QA"})
         if route.decision == "VIDEO" and not self.config.gemini_key_configured:
             # VIDEO renders direct to Google; without a Gemini key, downgrade to QA.
             logfire.info(

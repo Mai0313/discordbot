@@ -1,9 +1,10 @@
-"""Inline reply markers for spoken segments, media generation, research, memory, and cooldowns.
+"""Inline reply markers for spoken segments, media generation, research, memory, schedules, and cooldowns.
 
 `<generate-voice>` strips only its tags and keeps inner text visible in the reply. Every other
 marker (`<generate-image>`, `<generate-music>`, `<generate-video>`, `<deep-research>`,
-`<write-memory>`, `<forget-memory>`, `<write-server-memory>`, and `<cooldown>`) is pulled in full
-from the visible reply. Tags are hyphenated (or non-HTML) to avoid HTML, SVG, and SSML collisions.
+`<write-memory>`, `<forget-memory>`, `<write-server-memory>`, `<set-schedule>`, `<stop-schedule>`,
+`<remove-schedule>`, and `<cooldown>`) is pulled in full from the visible reply. Tags are
+hyphenated (or non-HTML) to avoid HTML, SVG, and SSML collisions.
 """
 
 import re
@@ -17,6 +18,9 @@ MAX_INLINE_IMAGES = 9
 
 # Sanity cap on memory notes of one kind per reply before downstream review.
 MAX_MEMORY_NOTES = 5
+
+# Sanity cap on schedule operations of one kind per reply.
+MAX_SCHEDULE_OPS = 5
 
 
 class _Marker(BaseModel):
@@ -92,6 +96,9 @@ _DEEP_RESEARCH = _declare(name="deep-research")
 _WRITE_MEMORY = _declare(name="write-memory")
 _FORGET_MEMORY = _declare(name="forget-memory")
 _WRITE_SERVER_MEMORY = _declare(name="write-server-memory")
+_SET_SCHEDULE = _declare(name="set-schedule")
+_STOP_SCHEDULE = _declare(name="stop-schedule")
+_REMOVE_SCHEDULE = _declare(name="remove-schedule")
 
 COOLDOWN_TAG_NAME: Final[str] = "cooldown"
 COOLDOWN_OPEN: Final[str] = f"<{COOLDOWN_TAG_NAME}>"
@@ -119,6 +126,12 @@ FORGET_MEMORY_OPEN = _FORGET_MEMORY.open
 FORGET_MEMORY_CLOSE = _FORGET_MEMORY.close
 WRITE_SERVER_MEMORY_OPEN = _WRITE_SERVER_MEMORY.open
 WRITE_SERVER_MEMORY_CLOSE = _WRITE_SERVER_MEMORY.close
+SET_SCHEDULE_OPEN = _SET_SCHEDULE.open
+SET_SCHEDULE_CLOSE = _SET_SCHEDULE.close
+STOP_SCHEDULE_OPEN = _STOP_SCHEDULE.open
+STOP_SCHEDULE_CLOSE = _STOP_SCHEDULE.close
+REMOVE_SCHEDULE_OPEN = _REMOVE_SCHEDULE.open
+REMOVE_SCHEDULE_CLOSE = _REMOVE_SCHEDULE.close
 
 _PULLED = tuple(marker for marker in _MARKERS if marker is not _VOICE)
 
@@ -256,6 +269,24 @@ class InlineMarkers(BaseModel):
         default=None,
         description="First valid non-empty `<cooldown>` request in this reply, or None when absent.",
     )
+    set_schedules: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Raw `<set-schedule>` payloads in order, up to `MAX_SCHEDULE_OPS`; empty when none."
+        ),
+    )
+    stop_schedules: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Raw `<stop-schedule>` payloads in order, up to `MAX_SCHEDULE_OPS`; empty when none."
+        ),
+    )
+    remove_schedules: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Raw `<remove-schedule>` payloads in order, up to `MAX_SCHEDULE_OPS`; empty when none."
+        ),
+    )
 
     @property
     def media_requested(self) -> bool:
@@ -311,6 +342,9 @@ def extract_inline_markers(text: str) -> InlineMarkers:
         forget_notes=pulled[FORGET_MEMORY_OPEN][:MAX_MEMORY_NOTES],
         server_memory_notes=pulled[WRITE_SERVER_MEMORY_OPEN][:MAX_MEMORY_NOTES],
         cooldown=cooldown,
+        set_schedules=pulled[SET_SCHEDULE_OPEN][:MAX_SCHEDULE_OPS],
+        stop_schedules=pulled[STOP_SCHEDULE_OPEN][:MAX_SCHEDULE_OPS],
+        remove_schedules=pulled[REMOVE_SCHEDULE_OPEN][:MAX_SCHEDULE_OPS],
     )
 
 
