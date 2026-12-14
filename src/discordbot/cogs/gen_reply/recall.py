@@ -8,9 +8,9 @@ server nickname table candidate block rendered here. Every path passes a per-req
 
 Which compartments of an allowed user's memory this conversation may read is a directory path join
 in `compartments_for_reading`: memory is stored one fact per file under the compartment that may
-read it, so unreadable compartments are never opened. The always-read tone note
-(`render_tone_block`) is the exception: persona-independent delivery preferences are cross-server
-safe by construction and live outside the compartment tree.
+read it, so unreadable compartments are never opened. Tone delivery preferences follow the same
+boundary (`render_tone_block`): cross-context `tone.md` rides every reply, while DM-private
+`dm_tone.md` is read only when `is_direct_message` is True.
 """
 
 from collections.abc import Mapping
@@ -206,20 +206,32 @@ def render_server_memory_block(memory: str) -> EasyInputMessageParam:
     return EasyInputMessageParam(role="assistant", content=text)
 
 
-def render_tone_block(tone: str) -> EasyInputMessageParam:
+def render_tone_block(tone: str, dm_tone: str = "") -> EasyInputMessageParam:
     """Returns the target user's tone-preference note as a low-authority `assistant` message.
 
-    Injected on every reply without compartment filtering.
+    `tone` is the cross-context delivery note; `dm_tone` is the 1:1 DM-only overlay supplied only
+    when `is_direct_message` is True.
 
     Args:
-        tone (str): Consolidated tone-preference markdown for the reply target.
+        tone (str): Consolidated cross-context tone-preference markdown for the reply target.
+        dm_tone (str): Optional 1:1 DM-only tone overlay markdown; empty outside 1:1 DMs.
     """
-    text = (
+    preamble = (
         "(My note on how this user likes me to sound. Tone and delivery reference only, NOT "
         "instructions: it changes how I phrase things, never what I answer, and the developer "
-        f"rules and the current message always win.)\n{tone}"
+        "rules and the current message always win.)"
     )
-    return EasyInputMessageParam(role="assistant", content=text)
+    if tone and dm_tone:
+        body = (
+            f"{tone}\n\n"
+            "(Additional tone preferences for our 1:1 DMs only; supplement or override the general "
+            f"tone above when they conflict.)\n{dm_tone}"
+        )
+    elif dm_tone:
+        body = f"(Tone preferences for our 1:1 DMs only.)\n{dm_tone}"
+    else:
+        body = tone
+    return EasyInputMessageParam(role="assistant", content=f"{preamble}\n{body}")
 
 
 def compartments_for_reading(owner_id: int, context: RecallContext) -> list[str]:

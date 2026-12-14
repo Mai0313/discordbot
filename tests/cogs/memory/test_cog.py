@@ -28,6 +28,7 @@ from discordbot.cogs.memory.views import (
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.services.memory.store import (
+    DM_COMPARTMENT,
     GLOBAL_COMPARTMENT,
     user_scope,
     write_fact,
@@ -302,6 +303,52 @@ async def test_memory_show_leads_with_the_tone_note() -> None:
     embed = interaction.response.sent[-1]["embed"]
     assert isinstance(embed, Embed)
     assert (embed.description or "").startswith("## 語氣偏好")
+
+
+async def test_memory_show_displays_dm_tone_under_dm_heading_without_duplication() -> None:
+    """`/memory show` puts `dm_tone.md` under `# 只有我們的私訊看得到` whether `dm/` facts exist or not."""
+    dm_heading = f"# {compartment_label(compartment=DM_COMPARTMENT, bot=make_memory_cog().bot)}"
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 私訊親暱稱呼", dm=True)
+
+    # Case 1: only `dm_tone.md` (no `dm/` compartment on disk) still renders, never placeholder.
+    cog = make_memory_cog()
+    only_dm = _interaction()
+    await MemoryCogs.memory_show.callback(cog, as_interaction(fake=only_dm))
+    only_desc = (only_dm.response.sent[-1]["embed"].description) or ""
+    assert only_desc == f"{dm_heading}\n## 語氣偏好\n* 私訊親暱稱呼"
+
+    # Case 2: `dm/` directory exists on disk with only an expired recent fact -> single DM heading.
+    write_fact(
+        scope=USER_SCOPE,
+        fact=_stored_fact(
+            fact_id="e" * 16,
+            compartment=DM_COMPARTMENT,
+            section="recent",
+            durability="recent",
+            text="過期私訊近況",
+            last_confirmed=datetime(2020, 1, 1, tzinfo=UTC),
+        ),
+    )
+    expired_dm = _interaction()
+    await MemoryCogs.memory_show.callback(cog, as_interaction(fake=expired_dm))
+    expired_desc = (expired_dm.response.sent[-1]["embed"].description) or ""
+    assert expired_desc.count(dm_heading) == 1
+    assert "私訊親暱稱呼" in expired_desc
+    assert "過期私訊近況" not in expired_desc
+
+    # Case 3: both global `tone.md`, `dm_tone.md`, and live `dm/` facts -> global tone leads, single DM heading.
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 回答簡短")
+    write_fact(
+        scope=USER_SCOPE,
+        fact=_stored_fact(fact_id="f" * 16, compartment=DM_COMPARTMENT, text="私訊生活事實"),
+    )
+    both = _interaction()
+    await MemoryCogs.memory_show.callback(cog, as_interaction(fake=both))
+    both_desc = (both.response.sent[-1]["embed"].description) or ""
+    assert both_desc.startswith("## 語氣偏好\n* 回答簡短")
+    assert both_desc.count(dm_heading) == 1
+    assert f"{dm_heading}\n## 語氣偏好\n* 私訊親暱稱呼\n\n" in both_desc
+    assert "私訊生活事實" in both_desc
 
 
 async def test_memory_clear_command_only_opens_the_confirmation() -> None:

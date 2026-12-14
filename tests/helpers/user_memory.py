@@ -263,9 +263,11 @@ def _entry(timestamp: str, *observations: MemoryObservation, source: str = "guil
     )
 
 
-def _forget_entry(timestamp: str, note: str = "使用者已經不住台中了") -> str:
-    """Renders one timestamped entry holding a forget request spoken in guild 42."""
-    return f"## {timestamp}\n{render_forget_requests(notes=(note,), source='guild 42')}"
+def _forget_entry(
+    timestamp: str, note: str = "使用者已經不住台中了", source: str = "guild 42"
+) -> str:
+    """Renders one timestamped entry holding a forget request spoken in `source`."""
+    return f"## {timestamp}\n{render_forget_requests(notes=(note,), source=source)}"
 
 
 def _stage_raw(*entries: str) -> None:
@@ -445,6 +447,7 @@ def _populate_every_tier() -> None:
     append_raw_entry(scope=USER_SCOPE, entry_text="偏好訊號:\n- 喜歡簡短")
     append_detail(scope=USER_SCOPE, text=DETAIL_EVIDENCE)
     write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 輕鬆")
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 私訊撒嬌", dm=True)
 
 
 def _fail_the_file_delete(monkeypatch: pytest.MonkeyPatch) -> None:

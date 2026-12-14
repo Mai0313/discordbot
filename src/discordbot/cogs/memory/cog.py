@@ -45,6 +45,7 @@ from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.utils.discord_embeds import DISCORD_EMBED_DESCRIPTION_LIMIT, clip_to_utf16_limit
 from discordbot.utils.llm_transcript import render_author_identity, render_server_identity
 from discordbot.services.memory.store import (
+    DM_COMPARTMENT,
     flavor_of,
     read_tone,
     user_scope,
@@ -204,6 +205,7 @@ class MemoryCogs(commands.Cog):
                 "再多聊幾次就會在這裡看到完整內容。"
             ),
             tone_text=read_tone(scope=scope),
+            dm_tone_text=read_tone(scope=scope, dm=True),
         )
 
     @memory.subcommand(
@@ -261,7 +263,7 @@ class MemoryCogs(commands.Cog):
             ),
         )
 
-    async def _show_memory(  # noqa: PLR0913 -- display strings plus the optional tone section
+    async def _show_memory(  # noqa: PLR0913 -- display strings plus optional global and DM tone sections
         self,
         interaction: Interaction[commands.Bot],
         scope: str,
@@ -269,13 +271,14 @@ class MemoryCogs(commands.Cog):
         empty_description: str,
         pending_template: str,
         tone_text: str = "",
+        dm_tone_text: str = "",
     ) -> None:
-        """Sends paginated memory (with optional tone section) or an empty/pending notice."""
+        """Sends paginated memory (with optional tone sections) or an empty/pending notice."""
         pending_count = count_raw_entries(scope=scope)
         sections: list[str] = []
         if tone_text:
             sections.append(tone_text)
-        sections.extend(self._memory_sections(scope=scope))
+        sections.extend(self._memory_sections(scope=scope, dm_tone_text=dm_tone_text))
         if sections:
             await self._send_memory_pages(
                 interaction=interaction,
@@ -291,7 +294,7 @@ class MemoryCogs(commands.Cog):
         embed = Embed(title=title, description=description, color=MEMORY_EMBED_COLOR)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    def _memory_sections(self, scope: str) -> list[str]:
+    def _memory_sections(self, scope: str, dm_tone_text: str = "") -> list[str]:
         """Returns display sections for `scope` (bare for server, labelled per compartment)."""
         compartments = list_compartments(scope=scope)
         if flavor_of(scope=scope) == "server":
@@ -300,13 +303,24 @@ class MemoryCogs(commands.Cog):
             )
             return [document] if document else []
         sections: list[str] = []
+        dm_rendered = False
         for compartment in compartments:
             document = read_memory_document(
                 scope=scope, compartments=[compartment], max_chars=_SHOW_MAX_CHARS
             )
+            if compartment == DM_COMPARTMENT:
+                parts = [part for part in (dm_tone_text, document) if part]
+                if parts:
+                    label = compartment_label(compartment=DM_COMPARTMENT, bot=self.bot)
+                    sections.append(f"# {label}\n" + "\n\n".join(parts))
+                    dm_rendered = True
+                continue
             if document:
                 label = compartment_label(compartment=compartment, bot=self.bot)
                 sections.append(f"# {label}\n{document}")
+        if dm_tone_text and not dm_rendered:
+            label = compartment_label(compartment=DM_COMPARTMENT, bot=self.bot)
+            sections.append(f"# {label}\n{dm_tone_text}")
         return sections
 
     async def _send_memory_pages(

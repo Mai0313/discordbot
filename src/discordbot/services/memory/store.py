@@ -8,7 +8,8 @@ Consolidated facts are stored one file per fact under the compartment that enfor
 `global/` (safe anywhere), `g/<guild_id>/` (that guild only), and `dm/` (the owner's own DMs).
 Server scopes use only `global/`. Per-scope files sit alongside compartments: `raw.md` (staged
 phase-1 entries), `detail.md` (append-only cold evidence trimmed to a byte cap, losing only
-forget-released entries), and `tone.md` (per-user tone note).
+forget-released entries), `tone.md` (cross-context per-user tone note), and `dm_tone.md`
+(1:1 DM-only tone overlay, never loaded in servers or group DMs).
 
 Store IO is synchronous except `trim_detail` and `rewrite_evidence`, which offload megabyte
 `detail.md` parsing to a worker thread and re-check `cleared_since` right before writing.
@@ -186,7 +187,9 @@ def list_compartments(scope: str) -> list[str]:
 def _scope_has_memory(scope: str) -> bool:
     """Returns whether `scope` has live single-file tiers or parseable facts on disk."""
     scope_dir = _scope_dir(scope=scope)
-    if any((scope_dir / name).is_file() for name in ("raw.md", "tone.md", "detail.md")):
+    if any(
+        (scope_dir / name).is_file() for name in ("raw.md", "tone.md", "dm_tone.md", "detail.md")
+    ):
         return True
     return any(
         read_facts(scope=scope, compartment=compartment)
@@ -240,9 +243,10 @@ def _detail_path(scope: str) -> Path:
     return _scope_dir(scope=scope) / "detail.md"
 
 
-def _tone_path(scope: str) -> Path:
-    """Returns the per-user tone-preference note path for a scope."""
-    return _scope_dir(scope=scope) / "tone.md"
+def _tone_path(scope: str, dm: bool = False) -> Path:
+    """Returns the per-user tone-preference note path (`dm_tone.md` when `dm`, else `tone.md`)."""
+    filename = "dm_tone.md" if dm else "tone.md"
+    return _scope_dir(scope=scope) / filename
 
 
 def _read_text(path: Path) -> str:
@@ -502,28 +506,30 @@ def read_owner(scope: str) -> MemoryOwner:
     return MemoryOwner(owner_id=owner_id, owner_name="")
 
 
-def read_tone(scope: str) -> str:
+def read_tone(scope: str, dm: bool = False) -> str:
     """Returns the per-user tone-preference note for `scope`, or `""` when absent.
 
     Args:
         scope (str): Memory scope key.
+        dm (bool): Whether to read the 1:1 DM-only overlay (`dm_tone.md`) instead of `tone.md`.
     """
-    return _read_text(path=_tone_path(scope=scope)).strip()
+    return _read_text(path=_tone_path(scope=scope, dm=dm)).strip()
 
 
-def write_tone(scope: str, content: str) -> None:
+def write_tone(scope: str, content: str, dm: bool = False) -> None:
     """Atomically replaces `scope`'s tone-preference note, clamped to `TONE_FILE_MAX_BYTES`.
 
     Args:
         scope (str): Memory scope key.
         content (str): Full markdown tone note to write.
+        dm (bool): Whether to write the 1:1 DM-only overlay (`dm_tone.md`) instead of `tone.md`.
     """
     _scope_dir(scope=scope).mkdir(parents=True, exist_ok=True)
     rendered = content.strip()
     encoded = rendered.encode("utf-8")
     if len(encoded) > TONE_FILE_MAX_BYTES:
         rendered = encoded[:TONE_FILE_MAX_BYTES].decode(encoding="utf-8", errors="ignore")
-    _replace_file(path=_tone_path(scope=scope), text=rendered + "\n")
+    _replace_file(path=_tone_path(scope=scope, dm=dm), text=rendered + "\n")
 
 
 def append_raw_entry(scope: str, entry_text: str) -> None:
@@ -750,20 +756,21 @@ def replace_raw(scope: str, text: str) -> None:
     _replace_file(path=_raw_path(scope=scope), text=text + "\n")
 
 
-def clear_tone(scope: str) -> None:
+def clear_tone(scope: str, dm: bool = False) -> None:
     """Deletes `scope`'s tone note after a full rebuild found no tone signal or a forget emptied it.
 
     Args:
         scope (str): Memory scope key.
+        dm (bool): Whether to delete the 1:1 DM-only overlay (`dm_tone.md`) instead of `tone.md`.
     """
-    _tone_path(scope=scope).unlink(missing_ok=True)
+    _tone_path(scope=scope, dm=dm).unlink(missing_ok=True)
 
 
 def delete_memory_files(scope: str) -> bool:
     """Deletes `scope`'s memory files without moving its clear boundary.
 
-    Removes `raw.md`, `detail.md`, `tone.md`, every `.md` and `.md.tmp` in the compartment
-    tree, and any empty directories left behind.
+    Removes `raw.md`, `detail.md`, `tone.md`, `dm_tone.md`, every `.md` and `.md.tmp` in the
+    compartment tree, and any empty directories left behind.
 
     Args:
         scope (str): Memory scope key.
@@ -773,7 +780,7 @@ def delete_memory_files(scope: str) -> bool:
     """
     scope_dir = _scope_dir(scope=scope)
     removed = False
-    for name in ("raw.md", "detail.md", "tone.md"):
+    for name in ("raw.md", "detail.md", "tone.md", "dm_tone.md"):
         try:
             (scope_dir / name).unlink()
             removed = True

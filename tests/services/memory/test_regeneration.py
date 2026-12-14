@@ -16,6 +16,7 @@ from discordbot.services.memory.store import (
     read_facts,
     write_fact,
     write_tone,
+    memory_root,
     mark_cleared,
     server_scope,
     append_detail,
@@ -1145,3 +1146,72 @@ async def test_regenerate_scope_memory_flushes_deferred_forget_edits_at_commit_p
     assert "fact.city" not in detail_after
     assert _ROAST.summary_zh not in detail_after
     assert "fact.pet" in detail_after
+
+
+async def test_regenerate_scope_memory_rebuilds_and_clears_dm_tone_atomically() -> None:
+    """Rebuild isolates `tone.md` and `dm_tone.md`, clears stale `dm_tone.md`, and preserves both on failure."""
+    writer, fake_client = _writer()
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 舊全域")
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 舊私訊", dm=True)
+    _stage_raw_observation(
+        summary="希望回答簡潔",
+        key="pref.terse",
+        sharing="global",
+        source="dm",
+        category="stable_preference",
+        evidence_kind="explicit_preference",
+    )
+    _stage_raw_observation(
+        summary="私訊裡互稱老婆",
+        key="style.dm_wife",
+        sharing="source_only",
+        source="dm",
+        category="interaction_style",
+        evidence_kind="explicit_preference",
+    )
+
+    fail_dm = True
+
+    async def answer(body: str, text_format: type[BaseModel]) -> BaseModel | None:
+        del text_format
+        if "<tone_evidence>" not in body:
+            return _no_change()
+        if "1:1 DM-only" in body:
+            return None if fail_dm else _no_change(tone="## 語氣偏好\n* 新私訊")
+        assert "私訊裡互稱老婆" not in body
+        return _no_change(tone="## 語氣偏好\n* 新全域")
+
+    fake_client.responses.answer = answer
+
+    failed = await _regenerate(writer=writer)
+    assert failed.result == "failed"
+    assert read_tone(scope=USER_SCOPE) == "## 語氣偏好\n* 舊全域"
+    assert read_tone(scope=USER_SCOPE, dm=True) == "## 語氣偏好\n* 舊私訊"
+
+    regeneration._last_regeneration.clear()
+    fail_dm = False
+    rebuilt = await _regenerate(writer=writer)
+    assert rebuilt.result == "regenerated"
+    assert read_tone(scope=USER_SCOPE) == "## 語氣偏好\n* 新全域"
+    assert read_tone(scope=USER_SCOPE, dm=True) == "## 語氣偏好\n* 新私訊"
+
+    # Rebuilding a corpus with only global evidence clears stale `dm_tone.md`.
+    regeneration._last_regeneration.clear()
+    (memory_root() / USER_SCOPE / "detail.md").write_text(
+        _entry(
+            "2026-09-01T00:00:00+00:00",
+            _observation(
+                summary="希望回答簡潔",
+                normalized_key="pref.terse",
+                category="stable_preference",
+                sharing="global",
+            ),
+            source="guild 42",
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cleared = await _regenerate(writer=writer)
+    assert cleared.result == "regenerated"
+    assert read_tone(scope=USER_SCOPE) == "## 語氣偏好\n* 新全域"
+    assert read_tone(scope=USER_SCOPE, dm=True) == ""

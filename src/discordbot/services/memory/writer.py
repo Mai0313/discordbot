@@ -13,6 +13,7 @@ from openai.types.responses.response_input_param import EasyInputMessageParam
 from discordbot.utils.llm import parse_responses_or_none
 from discordbot.typings.memory import (
     TONE_HEADER,
+    TONE_CATEGORIES,
     MemoryFlavor,
     MemorySection,
     MemorySharing,
@@ -141,10 +142,12 @@ class MemoryObservation(BaseModel):
         ...,
         description=(
             "Whether the observation is safe to use in any conversation (`global`: harmless "
-            "general facts like language preference, interests, tech background) or must stay "
-            "confined to the conversation source it was learned in (`source_only`: secrets, "
-            "feelings, plans, anything personal or involving another person; when unsure, "
-            "source_only)."
+            "community-safe general facts from guilds or general bot delivery/format preferences "
+            "like reply language, verbosity, warmth, or banter tolerance) or must stay confined to "
+            "the conversation source it was learned in (`source_only`: all personal life facts, "
+            "tastes/hobbies/fetishes, and intimate/romantic/sexual tone, couple pet names, or "
+            "partner roleplay learned in `source: dm`, plus secrets, feelings, plans, anything "
+            "personal or involving another person; when unsure, source_only)."
         ),
         examples=["source_only"],
     )
@@ -356,6 +359,7 @@ class MemoryWriterAI(BaseModel):
             return RawMemoryDraft(has_signal=False)
         target_match = _SUBJECT_TARGET_USER_RE.search(subject)
         target_user_id = int(target_match.group("user_id")) if target_match else None
+        source = parse_subject_source(subject=subject)
         roster = (
             participant_names_from_transcript(
                 transcript=transcript, target_user_id=target_user_id, bot_user_id=self.bot_user_id
@@ -378,7 +382,11 @@ class MemoryWriterAI(BaseModel):
         if draft is None:
             return None
         return _validated_draft(
-            draft=draft, target_user_id=target_user_id, bot_user_id=self.bot_user_id, roster=roster
+            draft=draft,
+            target_user_id=target_user_id,
+            bot_user_id=self.bot_user_id,
+            roster=roster,
+            source=source,
         )
 
     async def propose_server_notes(self, subject: str, transcript: str) -> tuple[str, ...] | None:
@@ -709,6 +717,7 @@ def _validated_draft(
     target_user_id: int | None,
     bot_user_id: int | None,
     roster: tuple[str, ...],
+    source: str | None = None,
 ) -> RawMemoryDraft:
     """Applies deterministic high-precision gates to model observations."""
     observations: list[MemoryObservation] = []
@@ -719,6 +728,7 @@ def _validated_draft(
             target_user_id=target_user_id,
             bot_user_id=bot_user_id,
             roster=roster,
+            source=source,
         )
         if sanitized.normalized_key in seen_keys:
             continue
@@ -743,6 +753,7 @@ def _sanitize_observation(
     target_user_id: int | None,
     bot_user_id: int | None,
     roster: tuple[str, ...],
+    source: str | None = None,
 ) -> MemoryObservation:
     """Normalizes text, keys, TTL, and sharing fields before validation."""
     category = observation.category
@@ -774,6 +785,7 @@ def _sanitize_observation(
         if (
             category == "recent_context"
             or observation.evidence_kind == "ongoing_situation"
+            or (source == "dm" and category not in TONE_CATEGORIES)
             or _mentions_other_person(
                 text=scanned, target_user_id=target_user_id, bot_user_id=bot_user_id
             )

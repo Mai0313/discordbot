@@ -228,6 +228,92 @@ def test_source_only_with_an_unusable_source_goes_to_the_owners_dm() -> None:
     assert set(partition_raw_entries(raw_text=text, flavor="user")) == {"dm"}
 
 
+def test_legacy_global_dm_facts_and_patterns_route_structurally_to_dm() -> None:
+    """Historical `source: dm` facts stamped `sharing: global` still partition into `dm/` on rebuild.
+
+    General DM delivery preferences (`stable_preference` / `interaction_style` with `global`)
+    still route to `global` so ordinary users do not lose cross-context preferences.
+    """
+    dm_fact = _observation(
+        summary="使用者在飲料店打工",
+        normalized_key="fact.part_time",
+        category="stable_fact",
+        evidence_kind="stable_fact",
+        sharing="global",
+    )
+    dm_pattern = _observation(
+        summary="使用者常在半夜傾訴",
+        normalized_key="pattern.vent",
+        category="recurring_pattern",
+        evidence_kind="recurring_pattern",
+        sharing="global",
+    )
+    dm_pref = _observation(
+        summary="使用者偏好繁體中文回覆",
+        normalized_key="preference.lang",
+        category="stable_preference",
+        evidence_kind="explicit_preference",
+        sharing="global",
+    )
+    text = "\n\n".join([
+        _entry("2026-09-01T00:00:00+00:00", dm_fact, dm_pattern, dm_pref, source="dm"),
+        _forget_entry("2026-09-02T00:00:00+00:00", note="忘記打工", source="dm"),
+    ])
+    buckets = partition_raw_entries(raw_text=text, flavor="user")
+    assert set(buckets) == {"dm", "global"}
+    assert "飲料店打工" in buckets["dm"]
+    assert "半夜傾訴" in buckets["dm"]
+    assert "飲料店打工" not in buckets["global"]
+    assert "繁體中文" in buckets["global"]
+
+    # `drop_released_evidence` uses the same compartment routing so DM forgets drop legacy DM facts.
+    forgets = partition_forget_requests(raw_text=text, compartments=("global", "dm"))
+    dropped = drop_released_evidence(
+        text=text, released={"dm": ("fact.part_time",)}, forgets=forgets
+    )
+    assert "fact.part_time" not in dropped
+    assert "pattern.vent" in dropped
+    assert "preference.lang" in dropped
+
+
+def test_global_forget_purges_legacy_dm_global_evidence_without_touching_source_only() -> None:
+    """Forgetting a pre-existing `global/` fact purges historical `source: dm, sharing: global` evidence.
+
+    Genuine `sharing: source_only` DM observations carrying the same key stay untouched when only
+    `global` released the key, and post-forget restatements still survive.
+    """
+    legacy_global = _observation(
+        summary="使用者在飲料店打工",
+        normalized_key="fact.part_time",
+        category="stable_fact",
+        evidence_kind="stable_fact",
+        sharing="global",
+    )
+    private_dm = _observation(
+        summary="使用者私訊補充的打工細節",
+        normalized_key="fact.part_time",
+        category="stable_fact",
+        evidence_kind="stable_fact",
+        sharing="source_only",
+    )
+    text = "\n\n".join([
+        _entry("2026-09-01T00:00:00+00:00", legacy_global, private_dm, source="dm"),
+        _forget_entry("2026-09-02T00:00:00+00:00", note="忘記打工", source="guild 42"),
+        _entry("2026-09-03T00:00:00+00:00", legacy_global, source="dm"),
+    ])
+    forgets = partition_forget_requests(raw_text=text, compartments=("global", "g/42", "dm"))
+    assert sorted(forgets) == ["g/42", "global"]
+
+    dropped = drop_released_evidence(
+        text=text, released={"global": ("fact.part_time",)}, forgets=forgets
+    )
+    assert dropped == "\n\n".join([
+        _entry("2026-09-01T00:00:00+00:00", private_dm, source="dm"),
+        _forget_entry("2026-09-02T00:00:00+00:00", note="忘記打工", source="guild 42"),
+        _entry("2026-09-03T00:00:00+00:00", legacy_global, source="dm"),
+    ])
+
+
 def test_a_create_delta_writes_a_fact() -> None:
     """The ordinary path: one delta, one file, code-stamped."""
     scope = user_scope(user_id=111)

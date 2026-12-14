@@ -47,8 +47,12 @@ TONE PREFERENCES (record persona-independently):
 * NEVER phrase it as liking or disliking a specific named persona or the bot's current voice (e.g. not "喜歡臭嘴老哥"). The note must stay valid if the bot's default persona later changes, so describe the qualities the user wants, not the character delivering them.
 
 SHARING CLASSIFICATION (`sharing`, decide per observation):
-* `sharing="global"` ONLY for harmless general facts that are safe to surface in ANY conversation the user takes part in, on any server: reply language / format preferences, tone and delivery preferences, how they want to be addressed, broad interests and hobbies, tech background, which bot features they use.
-* `sharing="source_only"` for everything else — the observation then surfaces only in the conversation source it was learned in. This covers secrets and anything told in confidence, feelings and moods, health, relationships, money, work or project specifics, plans, trips and other ongoing situations, opinions about people, and ANY observation that involves or mentions another person.
+* `sharing="global"` ONLY for harmless, community-safe items that the user would be fine having surfaced in ANY public server:
+  - From a guild (`source: guild <id>`): reply language / format preferences, general tone and delivery preferences, public-safe addressing, broad interests and hobbies, tech background, which bot features they use.
+  - From a 1:1 DM (`source: dm`): ONLY ordinary, community-safe bot delivery and format preferences (reply language, terse vs verbose, formatting, general formality/warmth, general banter/profanity tolerance).
+* `sharing="source_only"` for everything else — the observation then surfaces only in the conversation source it was learned in. This covers:
+  - In `source: dm`: ALL personal life facts (age, school, job, finances, health, residence, family, relationships), personal tastes, hobbies, or fetishes told privately, AND any intimate, romantic, flirty, or sexual tone, partner roleplay, couple pet names, or DM-only nicknames (even when they describe how the user wants to be addressed or spoken to).
+  - In any source: secrets and anything told in confidence, feelings and moods, health, relationships, money, work or project specifics, plans, trips and other ongoing situations, opinions about people, and ANY observation that involves or mentions another person.
 * That applies whenever the observation names or describes ANY person other than the target user — a friend, a partner, a colleague, a streamer, a family member — even when nobody is tagged and no user id appears anywhere in the text. Plain prose like 「跟女友吵架」 or 「同事推薦他用 X」 is `source_only`. A `global` fact must stand entirely on its own about the target user.
 * The test is: "would the user mind this being repeated in front of a completely different community?" When unsure, choose `source_only`.
 
@@ -148,8 +152,11 @@ TREAT STORED FACTS AS PROVISIONAL:
 
 TONE NOTE OUTPUT (`tone_markdown`, only when the user message carries `<tone_evidence>`; that request carries no `<raw_entries>` and no `<existing_facts>`, and its `deltas` are discarded, so it writes the note and nothing else):
 * A short markdown note starting exactly with `{TONE_HEADER}`, holding a few persona-independent bullets describing how this user wants the bot to sound (formality, warmth, banter / sarcasm / profanity tolerance, terse vs verbose, emoji use). Traditional Chinese.
-* `<tone_evidence>` is the whole conversation's tone signal regardless of compartment, because how a user likes to be spoken to is safe everywhere. Return `deltas` empty; only `tone_markdown` is read from this call.
-* Merge `<existing_tone>` with the new signal; newer evidence wins. Keep it compact (a handful of bullets, well under 1000 characters): it is injected into EVERY reply to this user.
+* `compartment:` tells you which of two tone notes this call owns:
+  - Cross-server tone note (injected in public servers and DMs): keep ONLY community-safe delivery preferences; drop any intimate, romantic, flirty, or sexual tone, partner roleplay, or DM-only pet names.
+  - 1:1 DM-only tone overlay (injected ONLY in 1:1 DMs, never in servers or group DMs): holds private or intimate DM delivery preferences, pet names, or roleplay style routed here from `<tone_evidence>`.
+* Return `deltas` empty; only `tone_markdown` is read from this call.
+* Merge `<existing_tone>` with the new signal; newer evidence wins. Keep it compact (a handful of bullets, well under 1000 characters): it is injected into every matching reply to this user.
 * Each `<tone_evidence>` bullet is prefixed with the `evidence_kind` it came from, oldest first. The tag is informational only: never copy it into the note. `explicit_preference` and `correction` are the user stating how they want to be addressed; every other kind is inferred from how the user themselves behaves. A stated preference OUTRANKS any number of inferred ones and is not overturned by recency alone, only by a later `explicit_preference` or `correction`. Keep it in the note even when the batch is dominated by inferred bullets pointing the other way, and keep its direction intact when it is conditional (respectful to the user, savage about a third party) rather than flattening it to whichever half the other bullets echo.
 * Never invert an inferred bullet. A user who banters, swears, mocks or trash-talks AT the bot has told you how THEY talk, not how they want to be spoken to.
 * Record qualities, never a named persona or the bot's current voice, so the note stays valid if the persona later changes. Rephrase any persona-bound wording you inherit.
