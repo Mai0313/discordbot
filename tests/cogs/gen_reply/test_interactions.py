@@ -440,15 +440,27 @@ class _TextStreamer:
     """The part of `ResponseStreamer` `stream_answer` drives: it joins the text deltas."""
 
     carries_turn_notices = False
+    message = SimpleNamespace(id=1)
+    model_name = ""
+    backend = "interactions"
+    content_started = False
+    reasoning_content = ""
     text = ""
+
+    def reset_for_retry(self) -> None:
+        """Clears per-attempt text state before a pre-content retry."""
+        self.content_started = False
+        self.reasoning_content = ""
+        self.text = ""
 
     async def consume(self, responses: "AsyncIterator[ResponseStreamEvent]") -> None:
         """Joins the answer's text, letting whatever the stream raises propagate."""
-        self.text = "".join([
-            _ns(event=event).delta
-            async for event in responses
-            if event.type == "response.output_text.delta"
-        ])
+        parts: list[str] = []
+        async for event in responses:
+            if event.type == "response.output_text.delta":
+                self.content_started = True
+                parts.append(_ns(event=event).delta)
+        self.text = "".join(parts)
 
     async def finalize_reply(self) -> str:
         """Hands back the text the stream joined."""
@@ -510,15 +522,15 @@ class _YouTubeAnswerTurn:
         pytest.param(_dropped_mid_stream, id="dropped-mid-stream"),
     ],
 )
-async def test_a_transient_interactions_failure_surfaces_without_bot_retry(
+async def test_a_transient_interactions_failure_retries_once_then_surfaces(
     first_attempt: "Callable[[httpx2.Request], httpx2.Response]",
 ) -> None:
-    """Transient Interactions failures surface after SDK handling without bot-side re-opens."""
+    """Transient pre-content Interactions failures retry once before surfacing."""
     turn = _YouTubeAnswerTurn(first_attempt=first_attempt)
 
     with pytest.raises(InteractionsAPIError):
         await turn.answer()
-    assert turn.opened == 1
+    assert turn.opened == 2
 
 
 _ANSWER_START: list[dict[str, object]] = [

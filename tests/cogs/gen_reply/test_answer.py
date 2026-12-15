@@ -301,16 +301,16 @@ async def test_youtube_qa_falls_back_to_responses(
     assert dispatch["backend"] == "responses"
 
 
-async def test_the_answer_turn_propagates_a_stream_failure_without_retrying() -> None:
-    """The QA answer path runs a single attempt and lets provider stream errors propagate."""
+async def test_the_answer_turn_retries_once_then_propagates_a_stream_failure() -> None:
+    """The QA answer path retries a pre-content transient failure once before letting it propagate."""
     cog = _cog()
     message = FakeMessage(content="hi")
-    _recorded(cog).responses.stream_queue = [_mid_stream_unavailable()]
+    _recorded(cog).responses.stream_queue = [_mid_stream_unavailable(), _mid_stream_unavailable()]
 
     with pytest.raises(APIError, match="MidStreamFallbackError"):
         await _run_pipeline(cog=cog, message=message)
 
-    assert _recorded(cog).responses.create_streams.count(True) == 1
+    assert _recorded(cog).responses.create_streams.count(True) == 2
     assert message.replies == []
 
 

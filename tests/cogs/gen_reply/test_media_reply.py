@@ -65,15 +65,15 @@ async def test_a_media_persona_reply_never_offers_the_deliverable_to_the_error_p
     """
     cog = _cog()
     message = FakeMessage(content="draw a cat", author=FakeAuthor(user_id=1))
-    _recorded(cog).responses.stream_queue = [_mid_stream_unavailable()]
+    _recorded(cog).responses.stream_queue = [_mid_stream_unavailable(), _mid_stream_unavailable()]
 
     await _media_routes(cog=cog, message=as_message(fake=message)).handle_image(
         user_prompt="a cat", context_task=_ready_context_task()
     )
 
-    # The image was delivered and the single persona attempt then died on it.
+    # The image was delivered and the persona attempts then died on it.
     assert message.replies[-1].file is not None
-    assert _recorded(cog).responses.create_streams.count(True) == 1
+    assert _recorded(cog).responses.create_streams.count(True) == 2
     assert streaming_module.current_answer_streamer.get() is None
 
 

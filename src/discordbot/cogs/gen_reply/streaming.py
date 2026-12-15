@@ -6,6 +6,7 @@ import time
 from typing import Literal, NoReturn, TypedDict
 from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
+from openai import APITimeoutError
 import logfire
 from nextcord import Embed, Message, NotFound, HTTPException, AllowedMentions
 from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
@@ -14,6 +15,11 @@ from nextcord.utils import escape_mentions
 from openai.types.responses import Response, ResponseUsage, ResponseStreamEvent
 
 from discordbot.typings.memory import MemoryCredits
+from discordbot.utils.llm_errors import (
+    InteractionsTimeoutError,
+    llm_status_code,
+    is_retryable_llm_error,
+)
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, embed_spacer_payload
 from discordbot.utils.discord_errors import report_discord_failure
@@ -876,6 +882,31 @@ class ResponseStreamer(BaseModel):
             self.reply_messages.append(result.follow_up_message)
         return result.failure_notices
 
+    def reset_for_retry(self) -> None:
+        """Clears per-attempt stream state while preserving the reply handle and turn start time."""
+        self.stored_content = ""
+        self.reasoning_content = ""
+        self.content_started = False
+        self.model_name = ""
+        self.tool_use = AnswerToolUse()
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.cached_tokens = 0
+        self.cache_write_tokens = 0
+        self.cost_usd = None
+        self.first_reasoning_seconds = None
+        self.first_token_seconds = None
+        self.markers = InlineMarkers(cleaned_text="")
+        self.voice_text = ""
+        self._editor = None
+        self._body_text = ""
+        self._hosted_block = ""
+        self._usage_footer = ""
+        self._memory_note = ""
+        self._schedule_note = ""
+        self._hint_line = ""
+        self._answer_seconds = 0.0
+
     async def consume(self, responses: AsyncIterator[ResponseStreamEvent]) -> None:
         """Consumes `responses` into this streamer and stops the live preview editor when done.
 
@@ -911,8 +942,23 @@ class ResponseStreamer(BaseModel):
 type AnswerStreamFactory = Callable[[], Awaitable[AsyncIterator[ResponseStreamEvent]]]
 
 
+def _is_pre_content_retryable(exc: BaseException) -> bool:
+    """Returns whether `exc` is a transient non-timeout failure eligible for one pre-content retry."""
+    if isinstance(
+        exc, (IncompleteAnswerError, TimeoutError, APITimeoutError, InteractionsTimeoutError)
+    ):
+        return False
+    if isinstance(exc, AnswerStreamError):
+        status = llm_status_code(exc=exc)
+        return status is not None and (status >= 500 or status in {408, 409, 429})
+    return is_retryable_llm_error(exc=exc)
+
+
 async def stream_answer(streamer: ResponseStreamer, open_stream: AnswerStreamFactory) -> str:
     """Returns the finalized reply text after streaming `open_stream` into `streamer`.
+
+    Retries once on a retryable non-timeout failure when no answer content has started yet,
+    reusing the in-progress Discord reply message if a reasoning preview was already posted.
 
     Args:
         streamer (ResponseStreamer): Streamer rendering this reply onto Discord.
@@ -924,5 +970,22 @@ async def stream_answer(streamer: ResponseStreamer, open_stream: AnswerStreamFac
         IncompleteAnswerError: The stream ended without completing, or ran out of output budget.
         Exception: Any unwrapped provider failure raised while opening or consuming the stream.
     """
-    await streamer.consume(responses=await open_stream())
+    try:
+        await streamer.consume(responses=await open_stream())
+    except Exception as exc:
+        # Broad: retryable stream failures span AnswerStreamError, OpenAI, and Interactions SDKs.
+        if streamer.content_started or not _is_pre_content_retryable(exc=exc):
+            raise
+        logfire.warn(
+            "gen_reply answer stream failed before content; retrying once",
+            message_id=streamer.message.id,
+            model=streamer.model_name,
+            backend=streamer.backend,
+            error_type=type(exc).__name__,
+            status_code=llm_status_code(exc=exc),
+            had_reasoning=bool(streamer.reasoning_content),
+            _exc_info=exc,
+        )
+        streamer.reset_for_retry()
+        await streamer.consume(responses=await open_stream())
     return await streamer.finalize_reply()
