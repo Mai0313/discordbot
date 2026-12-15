@@ -2,7 +2,7 @@
 
 ## Talking to me
 
-Mention me in a server (plain replies without a typed mention do not trigger me) or DM me to chat, summarize recent messages, read attached images or files, or search the web. My AI features are an experimental research project and will stay free to use now and in the future.
+Mention me in a server (plain replies without a typed mention do not trigger me) or DM me to chat, summarize recent messages, read attached images or files, read public web pages, or search the web. My AI features are an experimental research project and will stay free to use now and in the future.
 
 In plain language, I produce media when the moment calls for it: speak a line aloud, draw one or more images, write and record a short song, or generate a short video from text or attached images. Attach an image or a video (or reply to one) to edit it.
 
@@ -23,6 +23,7 @@ Operator-banned accounts get a refusal notice instead of AI replies or feedback;
 - **Twitter (`x.com`)**: paste to expand post, media, thread, and quote; mention (or in a reply) to read post, thread, and top replies (videos stay links).
 - **Douyin**: paste to post video or photos; mention to watch it and answer.
 - **Bilibili**: mention with a video link to watch it and answer.
+- **Other web pages**: mention me (or in a reply) or DM me with a public webpage URL (articles, docs, repos, issues, etc.) to fetch and read it (subject to anti-bot, paywall, login-wall, or JS-rendering limits; not auto-expanded).
 
 Incidental links are ignored; wrap links in `||spoiler||` or `<angle brackets>` to skip auto-expansion. Server administrators can toggle platforms per server.
 

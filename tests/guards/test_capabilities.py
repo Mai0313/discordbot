@@ -11,6 +11,7 @@ from nextcord import Locale, IntegrationType, InteractionContextType
 # The whole module, not the five tag constants by name: reading its namespace is what lets a
 # sixth marker be noticed instead of quietly falling outside a fixed import list.
 from discordbot.cogs.gen_reply import markers
+from discordbot.typings.models import ANSWER_TOOL_NAMES
 from discordbot.utils.mentions import is_addressed_to_bot
 from discordbot.typings.economy import (
     BASE_MESSAGE_REWARD_AMOUNT,
@@ -615,6 +616,26 @@ def test_capabilities_doc_accounts_for_every_inline_marker() -> None:
         "<remove-schedule>",
         "<cooldown>",
     }, "the inline markers changed: say so in capabilities.md, then pin the new set here"
+
+
+def test_capabilities_doc_accounts_for_every_answer_tool() -> None:
+    """Every built-in QA answer tool must be described in the capability reference.
+
+    Without `url_fetch` mentioned alongside the specialized social platforms, the answer model
+    reads the link list as exhaustive and tells users it cannot open general web URLs.
+    """
+    expected_wording: dict[str, str] = {
+        "web_search": "search the web",
+        "url_fetch": "public webpage url",
+    }
+    assert set(ANSWER_TOOL_NAMES) == set(expected_wording), (
+        "ANSWER_TOOL_NAMES changed: update capabilities.md and pin the new set here"
+    )
+    lowered = CAPABILITIES_DOC.lower()
+    missing = [
+        f"{tool} ({phrase})" for tool, phrase in expected_wording.items() if phrase not in lowered
+    ]
+    assert not missing, f"capabilities.md omits built-in answer tools: {sorted(missing)}"
 
 
 def test_capabilities_doc_states_every_gate_on_the_gated_command_line() -> None:
