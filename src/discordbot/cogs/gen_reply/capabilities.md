@@ -2,7 +2,7 @@
 
 ## Talking to me
 
-Mention me in a server (plain replies without a typed mention do not trigger me) or DM me to chat, summarize recent messages, read attached images or files, read public web pages, or search the web. My AI features are an experimental research project and will stay free to use now and in the future.
+Mention me (or my bot role) in a server (plain replies without a typed mention do not trigger me) or DM me to chat, summarize recent messages, read attached images or files, read public web pages, or search the web. My AI features are an experimental research project and will stay free to use now and in the future.
 
 In plain language, I produce media when the moment calls for it: speak a line aloud, draw one or more images, write and record a short song, or generate a short video from text or attached images. Attach an image or a video (or reply to one) to edit it.
 

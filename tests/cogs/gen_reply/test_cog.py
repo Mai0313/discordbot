@@ -884,3 +884,81 @@ async def test_deliver_failure_notice_survives_uncached_thread_client_exception(
 
     assert len(message.replies) == 1
     assert message.replies[0].embed is error_embed
+
+
+async def test_on_message_triggers_on_bot_managed_role_and_strips_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bot's managed role triggers `on_message`, strips the role mention, and handles bare pings."""
+    cog = _cog()
+    prompts: list[str] = []
+
+    async def record_pipeline(self: ReplyPipeline) -> None:
+        """Records the stripped prompt handed to the pipeline."""
+        prompts.append(self.user_prompt)
+
+    monkeypatch.setattr(ReplyPipeline, "run", record_pipeline)
+
+    roles = [
+        SimpleNamespace(id=501, mentionable=False, tags=SimpleNamespace(bot_id=BOT_USER_ID)),
+        SimpleNamespace(id=503, mentionable=True, tags=None),
+    ]
+    message = FakeMessage(content="<@&501> hello <@&503>", author=FakeAuthor(user_id=1))
+    assert message.guild is not None
+    monkeypatch.setattr(message.guild, "roles", roles, raising=False)
+    monkeypatch.setattr(message, "role_mentions", [], raising=False)
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert prompts == ["hello <@&503>"]
+    assert message.replies == []
+
+    bare = FakeMessage(content="  <@&501>  ", author=FakeAuthor(user_id=1))
+    assert bare.guild is not None
+    monkeypatch.setattr(bare.guild, "roles", roles, raising=False)
+    monkeypatch.setattr(bare, "role_mentions", [], raising=False)
+
+    await cog.on_message(message=as_message(fake=bare))
+
+    assert prompts == ["hello <@&503>"]
+    assert bare.added_reactions == [EMPTY_PROMPT_EMOJI]
+    assert len(bare.replies) == 1
+    assert bare.replies[0].content == "?"
+    assert bare.replies[0].embed is None
+
+
+async def test_start_turn_resolves_guild_roles_via_bot_get_guild_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `message.guild` lacks `.roles`, `_start_turn` falls back to `bot.get_guild`."""
+    cog = _cog()
+    prompts: list[str] = []
+
+    async def record_pipeline(self: ReplyPipeline) -> None:
+        """Records the stripped prompt handed to the pipeline."""
+        prompts.append(self.user_prompt)
+
+    monkeypatch.setattr(ReplyPipeline, "run", record_pipeline)
+
+    cached_guild = SimpleNamespace(
+        id=77,
+        name="Cached Guild",
+        roles=[
+            SimpleNamespace(id=501, mentionable=False, tags=SimpleNamespace(bot_id=BOT_USER_ID))
+        ],
+    )
+    monkeypatch.setattr(
+        cog.bot, "get_guild", lambda gid: cached_guild if gid == 77 else None, raising=False
+    )
+
+    message = FakeMessage(content="<@&501> answer this", author=FakeAuthor(user_id=1))
+    message.guild = cast("Any", SimpleNamespace(id=77, name="Partial Guild"))
+    surface = TurnSurface.for_message(message=as_message(fake=message))
+
+    await cog._start_turn(
+        surface=surface,
+        content=message.content,
+        reactions=surface.status_chain(bot_user=cog.bot.user),
+    )
+
+    assert prompts == ["answer this"]

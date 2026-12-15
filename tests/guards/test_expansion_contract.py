@@ -23,6 +23,7 @@ What deliberately is NOT here: how a post is rendered. A Threads chain, a Facebo
 preload and a Douyin clip are different things and their cards should differ.
 """
 
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 import inspect
 from pathlib import Path
@@ -402,15 +403,24 @@ async def test_a_slot_claim_that_breaks_reads_nothing_and_still_names_the_platfo
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
 async def test_a_link_the_reply_pipeline_will_answer_is_left_alone(
-    cog: type[ExpansionCog[Any]],
+    cog: type[ExpansionCog[Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A mention or a DM hands the link to `gen_reply`, and expanding it as well reads it twice."""
+    """A mention, managed bot-role mention, or DM hands the link to `gen_reply` instead."""
     mentioned = _stage(cog=cog, outcome="readable")
     mentioned.message.content = f"<@{BOT_USER_ID}> what is this {mentioned.message.content}"
+    role_mentioned = _stage(cog=cog, outcome="readable")
+    assert role_mentioned.message.guild is not None
+    monkeypatch.setattr(
+        role_mentioned.message.guild,
+        "roles",
+        [SimpleNamespace(id=501, mentionable=False, tags=SimpleNamespace(bot_id=BOT_USER_ID))],
+        raising=False,
+    )
+    role_mentioned.message.content = f"<@&501> what is this {role_mentioned.message.content}"
     direct = _stage(cog=cog, outcome="readable")
     direct.message.guild = None
 
-    for staged in (mentioned, direct):
+    for staged in (mentioned, role_mentioned, direct):
         await staged.cog.on_message(message=as_message(fake=staged.message))
 
         assert staged.reads == []
