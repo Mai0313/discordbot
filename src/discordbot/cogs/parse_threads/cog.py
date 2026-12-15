@@ -1,18 +1,13 @@
-"""Expands Threads post URLs into Discord embeds/media and provides `/clean_threads_url`."""
+"""Expands Threads post URLs into Discord embeds and media."""
 
 import asyncio
 import contextlib
 
 import logfire
-import nextcord
-from nextcord import Color, Embed, Locale, Message, Interaction, SlashOption
+from nextcord import Color, Embed, Message
 from nextcord.ext import commands
 
-from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
-from discordbot.typings.timeouts import (
-    THREADS_PAGE_TIMEOUT_SECONDS,
-    THREADS_EXPAND_TIMEOUT_SECONDS,
-)
+from discordbot.typings.timeouts import THREADS_EXPAND_TIMEOUT_SECONDS
 from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.utils.expansion_cog import (
     VIDEO_HINT,
@@ -39,7 +34,6 @@ from discordbot.utils.media_delivery import (
 )
 from discordbot.services.platforms.threads import (
     THREADS_POST_LINK,
-    ThreadsURL,
     ThreadsOutput,
     ThreadsDownloader,
     ThreadsConversation,
@@ -325,71 +319,6 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
                 carried = [part for part in (target_embed.footer.text, *notes) if part]
                 target_embed.set_footer(text=" | ".join(carried))
         return embeds
-
-    @nextcord.slash_command(
-        name="clean_threads_url",
-        description="Turn a Threads share link into the post's own URL.",
-        name_localizations={Locale.zh_TW: "清理串文連結", Locale.ja: "スレッズリンク整理"},
-        description_localizations={
-            Locale.zh_TW: "把 Threads 分享連結還原成貼文本身的網址",
-            Locale.ja: "Threads の共有リンクを投稿本来の URL に戻します。",
-        },
-        nsfw=False,
-        integration_types=INSTALL_CONTEXTS,
-        contexts=INTERACTION_CONTEXTS,
-    )
-    async def clean_threads_url(
-        self,
-        interaction: Interaction[commands.Bot],
-        url: str = SlashOption(
-            description="Threads post link, or the share text containing it",
-            description_localizations={
-                Locale.zh_TW: "Threads 貼文連結,或含有連結的分享文字",
-                Locale.ja: "Threads の投稿リンク、またはそれを含む共有テキスト",
-            },
-            required=True,
-        ),
-    ) -> None:
-        """Replies ephemerally with the canonical URL of a Threads post or share link.
-
-        Resolves only the share redirect without fetching post JSON or media, stripping share
-        tracking parameters.
-
-        Args:
-            interaction (Interaction[commands.Bot]): The interaction that triggered the command.
-            url (str): The Threads link to clean, or the share text carrying it.
-        """
-        await interaction.response.defer(ephemeral=True)
-        # Search the full option text so pasted share blobs work.
-        raw_url = self.POST_LINK.first_in(texts=(url,))
-        if raw_url is None:
-            await interaction.followup.send(
-                content="這裡面沒有 Threads 貼文連結。", ephemeral=True
-            )
-            return
-
-        # `resolve_clean_url` writes nothing to disk.
-        downloader = self.downloader_factory(output_folder="")
-        try:
-            async with asyncio.timeout(delay=THREADS_PAGE_TIMEOUT_SECONDS):
-                clean_url = await asyncio.to_thread(downloader.resolve_clean_url, url=raw_url)
-        except (RuntimeError, TimeoutError) as error:
-            logfire.warn(
-                "Could not resolve a Threads share link",
-                # Strip `?xmt=` share-tracking token before logging.
-                url=ThreadsURL(raw_url=raw_url).clean_url,
-                error_type=type(error).__name__,
-                _exc_info=error,
-            )
-            await interaction.followup.send(content="這個連結現在拿不到。", ephemeral=True)
-            return
-
-        if not clean_url:
-            await interaction.followup.send(
-                content="這個分享連結沒有指向任何貼文。", ephemeral=True
-            )
-            return
-        await interaction.followup.send(content=clean_url, ephemeral=True)
 
 
 def setup(bot: commands.Bot) -> None:

@@ -86,7 +86,6 @@ flowchart TD
 | `/ask <question> [attachment]`              | 在 bot 看不到對話的地方和 AI 聊天：bot 沒加入的伺服器、群組 DM，或你和別人的 DM。                               |
 | `/deep_research <topic>`                    | 在自己開的討論串裡產出一份附引用的長篇研究報告；只能在 bot 所在伺服器的一般文字頻道使用。                       |
 | _Threads URL_                               | 自動展開 Threads 貼文與媒體；被 tag 時改為連留言一起讀過再回答。                                                |
-| `/clean_threads_url <url>`                  | 私密地把 Threads 分享連結還原成貼文本身的網址，轉貼時不會帶出分享者。                                           |
 | _Facebook URL_                              | 自動展開公開貼文、圖片與影片；被 tag 時改為讀過貼文再回答。帶 `comment_id` 的連結會多顯示那則留言。             |
 | _Instagram URL_                             | 自動展開公開貼文、輪播圖片與影片（含 Reel）；被 tag 時改為讀過貼文再回答。指向留言的連結會多顯示那則留言。      |
 | _Twitter URL_                               | 自動展開貼文、圖片、影片與上面的整串；被 tag 時改為連同熱門留言讀過再回答。                                     |
@@ -141,7 +140,7 @@ docker compose up -d
 - `memory`：`/memory` 指令與獨立的長期記憶重啟恢復生命週期
 - `research`：`/deep_research` 深度研究討論串
 - `settings`：`/settings` 伺服器層級功能覆蓋設定（`data/database/settings.db`）
-- `parse_threads`、`parse_facebook`、`parse_instagram`、`parse_twitter`、`parse_douyin`：社群連結自動展開（`parse_threads` 另提供 `/clean_threads_url`）
+- `parse_threads`、`parse_facebook`、`parse_instagram`、`parse_twitter`、`parse_douyin`：社群連結自動展開
 - `video`：`/download_video` 影片與抖音圖文下載
 - `economy`：虛擬歡樂豆、發言獎勵、VIP、借貸與排行榜
 - `games`：多人 Blackjack 與射龍門賭場牌桌

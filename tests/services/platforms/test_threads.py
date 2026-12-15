@@ -15,7 +15,6 @@ from discordbot.services.platforms.threads import (
 )
 from discordbot.services.platforms.page_json import FetchedPage
 
-from tests.helpers.http import install_get, make_response
 from tests.helpers.link_sources import serve_page, sjs_script
 
 
@@ -1130,81 +1129,6 @@ def test_a_share_link_leading_anywhere_else_is_never_parsed(
 
     assert conversation.chain == []
     assert len(fetched) == 1
-
-
-def test_resolving_a_clean_url_from_a_canonical_link_asks_threads_nothing(
-    downloader: ThreadsDownloader, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A link already naming its post has nothing left to resolve, only a query to strip."""
-    fetched = _serve_pages(
-        monkeypatch, share_lands_on=_REPLIES_TARGET_URL, pages=[_thread_html_with_replies()]
-    )
-
-    resolved = downloader.resolve_clean_url(url=f"{_REPLIES_TARGET_URL}?xmt=AQF0p6Ufiuvt")
-
-    assert resolved == _REPLIES_TARGET_URL
-    assert fetched == []
-
-
-def _stub_redirect(
-    monkeypatch: pytest.MonkeyPatch, final_url: str, status_code: int = 200
-) -> list[dict[str, object]]:
-    """Stubs `requests.get` for `resolve_clean_url` and records every call without reading body."""
-    return install_get(
-        monkeypatch=monkeypatch,
-        target=requests,
-        response=make_response(url=final_url, status_code=status_code, forbid_body_read=True),
-    )
-
-
-def test_resolving_a_clean_url_from_a_share_link_reads_its_redirect(
-    downloader: ThreadsDownloader, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The share form names its post nowhere but the redirect, which answers naming the sharer."""
-    calls = _stub_redirect(
-        monkeypatch=monkeypatch, final_url=f"{_REPLIES_TARGET_URL}?xmt=AQF0p6Ufiuvt"
-    )
-
-    resolved = downloader.resolve_clean_url(url=_SHARE_URL)
-
-    assert resolved == _REPLIES_TARGET_URL
-    assert len(calls) == 1
-    assert calls[0]["url"] == _SHARE_URL
-    assert calls[0]["stream"] is True
-    assert calls[0]["timeout"] == threads_module.THREADS_PAGE_TIMEOUT_SECONDS
-
-
-def test_resolving_a_clean_url_never_depends_on_the_post_being_readable(
-    downloader: ThreadsDownloader, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The whole reason this does not go through the parse: the redirect already holds the answer.
-
-    Streaming the headers avoids pulling down hundreds of KB of HTML body at all, so a throttled
-    or empty page body is never even read.
-    """
-    calls = _stub_redirect(monkeypatch=monkeypatch, final_url=_REPLIES_TARGET_URL)
-
-    assert downloader.resolve_clean_url(url=_SHARE_URL) == _REPLIES_TARGET_URL
-    assert calls[0]["stream"] is True
-
-
-def test_resolving_a_clean_url_gives_nothing_when_the_redirect_names_no_post(
-    downloader: ThreadsDownloader, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Nothing may be handed back here but a post URL, since the pasted one names the sharer."""
-    _stub_redirect(monkeypatch=monkeypatch, final_url="https://www.threads.com/login")
-
-    assert downloader.resolve_clean_url(url=_SHARE_URL) == ""
-
-
-def test_resolving_a_clean_url_classifies_http_errors(
-    downloader: ThreadsDownloader, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """HTTP failures during share-link redirect resolution classify through `link_fetch_error`."""
-    _stub_redirect(monkeypatch=monkeypatch, final_url=_SHARE_URL, status_code=404)
-
-    with pytest.raises(LinkUnavailableError):
-        downloader.resolve_clean_url(url=_SHARE_URL)
 
 
 def test_a_malformed_post_costs_only_itself(

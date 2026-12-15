@@ -71,7 +71,6 @@ The central bank shares one global pool (grown by interest) sized per server by 
 ## Tools
 
 - `/settings`: server administrators only: toggle link auto-expansion per platform (member servers only)
-- `/clean_threads_url`: privately strip tracking from a Threads share URL
 - `/download_video`: download a video or Douyin photo post (up to Nitro or server upload limit)
 - `/ping`: response latency
 

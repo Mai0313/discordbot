@@ -86,7 +86,6 @@ Blue steps run on the OpenAI-compatible proxy; orange ones call the provider dir
 | `/ask <question> [attachment]`              | Chats with the AI where the bot cannot see the conversation: a server it was never added to, a group DM, or a DM with someone else.                                            |
 | `/deep_research <topic>`                    | Starts a long, cited research report in a thread of its own; only in an ordinary text channel of a server the bot is in.                                                       |
 | _Threads URL_                               | Automatically expands Threads posts and media, unless the bot is mentioned (then it answers about the comments too).                                                           |
-| `/clean_threads_url <url>`                  | Privately turns a Threads share link into the post's own URL, so passing it on no longer names whoever shared it.                                                              |
 | _Facebook URL_                              | Automatically expands a public post, its pictures and videos, unless the bot is mentioned (then it answers about it). A `comment_id` link also shows that comment.             |
 | _Instagram URL_                             | Automatically expands a public post, its carousel and videos (Reels included), unless the bot is mentioned (then it answers about it). A comment link also shows that comment. |
 | _Twitter URL_                               | Automatically expands the post, its pictures, videos and the thread above it, unless the bot is mentioned (then it answers about the top replies too).                         |
@@ -141,7 +140,7 @@ The entry point (`src/discordbot/cli.py`) is feature-agnostic and auto-loads eve
 - `memory`: `/memory` commands and standalone long-term memory restart-resume lifecycle
 - `research`: `/deep_research` managed research threads
 - `settings`: `/settings` per-server feature overrides (`data/database/settings.db`)
-- `parse_threads`, `parse_facebook`, `parse_instagram`, `parse_twitter`, `parse_douyin`: social link auto-expansion (`parse_threads` also provides `/clean_threads_url`)
+- `parse_threads`, `parse_facebook`, `parse_instagram`, `parse_twitter`, `parse_douyin`: social link auto-expansion
 - `video`: `/download_video` video and Douyin photo downloader
 - `economy`: virtual currency (`虛擬歡樂豆`), per-message rewards, VIP, loans, and leaderboards
 - `games`: multiplayer Blackjack and Dragon Gate casino tables
