@@ -542,10 +542,7 @@ async def test_run_turn_records_mid_thinking_and_mid_content_failures_even_with_
     """Mid-stream errors capture `had_reasoning`, `had_content`, status code, and QA diagnostics."""
     cog = _cog()
     cog.config = LLMConfig.model_construct(
-        base_url="http://127.0.0.1/v1",
-        api_key="test-key",
-        feedback_enabled=False,
-        answer_streaming_enabled=True,
+        base_url="http://127.0.0.1/v1", api_key="test-key", feedback_enabled=False
     )
     cog.toolkit.config = cog.config
     monkeypatch.setattr(

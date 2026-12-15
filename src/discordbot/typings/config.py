@@ -310,13 +310,6 @@ class ReplyGlobalConfig(BaseModel):
             "linked-post video clips are skipped."
         ),
     )
-    streaming_enabled: bool = Field(
-        default=True,
-        description=(
-            "Whether QA replies and media-persona follow-ups stream live preview edits onto "
-            "Discord; when false they fetch complete non-streaming responses and post once."
-        ),
-    )
     feedback_enabled: bool = Field(
         default=True,
         description=(

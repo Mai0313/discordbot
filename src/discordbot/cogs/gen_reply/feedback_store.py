@@ -309,7 +309,7 @@ class ReplyTurnTelemetry(BaseModel):
         default=None, description="Model requested before any proxy fallback."
     )
     streaming: bool | None = Field(
-        default=None, description="Whether the reply streamed live preview edits."
+        default=None, description="Whether the reply streamed from the model."
     )
     input_tokens: int | None = Field(
         default=None, description="Billed input tokens reported by the model."
@@ -609,7 +609,7 @@ async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full tu
         channel_id (int): Channel id where the turn ran.
         author_id (int): Discord user id who asked the prompt.
         surface (ReplySurface): `"gateway"` or `"scheduled"`.
-        streaming (bool): Whether live answer streaming was enabled for the turn.
+        streaming (bool): Whether the turn streamed its answer from the model.
         error_type (str): Exception class name of the unhandled failure.
         error_message (str): Raw exception string; truncated to `FAILURE_ERROR_MESSAGE_MAX_CHARS`.
         elapsed_seconds (float): Elapsed seconds from turn start until failure.

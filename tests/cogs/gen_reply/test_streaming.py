@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 import nextcord
@@ -13,7 +14,7 @@ import requests
 from discordbot.utils.model_pricing import ModelPriceEntry
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
-from discordbot.cogs.gen_reply.surface import TurnSurface
+from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.cogs.gen_reply.tool_use import _citation_domain
 from discordbot.cogs.gen_reply.streaming import (
     REASONING_PREVIEW_MAX_CHARS,
@@ -691,3 +692,55 @@ async def test_edit_reply_text_drops_forbidden_trace_and_keeps_not_found_trace(
     assert fields["error_type"] == type(failure).__name__
     assert "code" in fields
     assert ("_exc_info" in fields) is expected_trace
+
+
+async def test_streamer_scheduled_surface_skips_live_preview_and_posts_once_on_finalize() -> None:
+    """Scheduled turns consume reasoning and content deltas without live preview edits and post once."""
+    message = FakeMessage(content="早安提醒")
+    typed_message = as_message(fake=message)
+    surface = TurnSurface.for_scheduled(
+        message=typed_message,
+        trigger=ScheduledTurnTrigger(
+            task_id=42,
+            owner_id=701,
+            schedule_summary="daily at 09:00",
+            scheduled_for=datetime(year=2026, month=12, day=21, hour=9, minute=0, tzinfo=UTC),
+        ),
+        guild_id=1,
+        is_direct_message=False,
+    )
+    streamer = ResponseStreamer(
+        message=typed_message,
+        surface=surface,
+        preview_interval_seconds=0.01,
+        media_delivery=hosting_off_planner(),
+    )
+
+    async def _events() -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(
+            type="response.reasoning_summary_text.delta", delta="planning reminder"
+        )
+        await asyncio.sleep(0.04)
+        yield _text_event(delta="<@701> ")
+        await asyncio.sleep(0.04)
+        yield _text_event(delta="早安，記得開會")
+        yield _completed_event(input_tokens=10, output_tokens=5)
+
+    result = await _stream(
+        streamer=streamer, responses=cast("AsyncIterator[ResponseStreamEvent]", _events())
+    )
+
+    assert streamer._editor is None
+    assert message.replies == []
+    assert len(message.channel.sent) == 1
+    sent = message.channel.sent[0]
+    assert sent.edits == []
+    assert sent.content == result
+    assert USAGE_FOOTER_RE.sub("", result) == "<@701> 早安，記得開會"
+    assert streamer.first_reasoning_seconds is not None
+    assert streamer.first_token_seconds is not None
+    am = sent.allowed_mentions_seen[0]
+    assert isinstance(am, nextcord.AllowedMentions)
+    assert am.everyone is False
+    assert am.roles is False
+    assert am.users is True

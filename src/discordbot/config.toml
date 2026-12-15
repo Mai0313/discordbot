@@ -61,8 +61,6 @@ research = "🔬"
 # Operator-only AI reply switches (servers cannot override these).
 # When false, attachments inline as base64 and linked-post media is skipped.
 file_api_enabled = true
-# When false, QA and media-persona replies post once finished without live preview edits.
-streaming_enabled = true
 # When false, finalized replies omit 👍/👎/🔄 buttons and skip reply.db turn snapshots.
 feedback_enabled = true
 # When false, omits per-participant feedback history from Current Turn Context.

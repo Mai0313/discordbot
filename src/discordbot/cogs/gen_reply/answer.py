@@ -18,7 +18,7 @@ from openai import omit
 import logfire
 from nextcord import Message, AllowedMentions
 from pydantic import Field, BaseModel, ConfigDict
-from openai.types.responses import Response, ResponseStreamEvent
+from openai.types.responses import ResponseStreamEvent
 from openai.types.responses.response_input_param import ResponseInputParam, EasyInputMessageParam
 from openai.types.responses.response_input_file_param import ResponseInputFileParam
 from openai.types.responses.response_input_text_param import ResponseInputTextParam
@@ -79,11 +79,6 @@ from discordbot.cogs.gen_reply.status_marks import (
     YOUTUBE_EMOJI,
     MEMORY_WRITE_EMOJI,
     MEMORY_FORGET_EMOJI,
-)
-from discordbot.cogs.gen_reply.non_streaming import (
-    complete_responses_answer,
-    create_interactions_answer,
-    complete_interactions_answer,
 )
 from discordbot.cogs.gen_reply.feedback_store import (
     ReplyRoute,
@@ -574,7 +569,6 @@ class AnswerTurn(BaseModel):
                 )
             )
 
-            streaming = self.config.answer_streaming_enabled
             triage = self.triage
             serialized_link_sources = (
                 json.dumps(obj=list(triage.link_context_sources)) if triage is not None else None
@@ -590,7 +584,6 @@ class AnswerTurn(BaseModel):
                 carries_turn_notices=False,
                 memory_lookups=context.memory_credits,
                 model_effort=model.effort or "",
-                streaming=streaming,
                 media_delivery=self.media_delivery,
                 feedback_view=(
                     ReplyFeedbackView(allow_regen=False) if self.config.feedback_enabled else None
@@ -630,24 +623,14 @@ class AnswerTurn(BaseModel):
             with logfire.span(
                 f"gen_reply {media_noun} reply", model=model.name, message_id=self.message.id
             ):
-                if streaming:
 
-                    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
-                        """Issues the persona-reply request inside the stream helper."""
-                        return await self._create_persona_stream(
-                            model=model, instructions=instructions, response_input=response_input
-                        )
+                async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
+                    """Issues the persona-reply request inside the stream helper."""
+                    return await self._create_persona_stream(
+                        model=model, instructions=instructions, response_input=response_input
+                    )
 
-                    await stream_answer(streamer=streamer, open_stream=open_stream)
-                else:
-
-                    async def fetch_response() -> Response:
-                        """Issues the non-streaming persona-reply request."""
-                        return await self._create_persona_response(
-                            model=model, instructions=instructions, response_input=response_input
-                        )
-
-                    await complete_responses_answer(streamer=streamer, fetch=fetch_response)
+                await stream_answer(streamer=streamer, open_stream=open_stream)
         except Exception as exc:
             report_discord_failure(
                 error=exc,
@@ -790,43 +773,6 @@ class AnswerTurn(BaseModel):
             extra_headers=headers,
         )
 
-    async def _create_persona_response(
-        self, model: ModelSettings, instructions: str, response_input: ResponseInputParam
-    ) -> Response:
-        """Issues a non-streaming media-persona Responses call with provider-gated prompt caching."""
-        headers = {"x-litellm-end-user-id": self.message.author.name}
-        if model.is_claude:
-            return await self.toolkit.openai_client.responses.create(
-                model=model.name,
-                instructions=instructions,
-                input=response_input,
-                reasoning=model.reasoning,
-                stream=False,
-                service_tier="auto",
-                extra_headers=headers,
-                extra_body={"cache_control": {"type": "ephemeral"}},
-            )
-        if model.is_openai:
-            return await self.toolkit.openai_client.responses.create(
-                model=model.name,
-                instructions=instructions,
-                input=response_input,
-                reasoning=model.reasoning,
-                stream=False,
-                service_tier="auto",
-                extra_headers=headers,
-                prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
-            )
-        return await self.toolkit.openai_client.responses.create(
-            model=model.name,
-            instructions=instructions,
-            input=response_input,
-            reasoning=model.reasoning,
-            stream=False,
-            service_tier="auto",
-            extra_headers=headers,
-        )
-
     async def _create_qa_stream(
         self,
         model: ModelSettings,
@@ -872,51 +818,6 @@ class AnswerTurn(BaseModel):
             extra_headers=headers,
         )
 
-    async def _create_qa_response(
-        self,
-        model: ModelSettings,
-        instructions: str,
-        answer_input: ResponseInputParam,
-        selected_tools: Sequence[AnswerToolName],
-    ) -> Response:
-        """Issues a non-streaming QA Responses call with provider-gated prompt caching."""
-        headers = {"x-litellm-end-user-id": self.message.author.name}
-        tools = model.tools_for(selected=selected_tools) or omit
-        if model.is_claude:
-            return await self.toolkit.openai_client.responses.create(
-                model=model.name,
-                instructions=instructions,
-                input=answer_input,
-                reasoning=model.reasoning,
-                tools=tools,
-                stream=False,
-                service_tier="auto",
-                extra_headers=headers,
-                extra_body={"cache_control": {"type": "ephemeral"}},
-            )
-        if model.is_openai:
-            return await self.toolkit.openai_client.responses.create(
-                model=model.name,
-                instructions=instructions,
-                input=answer_input,
-                reasoning=model.reasoning,
-                tools=tools,
-                stream=False,
-                service_tier="auto",
-                extra_headers=headers,
-                prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
-            )
-        return await self.toolkit.openai_client.responses.create(
-            model=model.name,
-            instructions=instructions,
-            input=answer_input,
-            reasoning=model.reasoning,
-            tools=tools,
-            stream=False,
-            service_tier="auto",
-            extra_headers=headers,
-        )
-
     async def _deliver_qa_answer(  # noqa: PLR0913 -- transports streamer, model, prompt, input, YouTube URL, and tools
         self,
         streamer: ResponseStreamer,
@@ -926,54 +827,28 @@ class AnswerTurn(BaseModel):
         yt_url: str | None,
         selected_tools: Sequence[AnswerToolName],
     ) -> str:
-        """Runs the QA answer request in streaming or non-streaming mode and finalizes `streamer`."""
-        if self.config.answer_streaming_enabled and not self.surface.is_scheduled:
+        """Streams the QA answer request on the active backend and finalizes `streamer`."""
 
-            async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
-                """Issues the streaming answer request for the active backend."""
-                if yt_url is not None:
-                    return create_interactions_answer_stream(
-                        client=self.toolkit.gemini_client,
-                        model=slow_model.name,
-                        system_instruction=instructions,
-                        steps=to_interactions_input(answer_input=answer_input, youtube_url=yt_url),
-                        effort=slow_model.effort,
-                        tool_use=streamer.tool_use,
-                        selected_tools=selected_tools,
-                    )
-                return await self._create_qa_stream(
-                    model=slow_model,
-                    instructions=instructions,
-                    answer_input=answer_input,
-                    selected_tools=selected_tools,
-                )
-
-            return await stream_answer(streamer=streamer, open_stream=open_stream)
-        if yt_url is not None:
-
-            async def fetch_interaction() -> object:
-                """Issues the non-streaming Interactions answer request."""
-                return await create_interactions_answer(
+        async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
+            """Issues the streaming answer request for the active backend."""
+            if yt_url is not None:
+                return create_interactions_answer_stream(
                     client=self.toolkit.gemini_client,
                     model=slow_model.name,
                     system_instruction=instructions,
                     steps=to_interactions_input(answer_input=answer_input, youtube_url=yt_url),
                     effort=slow_model.effort,
+                    tool_use=streamer.tool_use,
                     selected_tools=selected_tools,
                 )
-
-            return await complete_interactions_answer(streamer=streamer, fetch=fetch_interaction)
-
-        async def fetch_response() -> Response:
-            """Issues the non-streaming Responses answer request."""
-            return await self._create_qa_response(
+            return await self._create_qa_stream(
                 model=slow_model,
                 instructions=instructions,
                 answer_input=answer_input,
                 selected_tools=selected_tools,
             )
 
-        return await complete_responses_answer(streamer=streamer, fetch=fetch_response)
+        return await stream_answer(streamer=streamer, open_stream=open_stream)
 
     def _qa_available_tags(  # noqa: PLR0913 -- combines per-turn marker eligibility flags
         self,
@@ -1135,9 +1010,6 @@ class AnswerTurn(BaseModel):
         allow_regen = self.surface.kind == "gateway" and regen_count < max_regens_for(
             candidates=toolkit.runtime_models.slow_candidates
         )
-        # Suppress live preview edits on scheduled turns so `<@user_id>` mentions land on the
-        # initial `channel.send` (Discord never fires mention notifications on message edits).
-        streaming = self.config.answer_streaming_enabled and not is_scheduled
         media_parts_count = count_media_parts(answer_input=answer_input)
         triage = self.triage
         streamer = ResponseStreamer(
@@ -1150,7 +1022,6 @@ class AnswerTurn(BaseModel):
             model_effort=resolved_slow_model.effort,
             show_effort=toolkit.runtime_models.slow_show_effort,
             backend=backend,
-            streaming=streaming,
             voice_generator=voice_generator,
             image_generator=image_generator,
             music_generator=music_generator,
@@ -1233,7 +1104,7 @@ class AnswerTurn(BaseModel):
             message_id=self.message.id,
             model=resolved_slow_model.name,
             backend=backend,
-            streaming=streaming,
+            streaming=True,
             effort=resolved_slow_model.effort,
             input_blocks=len(answer_input),
             history=len(context.hist_messages),

@@ -66,7 +66,6 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     assert config.global_config.economy.allow_central_bank_self_approval is False
     assert config.global_config.emojis.twitter == "🐦"
     assert config.global_config.reply.file_api_enabled is True
-    assert config.global_config.reply.streaming_enabled is True
     assert config.global_config.reply.feedback_enabled is True
     assert (
         config.global_config.reply.banned_user_notice
@@ -120,7 +119,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
             '[global.media_hosting]\nbase_url = "https://media.example"\nserve_dir = "/srv/media"\n\n'
             "[global.economy]\nallow_central_bank_self_approval = true\n\n"
             '[global.emojis]\ntwitter = "<:twitter:1234567890>"\n\n'
-            "[global.reply]\nstreaming_enabled = false\n\n"
+            "[global.reply]\nfile_api_enabled = false\n\n"
             '[global.models]\nimage = "gemini-image-override"\n'
             'fast = { effort = "medium" }\n\n'
             '[global.models.slow]\ndisplay_name = "Gemini Next"\n'
@@ -151,8 +150,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
     assert config.global_config.economy.allow_central_bank_self_approval is True
     assert config.global_config.emojis.twitter == "<:twitter:1234567890>"
     assert config.global_config.emojis.threads == "🧵"
-    assert config.global_config.reply.streaming_enabled is False
-    assert config.global_config.reply.file_api_enabled is True
+    assert config.global_config.reply.file_api_enabled is False
     assert config.global_config.reply.feedback_enabled is True
     assert config.global_config.models.image == "gemini-image-override"
     assert config.global_config.models.video == "gemini-omni-1.2-flash"
@@ -191,6 +189,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "[global.media_hosting]\nunknown_host = true\n",
         "[global.economy]\nunknown_economy = true\n",
         '[global.emojis]\nunknown_emoji = "x"\n',
+        "[global.reply]\nstreaming_enabled = false\n",
         "[global.reply]\nanswer_streaming_enabled = false\n",
         "[global.reply]\nslow_model_blind_test_enabled = true\n",
         "[global.reply]\nbanned_user_ids = [123]\n",
@@ -238,6 +237,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "media-hosting",
         "economy",
         "emojis",
+        "removed-streaming-enabled",
         "reply",
         "removed-blind-test-flag",
         "removed-banned-user-ids",
@@ -318,12 +318,7 @@ def test_llm_config_combines_env_credentials_with_toml_reply_switches(
     monkeypatch.setenv(name="OPENAI_API_KEY", value="sk-test")
     monkeypatch.setenv(name="GEMINI_API_KEY", value="AIza-test")
     bot_config_isolated.write_text(
-        data=(
-            "[global.reply]\n"
-            "file_api_enabled = false\n"
-            "streaming_enabled = false\n"
-            "feedback_enabled = false\n"
-        ),
+        data=("[global.reply]\nfile_api_enabled = false\nfeedback_enabled = false\n"),
         encoding="utf-8",
     )
     clear_bot_config_cache()
@@ -333,18 +328,17 @@ def test_llm_config_combines_env_credentials_with_toml_reply_switches(
     assert loaded.api_key == "sk-test"
     assert loaded.gemini_api_key == "AIza-test"
     assert loaded.file_api_enabled is False
-    assert loaded.answer_streaming_enabled is False
     assert loaded.feedback_enabled is False
 
     # Explicit kwargs override both env and TOML, while `model_construct` stays pure static.
-    overridden = LLMConfig(api_key="explicit", answer_streaming_enabled=True)
+    overridden = LLMConfig(api_key="explicit", feedback_enabled=True)
     assert overridden.api_key == "explicit"
-    assert overridden.answer_streaming_enabled is True
+    assert overridden.feedback_enabled is True
     assert overridden.file_api_enabled is False
 
     constructed = LLMConfig.model_construct()
     assert constructed.api_key == ""
-    assert constructed.answer_streaming_enabled is True
+    assert constructed.feedback_enabled is True
     assert constructed.file_api_enabled is True
 
 

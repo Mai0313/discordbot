@@ -58,6 +58,7 @@ from discordbot.cogs.gen_reply.schedule_store import (
 from tests.helpers.casting import as_bot, as_message
 from tests.helpers.llm_input import iter_text_blocks
 from tests.helpers.reply_fakes import (
+    FakeReply,
     FakeAuthor,
     FakeMessage,
     _cog,
@@ -72,24 +73,6 @@ from tests.helpers.reply_fakes import (
 def _request_text(request: ResponseInputParam | str) -> str:
     """Joins all text blocks from a recorded Responses API request."""
     return "\n".join(text for _, text in iter_text_blocks(request=request))
-
-
-def _fake_non_streaming_response(text: str, model: str = "gemini-4-neon") -> SimpleNamespace:
-    """Builds a minimal completed Responses API payload for non-streaming scheduled turns."""
-    return SimpleNamespace(
-        status="completed",
-        model=model,
-        output=[
-            SimpleNamespace(
-                type="message",
-                content=[SimpleNamespace(type="output_text", text=text, annotations=[])],
-            )
-        ],
-        output_text=text,
-        usage=SimpleNamespace(input_tokens=12, output_tokens=15, input_tokens_details=None),
-        error=None,
-        incomplete_details=None,
-    )
 
 
 def _taipei(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> datetime:
@@ -136,6 +119,7 @@ class _FakeScheduledChannel:
         self._perms = perms or _FakePermissions()
         self.send_error = send_error
         self.sent: list[dict[str, object]] = []
+        self.sent_messages: list[FakeReply] = []
         self._next_msg_id = 900_000
 
     def permissions_for(self, _member: object) -> _FakePermissions:
@@ -146,16 +130,15 @@ class _FakeScheduledChannel:
         if False:
             yield None
 
-    async def send(self, **kwargs: object) -> FakeMessage:
+    async def send(self, **kwargs: object) -> FakeReply:
         if self.send_error is not None:
             raise self.send_error
         self._next_msg_id += 1
-        sent_msg = FakeMessage(
-            content=str(kwargs.get("content", "")), author=FakeAuthor(user_id=999)
-        )
-        sent_msg.channel = cast("Any", self)
+        sent_msg = FakeReply()
+        sent_msg.content = str(kwargs.get("content", ""))
         sent_msg.id = self._next_msg_id
         self.sent.append(kwargs)
+        self.sent_messages.append(sent_msg)
         return sent_msg
 
 
@@ -629,14 +612,16 @@ async def test_scheduler_fires_full_qa_turn_forces_qa_and_excludes_recursive_tag
     _recorded(cog).responses.output_parsed = RouteClassification(
         decision="IMAGE", effort="medium", select_tools=["web_search"]
     )
-    _recorded(cog).responses.response_queue.append(
-        _fake_non_streaming_response(
-            text=(
+    _recorded(cog).responses.stream_queue.append([
+        SimpleNamespace(type="response.reasoning_summary_text.delta", delta="thinking..."),
+        _text_event(
+            delta=(
                 "<@701> <@888> 該開會囉"
                 '<set-schedule>{"kind":"calendar","cadence":"daily","time_of_day":"10:00","prompt":"loop"}</set-schedule>'
             )
-        )
-    )
+        ),
+        _completed_event(input_tokens=12, output_tokens=15),
+    ])
     author = FakeAuthor(user_id=701)
     guild = SimpleNamespace(
         id=77, name="TestGuild", get_member=lambda uid: author if uid == 701 else None
@@ -667,8 +652,9 @@ async def test_scheduler_fires_full_qa_turn_forces_qa_and_excludes_recursive_tag
     dispatched = await scheduler.poll_once(now=now, await_tasks=True)
     assert dispatched == 1
 
-    # Delivered via channel.send in ONE non-streaming send with user-only AllowedMentions.
+    # Delivered via channel.send in ONE send without live preview edits so user pings fire.
     assert len(channel.sent) == 1
+    assert channel.sent_messages[0].edits == []
     sent_payload = channel.sent[0]
     assert "<@701>" in str(sent_payload["content"])
     assert "<@888>" in str(sent_payload["content"])
@@ -679,7 +665,7 @@ async def test_scheduler_fires_full_qa_turn_forces_qa_and_excludes_recursive_tag
     assert am.users is True
 
     # Recursive schedule & side-effect tags were omitted from Available tags, and no nested task created.
-    assert _recorded(cog).responses.create_streams[-1] is False  # non-streaming so pings fire
+    assert _recorded(cog).responses.create_streams[-1] is True
     qa_text = _request_text(request=_recorded(cog).responses.create_inputs[-1])
     assert "Scheduled task trigger: task #" in qa_text
     avail_line = next(line for line in qa_text.splitlines() if line.startswith("Available tags:"))
@@ -910,7 +896,10 @@ async def test_scheduler_auto_stops_on_403_404_ex_member_and_revoked_perms(
     task_id_4 = created_4[0].task_id
     assert task_id_4 is not None
     cog = _cog()
-    _recorded(cog).responses.response_queue.append(_fake_non_streaming_response(text="hi"))
+    _recorded(cog).responses.stream_queue.append([
+        _text_event(delta="hi"),
+        _completed_event(input_tokens=12, output_tokens=15),
+    ])
     member_804 = FakeAuthor(user_id=804)
     guild_84 = SimpleNamespace(id=84, name="G84", get_member=lambda uid: member_804)
     ch_84 = _FakeScheduledChannel(
