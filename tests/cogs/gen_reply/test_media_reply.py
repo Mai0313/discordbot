@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 import asyncio
 
 import pytest
@@ -16,11 +16,13 @@ from discordbot.typings.media import INLINE_IMAGE_FILENAME, INLINE_VIDEO_FILENAM
 from discordbot.cogs.gen_reply import streaming as streaming_module
 from discordbot.cogs.gen_reply.context import ReplyContext
 from discordbot.cogs.gen_reply.prompts import IMAGE_PROMPT, VIDEO_PROMPT
+from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.typings.context_budgets import (
     MAX_VIDEO_REFERENCE_IMAGES,
     MEDIA_REFINE_HISTORY_LIMIT,
     MEDIA_REFINE_CONTEXT_MAX_CHARS,
 )
+from discordbot.cogs.gen_reply.media_reply import MISSING_ATTACH_FILES_NOTICE
 from discordbot.cogs.gen_reply.feedback_store import ReplyTurnRow, open_session
 
 from tests.helpers.casting import (
@@ -770,3 +772,228 @@ async def test_media_routes_record_elapsed_answer_seconds_in_reply_turn(
     assert img_row.answer_seconds == pytest.approx(expected=4.5)
     assert vid_row is not None
     assert vid_row.answer_seconds == pytest.approx(expected=12.0)
+
+
+@pytest.mark.parametrize("route", ["IMAGE", "VIDEO"])
+async def test_media_routes_skip_generation_when_missing_attach_files_permission(
+    monkeypatch: pytest.MonkeyPatch, route: Literal["IMAGE", "VIDEO"]
+) -> None:
+    """IMAGE and VIDEO skip all source loading and generation when `attach_files` is denied."""
+    cog = _cog()
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+
+    async def _forbid_source_load(self: object, **kwargs: object) -> object:
+        del self, kwargs
+        raise AssertionError("source loading must not run when attach_files is missing")
+
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.MessageInputBuilder.get_turn_image_sources",
+        _forbid_source_load,
+    )
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.MessageInputBuilder.get_turn_video_source",
+        _forbid_source_load,
+    )
+
+    message = FakeMessage(content="畫一隻貓", author=FakeAuthor(user_id=1))
+    assert message.guild is not None
+    monkeypatch.setattr(message.guild, "me", SimpleNamespace(id=999), raising=False)
+    monkeypatch.setattr(
+        message.channel, "permissions_for", lambda _member: SimpleNamespace(attach_files=False)
+    )
+
+    release = asyncio.Event()
+
+    async def _pending_context() -> ReplyContext:
+        await release.wait()
+        return ReplyContext()
+
+    context_task = asyncio.create_task(coro=_pending_context())
+    routes = _media_routes(cog=cog, message=as_message(fake=message))
+    handle = routes.handle_image if route == "IMAGE" else routes.handle_video
+
+    await handle(user_prompt="draw a cat", context_task=context_task)
+
+    assert context_task.cancelled()
+    assert _recorded(cog).responses.create_streams == []
+    assert _recorded(cog).images.generate_calls == 0
+    assert _recorded(cog).images.edit_calls == 0
+    assert _recorded_video(cog).create_inputs == []
+    assert len(message.replies) == 1
+    assert message.replies[0].content == MISSING_ATTACH_FILES_NOTICE
+    assert message.replies[0].file is None
+    assert any(
+        msg == "gen_reply media skipped: missing attach_files permission"
+        and fields["message_id"] == message.id
+        and fields["channel_id"] == message.channel.id
+        and fields["guild_id"] == message.guild.id
+        and fields["route"] == route
+        for msg, fields in warned
+    )
+
+
+@pytest.mark.parametrize("route", ["IMAGE", "VIDEO"])
+async def test_media_routes_skip_notice_reports_forbidden_without_crashing(
+    monkeypatch: pytest.MonkeyPatch, route: Literal["IMAGE", "VIDEO"]
+) -> None:
+    """When even the plain-text permission notice raises 403, the route logs warn without traceback."""
+    cog = _cog()
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+    message = FakeMessage(content="畫一隻貓", author=FakeAuthor(user_id=1))
+    assert message.guild is not None
+    monkeypatch.setattr(message.guild, "me", SimpleNamespace(id=999), raising=False)
+    monkeypatch.setattr(
+        message.channel, "permissions_for", lambda _member: SimpleNamespace(attach_files=False)
+    )
+    message.reply_error = make_forbidden()
+
+    routes = _media_routes(cog=cog, message=as_message(fake=message))
+    handle = routes.handle_image if route == "IMAGE" else routes.handle_video
+    await handle(user_prompt="draw a cat", context_task=_ready_context_task())
+
+    assert message.replies == []
+    assert _recorded(cog).responses.create_streams == []
+    assert _recorded(cog).images.generate_calls == 0
+    assert _recorded_video(cog).create_inputs == []
+    forbidden_logs = [fields for msg, fields in warned if "missing attach_files notice" in msg]
+    assert len(forbidden_logs) == 1
+    assert forbidden_logs[0]["message_id"] == message.id
+    assert forbidden_logs[0]["channel_id"] == message.channel.id
+    assert "_exc_info" not in forbidden_logs[0]
+
+
+@pytest.mark.parametrize("scenario", ["dm", "unavailable-guild", "uncached-thread"])
+async def test_media_routes_fail_open_for_dm_unavailable_guild_and_uncached_thread(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: Literal["dm", "unavailable-guild", "uncached-thread"],
+) -> None:
+    """DM turns, unavailable guilds, and uncached-parent Threads still proceed with generation."""
+    cog = _cog()
+    message = FakeMessage(content="畫一隻貓", author=FakeAuthor(user_id=1))
+    surface: TurnSurface | None = None
+
+    if scenario == "dm":
+        message.guild = None
+        surface = TurnSurface(
+            message=as_message(fake=message), guild_id=None, is_direct_message=True
+        )
+    elif scenario == "unavailable-guild":
+        assert message.guild is not None
+        monkeypatch.setattr(message.guild, "me", SimpleNamespace(id=999), raising=False)
+        monkeypatch.setattr(message.guild, "unavailable", True, raising=False)
+        monkeypatch.setattr(
+            message.channel, "permissions_for", lambda _member: SimpleNamespace(attach_files=False)
+        )
+    else:
+        assert message.guild is not None
+        bot_member = SimpleNamespace(id=999)
+        monkeypatch.setattr(message.guild, "me", bot_member, raising=False)
+
+        async def _empty_history(self: TurnSurface, limit: int) -> list[object]:
+            del self, limit
+            return []
+
+        monkeypatch.setattr(TurnSurface, "fetch_history", _empty_history)
+        thread = nextcord.Thread.__new__(nextcord.Thread)
+        monkeypatch.setattr(thread, "id", 555, raising=False)
+        monkeypatch.setattr(thread, "guild", message.guild, raising=False)
+        monkeypatch.setattr(thread, "parent_id", 444, raising=False)
+        # Confirm real nextcord raises ClientException on uncached parent before running the route.
+        with pytest.raises(nextcord.ClientException, match="Parent channel not found"):
+            thread.permissions_for(cast("nextcord.Member", bot_member))
+        message.channel = cast("Any", thread)
+
+    await _media_routes(cog=cog, message=as_message(fake=message), surface=surface).handle_image(
+        user_prompt="draw a cat", context_task=_ready_context_task()
+    )
+
+    assert _recorded(cog).images.generate_calls == 1
+    assert message.replies[-1].file is not None
+
+
+async def test_media_routes_skip_in_thread_when_parent_channel_denies_attach_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `Thread` whose parent channel denies `attach_files` skips generation cleanly."""
+    cog = _cog()
+    message = FakeMessage(content="畫一隻貓", author=FakeAuthor(user_id=1))
+    assert message.guild is not None
+    monkeypatch.setattr(message.guild, "me", SimpleNamespace(id=999), raising=False)
+    parent = SimpleNamespace(permissions_for=lambda _member: SimpleNamespace(attach_files=False))
+    monkeypatch.setattr(
+        message.guild, "get_channel", lambda cid: parent if cid == 444 else None, raising=False
+    )
+    thread = nextcord.Thread.__new__(nextcord.Thread)
+    monkeypatch.setattr(thread, "id", 555, raising=False)
+    monkeypatch.setattr(thread, "guild", message.guild, raising=False)
+    monkeypatch.setattr(thread, "parent_id", 444, raising=False)
+    message.channel = cast("Any", thread)
+
+    await _media_routes(cog=cog, message=as_message(fake=message)).handle_image(
+        user_prompt="draw a cat", context_task=_ready_context_task()
+    )
+
+    assert _recorded(cog).images.generate_calls == 0
+    assert len(message.replies) == 1
+    assert message.replies[0].content == MISSING_ATTACH_FILES_NOTICE
+
+
+@pytest.mark.parametrize("route", ["IMAGE", "VIDEO"])
+@pytest.mark.parametrize("notice_forbidden", [False, True], ids=["notice-ok", "notice-forbidden"])
+async def test_media_routes_degrade_cleanly_on_mid_generation_forbidden(
+    monkeypatch: pytest.MonkeyPatch, route: Literal["IMAGE", "VIDEO"], notice_forbidden: bool
+) -> None:
+    """403 on native attachment upload degrades to `MISSING_ATTACH_FILES_NOTICE` with no persona."""
+    cog = _cog()
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+    infos = capture_logs(monkeypatch=monkeypatch, level="info")
+    message = FakeMessage(content="畫一隻貓", author=FakeAuthor(user_id=1))
+    assert message.guild is not None
+    monkeypatch.setattr(message.guild, "me", SimpleNamespace(id=999), raising=False)
+    monkeypatch.setattr(
+        message.channel, "permissions_for", lambda _member: SimpleNamespace(attach_files=True)
+    )
+
+    original_reply = message.reply
+
+    async def _refuse_attachment(**kwargs: object) -> object:
+        if kwargs.get("file") is not None or notice_forbidden:
+            raise make_forbidden()
+        return await original_reply(**cast("dict[str, Any]", kwargs))
+
+    monkeypatch.setattr(message, "reply", _refuse_attachment)
+
+    release = asyncio.Event()
+
+    async def _pending_context() -> ReplyContext:
+        await release.wait()
+        return ReplyContext()
+
+    context_task = asyncio.create_task(coro=_pending_context())
+    routes = _media_routes(cog=cog, message=as_message(fake=message))
+    handle = routes.handle_image if route == "IMAGE" else routes.handle_video
+
+    await handle(user_prompt="draw a cat", context_task=context_task)
+
+    assert context_task.cancelled()
+    # Only the non-streaming prompt refinement ran; persona reply was never started.
+    assert _recorded(cog).responses.create_streams == [False]
+    if route == "VIDEO":
+        assert _recorded_video(cog).aio.files.upload_calls == []
+    assert not any(
+        msg in ("gen_reply image delivered", "gen_reply video delivered") for msg, _ in infos
+    )
+    if notice_forbidden:
+        assert message.replies == []
+        assert len(warned) == 2
+    else:
+        assert len(message.replies) == 1
+        assert message.replies[0].content == MISSING_ATTACH_FILES_NOTICE
+        assert message.replies[0].file is None
+        assert len(warned) == 1
+    assert all(
+        fields["message_id"] == message.id
+        and fields["channel_id"] == message.channel.id
+        and "_exc_info" not in fields
+        for _, fields in warned
+    )

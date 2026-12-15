@@ -5,13 +5,14 @@ best-effort and leaves the media on screen.
 """
 
 import time
+from typing import Final, Literal
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator
 
 import logfire
-from nextcord import Message
-from pydantic import Field, BaseModel
+from nextcord import Thread, Message, Forbidden, ClientException
+from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.typings.media import INLINE_IMAGE_FILENAME, INLINE_VIDEO_FILENAME
@@ -38,6 +39,24 @@ from discordbot.cogs.gen_reply.files_api import upload_as_input_file
 from discordbot.cogs.gen_reply.references import replied_to_message
 from discordbot.cogs.gen_reply.turn_state import dispatched_model, set_turn_diagnostics
 from discordbot.cogs.gen_reply.speculation import discard_task
+
+MISSING_ATTACH_FILES_NOTICE: Final[str] = (
+    "我在這個頻道沒有「附加檔案」權限，沒辦法傳送生成的圖片或影片，請管理員開啟後再試一次。"
+)
+
+
+class _DeliveryOutcome(BaseModel):
+    """Result of attempting to deliver generated media to Discord."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True)
+
+    delivered: bool = Field(
+        ..., description="Whether the generated media reached the channel natively or as a URL."
+    )
+    reply: SkipValidation[Message | None] = Field(
+        default=None,
+        description="Delivered attachment message, or None when hosted as a URL or refused.",
+    )
 
 
 def _extract_refine_message_line(
@@ -93,24 +112,101 @@ class MediaReplyRoutes(BaseModel):
         """Returns the message that triggered the media route."""
         return self.answer.message
 
-    async def _deliver(self, data: bytes, filename: str) -> Message | None:
-        """Delivers generated media, returning the sent message or None when hosted as a URL."""
+    def _can_attach_files(self) -> bool:
+        """Returns False only when the bot is known to lack `attach_files` in this channel."""
+        if self.answer.surface.is_direct_message:
+            return True
+        guild = self.message.guild
+        if (
+            guild is None
+            or not hasattr(guild, "me")
+            or guild.me is None
+            or getattr(guild, "unavailable", False)
+        ):
+            return True
+        perm_target: object = self.message.channel
+        if isinstance(perm_target, Thread) and perm_target.parent is None:
+            parent_id = perm_target.parent_id
+            get_channel = getattr(guild, "get_channel", None)
+            if parent_id is not None and callable(get_channel):
+                parent = get_channel(parent_id)
+                if parent is not None:
+                    perm_target = parent
+        permissions_for = getattr(perm_target, "permissions_for", None)
+        if not callable(permissions_for):
+            return True
+        try:
+            perms = permissions_for(guild.me)
+        except ClientException:
+            return True
+        return bool(getattr(perms, "attach_files", True))
+
+    async def _send_missing_attach_files_notice(self) -> None:
+        """Replies with the plain-text permission notice, reporting `Forbidden` without traceback."""
+        try:
+            await self.answer.reply_or_send(content=MISSING_ATTACH_FILES_NOTICE)
+        except Forbidden as exc:
+            report_discord_failure(
+                error=exc,
+                forbidden_message="Cannot send missing attach_files notice in this channel",
+                other_message="Failed to send missing attach_files notice",
+                message_id=self.message.id,
+                channel_id=self.message.channel.id,
+                guild_id=self.answer.surface.guild_id,
+            )
+
+    async def _skip_if_missing_attach_files(
+        self, route: Literal["IMAGE", "VIDEO"], context_task: asyncio.Task[ReplyContext]
+    ) -> bool:
+        """Skips media generation when the bot lacks `attach_files`, draining `context_task`."""
+        if self._can_attach_files():
+            return False
+        await discard_task(task=context_task, label="prep", message_id=self.message.id)
+        logfire.warn(
+            "gen_reply media skipped: missing attach_files permission",
+            message_id=self.message.id,
+            channel_id=self.message.channel.id,
+            guild_id=self.answer.surface.guild_id,
+            route=route,
+        )
+        await self._send_missing_attach_files_notice()
+        return True
+
+    async def _deliver(self, data: bytes, filename: str) -> _DeliveryOutcome:
+        """Delivers generated media, degrading cleanly if Discord refuses the attachment with 403."""
         item = MediaItem(source=data, filename=filename)
         plan = await self.answer.media_delivery.plan(
             items=[item], upload_limit=upload_limit_for(guild=self.message.guild)
         )
+        native_item: MediaItem | None = None
         if plan.native:
-            return await self.answer.reply_or_send(
-                content=self.message.author.mention, media=plan.native[0]
-            )
-        if not plan.hosted_urls:
+            native_item = plan.native[0]
+        elif not plan.hosted_urls:
             # Hosting unavailable: try native upload so oversize raises on the outer error path.
-            return await self.answer.reply_or_send(content=self.message.author.mention, media=item)
-        # Hosted URL is the deliverable; return None so the persona reply uses a fresh message.
+            native_item = item
+        if native_item is not None:
+            try:
+                sent = await self.answer.reply_or_send(
+                    content=self.message.author.mention, media=native_item
+                )
+            except Forbidden as exc:
+                report_discord_failure(
+                    error=exc,
+                    forbidden_message="Cannot attach generated media in this channel",
+                    other_message="Failed to attach generated media",
+                    message_id=self.message.id,
+                    channel_id=self.message.channel.id,
+                    guild_id=self.answer.surface.guild_id,
+                    filename=filename,
+                )
+                await self._send_missing_attach_files_notice()
+                return _DeliveryOutcome(delivered=False)
+            return _DeliveryOutcome(delivered=True, reply=sent)
+        # Hosted URL is the deliverable; return reply=None so the persona reply uses a fresh message.
         await self.answer.reply_or_send(
             content=f"{self.message.author.mention}\n{plan.hosted_urls[0]}"
         )
-        return None
+        return _DeliveryOutcome(delivered=True, reply=None)
 
     @contextlib.asynccontextmanager
     async def _drain_context_on_error(
@@ -182,6 +278,8 @@ class MediaReplyRoutes(BaseModel):
                 persona reply.
         """
         message = self.message
+        if await self._skip_if_missing_attach_files(route="IMAGE", context_task=context_task):
+            return
         toolkit = self.answer.toolkit
         started = time.monotonic()
         async with self._drain_context_on_error(context_task=context_task):
@@ -216,7 +314,11 @@ class MediaReplyRoutes(BaseModel):
                 end_user_id=message.author.name,
                 image_bytes_list=image_bytes_list or None,
             )
-            reply = await self._deliver(data=image_bytes, filename=INLINE_IMAGE_FILENAME)
+            delivery = await self._deliver(data=image_bytes, filename=INLINE_IMAGE_FILENAME)
+            if not delivery.delivered:
+                await discard_task(task=context_task, label="prep", message_id=message.id)
+                return
+            reply = delivery.reply
             elapsed_seconds = time.monotonic() - started
             logfire.info(
                 "gen_reply image delivered",
@@ -255,6 +357,8 @@ class MediaReplyRoutes(BaseModel):
                 persona reply.
         """
         message = self.message
+        if await self._skip_if_missing_attach_files(route="VIDEO", context_task=context_task):
+            return
         toolkit = self.answer.toolkit
         started = time.monotonic()
         logfire.info(
@@ -298,7 +402,11 @@ class MediaReplyRoutes(BaseModel):
                 video_bytes = await toolkit.video_generator.render(
                     prompt=refined_prompt, reference_image_sources=images
                 )
-            reply = await self._deliver(data=video_bytes, filename=INLINE_VIDEO_FILENAME)
+            delivery = await self._deliver(data=video_bytes, filename=INLINE_VIDEO_FILENAME)
+            if not delivery.delivered:
+                await discard_task(task=context_task, label="prep", message_id=message.id)
+                return
+            reply = delivery.reply
             elapsed_seconds = time.monotonic() - started
             logfire.info(
                 "gen_reply video delivered",
