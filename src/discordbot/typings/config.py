@@ -66,19 +66,17 @@ class LoggingConfig(BaseModel):
 
 
 class UsageLogConfig(BaseModel):
-    """Append-only monthly usage-recording settings loaded from `[global.usage]`."""
+    """Feature-usage recording settings loaded from `[global.usage]` (`data/database/reply.db`)."""
 
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = Field(
         default=True,
-        description="Whether feature usage is recorded at all; when false no file is created.",
+        description=(
+            "Whether feature usage is recorded to `data/database/reply.db` (`feature_usage`); "
+            "when false no rows are written."
+        ),
         examples=[True],
-    )
-    directory: str = Field(
-        default="./data/usage",
-        description="Directory the monthly usage record files are written into.",
-        examples=["./data/usage"],
     )
 
 
@@ -544,7 +542,8 @@ class GlobalConfig(BaseModel):
         default_factory=LoggingConfig, description="Console and log-file verbosity settings."
     )
     usage: UsageLogConfig = Field(
-        default_factory=UsageLogConfig, description="Append-only monthly usage-recording settings."
+        default_factory=UsageLogConfig,
+        description="Feature-usage recording settings for `data/database/reply.db`.",
     )
     attachment_archive: AttachmentArchiveConfig = Field(
         default_factory=AttachmentArchiveConfig,

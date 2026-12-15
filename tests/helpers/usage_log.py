@@ -1,15 +1,37 @@
-"""Reads back what a `UsageRecorder` wrote, for tests that assert on usage records."""
+"""Reads back what a `UsageRecorder` wrote to `reply.db`, for tests asserting on usage records."""
 
-import json
-from typing import Any
-from pathlib import Path
+from typing import cast
+
+from sqlalchemy import select
+
+from discordbot.utils.timezone import as_taipei
+from discordbot.utils.usage_log import UsageKind, UsageRecord, FeatureUsageRow
+from discordbot.utils.sqlite_config import open_reply_session
 
 
-def usage_records(directory: Path) -> list[dict[str, Any]]:
-    """Reads every recorded line under `directory` back, parsed as its own JSON object."""
+async def usage_records() -> list[UsageRecord]:
+    """Reads every recorded row from `feature_usage` ordered by `(at, id)`."""
+    async with open_reply_session() as session:
+        rows = (
+            (
+                await session.execute(
+                    statement=select(FeatureUsageRow).order_by(
+                        FeatureUsageRow.at.asc(), FeatureUsageRow.id.asc()
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
     return [
-        json.loads(line)
-        for path in sorted(directory.glob("*.jsonl"))
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
+        UsageRecord(
+            at=as_taipei(dt=row.at),
+            kind=cast("UsageKind", row.kind),
+            name=row.name,
+            user_id=row.user_id,
+            user_name=row.user_name,
+            guild_id=row.guild_id,
+            channel_id=row.channel_id,
+        )
+        for row in rows
     ]

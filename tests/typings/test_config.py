@@ -15,8 +15,8 @@ from discordbot.typings.config import (
     load_bot_config,
     clear_bot_config_cache,
 )
+from discordbot.utils.usage_log import UsageRecorder
 from discordbot.cogs.economy.cog import EconomyCogs
-from discordbot.admin.usage_report import _parse_args as parse_usage_report_args
 from discordbot.utils.media_delivery import build_media_delivery_planner
 from discordbot.cogs.media_cleanup.cog import MediaCleanupCogs
 
@@ -55,7 +55,6 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     assert config.global_config.logging.level == "debug"
     assert config.global_config.logging.retention_days == 14
     assert config.global_config.usage.enabled is True
-    assert config.global_config.usage.directory == "./data/usage"
     assert config.global_config.attachment_archive.enabled is True
     assert config.global_config.attachment_archive.directory == "./data/attachments"
     assert config.global_config.attachment_archive.archive_images is True
@@ -139,7 +138,6 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
     assert config.global_config.logging.level == "info"
     assert config.global_config.logging.retention_days == 14
     assert config.global_config.usage.enabled is False
-    assert config.global_config.usage.directory == "./data/usage"
     assert config.global_config.attachment_archive.enabled is True
     assert config.global_config.attachment_archive.directory == "./custom/att"
     assert config.global_config.attachment_archive.archive_images is True
@@ -182,6 +180,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         '[global.logging]\nretention_days = "14"\n',
         "[global.logging]\nretention_days = 14.0\n",
         "[global.usage]\nunknown_usage = true\n",
+        '[global.usage]\ndirectory = "./data/usage"\n',
         "[global.attachment_archive]\nunknown_archive = true\n",
         '[global.attachment_archive]\ndirectory = ""\n',
         '[global.attachment_archive]\ndirectory = "   "\n',
@@ -226,6 +225,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "logging-str-retention-days",
         "logging-float-retention-days",
         "usage",
+        "usage-removed-directory",
         "attachment-archive-extra",
         "attachment-archive-empty-dir",
         "attachment-archive-blank-dir",
@@ -342,22 +342,20 @@ def test_llm_config_combines_env_credentials_with_toml_reply_switches(
 
 
 def test_operational_consumers_read_local_config_overrides(
-    bot_config_isolated: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    bot_config_isolated: Path, tmp_path: Path
 ) -> None:
-    """Media hosting, economy, and usage-report consumers reflect local `config.toml` overrides."""
+    """Media hosting, economy, and usage consumers reflect local `config.toml` overrides."""
     serve_dir = tmp_path / "media"
     serve_dir.mkdir()
-    usage_dir = tmp_path / "custom-usage"
     bot_config_isolated.write_text(
         data=(
-            f'[global.usage]\ndirectory = "{usage_dir}"\n\n'
+            "[global.usage]\nenabled = false\n\n"
             f'[global.media_hosting]\nbase_url = "https://media.example"\nserve_dir = "{serve_dir}"\n\n'
             "[global.economy]\nallow_central_bank_self_approval = true\n"
         ),
         encoding="utf-8",
     )
     clear_bot_config_cache()
-    monkeypatch.setattr("discordbot.utils.usage_log._DEFAULT_USAGE_DIR_OVERRIDE", None)
 
     planner = build_media_delivery_planner()
     assert planner.media_hosting.config.available is True
@@ -370,8 +368,7 @@ def test_operational_consumers_read_local_config_overrides(
     economy_cog = EconomyCogs(bot=bot)
     assert economy_cog.economy_config.allow_central_bank_self_approval is True
 
-    parsed = parse_usage_report_args(argv=[])
-    assert parsed.dir == str(usage_dir)
+    assert UsageRecorder().config.enabled is False
 
 
 def test_restriction_notices_strip_toml_multiline_outer_newlines_and_reject_blank(

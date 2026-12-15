@@ -4,18 +4,22 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+import sqlite3
 
 from nextcord import InteractionType
 
 from discordbot.cli import DiscordBot
-from discordbot.cogs.usage.cog import UsageCogs, command_path
+from discordbot.cogs.usage.cog import UsageCogs, setup, command_path
 
 from tests.helpers.casting import as_interaction, as_command_interaction_data
 from tests.helpers.usage_log import usage_records
+from tests.helpers.source_tree import REPO_ROOT
 from tests.helpers.discord_mocks import stub_bot
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    import pytest
 
 
 class FakeCommandInteraction:
@@ -87,7 +91,7 @@ def test_command_path_walks_to_the_invoked_subcommand() -> None:
     )
 
 
-async def test_the_listener_records_one_invocation(usage_log_isolated_dir: Path) -> None:
+async def test_the_listener_records_one_invocation() -> None:
     """The listener writes a record for an application command, wherever it was run."""
     cog = UsageCogs(bot=stub_bot())
 
@@ -110,12 +114,12 @@ async def test_the_listener_records_one_invocation(usage_log_isolated_dir: Path)
         )
     )
 
-    records = usage_records(directory=usage_log_isolated_dir)
-    assert [record["name"] for record in records] == ["memory clear", "ping"]
-    assert all(record["kind"] == "slash" for record in records)
-    assert (records[0]["user_id"], records[0]["user_name"]) == (42, "tester")
-    assert records[0]["guild_id"] == 55
-    assert (records[1]["guild_id"], records[1]["channel_id"]) == (None, None)
+    records = await usage_records()
+    assert [record.name for record in records] == ["memory clear", "ping"]
+    assert all(record.kind == "slash" for record in records)
+    assert (records[0].user_id, records[0].user_name) == (42, "tester")
+    assert records[0].guild_id == 55
+    assert (records[1].guild_id, records[1].channel_id) == (None, None)
 
 
 def test_the_recorder_hooks_in_as_a_listener_not_an_override() -> None:
@@ -132,9 +136,7 @@ def test_the_recorder_hooks_in_as_a_listener_not_an_override() -> None:
     assert "on_interaction" not in vars(DiscordBot)
 
 
-async def test_the_listener_ignores_everything_that_is_not_a_command(
-    usage_log_isolated_dir: Path,
-) -> None:
+async def test_the_listener_ignores_everything_that_is_not_a_command() -> None:
     """Buttons, autocomplete and modals share the event; only invocations are usage."""
     cog = UsageCogs(bot=stub_bot())
 
@@ -160,4 +162,28 @@ async def test_the_listener_ignores_everything_that_is_not_a_command(
     anonymous.user = None
     await cog.on_interaction(interaction=as_interaction(fake=anonymous))
 
-    assert not usage_log_isolated_dir.exists()  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
+    assert await usage_records() == []
+
+
+def test_usage_cog_setup_upgrades_reply_db_for_feature_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loading `cogs/usage` migrates `reply.db` so `feature_usage` exists without other cogs."""
+    (tmp_path / "alembic.ini").symlink_to(target=REPO_ROOT / "alembic.ini")
+    (tmp_path / "migrations").symlink_to(target=REPO_ROOT / "migrations")
+    monkeypatch.chdir(path=tmp_path)
+
+    bot = stub_bot()
+    added: list[object] = []
+    bot.add_cog = lambda cog, **_kwargs: added.append(cog)
+
+    setup(bot=bot)
+
+    assert len(added) == 1
+    assert isinstance(added[0], UsageCogs)
+
+    db_path = tmp_path / "data" / "database" / "reply.db"
+    assert db_path.is_file()
+    with sqlite3.connect(database=db_path) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+    assert "feature_usage" in tables

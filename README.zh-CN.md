@@ -145,7 +145,7 @@ docker compose up -d
 - `games`：多人 Blackjack 与射龙门赌场牌桌
 - `log_msg`：频道与 DM 消息记录（`data/database/messages.db`）
 - `media_cleanup`：外部托管媒体目录的定期容量与过期清理
-- `usage`：按指令与按回复的使用统计记录（`data/usage/`）
+- `usage`：按指令、按回复与按链接展开的使用统计记录（`data/database/reply.db` 的 `feature_usage` 表）
 - `template`：`/ping` 延迟检测与简单关键词回应
 
 增删 cog 时的守卫约束与检查清单请见 [CONTRIBUTING.md](./.github/CONTRIBUTING.md) 中的 Adding or Removing a Cog 章节。

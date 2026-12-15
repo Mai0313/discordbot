@@ -6,7 +6,7 @@ decide is tested here once per cog; each cog's own file keeps its hooks: the foo
 line, and where its links point.
 """
 
-from typing import Any, Self
+from typing import Any, Self, Unpack
 from pathlib import Path
 import sqlite3
 from datetime import UTC, datetime
@@ -16,6 +16,7 @@ import pytest
 from nextcord import Embed
 import requests
 
+from discordbot.utils.link_errors import LinkRetryableError
 from discordbot.utils.expansion_cog import (
     VIDEO_HINT,
     TRUNCATION_NOTICE,
@@ -33,18 +34,24 @@ from discordbot.utils.discord_embeds import (
     embed_text_length,
 )
 from discordbot.utils.media_delivery import MEDIA_ENVELOPE_MARGIN, MediaItem
+from discordbot.cogs.parse_douyin.cog import DouyinCogs
+from discordbot.cogs.parse_threads.cog import ThreadsCogs
 from discordbot.cogs.parse_twitter.cog import TwitterCogs
 from discordbot.cogs.parse_facebook.cog import FacebookCogs
 from discordbot.services.platforms.base import PlatformOutput, PlatformConversation
 from discordbot.cogs.parse_instagram.cog import InstagramCogs
+from discordbot.services.platforms.threads import ThreadsOutput
 from discordbot.services.platforms.facebook import FacebookOutput, FacebookConversation
 from discordbot.utils.expansion_placeholder import EXPANSION_DONE_EMOJI
 from discordbot.services.platforms.instagram import InstagramOutput
 
-from tests.helpers.casting import as_message
+from tests.helpers.casting import as_message, make_not_found, make_server_error
+from tests.helpers.usage_log import usage_records
 from tests.helpers.source_tree import REPO_ROOT
 from tests.helpers.link_sources import (
     SAMPLE_POST_URLS,
+    StubDouyinDownloader,
+    ThreadsDownloaderStub,
     expand,
     twitter_post,
     facebook_post,
@@ -807,3 +814,89 @@ def test_expansion_cog_init_upgrades_reply_db_for_pending_expansions(
     with sqlite3.connect(database=db_path) as conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
     assert "pending_expansion" in tables
+
+
+@every_card
+async def test_delivered_expansion_records_usage_with_platform_source(
+    cog_type: _CogType, post: _PostFactory
+) -> None:
+    """A delivered expansion records one `kind='expand'` row named after `self.SOURCE`."""
+    message, _ = await expand(cog_type=cog_type, outcome=post())
+
+    (record,) = await usage_records()
+    assert (record.kind, record.name) == ("expand", cog_type.SOURCE)
+    assert (record.user_id, record.user_name) == (message.author.id, message.author.name)
+    assert message.guild is not None
+    assert (record.guild_id, record.channel_id) == (message.guild.id, message.channel.id)
+
+
+async def test_delivered_threads_and_douyin_expansions_record_usage() -> None:
+    """Threads and Douyin expansions record `kind='expand'` with their own `SOURCE` names."""
+    threads_cog = ThreadsCogs(bot=stub_bot())
+    threads_url = SAMPLE_POST_URLS["threads"]
+    threads_cog.__dict__["downloader_factory"] = ThreadsDownloaderStub(
+        results=[ThreadsOutput(text="post body", url=threads_url)]
+    ).factory
+    threads_msg = guild_message(content=threads_url)
+    await threads_cog.on_message(message=as_message(fake=threads_msg))
+
+    douyin_cog = DouyinCogs(bot=stub_bot())
+    douyin_cog.__dict__["downloader_factory"] = lambda output_folder: StubDouyinDownloader(
+        output_folder=output_folder
+    )
+    douyin_msg = guild_message(content=SAMPLE_POST_URLS["douyin"])
+    await douyin_cog.on_message(message=as_message(fake=douyin_msg))
+
+    records = await usage_records()
+    assert [(record.kind, record.name) for record in records] == [
+        ("expand", "threads"),
+        ("expand", "douyin"),
+    ]
+
+
+async def test_failed_unreadable_deleted_or_undelivered_expansion_records_no_usage() -> None:
+    """Read errors, unreadable posts (`delivery is None`), deleted targets, and send failures record nothing."""
+    # 1. Read failure
+    cog, _ = stub_conversation_cog(cog_type=TwitterCogs, outcome=LinkRetryableError("503"))
+    await cog.on_message(
+        message=as_message(fake=guild_message(content=SAMPLE_POST_URLS["twitter"]))
+    )
+
+    # 2. Unreadable post (`build_delivery` returns None)
+    cog, _ = stub_conversation_cog(
+        cog_type=TwitterCogs, outcome=twitter_post(text="", image_urls=[])
+    )
+    await cog.on_message(
+        message=as_message(fake=guild_message(content=SAMPLE_POST_URLS["twitter"]))
+    )
+
+    # 3. Source message deleted before delivery (NotFound on suppress)
+    cog, _ = stub_conversation_cog(cog_type=TwitterCogs, outcome=twitter_post())
+    deleted_message = guild_message(content=SAMPLE_POST_URLS["twitter"])
+
+    async def vanish(**kwargs: object) -> None:
+        del kwargs
+        raise make_not_found()
+
+    deleted_message.edit = vanish
+    await cog.on_message(message=as_message(fake=deleted_message))
+
+    # 4. Delivery failure (`placeholder.deliver` raises)
+    cog, _ = stub_conversation_cog(cog_type=TwitterCogs, outcome=twitter_post())
+    failed_delivery_message = guild_message(content=SAMPLE_POST_URLS["twitter"])
+    original_reply = failed_delivery_message.reply
+
+    async def reply_with_broken_edit(**kwargs: Unpack[DiscordPayload]) -> FakeDiscordMessage:
+        placeholder = await original_reply(**kwargs)
+
+        async def broken_edit(**edit_kwargs: object) -> None:
+            del edit_kwargs
+            raise make_server_error()
+
+        placeholder.edit = broken_edit
+        return placeholder
+
+    failed_delivery_message.reply = reply_with_broken_edit
+    await cog.on_message(message=as_message(fake=failed_delivery_message))
+
+    assert await usage_records() == []

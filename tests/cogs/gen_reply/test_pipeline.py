@@ -68,7 +68,6 @@ from tests.helpers.link_sources import SAMPLE_POST_URLS
 from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from collections.abc import Callable, Awaitable, AsyncIterator
 
     from openai.types.responses.response_input_param import EasyInputMessageParam
@@ -254,9 +253,7 @@ async def test_gen_reply_on_message_dispatches_routes(  # noqa: PLR0915 -- orche
         assert tool_picks == [["web_search"]]
 
 
-async def test_a_reply_records_the_route_it_took(
-    monkeypatch: pytest.MonkeyPatch, usage_log_isolated_dir: Path
-) -> None:
+async def test_a_reply_records_the_route_it_took(monkeypatch: pytest.MonkeyPatch) -> None:
     """One reply turn is one usage record, named after the route that served it."""
     cog = _cog()
 
@@ -273,11 +270,11 @@ async def test_a_reply_records_the_route_it_took(
     message = FakeMessage(content="<@999> recap", author=FakeAuthor(user_id=7))
     await cog.on_message(message=as_message(fake=message))
 
-    (record,) = usage_records(directory=usage_log_isolated_dir)
-    assert (record["kind"], record["name"]) == ("reply", "QA")
-    assert record["user_id"] == 7
+    (record,) = await usage_records()
+    assert (record.kind, record.name) == ("reply", "QA")
+    assert record.user_id == 7
     assert message.guild is not None
-    assert record["guild_id"] == message.guild.id
+    assert record.guild_id == message.guild.id
 
     # The empty-prompt `?` reply runs no model and takes no route, so it is a misfire
     # rather than a conversation and stays out of the records.
@@ -285,11 +282,11 @@ async def test_a_reply_records_the_route_it_took(
     empty.guild = None
     await cog.on_message(message=as_message(fake=empty))
 
-    assert len(usage_records(directory=usage_log_isolated_dir)) == 1
+    assert len(await usage_records()) == 1
 
 
 async def test_a_failed_reply_records_that_it_never_routed(
-    monkeypatch: pytest.MonkeyPatch, usage_log_isolated_dir: Path
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Someone still talked to the bot, so a failure before the router is still recorded."""
     cog = _cog()
@@ -300,8 +297,8 @@ async def test_a_failed_reply_records_that_it_never_routed(
     message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=7))
     await cog.on_message(message=as_message(fake=message))
 
-    (record,) = usage_records(directory=usage_log_isolated_dir)
-    assert (record["kind"], record["name"]) == ("reply", UNROUTED_REPLY)
+    (record,) = await usage_records()
+    assert (record.kind, record.name) == ("reply", UNROUTED_REPLY)
 
 
 async def test_a_failed_route_cancels_the_build_waiting_on_its_picks(

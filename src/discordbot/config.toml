@@ -12,9 +12,8 @@ level = "debug"
 retention_days = 14
 
 [global.usage]
-# Append-only monthly JSONL feature-usage records (separate from ./data/logs).
+# Append-only feature-usage records stored in data/database/reply.db (table feature_usage).
 enabled = true
-directory = "./data/usage"
 
 [global.attachment_archive]
 # Local content-addressed archive of AI-seen Discord image and video attachments (indexed in reply.db).
