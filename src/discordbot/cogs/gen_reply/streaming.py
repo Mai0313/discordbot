@@ -4,7 +4,6 @@ import re
 from http import HTTPStatus
 import time
 from typing import Literal, NoReturn, TypedDict
-import asyncio
 from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
 import logfire
@@ -26,7 +25,7 @@ from discordbot.cogs.gen_reply.markers import (
     extract_inline_markers,
     scrub_markers_for_preview,
 )
-from discordbot.cogs.gen_reply.surface import WINDOW_EXPIRED_NOTICE, TurnSurface
+from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.chunking import split_reply_for_discord
 from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
 from discordbot.cogs.gen_reply.generation import (
@@ -161,10 +160,10 @@ class ResponseStreamer(BaseModel):
     carries_turn_notices: bool = Field(
         default=True,
         description=(
-            "Whether `reply` is the turn's own surface, so the turn's `/ask` delivery window, "
-            "pending memory note, and error embed belong on it. False for a media persona reply, "
-            "which renders onto the DELIVERED image or video -- the deliverable itself must never "
-            "be overwritten by an error."
+            "Whether `reply` is the turn's own surface, so the pending memory note and error "
+            "embed belong on it. False for a media persona reply, which renders onto the "
+            "DELIVERED image or video -- the deliverable itself must never be overwritten by an "
+            "error."
         ),
     )
     server_memory_enabled: bool = Field(
@@ -411,11 +410,7 @@ class ResponseStreamer(BaseModel):
 
     async def _write_final_message(self, content: str, footer: str) -> None:
         """Writes the final reply and overflow chunks via `surface`; no-ops if deleted."""
-        parent_content, follow_up_chunks = split_reply_for_discord(
-            content=content,
-            footer=footer,
-            max_messages=self.surface.answer_capacity(has_landed_reply=self.reply is not None),
-        )
+        parent_content, follow_up_chunks = split_reply_for_discord(content=content, footer=footer)
         parent_view = self.feedback_view if not follow_up_chunks else None
         # Record reply here when no preview ran so later media edits target it.
         if self.reply is None:
@@ -505,7 +500,6 @@ class ResponseStreamer(BaseModel):
             if self.content_started
             else "",
             footer="",
-            max_messages=self.surface.answer_capacity(has_landed_reply=True),
         )
         try:
             target = self.reply
@@ -847,7 +841,7 @@ class ResponseStreamer(BaseModel):
             self._hint_line = line
 
     async def _attach_generated_media(self) -> list[str]:
-        """Builds inline media within the surface budget, attaches or hosts it, and returns failure notices."""
+        """Builds inline media, attaches or hosts it, and returns failure notices."""
         result = await InlineMediaAttacher(
             message=self.message,
             surface=self.surface,
@@ -905,16 +899,11 @@ class ResponseStreamer(BaseModel):
             raise IncompleteAnswerError(reason=incomplete)
 
 
-# Async factory so opening the stream runs inside the `/ask` delivery window.
 type AnswerStreamFactory = Callable[[], Awaitable[AsyncIterator[ResponseStreamEvent]]]
 
 
 async def stream_answer(streamer: ResponseStreamer, open_stream: AnswerStreamFactory) -> str:
     """Returns the finalized reply text after streaming `open_stream` into `streamer`.
-
-    Runs `open_stream` and `streamer.consume` inside
-    `streamer.surface.delivery_budget_seconds()` when `streamer.carries_turn_notices` is True;
-    `finalize_reply` runs outside that window.
 
     Args:
         streamer (ResponseStreamer): Streamer rendering this reply onto Discord.
@@ -922,20 +911,9 @@ async def stream_answer(streamer: ResponseStreamer, open_stream: AnswerStreamFac
             stream.
 
     Raises:
-        TimeoutError: The `/ask` delivery window expired, carrying `WINDOW_EXPIRED_NOTICE`.
         AnswerStreamError: The stream emitted a `response.failed` or `error` event.
         IncompleteAnswerError: The stream ended without completing, or ran out of output budget.
         Exception: Any unwrapped provider failure raised while opening or consuming the stream.
     """
-    window = asyncio.timeout(
-        delay=streamer.surface.delivery_budget_seconds() if streamer.carries_turn_notices else None
-    )
-    try:
-        async with window:
-            await streamer.consume(responses=await open_stream())
-    except Exception as exc:
-        # Keep streamer published so the caller's error path can land the failure on the reply.
-        if window.expired():
-            raise TimeoutError(WINDOW_EXPIRED_NOTICE) from exc
-        raise
+    await streamer.consume(responses=await open_stream())
     return await streamer.finalize_reply()

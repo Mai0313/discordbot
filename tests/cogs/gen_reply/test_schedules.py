@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock
 import pytest
 from nextcord import Object, Thread, NotFound, DMChannel, Forbidden, HTTPException, AllowedMentions
 from sqlalchemy import select
-from nextcord.enums import InteractionContextType
 from nextcord.utils import time_snowflake
 
 if TYPE_CHECKING:
@@ -68,7 +67,6 @@ from tests.helpers.reply_fakes import (
     _run_pipeline,
     _completed_event,
 )
-from tests.helpers.ask_interaction import _interaction
 
 
 def _request_text(request: ResponseInputParam | str) -> str:
@@ -508,7 +506,7 @@ async def test_stored_cap_prunes_completed_rows_before_rejecting() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Prompt, Context, `/ask` & recursive-trigger tag exclusion, and kill-switch
+# Prompt, Context, recursive-trigger tag exclusion, and kill-switch
 # ---------------------------------------------------------------------------
 
 
@@ -567,10 +565,10 @@ async def test_turn_context_omits_schedules_when_empty_and_sanitizes_when_presen
 
 
 @pytest.mark.usefixtures("no_memory_review")
-async def test_gateway_executes_schedule_tags_while_ask_and_kill_switch_exclude_them(
+async def test_gateway_executes_schedule_tags_while_kill_switch_excludes_them(
     memory_isolated_dir: Path,
 ) -> None:
-    """Gateway offers/applies schedule tags with `⏰` footer; `/ask` and `schedules_enabled=False` do not."""
+    """Gateway offers/applies schedule tags with `⏰` footer; `schedules_enabled=False` does not."""
     del memory_isolated_dir
     tag_reply = (
         "好喔我幫你記一下\n"
@@ -593,28 +591,7 @@ async def test_gateway_executes_schedule_tags_while_ask_and_kill_switch_exclude_
     assert "-# ⏰ 已排程 #" in (msg.replies[0].content or "")
     assert "<set-schedule>" not in (msg.replies[0].content or "")
 
-    # 2. `/ask` turn -> omits schedule tags from Available tags and does NOT create a DB row.
-    cog_ask = _cog()
-    _recorded(cog_ask).responses.stream_queue.append(list(events))
-    interaction = _interaction()
-    interaction.user = FakeAuthor(user_id=602)
-    await cog_ask._run_turn(
-        surface=TurnSurface.for_interaction(
-            interaction=interaction, question="每天九點提醒我喝水"
-        ),
-        content="每天九點提醒我喝水",
-    )
-    ask_input = _request_text(request=_recorded(cog_ask).responses.create_inputs[-1])
-    assert "Available tags:" in ask_input
-    avail_line = next(
-        line for line in ask_input.splitlines() if line.startswith("Available tags:")
-    )
-    assert SET_SCHEDULE_OPEN not in avail_line
-    assert STOP_SCHEDULE_OPEN not in avail_line
-    assert REMOVE_SCHEDULE_OPEN not in avail_line
-    assert await list_user_schedules(user_id=602) == []
-
-    # 3. `schedules_enabled=False` -> omits schedule tags and does NOT create a DB row.
+    # 2. `schedules_enabled=False` -> omits schedule tags and does NOT create a DB row.
     cog_off = _cog()
     cog_off.config = _config_stub(schedules_enabled=False)
     _recorded(cog_off).responses.stream_queue.append(list(events))
@@ -979,7 +956,7 @@ async def test_scheduler_disabled_kill_switch_skips_poll() -> None:
 async def test_schedule_compartment_isolation_hides_dm_and_cross_guild_tasks(
     memory_isolated_dir: Path,
 ) -> None:
-    """DM and Guild A schedules never leak into Guild B or group-DM `/ask`, and Guild B cannot mutate them."""
+    """DM and Guild A schedules never leak into Guild B or guildless non-DM turns, and Guild B cannot mutate them."""
     del memory_isolated_dir
     now = _taipei(2026, 12, 20, 12, 0)
     dm_created = await apply_schedule_batch(
@@ -1018,13 +995,13 @@ async def test_schedule_compartment_isolation_hides_dm_and_cross_guild_tasks(
     assert "secret dm reminder" not in guild_b_text
     assert "guild A standup" not in guild_b_text
 
-    # 2. Group-DM `/ask` (`guild_id=None`, `private_channel`, `is_direct_message=False`) sees neither.
+    # 2. Guildless non-DM turn (`guild_id=None`, `is_direct_message=False`) sees neither.
     cog_gdm = _cog()
-    gdm_interaction = _interaction(guild_id=None, context=InteractionContextType.private_channel)
-    gdm_interaction.user = FakeAuthor(user_id=901)
+    gdm_msg = FakeMessage(content="<@999> what schedules?", author=FakeAuthor(user_id=901))
+    gdm_msg.guild = None
     await cog_gdm._run_turn(
-        surface=TurnSurface.for_interaction(
-            interaction=gdm_interaction, question="what schedules?"
+        surface=TurnSurface(
+            message=as_message(fake=gdm_msg), guild_id=None, is_direct_message=False
         ),
         content="what schedules?",
     )

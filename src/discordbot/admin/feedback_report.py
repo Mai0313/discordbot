@@ -42,7 +42,9 @@ class TurnRecord(BaseModel):
     """One `reply_turn` row read from `reply.db`."""
 
     reply_message_id: int = Field(..., description="Discord message id holding the buttons.")
-    source_message_id: int = Field(..., description="Triggering message or interaction id.")
+    source_message_id: int = Field(
+        ..., description="Triggering message id (or historical interaction id)."
+    )
     guild_id: int | None = Field(..., description="Discord guild id, or None in a DM.")
     channel_id: int = Field(..., description="Discord channel id.")
     author_id: int = Field(..., description="Discord user id who asked the prompt.")
@@ -52,7 +54,9 @@ class TurnRecord(BaseModel):
     author_display_name: str | None = Field(
         default=None, description="Write-time display name or guild nick of the prompt author."
     )
-    surface: str = Field(..., description="Surface that ran the turn (`gateway` or `ask`).")
+    surface: str = Field(
+        ..., description="Surface that ran the turn (`gateway`, `scheduled`, or historical `ask`)."
+    )
     route: str = Field(..., description="Pipeline route (`QA`, `IMAGE`, or `VIDEO`).")
     model: str = Field(..., description="Actual model recorded for this turn.")
     effort: str = Field(..., description="Reasoning effort recorded for this turn.")

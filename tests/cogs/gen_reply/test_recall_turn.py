@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from collections import Counter
 from unittest.mock import MagicMock
@@ -11,7 +10,6 @@ import pytest
 import nextcord
 
 from discordbot.typings.models import RouteClassification, RecallRouteClassification
-from discordbot.cogs.gen_reply.answer import AnswerTurn
 from discordbot.cogs.gen_reply.recall import NO_STORED_MEMORY
 from discordbot.services.memory.store import user_scope, write_tone, server_scope
 from discordbot.cogs.gen_reply.prompts import (
@@ -20,11 +18,9 @@ from discordbot.cogs.gen_reply.prompts import (
     route_prompt,
     format_identity_model,
 )
-from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.typings.context_budgets import MEMORY_CONTEXT_TARGET_USERS
 from discordbot.cogs.gen_reply.status_marks import MEMORY_READ_EMOJI
 
-from tests.helpers.casting import as_message
 from tests.helpers.llm_input import (
     block_index,
     request_index,
@@ -55,10 +51,7 @@ from tests.helpers.reply_fakes import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from nextcord.ext import commands
-
     from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
-    from discordbot.cogs.gen_reply.context import ReplyContext
 
 
 def _assert_route_offered(cog: ReplyGeneratorCogs, candidates: set[int]) -> None:
@@ -631,45 +624,6 @@ async def test_the_route_is_offered_candidates_with_no_deterministic_memory() ->
     _assert_route_offered(cog=cog, candidates={42})
     answer = request_input(responses=_recorded(cog).responses)
     assert set(extract_user_memory_blocks(request=answer)) == {42}
-
-
-async def test_an_ask_turn_offers_the_route_no_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`/ask` in a server with a nickname table still gets the plain route shape.
-
-    Its synthesized message carries no guild while the surface knows which server it is in, and
-    the table is read off the message: the write side can never refresh it from `/ask`, so the
-    route there is offered nobody and a pick staged for it has nowhere to land.
-    """
-    cog = _cog()
-    _seed_fact(scope=user_scope(user_id=1), text="作者記憶")
-    _seed_fact(scope=user_scope(user_id=42), text="第三人記憶")
-    _seed_alias(subject_id=42, text="Boss(社群暱稱:李董)")
-    contexts: list[ReplyContext] = []
-
-    async def capture_answer(self: object, context: ReplyContext, **kwargs: object) -> None:
-        """Keeps the context the answer would have read, without an interaction to send on."""
-        del self, kwargs
-        contexts.append(context)
-
-    monkeypatch.setattr(AnswerTurn, "stream_answer", capture_answer)
-    _recorded(cog).responses.output_parsed = RecallRouteClassification(
-        decision="QA", recall_user_ids=["42"]
-    )
-    message = FakeMessage(content="李董在嗎", author=FakeAuthor(user_id=1))
-    message.guild = None
-    surface = TurnSurface(
-        message=as_message(fake=message),
-        interaction=cast("nextcord.Interaction[commands.Bot]", SimpleNamespace()),
-        guild_id=1,
-    )
-
-    await _run_pipeline(cog=cog, message=message, surface=surface)
-
-    _assert_route_offered(cog=cog, candidates=set())
-    (context,) = contexts
-    assert context.server_memory_block is None
-    assert context.memory_block is not None
-    assert set(extract_user_memory_blocks(request=[context.memory_block])) == {1}
 
 
 @pytest.mark.parametrize(

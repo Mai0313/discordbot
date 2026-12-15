@@ -28,7 +28,7 @@
 
 ```mermaid
 flowchart TD
-    U(["标记机器人 · DM · /ask · 排程"]) --> UP & RT & CX
+    U(["标记机器人 · DM · 排程"]) --> UP & RT & CX
 
     UP["上传附件"]
     RT["路由 + 思考强度 + 工具 + 记忆挑选"]
@@ -83,7 +83,6 @@ flowchart TD
 | 指令                                        | 功能                                                                                                            |
 | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `@bot <message>`                            | 和 AI 聊天。需要机器人检查文件或图片时，可附上支持的附件。                                                      |
-| `/ask <question> [attachment]`              | 在机器人看不到对话的地方和 AI 聊天：机器人没加入的服务器、群组 DM，或你和别人的 DM。                            |
 | `/deep_research <topic>`                    | 在自己开的讨论串里产出一份附引用的长篇研究报告；只能在机器人所在服务器的普通文字频道使用。                      |
 | _Threads URL_                               | 自动展开 Threads 贴文与媒体；被 tag 时改为连留言一起读过再回答。                                                |
 | _Facebook URL_                              | 自动展开公开帖子、图片与视频；被 tag 时改为读过帖子再回答。带 `comment_id` 的链接会多显示那则评论。             |
@@ -136,7 +135,7 @@ docker compose up -d
 
 入口点（`src/discordbot/cli.py`）与具体功能解耦，会自动加载 `src/discordbot/cogs/` 下每个包含 `__init__.py` 与 `cog.py` 的目录。可选 cog 各自在 `setup()` 中升级自己的 SQLite 数据库，可以干净地增删；在线状态与状态/回应表情在 `src/discordbot/config.toml` 中默认使用中性通用值（可通过 `./data/config.toml` 覆盖），全新部署无需配置自定义 Discord Application Emoji。
 
-- `gen_reply`：AI 聊天（`@mention`、DM、`/ask`）、媒体生成、内嵌标记、反馈与 `🔄` 重新生成
+- `gen_reply`：AI 聊天（`@mention`、DM）、媒体生成、内嵌标记、反馈与 `🔄` 重新生成
 - `memory`：`/memory` 指令与独立的长期记忆重启恢复生命周期
 - `research`：`/deep_research` 深度研究讨论串
 - `settings`：`/settings` 服务器级功能覆盖设置（`data/database/settings.db`）

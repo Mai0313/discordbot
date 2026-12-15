@@ -140,7 +140,7 @@ def build_scheduled_message(
     if guild is not None:
         payload["guild_id"] = str(guild.id)
     message = Message(
-        state=bot._connection,  # noqa: SLF001 -- mirrors ask_message.py synthesis over the live connection state
+        state=bot._connection,  # noqa: SLF001 -- builds synthetic Message over the live connection state
         channel=cast("MessageableChannel", channel),
         data=cast("MessagePayload", payload),
     )

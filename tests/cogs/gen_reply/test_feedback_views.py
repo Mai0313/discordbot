@@ -1,5 +1,6 @@
 """Tests for persistent feedback buttons, ephemeral reason picker, modal, and pipeline wiring."""
 
+from types import SimpleNamespace
 from typing import Any, Unpack, cast
 import asyncio
 from pathlib import Path
@@ -25,7 +26,7 @@ from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings
 from discordbot.cogs.gen_reply.answer import AnswerTurn, RegenOptions
 from discordbot.cogs.gen_reply.context import ReplyContext
-from discordbot.cogs.gen_reply.surface import TurnSurface
+from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.cogs.gen_reply.streaming import ResponseStreamer
 from discordbot.cogs.gen_reply.feedback_store import (
     ReplyTurnRow,
@@ -66,7 +67,6 @@ from tests.helpers.discord_mocks import (
     FakeInteraction,
     FakeDiscordMessage,
 )
-from tests.helpers.ask_interaction import _interaction as _ask_interaction
 
 
 def _feedback_interaction(
@@ -435,10 +435,20 @@ async def test_persistent_feedback_view_skips_per_message_view_store() -> None:
 async def test_answer_turn_attaches_regen_button_only_for_gateway_qa_under_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gateway QA attaches `🔄` below `max_regens`; `/ask`, IMAGE, and capped turns omit it."""
+    """Gateway QA attaches `🔄` below `max_regens`; scheduled, IMAGE, and capped turns omit it."""
     cog = _cog()
 
-    async def fake_create(**_kwargs: object) -> AsyncIterator[ResponseStreamEvent]:
+    async def fake_create(**kwargs: object) -> object:
+        if kwargs.get("stream") is False:
+            return SimpleNamespace(
+                status="completed",
+                model="gemini-4-neon",
+                output=[],
+                output_text="ok",
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5, input_tokens_details=None),
+                error=None,
+                incomplete_details=None,
+            )
         completed = _completed_event(input_tokens=10, output_tokens=5)
         completed.response.model = "gemini-4-neon"
         return _stream_events_from(events=[_text_event(delta="ok"), completed])
@@ -553,18 +563,27 @@ async def test_answer_turn_attaches_regen_button_only_for_gateway_qa_under_cap(
     )
     assert _has_regen(view=msg_b2.replies[0].view) is False
 
-    # `/ask` omits 🔄 even at regen=None.
-    ask_interaction = _ask_interaction()
-    await ask_interaction.response.defer()
-    ask_surface = TurnSurface.for_interaction(interaction=ask_interaction, question="ask q")
-    ask_turn = AnswerTurn(
+    # Scheduled turns omit 🔄 even at regen=None.
+    scheduled_msg = FakeMessage(content="scheduled q")
+    scheduled_surface = TurnSurface.for_scheduled(
+        message=as_message(fake=scheduled_msg),
+        trigger=ScheduledTurnTrigger(
+            task_id=1,
+            owner_id=100,
+            schedule_summary="daily at 09:00",
+            scheduled_for=datetime(2026, 12, 14, 9, 0, tzinfo=UTC),
+        ),
+        guild_id=None,
+        is_direct_message=True,
+    )
+    scheduled_turn = AnswerTurn(
         config=cog.config,
         media_delivery=hosting_off_planner(),
         toolkit=cog.toolkit,
-        surface=ask_surface,
+        surface=scheduled_surface,
     )
-    await ask_turn.stream_answer(system_prompt="Be concise.", context=ReplyContext())
-    assert _has_regen(view=ask_interaction.edits[-1]["view"]) is False
+    await scheduled_turn.stream_answer(system_prompt="Be concise.", context=ReplyContext())
+    assert _has_regen(view=scheduled_msg.channel.sent[-1].view) is False
 
 
 async def test_reply_turn_persists_before_inline_media_attaches(

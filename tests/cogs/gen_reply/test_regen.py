@@ -532,7 +532,7 @@ async def test_regen_deletion_ignores_not_found_and_logs_forbidden_without_trace
 async def test_regen_rejects_disabled_unknown_unsupported_and_unreachable_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Validation guards reject disabled feedback, unknown/non-QA/ask turns, and unreachable sources."""
+    """Validation guards reject disabled feedback, unknown/non-QA/non-gateway turns, and unreachable sources."""
     cog = _cog()
     # Exercises 7 sequential rejection branches as one user without tripping button-spam cooldown.
     cog.config.cooldown_enabled = False
@@ -549,14 +549,14 @@ async def test_regen_rejects_disabled_unknown_unsupported_and_unreachable_source
     await cog.regenerator.handle(interaction=as_interaction(fake=unknown_click))
     assert unknown_click.edits[-1]["content"] == "這則回覆已超過可重新生成範圍"
 
-    # Unsupported surface (`ask`) and route (`IMAGE`).
+    # Unsupported surfaces (`scheduled` and historical `ask`) and route (`IMAGE`).
     await record_reply_turn(
         reply_message_id=2702,
         source_message_id=8702,
         guild_id=1,
         channel_id=555,
         author_id=100,
-        surface="ask",
+        surface="scheduled",
         route="QA",
         model="gemini-4-neon",
         effort="medium",
@@ -564,9 +564,31 @@ async def test_regen_rejects_disabled_unknown_unsupported_and_unreachable_source
         question="q",
         answer="a",
     )
-    ask_click = _regen_interaction(reply_message_id=2702, user_id=100)
-    await cog.regenerator.handle(interaction=as_interaction(fake=ask_click))
-    assert ask_click.edits[-1]["content"] == "這則回覆不支援重新生成"
+    scheduled_click = _regen_interaction(reply_message_id=2702, user_id=100)
+    await cog.regenerator.handle(interaction=as_interaction(fake=scheduled_click))
+    assert scheduled_click.edits[-1]["content"] == "這則回覆不支援重新生成"
+
+    # Historical `surface='ask'` rows still load cleanly and are rejected as non-gateway.
+    async with open_session() as session, session.begin():
+        session.add(
+            instance=ReplyTurnRow(
+                reply_message_id=2712,
+                source_message_id=8712,
+                guild_id=1,
+                channel_id=555,
+                author_id=100,
+                surface="ask",
+                route="QA",
+                model="gemini-4-neon",
+                effort="medium",
+                backend="responses",
+                question="q",
+                answer="a",
+            )
+        )
+    historical_ask_click = _regen_interaction(reply_message_id=2712, user_id=100)
+    await cog.regenerator.handle(interaction=as_interaction(fake=historical_ask_click))
+    assert historical_ask_click.edits[-1]["content"] == "這則回覆不支援重新生成"
 
     await record_reply_turn(
         reply_message_id=2703,

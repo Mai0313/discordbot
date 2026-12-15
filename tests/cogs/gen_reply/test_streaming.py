@@ -13,8 +13,7 @@ import requests
 from discordbot.utils.model_pricing import ModelPriceEntry
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
-from discordbot.cogs.gen_reply.surface import INTERACTION_FOLLOWUP_LIMIT, TurnSurface
-from discordbot.cogs.gen_reply.chunking import TRUNCATED_NOTICE
+from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.tool_use import _citation_domain
 from discordbot.cogs.gen_reply.streaming import (
     REASONING_PREVIEW_MAX_CHARS,
@@ -41,7 +40,6 @@ from tests.helpers.reply_fakes import (
     _stream_events_from,
 )
 from tests.helpers.link_sources import hosting_off_planner
-from tests.helpers.ask_interaction import _interaction
 from tests.helpers.logfire_capture import capture_logs, capture_levels
 
 if TYPE_CHECKING:
@@ -550,12 +548,12 @@ async def test_streamer_footer_shows_a_cost_only_for_a_model_the_table_lists(
 
 async def test_the_hint_line_lands_on_the_reply_but_not_in_the_transcript() -> None:
     """Failure notices show as plain -# subtext on the reply and stay out of `final_answer_text()`."""
-    interaction = _interaction()
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
+    message = as_message(fake=FakeMessage(content="在幹嘛"))
+    surface = TurnSurface.for_message(message=message)
     footer = "\n\n-# model · ⬆ 1 ⬇ 1 · $0.00000000"
     reply = FakeReply()
     streamer = ResponseStreamer(
-        message=surface.message, surface=surface, reply=reply, media_delivery=hosting_off_planner()
+        message=message, surface=surface, reply=reply, media_delivery=hosting_off_planner()
     )
     streamer._body_text = "答案"
     streamer.stored_content = f"答案{footer}"
@@ -583,24 +581,6 @@ def test_citation_domain_handles_malformed_and_redirect_urls() -> None:
         )
         == "docs.python.org"
     )
-
-
-async def test_a_capped_surface_stops_chunking_where_its_budget_ends() -> None:
-    """The budget arithmetic, not just the split: five follow-ups and no sixth attempt."""
-    interaction = _interaction()
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-    footer = "\n\n-# model · ⬆ 1 ⬇ 1 · $0.00000000"
-    reply = FakeReply()
-    streamer = ResponseStreamer(
-        message=surface.message, surface=surface, reply=reply, media_delivery=hosting_off_planner()
-    )
-
-    await streamer._write_final_message(content="字" * 40000, footer=footer)
-
-    assert len(interaction.followup.sent) == INTERACTION_FOLLOWUP_LIMIT
-    written = reply.edits[-1] + "".join(sent["content"] for sent in interaction.followup.sent)
-    assert TRUNCATED_NOTICE.strip() in written
-    assert written.endswith(footer)
 
 
 @pytest.mark.parametrize(
@@ -645,7 +625,7 @@ async def test_land_failure_uses_report_discord_failure_policy(
 async def test_edit_reply_text_drops_forbidden_trace_and_keeps_not_found_trace(
     monkeypatch: pytest.MonkeyPatch, failure: Exception, expected_trace: bool
 ) -> None:
-    """Footnote edits drop 403 tracebacks while preserving `/ask` 404 traces at `warn`."""
+    """Footnote edits drop 403 tracebacks while preserving 404 traces at `warn`."""
     message = FakeMessage()
     reply = FakeReply()
     reply.edit_error = failure

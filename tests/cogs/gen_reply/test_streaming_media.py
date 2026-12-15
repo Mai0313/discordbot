@@ -5,11 +5,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 import asyncio
-from datetime import UTC, datetime, timedelta
-from collections import Counter
+from datetime import UTC, datetime
 
 import pytest
-import nextcord
 
 from discordbot.typings.media import (
     VOICE_REPLY_FILENAME,
@@ -28,7 +26,7 @@ from discordbot.utils.media_delivery import (
 )
 from discordbot.cogs.gen_reply.markers import MAX_INLINE_IMAGES, InlineMarkers
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
-from discordbot.cogs.gen_reply.streaming import ResponseStreamer, stream_answer
+from discordbot.cogs.gen_reply.streaming import ResponseStreamer
 from discordbot.cogs.gen_reply.generation import (
     MusicClip,
     VoiceClip,
@@ -40,11 +38,8 @@ from discordbot.cogs.gen_reply.generation import (
 )
 from discordbot.cogs.gen_reply.inline_media import (
     IMAGE_FAILURE_NOTICE,
-    IMAGE_TIMEOUT_NOTICE,
     MUSIC_FAILURE_NOTICE,
-    MUSIC_TIMEOUT_NOTICE,
     VIDEO_FAILURE_NOTICE,
-    VIDEO_TIMEOUT_NOTICE,
     VOICE_FAILURE_NOTICE,
     VOICE_TIMEOUT_NOTICE,
     MEDIA_ATTACH_FAILURE_NOTICE,
@@ -63,14 +58,11 @@ from tests.helpers.reply_fakes import (
     FakeGuild,
     FakeReply,
     FakeMessage,
-    _cog,
     _stream,
     _streamer,
     _text_event,
-    _media_routes,
     _stream_events,
     _completed_event,
-    _expiring_surface,
     _stream_events_from,
 )
 from tests.helpers.link_sources import hosting_planner, hosting_off_planner
@@ -78,10 +70,6 @@ from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from collections.abc import AsyncIterator
-
-    from nextcord.ext import commands
-    from openai.types.responses import ResponseStreamEvent
 
     from discordbot.cogs.gen_reply.input import MessageInputBuilder
 
@@ -443,64 +431,6 @@ async def test_only_a_landed_media_attach_is_logged_as_attached(
     assert any("file_count" in fields for _, fields in logged) is not refused
 
 
-class _AskInteraction:
-    """The `/ask` interaction as far as landing one media reply needs it."""
-
-    @property
-    def expires_at(self) -> datetime:
-        """A token with the whole window still ahead of it."""
-        return nextcord.utils.utcnow() + timedelta(minutes=15)
-
-    async def edit_original_message(self, **kwargs: Any) -> FakeReply:  # noqa: ANN401 -- Discord kwargs
-        """Lands the media as the original response."""
-        del kwargs
-        return FakeReply()
-
-
-async def test_ask_media_is_sized_by_the_interaction_it_goes_out_through(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Only the interaction carries the invoker's Nitro allowance, and both media paths use it.
-
-    The synthesized `/ask` message has no guild, so a ceiling read off it alone is the 20 MiB base.
-    """
-    seen: list[object] = []
-
-    def record_ceiling(guild: object, interaction: object = None) -> int:
-        """Answers a Nitro-sized ceiling and records which interaction asked."""
-        seen.append(interaction)
-        return 1024**3
-
-    monkeypatch.setattr("discordbot.cogs.gen_reply.media_reply.upload_limit_for", record_ceiling)
-    monkeypatch.setattr("discordbot.cogs.gen_reply.inline_media.upload_limit_for", record_ceiling)
-    interaction = _AskInteraction()
-    message = FakeMessage()
-    surface = TurnSurface(
-        message=as_message(fake=message),
-        interaction=cast("nextcord.Interaction[commands.Bot]", interaction),
-    )
-    streamer = ResponseStreamer(
-        message=message,
-        surface=surface,
-        media_delivery=hosting_off_planner(),
-        reply=as_message(fake=FakeReply()),
-    )
-
-    async def voice_clip(self: InlineMediaAttacher) -> MediaItem:
-        """Stands in for a synthesized clip ready to attach."""
-        del self
-        return MediaItem(source=b"RIFF", filename="reply.wav")
-
-    monkeypatch.setattr(InlineMediaAttacher, "_build_voice_candidate", voice_clip)
-
-    await _media_routes(cog=_cog(), message=as_message(fake=message), surface=surface)._deliver(
-        data=b"PNG", filename="image.png"
-    )
-    await streamer._attach_generated_media()
-
-    assert Counter(seen) == Counter([interaction, interaction])
-
-
 async def test_media_past_the_attachment_cap_earns_the_dropped_hint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -543,45 +473,6 @@ async def test_media_past_the_attachment_cap_earns_the_dropped_hint(
     assert len(reply.files) == DISCORD_ATTACHMENT_LIMIT
     assert notices == [MEDIA_OVERSIZE_FAILURE_NOTICE]
     assert message.added_reactions == []
-
-
-async def test_ask_media_still_rendering_when_the_window_ends_is_dropped_with_a_notice(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A clip still rendering when `/ask` runs out is given up while the timeout notice can land.
-
-    Past the token both the attach edit and the notice edit 404, so a render left running loses the
-    clip with nothing to say it was ever coming (#628). What finished in time still goes out.
-    """
-    message = FakeMessage()
-    reply = FakeReply()
-    surface = _expiring_surface(message=as_message(fake=message), seconds_left=0.05)
-    streamer = ResponseStreamer(
-        message=message,
-        surface=surface,
-        media_delivery=hosting_off_planner(),
-        reply=as_message(fake=reply),
-    )
-
-    async def voice_clip(self: InlineMediaAttacher) -> MediaItem:
-        """Stands in for a synthesized clip ready to attach."""
-        del self
-        return MediaItem(source=b"RIFF", filename="reply.wav")
-
-    async def never_finishes(self: InlineMediaAttacher, source_images_task: object) -> MediaItem:
-        """Stands in for a video render that outlasts the window."""
-        del self, source_images_task
-        await asyncio.sleep(60)
-        return MediaItem(source=b"mp4", filename="video.mp4")
-
-    monkeypatch.setattr(InlineMediaAttacher, "_build_voice_candidate", voice_clip)
-    monkeypatch.setattr(InlineMediaAttacher, "_build_video_candidate", never_finishes)
-
-    notices = await asyncio.wait_for(streamer._attach_generated_media(), timeout=5)
-
-    assert reply.files is not None
-    assert [file.filename for file in reply.files] == ["reply.wav"]
-    assert notices == [VIDEO_TIMEOUT_NOTICE]
 
 
 async def test_a_cancelled_turn_takes_its_inline_media_renders_with_it(
@@ -1145,57 +1036,14 @@ async def test_voice_oversized_clip_not_attached() -> None:
     assert MEDIA_OVERSIZE_FAILURE_NOTICE not in result
 
 
-async def test_a_late_clip_on_a_finished_ask_answer_costs_the_clip_not_the_answer(
+async def test_attach_generated_media_cancels_and_drains_source_images_task_on_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Finalizing runs outside the answer's window, so its media's own bound gets to answer.
-
-    Inside it, the window would cancel the clip and the timeout notice edit with it and report the
-    whole finished answer as a command that ran out of time.
-    """
+    """Cancelled inline media cancels and drains `source_images_task` so no background fetch leaks."""
     message = FakeMessage()
     reply = FakeReply()
-    streamer = ResponseStreamer(
+    streamer = _streamer(
         message=message,
-        surface=_expiring_surface(message=as_message(fake=message), seconds_left=0.2),
-        media_delivery=hosting_off_planner(),
-        reply=as_message(fake=reply),
-    )
-
-    async def never_finishes(self: InlineMediaAttacher) -> MediaItem:
-        """Stands in for a voice clip that outlasts the window."""
-        del self
-        await asyncio.sleep(60)
-        return MediaItem(source=b"RIFF", filename="reply.wav")
-
-    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
-        """Answers at once."""
-        return _stream_events()
-
-    monkeypatch.setattr(InlineMediaAttacher, "_build_voice_candidate", never_finishes)
-
-    answer = await asyncio.wait_for(
-        stream_answer(streamer=streamer, open_stream=open_stream), timeout=5
-    )
-
-    assert answer.startswith("hello from stream")
-    assert reply.content is not None
-    assert f"-# {VOICE_TIMEOUT_NOTICE}" in reply.content
-    assert "⏱️" not in reply.content
-    assert VOICE_TIMEOUT_NOTICE not in answer
-
-
-async def test_attach_generated_media_cancels_and_drains_source_images_task_on_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Timed-out inline media cancels and drains `source_images_task` so no background fetch leaks."""
-    message = FakeMessage()
-    reply = FakeReply()
-    surface = _expiring_surface(message=as_message(fake=message), seconds_left=0.05)
-    streamer = ResponseStreamer(
-        message=message,
-        surface=surface,
-        media_delivery=hosting_off_planner(),
         reply=as_message(fake=reply),
         image_generator=cast("ImageGenerator", _FakeImageGenerator()),
         markers=InlineMarkers(cleaned_text="hi", image_prompts=["cat"], image_requests=1),
@@ -1222,11 +1070,13 @@ async def test_attach_generated_media_cancels_and_drains_source_images_task_on_t
     monkeypatch.setattr(InlineMediaAttacher, "_load_marker_source_images", slow_sources)
     monkeypatch.setattr(InlineMediaAttacher, "_build_image_candidates", slow_image_builder)
 
-    notices = await asyncio.wait_for(streamer._attach_generated_media(), timeout=5)
+    task = asyncio.create_task(coro=streamer._attach_generated_media())
+    await asyncio.wait_for(source_started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
-    assert source_started.is_set()
     assert source_drained.is_set()
-    assert notices == [IMAGE_TIMEOUT_NOTICE]
 
 
 async def test_attach_generated_media_catches_unexpected_builder_exception(
@@ -1272,7 +1122,7 @@ async def test_attach_generated_media_catches_unexpected_builder_exception(
 async def test_apply_media_edit_drops_forbidden_trace_and_keeps_not_found_trace(
     monkeypatch: pytest.MonkeyPatch, failure: Exception, expected_trace: bool
 ) -> None:
-    """Media edits omit 403 tracebacks while preserving `/ask` 404 traces at `warn`."""
+    """Media edits omit 403 tracebacks while preserving 404 traces at `warn`."""
     message = FakeMessage()
     reply = FakeReply()
     reply.edit_error = failure
@@ -1310,7 +1160,7 @@ async def test_apply_media_edit_drops_forbidden_trace_and_keeps_not_found_trace(
 async def test_send_hosted_follow_up_drops_forbidden_trace_and_keeps_not_found_trace(
     monkeypatch: pytest.MonkeyPatch, failure: Exception, expected_trace: bool
 ) -> None:
-    """Hosted-link follow-up omits 403 tracebacks while preserving `/ask` 404 traces at `warn`."""
+    """Hosted-link follow-up omits 403 tracebacks while preserving 404 traces at `warn`."""
     message = FakeMessage()
     reply = FakeReply()
     surface = TurnSurface.for_message(message=as_message(fake=message))
@@ -1372,54 +1222,6 @@ async def test_scheduled_surface_writes_plain_media_failure_subtext() -> None:
     assert "⚠️" not in sent_content
     assert message.added_reactions == []
     assert IMAGE_FAILURE_NOTICE not in result
-
-
-async def test_ask_budget_timeout_writes_per_pending_media_notices(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When `/ask` expires with multiple media pending, each pending media gets its own -# line."""
-    message = FakeMessage()
-    reply = FakeReply()
-    streamer = ResponseStreamer(
-        message=message,
-        surface=_expiring_surface(message=as_message(fake=message), seconds_left=0.2),
-        media_delivery=hosting_off_planner(),
-        reply=as_message(fake=reply),
-    )
-
-    async def ok_voice(self: InlineMediaAttacher) -> MediaItem:
-        del self
-        return MediaItem(source=b"RIFF", filename="reply.wav")
-
-    async def slow_music(self: InlineMediaAttacher) -> MediaItem:
-        del self
-        await asyncio.sleep(60)
-        return MediaItem(source=b"mp3", filename="song.mp3")
-
-    async def slow_image(self: InlineMediaAttacher, source_images_task: object) -> list[MediaItem]:
-        del self, source_images_task
-        await asyncio.sleep(60)
-        return [MediaItem(source=b"png", filename="generated.png")]
-
-    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
-        return _stream_events()
-
-    monkeypatch.setattr(InlineMediaAttacher, "_build_voice_candidate", ok_voice)
-    monkeypatch.setattr(InlineMediaAttacher, "_build_music_candidate", slow_music)
-    monkeypatch.setattr(InlineMediaAttacher, "_build_image_candidates", slow_image)
-
-    answer = await asyncio.wait_for(
-        stream_answer(streamer=streamer, open_stream=open_stream), timeout=5
-    )
-
-    assert reply.files is not None
-    assert [file.filename for file in reply.files] == ["reply.wav"]
-    assert reply.content is not None
-    assert f"-# {MUSIC_TIMEOUT_NOTICE}" in reply.content
-    assert f"-# {IMAGE_TIMEOUT_NOTICE}" in reply.content
-    assert "⏱️" not in reply.content
-    assert MUSIC_TIMEOUT_NOTICE not in answer
-    assert IMAGE_TIMEOUT_NOTICE not in answer
 
 
 async def test_attach_failure_writes_media_attach_failure_subtext(

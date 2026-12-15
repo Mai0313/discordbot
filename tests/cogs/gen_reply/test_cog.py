@@ -1,9 +1,9 @@
-"""Tests for the reply cog's listeners and its `/ask` command."""
+"""Tests for the reply cog's listeners, restriction gates, and failure recording."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 import asyncio
 from datetime import UTC, datetime, timedelta
 import contextlib
@@ -11,7 +11,6 @@ import contextlib
 import httpx2
 from openai import APIError
 import pytest
-from nextcord import Attachment
 from sqlalchemy import select
 
 from discordbot.typings.llm import LLMConfig
@@ -53,22 +52,9 @@ from tests.helpers.reply_fakes import (
     _ready_context_task,
 )
 from tests.helpers.discord_mocks import FakeUser, stub_bot
-from tests.helpers.ask_interaction import (
-    GUILD_ID,
-    _CAT_PNG,
-    BOT_USER_ID,
-    ASK_SNOWFLAKE,
-    _toolkit,
-    _interaction,
-)
 from tests.helpers.logfire_capture import capture_logs
 
-if TYPE_CHECKING:
-    from collections.abc import Callable, Awaitable
-
-    from nextcord.types.message import Attachment as AttachmentPayload
-
-    from discordbot.cogs.gen_reply.surface import TurnSurface
+BOT_USER_ID = 999
 
 
 async def test_gen_reply_routes_and_handlers_without_api() -> None:
@@ -328,124 +314,6 @@ async def test_price_table_task_logs_error_type_on_failure(
     assert isinstance(fields["_exc_info"], ValueError)
 
 
-def _ask_cog(
-    interaction: Any,  # noqa: ANN401 -- see `_interaction`
-    monkeypatch: pytest.MonkeyPatch,
-    run: Callable[[ReplyPipeline], Awaitable[None]],
-) -> ReplyGeneratorCogs:
-    """A cog whose `/ask` gets as far as handing the pipeline the turn, and no further."""
-    cog = ReplyGeneratorCogs(
-        bot=stub_bot(user=FakeUser(user_id=BOT_USER_ID, name="pocat", bot=True))
-    )
-    cog.__dict__["toolkit"] = _toolkit(interaction=interaction)
-    monkeypatch.setattr(ReplyPipeline, "run", run)
-    return cog
-
-
-async def test_ask_defers_before_anything_slower_than_three_seconds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The token dies after three seconds, and every phase of a turn is slower than that."""
-    ran: list[tuple[TurnSurface, str, bool]] = []
-
-    async def _run(pipeline: ReplyPipeline) -> None:
-        """Records the turn the command would have run and whether the defer had already landed."""
-        ran.append((pipeline.surface, pipeline.user_prompt, interaction.deferred))
-
-    interaction = _interaction()
-    cog = _ask_cog(interaction=interaction, monkeypatch=monkeypatch, run=_run)
-
-    await cog.ask(interaction, question="在幹嘛", attachment=None)
-
-    surface, user_prompt, deferred_first = ran[0]
-    assert deferred_first is True
-    assert user_prompt == "在幹嘛"
-    assert surface.interaction is interaction
-    assert surface.guild_id == GUILD_ID
-    assert surface.message.id == ASK_SNOWFLAKE
-
-
-async def test_an_ask_turn_never_reacts_to_its_synthesized_message(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Nobody posted that message, so every status reaction would be a REST call that 404s."""
-    enabled: list[bool] = []
-
-    async def _run(pipeline: ReplyPipeline) -> None:
-        """Records whether the turn's status chain would react."""
-        enabled.append(pipeline.reactions.enabled)
-
-    interaction = _interaction()
-    cog = _ask_cog(interaction=interaction, monkeypatch=monkeypatch, run=_run)
-
-    await cog.ask(interaction, question="在幹嘛", attachment=None)
-
-    assert enabled == [False]
-
-
-async def test_ask_answers_a_blank_question_without_running_a_turn(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A whitespace-only option would otherwise route on nothing at all."""
-
-    async def _never(pipeline: ReplyPipeline) -> None:
-        """Fails if a blank question ever reaches the pipeline."""
-        del pipeline
-        raise AssertionError("a blank question must not run a turn")
-
-    interaction = _interaction()
-    cog = _ask_cog(interaction=interaction, monkeypatch=monkeypatch, run=_never)
-
-    await cog.ask(interaction, question="   ", attachment=None)
-
-    (edit,) = interaction.edits
-    assert "embed" not in edit
-
-
-async def test_ask_answers_an_attachment_sent_without_a_question(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A file on its own is something to answer, not an empty prompt.
-
-    The attachment reaches the turn only through the synthesized message, so that message is
-    what the empty-prompt check has to read.
-    """
-    ran: list[tuple[TurnSurface, str]] = []
-
-    async def _run(pipeline: ReplyPipeline) -> None:
-        """Records the turn the command would have run."""
-        ran.append((pipeline.surface, pipeline.user_prompt))
-
-    interaction = _interaction()
-    cog = _ask_cog(interaction=interaction, monkeypatch=monkeypatch, run=_run)
-    interaction.data = {"resolved": {"attachments": {"9": _CAT_PNG}}}
-
-    await cog.ask(
-        interaction,
-        question="   ",
-        attachment=Attachment(data=cast("AttachmentPayload", _CAT_PNG), state=interaction._state),
-    )
-
-    assert interaction.edits == []
-    ((surface, user_prompt),) = ran
-    assert user_prompt == ""
-    assert [attachment.filename for attachment in surface.message.attachments] == ["cat.png"]
-
-
-async def test_ask_without_a_proxy_key_answers_its_deferred_response() -> None:
-    """Otherwise the asker is left on Discord's "thinking" state with nothing ever landing."""
-    cog = ReplyGeneratorCogs(
-        bot=stub_bot(user=FakeUser(user_id=BOT_USER_ID, name="pocat", bot=True))
-    )
-    cog.config = LLMConfig.model_construct()
-    interaction = _interaction()
-
-    await cog.ask(interaction, question="在幹嘛", attachment=None)
-
-    (edit,) = interaction.edits
-    assert edit["embed"].footer.text == "OpenAIError"
-
-
 async def test_on_message_blocks_banned_user_with_anti_flood_and_zero_llm_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -568,79 +436,10 @@ async def test_on_message_ban_notice_handles_discord_errors_without_crashing(
     assert denials[0].content == "<@999> hi"
 
 
-async def test_ask_blocks_banned_user_before_defer_with_public_then_ephemeral_anti_flood(
+async def test_gateway_blocks_cooled_down_user_with_anti_flood_and_zero_llm_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`/ask` rejects banned users before `defer()`: public first, ephemeral inside 5-min window."""
-
-    async def _never(pipeline: ReplyPipeline) -> None:
-        del pipeline
-        raise AssertionError("banned /ask invocation must never reach ReplyPipeline")
-
-    now = 2000.0
-    monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now)
-
-    first = _interaction()
-    cog = _ask_cog(interaction=first, monkeypatch=monkeypatch, run=_never)
-    cog.config = LLMConfig.model_construct(banned_user_notice="blocked notice")
-    await record_user_restriction(
-        target_user_id=first.user.id, kind="ban", source="operator", reason="洗頻", expires_at=None
-    )
-
-    await cog.ask(first, question="hi", attachment=None)
-    assert first.deferred is False
-    assert first.edits == []
-    assert len(first.sent) == 1
-    assert first.sent[0]["content"] == "blocked notice"
-    assert first.sent[0]["ephemeral"] is False
-
-    # Second `/ask` in the same channel within 5 minutes answers ephemerally.
-    now = 2060.0
-    second = _interaction()
-    await cog.ask(second, question="spam", attachment=None)
-    assert second.deferred is False
-    assert len(second.sent) == 1
-    assert second.sent[0]["content"] == "blocked notice"
-    assert second.sent[0]["ephemeral"] is True
-
-    # After 300 seconds, `/ask` answers publicly again.
-    now = 2300.0
-    third = _interaction()
-    await cog.ask(third, question="later", attachment=None)
-    assert third.deferred is False
-    assert third.sent[0]["ephemeral"] is False
-
-    # A gateway mention in the same channel right after `/ask`'s public notice is suppressed.
-    now = 2310.0
-    follow_up_msg = FakeMessage(
-        content="<@999> follow-up", author=FakeAuthor(user_id=first.user.id)
-    )
-    follow_up_msg.channel.id = first.channel_id
-    await cog.on_message(message=as_message(fake=follow_up_msg))
-    assert follow_up_msg.replies == []
-
-    async with open_reply_session() as session:
-        denials = list(
-            (await session.execute(select(AccessDenialRow).order_by(AccessDenialRow.id))).scalars()
-        )
-    assert [(row.surface, row.notice_sent, row.content) for row in denials] == [
-        ("ask", "public", "hi"),
-        ("ask", "ephemeral", "spam"),
-        ("ask", "public", "later"),
-        ("gateway", "suppressed", "<@999> follow-up"),
-    ]
-    assert [row.source_message_id for row in denials] == [
-        first.id,
-        second.id,
-        third.id,
-        follow_up_msg.id,
-    ]
-
-
-async def test_gateway_and_ask_block_cooled_down_user_with_shared_anti_flood_and_zero_llm_calls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Active cooldown blocks gateway `on_message` and `/ask` before LLM calls, sharing 5-min anti-flood."""
+    """Active cooldown blocks gateway `on_message` before LLM calls with a 5-min anti-flood window."""
 
     async def _never(pipeline: ReplyPipeline) -> None:
         del pipeline
@@ -649,31 +448,33 @@ async def test_gateway_and_ask_block_cooled_down_user_with_shared_anti_flood_and
     now_mono = 6000.0
     monkeypatch.setattr("discordbot.utils.ai_ban.monotonic", lambda: now_mono)
 
-    ask_first = _interaction()
-    cog = _ask_cog(interaction=ask_first, monkeypatch=monkeypatch, run=_never)
+    cog = _cog()
+    monkeypatch.setattr(ReplyPipeline, "run", _never)
     cog.config = LLMConfig.model_construct(
         cooldown_enabled=True, cooldown_notice="下去冷靜\n-# 還剩 {remaining}"
     )
 
+    user_id = 778
+    channel_id = 555
     now_utc = datetime.now(tz=UTC)
     await record_user_restriction(
-        target_user_id=ask_first.user.id,
+        target_user_id=user_id,
         kind="cooldown",
         source="ai",
-        triggered_by_user_id=ask_first.user.id,
+        triggered_by_user_id=user_id,
         guild_id=100,
-        channel_id=ask_first.channel_id,
+        channel_id=channel_id,
         source_message_id=1,
         reply_message_id=2,
         model="gemini-4-neon",
         reason="spam",
-        expires_at=now_utc + timedelta(seconds=300),
+        expires_at=now_utc + timedelta(seconds=600),
         created_at=now_utc,
     )
 
     # First gateway mention gets public cooldown notice with remaining duration and zero mentions.
-    msg1 = FakeMessage(content="<@999> ping1", author=FakeAuthor(user_id=ask_first.user.id))
-    msg1.channel.id = ask_first.channel_id
+    msg1 = FakeMessage(content="<@999> ping1", author=FakeAuthor(user_id=user_id))
+    msg1.channel.id = channel_id
     await cog.on_message(message=as_message(fake=msg1))
     assert len(msg1.replies) == 1
     assert "下去冷靜" in (msg1.replies[0].content or "")
@@ -681,29 +482,21 @@ async def test_gateway_and_ask_block_cooled_down_user_with_shared_anti_flood_and
 
     # Second gateway mention inside 5-min window stays silent.
     now_mono = 6020.0
-    msg2 = FakeMessage(content="<@999> ping2", author=FakeAuthor(user_id=ask_first.user.id))
-    msg2.channel.id = ask_first.channel_id
+    msg2 = FakeMessage(content="<@999> ping2", author=FakeAuthor(user_id=user_id))
+    msg2.channel.id = channel_id
     await cog.on_message(message=as_message(fake=msg2))
     assert msg2.replies == []
 
-    # `/ask` in same channel inside 5-min window answers ephemerally before `defer()`.
-    now_mono = 6040.0
-    await cog.ask(ask_first, question="hi", attachment=None)
-    assert ask_first.deferred is False
-    assert len(ask_first.sent) == 1
-    assert "下去冷靜" in ask_first.sent[0]["content"]
-    assert ask_first.sent[0]["ephemeral"] is True
-
-    # After 300 seconds, `/ask` answers publicly again.
+    # After 300 seconds, gateway answers publicly again.
     now_mono = 6310.0
-    ask_second = _interaction()
-    await cog.ask(ask_second, question="hi again", attachment=None)
-    assert ask_second.deferred is False
-    assert ask_second.sent[0]["ephemeral"] is False
-    assert "下去冷靜" in ask_second.sent[0]["content"]
+    msg3 = FakeMessage(content="<@999> ping3", author=FakeAuthor(user_id=user_id))
+    msg3.channel.id = channel_id
+    await cog.on_message(message=as_message(fake=msg3))
+    assert len(msg3.replies) == 1
+    assert "下去冷靜" in (msg3.replies[0].content or "")
 
 
-async def test_run_turn_records_pre_route_failure_on_gateway_and_ask() -> None:
+async def test_run_turn_records_pre_route_failure_on_gateway() -> None:
     """Pre-route errors persist `reply_failure` rows with `route=None` and `model=None`."""
     cog = ReplyGeneratorCogs(
         bot=as_bot(
@@ -718,15 +511,12 @@ async def test_run_turn_records_pre_route_failure_on_gateway_and_ask() -> None:
     gateway_msg = FakeMessage(content=f"<@{BOT_USER_ID}> hi", author=FakeAuthor(user_id=10))
     await cog.on_message(message=as_message(fake=gateway_msg))
 
-    ask_interaction = _interaction()
-    await cog.ask(ask_interaction, question="hello", attachment=None)
-
     async with open_reply_session() as session:
         rows = list(
             (await session.execute(select(ReplyFailureRow).order_by(ReplyFailureRow.id))).scalars()
         )
-    assert len(rows) == 2
-    gw_row, ask_row = rows
+    assert len(rows) == 1
+    (gw_row,) = rows
 
     assert gw_row.surface == "gateway"
     assert gw_row.source_message_id == gateway_msg.id
@@ -739,12 +529,6 @@ async def test_run_turn_records_pre_route_failure_on_gateway_and_ask() -> None:
     assert gw_row.had_reasoning is False
     assert gw_row.had_content is False
     assert gw_row.elapsed_seconds >= 0
-
-    assert ask_row.surface == "ask"
-    assert ask_row.source_message_id == ASK_SNOWFLAKE
-    assert ask_row.route is None
-    assert ask_row.model is None
-    assert ask_row.error_type == "OpenAIError"
     assert turn_diagnostics.get() is None
 
 

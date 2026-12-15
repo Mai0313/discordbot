@@ -930,7 +930,7 @@ class AnswerTurn(BaseModel):
         if self.config.answer_streaming_enabled and not self.surface.is_scheduled:
 
             async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
-                """Issues the answer request inside the `/ask` delivery window."""
+                """Issues the streaming answer request for the active backend."""
                 if yt_url is not None:
                     return create_interactions_answer_stream(
                         client=self.toolkit.gemini_client,
@@ -952,7 +952,7 @@ class AnswerTurn(BaseModel):
         if yt_url is not None:
 
             async def fetch_interaction() -> object:
-                """Issues the non-streaming Interactions answer inside the delivery window."""
+                """Issues the non-streaming Interactions answer request."""
                 return await create_interactions_answer(
                     client=self.toolkit.gemini_client,
                     model=slow_model.name,
@@ -965,7 +965,7 @@ class AnswerTurn(BaseModel):
             return await complete_interactions_answer(streamer=streamer, fetch=fetch_interaction)
 
         async def fetch_response() -> Response:
-            """Issues the non-streaming Responses answer inside the delivery window."""
+            """Issues the non-streaming Responses answer request."""
             return await self._create_qa_response(
                 model=slow_model,
                 instructions=instructions,
@@ -1055,7 +1055,7 @@ class AnswerTurn(BaseModel):
         )
         cooldown_offered = self.config.cooldown_enabled and not is_scheduled
         schedules_offered = self.config.schedules_enabled and self.surface.kind == "gateway"
-        # Keep `instructions` 100% deployment-static across DM, `/ask`, scheduled turns, threads,
+        # Keep `instructions` 100% deployment-static across DM, scheduled turns, threads,
         # private channels, and public guild channels for prefix caching; per-turn tool and tag
         # eligibility ride in `turn_context_block`.
         tags_section = inline_tags_section(
@@ -1458,7 +1458,7 @@ class AnswerTurn(BaseModel):
             target_user_id=message.author.id,
         )
         # Server memory requires a real guild and `@everyone` visibility so private channels
-        # (and `/ask`, where channel visibility cannot be checked) never leak into shared memory.
+        # never leak into shared memory.
         guild = message.guild
         server_eligible = guild is not None and channel_is_public(
             guild=guild, channel=message.channel
@@ -1471,8 +1471,7 @@ class AnswerTurn(BaseModel):
             expect_user=bool(remember_notes or forget_notes),
             expect_server=bool(server_notes),
         )
-        # Use `surface.guild_id`, not `message.guild` (None on `/ask`), so source compartments
-        # match what reads look up.
+        # Use `surface.guild_id` so source compartments match what reads look up.
         schedule_memory_update(
             scope=user_scope(user_id=message.author.id),
             subject=user_subject(user_id=message.author.id, guild_id=self.surface.guild_id),

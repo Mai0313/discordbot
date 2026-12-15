@@ -1182,14 +1182,7 @@ class ReplyContextBuilder(BaseModel):
         return reference_messages, current_message
 
     def read_server_memory(self) -> str:
-        """Returns the current guild's raw server memory, or `""` when there is none.
-
-        Reads `self.message.guild` directly, so a `/ask` turn (whose synthesized message carries
-        no `guild`) always takes the `""` branch: the write side is gated on a public channel
-        that `/ask` can never verify, and a server memory that is never written back to would go
-        stale. `## 成員稱呼` alias widening and optional third-party candidates stay off with it,
-        matching DM behavior.
-        """
+        """Returns the current guild's raw server memory, or `""` outside a guild."""
         if self.message.guild is None:
             return ""
         return read_memory_document(

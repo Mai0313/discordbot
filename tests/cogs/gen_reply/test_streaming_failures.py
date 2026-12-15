@@ -1,4 +1,4 @@
-"""Tests for answer-stream delivery windows, stream errors, and failure landing."""
+"""Tests for answer-stream errors, incomplete streams, and failure landing."""
 
 from __future__ import annotations
 
@@ -18,10 +18,8 @@ from discordbot.utils.llm_errors import (
     llm_status_code,
     extract_friendly_error,
 )
-from discordbot.cogs.gen_reply.surface import WINDOW_EXPIRED_NOTICE
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
 from discordbot.cogs.gen_reply.streaming import (
-    ResponseStreamer,
     AnswerStreamError,
     IncompleteAnswerError,
     stream_answer,
@@ -37,15 +35,12 @@ from tests.helpers.reply_fakes import (
     _cog,
     _streamer,
     _text_event,
-    _stream_events,
     _completed_event,
-    _expiring_surface,
     _incomplete_event,
     _stream_events_from,
     _mid_stream_unavailable,
     _stream_events_then_raise,
 )
-from tests.helpers.link_sources import hosting_off_planner
 from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
@@ -66,72 +61,6 @@ def _paced_stream_events(
             yield event
 
     return cast("AsyncIterator[ResponseStreamEvent]", _iter())
-
-
-async def test_an_answer_stream_outliving_the_ask_window_says_so_while_it_can() -> None:
-    """A stalled `/ask` answer gives up inside the margin, so the error embed still lands (#628).
-
-    Past the token the answer and the notice both 404, so waiting on would only trade the
-    reported failure for a thinking state that never resolves.
-    """
-    message = FakeMessage()
-    streamer = ResponseStreamer(
-        message=message,
-        surface=_expiring_surface(message=as_message(fake=message), seconds_left=0.05),
-        media_delivery=hosting_off_planner(),
-    )
-
-    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
-        """Never answers, as a request stalled before its first delta does."""
-        await asyncio.sleep(60)
-        return _stream_events()
-
-    with pytest.raises(TimeoutError) as raised:
-        await asyncio.wait_for(
-            stream_answer(streamer=streamer, open_stream=open_stream), timeout=5
-        )
-
-    assert str(raised.value) == WINDOW_EXPIRED_NOTICE
-
-
-async def test_an_answer_streams_own_timeout_is_not_blamed_on_the_ask_window() -> None:
-    """A transport timeout inside a healthy window keeps its own failure."""
-    message = FakeMessage()
-    streamer = ResponseStreamer(
-        message=message,
-        surface=_expiring_surface(message=as_message(fake=message), seconds_left=300),
-        media_delivery=hosting_off_planner(),
-    )
-
-    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
-        """Fails the way a bound of the request's own does."""
-        raise TimeoutError
-
-    with pytest.raises(TimeoutError) as raised:
-        await stream_answer(streamer=streamer, open_stream=open_stream)
-
-    assert str(raised.value) != WINDOW_EXPIRED_NOTICE
-
-
-async def test_a_media_persona_reply_may_write_into_the_ask_margin() -> None:
-    """The persona reply has no notice to save the margin for, so the window does not cut it."""
-    message = FakeMessage()
-    streamer = ResponseStreamer(
-        message=message,
-        surface=_expiring_surface(message=as_message(fake=message), seconds_left=0.0),
-        media_delivery=hosting_off_planner(),
-        reply=as_message(fake=FakeReply()),
-        carries_turn_notices=False,
-    )
-
-    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
-        """Answers after a pause the window would not have allowed."""
-        await asyncio.sleep(0.05)
-        return _stream_events()
-
-    reply = await stream_answer(streamer=streamer, open_stream=open_stream)
-
-    assert reply
 
 
 async def test_a_provider_stream_error_propagates_without_retrying() -> None:

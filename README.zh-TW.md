@@ -28,7 +28,7 @@ tag bot 並問它會做什麼。這裡沒有 help 指令，它會用你發問的
 
 ```mermaid
 flowchart TD
-    U(["tag bot · DM · /ask · 排程"]) --> UP & RT & CX
+    U(["tag bot · DM · 排程"]) --> UP & RT & CX
 
     UP["上傳附件"]
     RT["路由 + 思考強度 + 工具 + 記憶挑選"]
@@ -83,7 +83,6 @@ flowchart TD
 | 指令                                        | 功能                                                                                                            |
 | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `@bot <message>`                            | 和 AI 聊天。需要 bot 檢查檔案或圖片時，可附上支援的附件。                                                       |
-| `/ask <question> [attachment]`              | 在 bot 看不到對話的地方和 AI 聊天：bot 沒加入的伺服器、群組 DM，或你和別人的 DM。                               |
 | `/deep_research <topic>`                    | 在自己開的討論串裡產出一份附引用的長篇研究報告；只能在 bot 所在伺服器的一般文字頻道使用。                       |
 | _Threads URL_                               | 自動展開 Threads 貼文與媒體；被 tag 時改為連留言一起讀過再回答。                                                |
 | _Facebook URL_                              | 自動展開公開貼文、圖片與影片；被 tag 時改為讀過貼文再回答。帶 `comment_id` 的連結會多顯示那則留言。             |
@@ -136,7 +135,7 @@ docker compose up -d
 
 進入點（`src/discordbot/cli.py`）與各功能解耦，會自動載入 `src/discordbot/cogs/` 下每個包含 `__init__.py` 與 `cog.py` 的目錄。選用 cog 各自在 `setup()` 中升級自己的 SQLite 資料庫，可以乾淨增刪；狀態列與狀態/反應表情在 `src/discordbot/config.toml` 中預設採用中性通用值（可由 `./data/config.toml` 覆蓋），全新部署不需設定自訂 Discord Application Emoji。
 
-- `gen_reply`：AI 聊天（`@mention`、DM、`/ask`）、媒體生成、內嵌標記、回饋與 `🔄` 重新生成
+- `gen_reply`：AI 聊天（`@mention`、DM）、媒體生成、內嵌標記、回饋與 `🔄` 重新生成
 - `memory`：`/memory` 指令與獨立的長期記憶重啟恢復生命週期
 - `research`：`/deep_research` 深度研究討論串
 - `settings`：`/settings` 伺服器層級功能覆蓋設定（`data/database/settings.db`）

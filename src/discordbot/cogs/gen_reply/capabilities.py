@@ -52,7 +52,7 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
         (_MEDIA_LIST, len(offered) == len(media), media_list),
         ("an image or a video (or", config.gemini_key_configured, "an image (or"),
         (
-            "In normal server mentions or DMs (not `/ask`), ask me in plain language to set "
+            "In server mentions or DMs, ask me in plain language to set "
             "one-time or recurring reminders and tasks in `Asia/Taipei` time (up to 3 active per "
             "user; minimum 1-hour interval; pause, resume, modify, or delete your own schedules "
             "anytime; ⏰ marks schedule updates).\n\n",
@@ -61,7 +61,7 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
         ),
         (
             "Replies include 👍 and 👎 feedback buttons (👎 takes an optional private reason). "
-            "Normal server and DM text replies (not `/ask`, image, or video) also carry 🔄 to "
+            "Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to "
             "regenerate the answer in place.\n\n",
             config.feedback_enabled,
             "",

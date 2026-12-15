@@ -684,7 +684,7 @@ async def test_record_reply_failure_persists_fields_truncates_error_and_distingu
         guild_id=None,
         channel_id=601,
         author_id=101,
-        surface="ask",
+        surface="scheduled",
         streaming=False,
         error_type="OpenAIError",
         error_message="api key missing",
@@ -724,7 +724,7 @@ async def test_record_reply_failure_persists_fields_truncates_error_and_distingu
 
     assert pre_route_fail.source_message_id == 7002
     assert pre_route_fail.guild_id is None
-    assert pre_route_fail.surface == "ask"
+    assert pre_route_fail.surface == "scheduled"
     assert pre_route_fail.route is None
     assert pre_route_fail.model is None
     assert pre_route_fail.effort is None

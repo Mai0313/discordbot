@@ -46,7 +46,6 @@ RestrictionStatus = Literal["active", "expired", "revoked"]
 AccessRestriction = RestrictionKind
 AccessDenialSurface = Literal[
     "gateway",
-    "ask",
     "deep_research",
     "memory_regenerate",
     "memory_catchup",

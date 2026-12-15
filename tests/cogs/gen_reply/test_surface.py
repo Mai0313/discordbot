@@ -1,24 +1,20 @@
-"""Tests for the turn surface: where a reply goes and how long it has."""
+"""Tests for the turn surface: where a reply goes and how history is read."""
 
 from __future__ import annotations
 
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, cast
-from datetime import timedelta
+from datetime import UTC, datetime
 
 import pytest
 from nextcord import File
-from nextcord.enums import InteractionContextType
-from nextcord.utils import utcnow
 from nextcord.iterators import history_iterator
 
-from discordbot.typings.timeouts import INTERACTION_DELIVERY_MARGIN_SECONDS
-from discordbot.cogs.gen_reply.surface import INTERACTION_FOLLOWUP_LIMIT, TurnSurface
+from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 
 from tests.helpers.casting import as_message, make_server_error, make_invalid_form_body
 from tests.helpers.reply_fakes import FakeAuthor, FakeChannel, FakeMessage
-from tests.helpers.ask_interaction import GUILD_ID, _ask_message, _interaction
 
 
 async def test_channel_history_ends_at_the_message_just_before_past_one_page() -> None:
@@ -69,154 +65,27 @@ async def test_channel_history_ends_at_the_message_just_before_past_one_page() -
     assert history == channel_ids
 
 
-@pytest.mark.parametrize(
-    ("context", "guild_id", "expected_guild", "expected_direct"),
-    [
-        (InteractionContextType.guild, GUILD_ID, GUILD_ID, False),
-        (InteractionContextType.bot_dm, None, None, True),
-        (InteractionContextType.private_channel, None, None, False),
-    ],
-)
-def test_only_a_dm_with_the_bot_counts_as_a_direct_message(
-    context: InteractionContextType,
-    guild_id: int | None,
-    expected_guild: int | None,
-    expected_direct: bool,
-) -> None:
-    """A group DM must not read as one, because `dm_partner_id` opens every compartment.
+def test_turn_surface_kind_and_reactions_distinguish_gateway_from_scheduled() -> None:
+    """Gateway turns enable status reactions; scheduled turns disable them and report `scheduled`."""
+    message = FakeMessage(content="hi", author=FakeAuthor(user_id=1))
+    gateway = TurnSurface.for_message(message=as_message(fake=message))
+    assert gateway.kind == "gateway"
+    assert gateway.is_scheduled is False
+    assert gateway.status_chain(bot_user=None).enabled is True
 
-    `private_channel` covers a group DM and a DM between two other people alike, and the
-    channel object is the same `PartialMessageable` for both plus for a real 1:1 DM, so the
-    interaction's own context is the only thing that can tell them apart. Reading it wrong
-    hands the asker's private tier and every server's facts to a channel full of strangers.
-    """
-    interaction = _interaction(guild_id=guild_id, context=context)
-
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-
-    assert surface.guild_id == expected_guild
-    assert surface.is_direct_message is expected_direct
-
-
-async def test_the_first_send_edits_the_deferred_response_then_follows_up() -> None:
-    """The deferred response is one free message; everything after it spends the budget."""
-    interaction = _interaction()
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-    assert surface.answer_capacity(has_landed_reply=False) == INTERACTION_FOLLOWUP_LIMIT + 1
-
-    await surface.send(content="first")
-    await surface.send(content="second")
-
-    assert [edit["content"] for edit in interaction.edits] == ["first"]
-    assert [sent["content"] for sent in interaction.followup.sent] == ["second"]
-    # One follow-up spent, and the answer sitting on the second one can still be edited.
-    assert surface.answer_capacity(has_landed_reply=True) == INTERACTION_FOLLOWUP_LIMIT
-
-
-async def test_a_follow_up_never_replies_into_a_channel_the_bot_is_not_in() -> None:
-    """`previous.reply` is a plain channel send, which is a 403 here and loses the answer's tail."""
-    interaction = _interaction()
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-
-    def _explode(**kwargs: object) -> None:
-        """Fails if the chunk ever goes out as a reply to the previous message."""
-        del kwargs
-        raise AssertionError("a follow-up must not reply into the channel")
-
-    await surface.follow_up(previous=SimpleNamespace(reply=_explode), content="tail")  # ty: ignore[invalid-argument-type] -- only `.reply` is reachable here
-
-    assert [sent["content"] for sent in interaction.followup.sent] == ["tail"]
-
-
-async def test_ask_surface_fetch_history_returns_empty() -> None:
-    """`/ask` is single-turn: `fetch_history` returns `[]` without reading channel history."""
-    interaction = _interaction()
-    surface = TurnSurface.for_interaction(interaction=interaction, question="你叫什麼")
-
-    assert await surface.fetch_history(limit=500) == []
-
-
-def test_a_gateway_turn_has_nothing_running_out() -> None:
-    """`on_message` answers into a channel that is simply there, so no route is bounded by it."""
-    message = _ask_message(interaction=_interaction())
-
-    assert TurnSurface.for_message(message=message).delivery_budget_seconds() is None
-
-
-def test_the_delivery_budget_holds_back_what_answering_will_cost(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A `/ask` turn may spend its token up to the margin the answer itself still needs."""
-    fixed = utcnow()
-    monkeypatch.setattr("discordbot.cogs.gen_reply.surface.utcnow", lambda: fixed)
-    interaction = _interaction()
-    interaction.deferred = True
-    interaction.created_at = fixed
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-
-    assert surface.delivery_budget_seconds() == 15 * 60 - INTERACTION_DELIVERY_MARGIN_SECONDS
-
-
-def test_a_window_already_gone_leaves_nothing_to_spend() -> None:
-    """Past the token the budget floors at zero, so a route starts nothing it cannot finish."""
-    interaction = _interaction()
-    interaction.deferred = True
-    interaction.created_at = utcnow() - timedelta(minutes=30)
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-
-    assert surface.delivery_budget_seconds() == 0.0
-
-
-def test_an_undeferred_invocation_has_nothing_to_spend_either() -> None:
-    """Three seconds is what an unanswered interaction really holds, so it may start nothing slow.
-
-    `/ask` defers before it builds its surface, so nothing reaches this today. Pinned because the
-    budget reads `Interaction.expires_at`, which tells the truth about both of Discord's windows
-    rather than assuming the deferred one.
-    """
-    interaction = _interaction()
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-
-    assert surface.delivery_budget_seconds() == 0.0
-
-
-async def test_failed_interaction_send_and_followup_do_not_consume_budget(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Failed Discord calls leave `_original_consumed` and `_followups_spent` untouched."""
-    interaction = _interaction()
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-    original_edit = interaction.edit_original_message
-    original_followup = interaction.followup.send
-
-    async def fail_once_edit(**kwargs: object) -> object:
-        del kwargs
-        raise RuntimeError("transient edit error")
-
-    monkeypatch.setattr(interaction, "edit_original_message", fail_once_edit)
-    with pytest.raises(RuntimeError, match="transient edit error"):
-        await surface.send(content="first")
-    assert surface.answer_capacity(has_landed_reply=False) == INTERACTION_FOLLOWUP_LIMIT + 1
-
-    monkeypatch.setattr(interaction, "edit_original_message", original_edit)
-    await surface.send(content="first")
-    assert [edit["content"] for edit in interaction.edits] == ["first"]
-    assert surface.answer_capacity(has_landed_reply=True) == INTERACTION_FOLLOWUP_LIMIT + 1
-
-    async def fail_followup(**kwargs: object) -> object:
-        del kwargs
-        raise RuntimeError("transient followup error")
-
-    monkeypatch.setattr(interaction.followup, "send", fail_followup)
-    with pytest.raises(RuntimeError, match="transient followup error"):
-        await surface.send(content="second")
-    with pytest.raises(RuntimeError, match="transient followup error"):
-        await surface.follow_up(previous=SimpleNamespace(), content="tail")  # ty: ignore[invalid-argument-type] -- never reaches previous.reply on /ask
-    assert surface.answer_capacity(has_landed_reply=True) == INTERACTION_FOLLOWUP_LIMIT + 1
-
-    monkeypatch.setattr(interaction.followup, "send", original_followup)
-    await surface.follow_up(previous=SimpleNamespace(), content="tail")  # ty: ignore[invalid-argument-type] -- never reaches previous.reply on /ask
-    assert surface.answer_capacity(has_landed_reply=True) == INTERACTION_FOLLOWUP_LIMIT
+    trigger = ScheduledTurnTrigger(
+        task_id=1,
+        owner_id=1,
+        schedule_summary="daily at 09:00",
+        scheduled_for=datetime(2026, 12, 14, 9, 0, tzinfo=UTC),
+    )
+    scheduled = TurnSurface.for_scheduled(
+        message=as_message(fake=message), trigger=trigger, guild_id=None, is_direct_message=True
+    )
+    assert scheduled.kind == "scheduled"
+    assert scheduled.is_scheduled is True
+    assert scheduled.is_direct_message is True
+    assert scheduled.status_chain(bot_user=None).enabled is False
 
 
 def _sent_files(kwargs: dict[str, object]) -> list[File]:
