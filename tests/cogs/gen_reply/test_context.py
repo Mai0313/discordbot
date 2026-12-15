@@ -33,10 +33,13 @@ from discordbot.cogs.gen_reply.context import (
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
     HISTORY_MESSAGE_LIMIT,
+    MAX_HISTORY_FILE_BYTES,
     MAX_HISTORY_MEDIA_PARTS,
     HISTORY_ANCHOR_MAX_CHARS,
+    MAX_HISTORY_TEXT_FILE_BYTES,
     HISTORY_PER_MESSAGE_OVERHEAD,
     MAX_RESTRICTION_REASON_CHARS,
+    MAX_HISTORY_MEDIA_AGE_SECONDS,
     MAX_RESTRICTION_CONTEXT_USERS,
     MAX_HISTORY_ANCHOR_MEDIA_PARTS,
     HISTORY_EARLIER_REPLY_MAX_CHARS,
@@ -601,7 +604,7 @@ async def test_anchored_history_keeps_shared_prefix_byte_identical_across_turns(
         cog=cog, message=as_message(fake=t1_current)
     ).render_history(hist_messages=[as_message(fake=m) for m in (m1, b1, img1)])
 
-    # Turn 2 appends a new bot reply and another 3 images (total 6 > 5, <= 12) and pushes total
+    # Turn 2 appends a new bot reply and another 3 images (total 6 > 3, <= 6) and pushes total
     # chars past HISTORY_CHAR_BUDGET (4000) while staying under HISTORY_ANCHOR_MAX_CHARS (16000).
     b2 = _said(content="b2 " + "回" * 1600 + FOOTER, author_id=BOT_ID, minutes=4)
     img2 = _image_post(index=2, count=3)
@@ -657,7 +660,7 @@ async def test_anchored_history_snaps_forward_past_char_and_media_high_water_mar
     rendered_media_snap = await _context_builder(
         cog=cog2, message=as_message(fake=c2)
     ).render_history(hist_messages=[as_message(fake=p1), as_message(fake=p2)])
-    # On fresh snap, p1 + p2 exceeds MAX_HISTORY_MEDIA_PARTS (5) so p1 degrades to marker.
+    # On fresh snap, p1 + p2 exceeds MAX_HISTORY_MEDIA_PARTS (3) so p1 degrades to marker.
     assert "[attachment: image]" in _text(block=rendered_media_snap[1])
 
 
@@ -1554,3 +1557,258 @@ async def test_context_build_excludes_trimmed_history_and_expired_regen_restrict
     assert "Active AI restrictions" not in turn_text
     assert "[id: 590]" not in turn_text
     assert "[id: 601]" not in turn_text
+
+
+def _file_post(
+    index: int, filename: str, content_type: str, size: int, created_at: datetime | None = None
+) -> FakeMessage:
+    """Builds a history message carrying one file attachment with an explicit Discord `size`."""
+    message = FakeMessage(content=f"file {index}", author=FakeAuthor(user_id=1))
+    attachment = FakeAttachment(
+        filename=filename, content_type=content_type, payload=b"x", attachment_id=5000 + index
+    )
+    attachment.size = size
+    message.attachments = [attachment]
+    if created_at is not None:
+        message.created_at = created_at
+    return message
+
+
+def test_history_media_budget_enforces_24h_age_decay_and_naive_aware_mix() -> None:
+    """Attachments older than 24h degrade even when newest; naive/aware timestamps mix safely."""
+    builder = _cog().toolkit.input_builder
+    now = FAKE_MESSAGE_CREATED_AT + timedelta(days=3)
+
+    stale_only = _image_post(index=0, count=1)
+    stale_only.created_at = now - timedelta(seconds=MAX_HISTORY_MEDIA_AGE_SECONDS + 1)
+    assert history_media_over_budget(
+        builder=builder, hist_messages=[as_message(fake=stale_only)], current_at=now
+    ) == {stale_only.id: 1}
+
+    # Exact 24h boundary stays active; one second older degrades, along with every older post.
+    older = _image_post(index=1, count=1)
+    older.created_at = now - timedelta(hours=30)
+    stale = _image_post(index=2, count=1)
+    stale.created_at = now - timedelta(seconds=MAX_HISTORY_MEDIA_AGE_SECONDS + 1)
+    boundary = _image_post(index=3, count=1)
+    boundary.created_at = now - timedelta(seconds=MAX_HISTORY_MEDIA_AGE_SECONDS)
+    assert history_media_over_budget(
+        builder=builder,
+        hist_messages=[as_message(fake=m) for m in (older, stale, boundary)],
+        current_at=now,
+    ) == {older.id: 1, stale.id: 1}
+
+    # Naive created_at vs UTC-aware current_at (and vice versa) must not raise TypeError.
+    naive_stale = _image_post(index=4, count=1)
+    naive_stale.created_at = (now - timedelta(hours=25)).replace(tzinfo=None)
+    naive_fresh = _image_post(index=5, count=1)
+    naive_fresh.created_at = (now - timedelta(hours=1)).replace(tzinfo=None)
+    assert history_media_over_budget(
+        builder=builder,
+        hist_messages=[as_message(fake=naive_stale), as_message(fake=naive_fresh)],
+        current_at=now,
+    ) == {naive_stale.id: 1}
+    assert history_media_over_budget(
+        builder=builder,
+        hist_messages=[as_message(fake=stale)],
+        current_at=now.replace(tzinfo=None),
+    ) == {stale.id: 1}
+
+
+def test_history_media_budget_enforces_raw_text_file_and_total_file_byte_caps() -> None:
+    """Raw file byte caps degrade oversized files without exempting a single newest history post."""
+    assert MAX_HISTORY_MEDIA_PARTS == 3
+    assert MAX_HISTORY_ANCHOR_MEDIA_PARTS == 6
+    builder = _cog().toolkit.input_builder
+
+    # Single newest text file over 200 KB is NOT exempted.
+    huge_txt = _file_post(
+        index=0,
+        filename="log.txt",
+        content_type="text/plain",
+        size=MAX_HISTORY_TEXT_FILE_BYTES + 1,
+    )
+    assert history_media_over_budget(
+        builder=builder, hist_messages=[as_message(fake=huge_txt)]
+    ) == {huge_txt.id: 1}
+
+    # Cumulative text files over 200 KB keep newest and degrade older.
+    old_py = _file_post(index=1, filename="old.py", content_type="text/x-python", size=120_000)
+    new_json = _file_post(
+        index=2, filename="new.json", content_type="application/json", size=100_000
+    )
+    assert history_media_over_budget(
+        builder=builder, hist_messages=[as_message(fake=old_py), as_message(fake=new_json)]
+    ) == {old_py.id: 1}
+
+    # Single newest PDF over 20 MB is NOT exempted.
+    huge_pdf = _file_post(
+        index=3,
+        filename="book.pdf",
+        content_type="application/pdf",
+        size=MAX_HISTORY_FILE_BYTES + 1,
+    )
+    assert history_media_over_budget(
+        builder=builder, hist_messages=[as_message(fake=huge_pdf)]
+    ) == {huge_pdf.id: 1}
+
+    # PDF/video do not count against the 200 KB text-file cap, only the 20 MB total file cap.
+    older_pdf = _file_post(
+        index=4, filename="a.pdf", content_type="application/pdf", size=11_000_000
+    )
+    newer_pdf = _file_post(
+        index=5, filename="b.pdf", content_type="application/pdf", size=10_000_000
+    )
+    assert history_media_over_budget(
+        builder=builder, hist_messages=[as_message(fake=older_pdf), as_message(fake=newer_pdf)]
+    ) == {older_pdf.id: 1}
+
+    # Single fresh post with > MAX_HISTORY_MEDIA_PARTS small photos stays exempt (0 file bytes).
+    four_photos = _image_post(index=6, count=MAX_HISTORY_MEDIA_PARTS + 1)
+    assert (
+        history_media_over_budget(builder=builder, hist_messages=[as_message(fake=four_photos)])
+        == {}
+    )
+
+
+async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalidates_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Files API attachments obey 24h age decay and raw-byte caps on both fresh snap and anchor reuse."""
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-test", effort="high"),)),
+    )
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image", "video", "audio"},
+    )
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+
+    # 1) Age decay invalidates an anchor carrying an active image, then stabilizes once degraded.
+    cog_age = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
+    img = _image_post(index=1, count=1)
+    img.created_at = FAKE_MESSAGE_CREATED_AT
+    c1 = _said(content="c1", author_id=1, minutes=5)
+    c2 = _said(content="c2", author_id=1, minutes=24 * 60 + 5)
+    c3 = _said(content="c3", author_id=1, minutes=24 * 60 + 10)
+
+    r1 = await _context_builder(cog=cog_age, message=as_message(fake=c1)).render_history(
+        hist_messages=[as_message(fake=img)]
+    )
+    assert "[attachment: image]" not in _text(block=r1[1])
+    r2 = await _context_builder(cog=cog_age, message=as_message(fake=c2)).render_history(
+        hist_messages=[as_message(fake=img), as_message(fake=c1)]
+    )
+    assert "[attachment: image]" in _text(block=r2[1])
+    await _context_builder(cog=cog_age, message=as_message(fake=c3)).render_history(
+        hist_messages=[as_message(fake=img), as_message(fake=c1), as_message(fake=c2)]
+    )
+    age_flags = [
+        fields["anchor_reused"]
+        for text, fields in logged
+        if text == "gen_reply history render done"
+    ]
+    assert age_flags == [False, False, True]
+
+    # Text-only messages older than 24h do not invalidate an anchor.
+    logged.clear()
+    cog_text_only = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
+    old_text = _said(content="old text", author_id=1, minutes=0)
+    await _context_builder(cog=cog_text_only, message=as_message(fake=c1)).render_history(
+        hist_messages=[as_message(fake=old_text)]
+    )
+    await _context_builder(cog=cog_text_only, message=as_message(fake=c2)).render_history(
+        hist_messages=[as_message(fake=old_text), as_message(fake=c1)]
+    )
+    assert [
+        fields["anchor_reused"]
+        for text, fields in logged
+        if text == "gen_reply history render done"
+    ] == [False, True]
+
+    # 2) Raw text-file >200 KB triggers anchor invalidation even with tiny Files API URI handles.
+    logged.clear()
+    cog_txt = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
+    t1 = _file_post(index=10, filename="a.txt", content_type="text/plain", size=120_000)
+    t1.created_at = FAKE_MESSAGE_CREATED_AT
+    t2 = _file_post(index=11, filename="b.txt", content_type="text/plain", size=100_000)
+    t2.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=2)
+    cur1 = _said(content="cur1", author_id=1, minutes=1)
+    cur2 = _said(content="cur2", author_id=1, minutes=3)
+
+    await _context_builder(cog=cog_txt, message=as_message(fake=cur1)).render_history(
+        hist_messages=[as_message(fake=t1)]
+    )
+    r_txt = await _context_builder(cog=cog_txt, message=as_message(fake=cur2)).render_history(
+        hist_messages=[as_message(fake=t1), as_message(fake=cur1), as_message(fake=t2)]
+    )
+    # t1 degraded to marker; t2 kept uploaded as input_file.
+    assert "[attachment: file]" in _text(block=r_txt[1])
+    assert "[attachment: file]" not in _text(block=r_txt[3])
+    assert [
+        fields["anchor_reused"]
+        for text, fields in logged
+        if text == "gen_reply history render done"
+    ] == [False, False]
+
+    # 3) Cumulative Files API PDF/video >20 MB triggers anchor invalidation and degrades the older post.
+    logged.clear()
+    cog_bin = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
+    pdf1 = _file_post(
+        index=20, filename="one.pdf", content_type="application/pdf", size=12_000_000
+    )
+    pdf1.created_at = FAKE_MESSAGE_CREATED_AT
+    vid2 = _file_post(index=21, filename="two.mp4", content_type="video/mp4", size=10_000_000)
+    vid2.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=2)
+
+    await _context_builder(cog=cog_bin, message=as_message(fake=cur1)).render_history(
+        hist_messages=[as_message(fake=pdf1)]
+    )
+    r_bin = await _context_builder(cog=cog_bin, message=as_message(fake=cur2)).render_history(
+        hist_messages=[as_message(fake=pdf1), as_message(fake=cur1), as_message(fake=vid2)]
+    )
+    assert "[attachment: file]" in _text(block=r_bin[1])
+    assert "[attachment: file]" not in _text(block=r_bin[3])
+    assert [
+        fields["anchor_reused"]
+        for text, fields in logged
+        if text == "gen_reply history render done"
+    ] == [False, False]
+
+
+async def test_direct_reply_reference_message_stays_unaffected_by_history_media_caps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicitly replying to a stale or oversized attachment still renders it in `reference_messages`."""
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-test", effort="high"),)),
+    )
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image"},
+    )
+    cog = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
+    old_large = _file_post(
+        index=30,
+        filename="archive.txt",
+        content_type="text/plain",
+        size=MAX_HISTORY_TEXT_FILE_BYTES + 50_000,
+        created_at=FAKE_MESSAGE_CREATED_AT,
+    )
+    current = _said(content="read this old file", author_id=1, minutes=48 * 60)
+    current.reference = FakeReference(resolved=old_large)
+    builder = _context_builder(cog=cog, message=as_message(fake=current))
+
+    hist_blocks = await builder.render_history(hist_messages=[as_message(fake=old_large)])
+    reference_messages, _current_message = await builder.render_parts(text_only=False)
+
+    # Degraded in history due to both 24h age and >200 KB raw text-file cap.
+    assert "[attachment: file]" in _text(block=hist_blocks[1])
+    # Direct reply keeps the real uploaded `input_file` part.
+    ref_parts = step_dicts(steps=reference_messages[1]["content"])
+    assert any(part.get("type") == "input_file" for part in ref_parts)
+    assert "[attachment: file]" not in _text(block=reference_messages[1])

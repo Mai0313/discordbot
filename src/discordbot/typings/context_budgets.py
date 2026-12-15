@@ -40,10 +40,22 @@ HISTORY_PER_MESSAGE_OVERHEAD: Final[int] = 40
 HISTORY_EARLIER_REPLY_MAX_CHARS: Final[int] = 300
 
 # Max history attachments uploaded as media parts on a fresh snap; older ones degrade to text markers.
-MAX_HISTORY_MEDIA_PARTS: Final[int] = 5
+MAX_HISTORY_MEDIA_PARTS: Final[int] = 3
 
 # High-water active media part ceiling for an anchored history window before snapping forward.
-MAX_HISTORY_ANCHOR_MEDIA_PARTS: Final[int] = 12
+MAX_HISTORY_ANCHOR_MEDIA_PARTS: Final[int] = 6
+
+# Max age (seconds) of history attachments kept as media parts; older history messages degrade to
+# text-only markers, while direct replies (`reference_messages`) and `current_message` stay exempt.
+MAX_HISTORY_MEDIA_AGE_SECONDS: Final[int] = 24 * 60 * 60
+
+# Max cumulative raw bytes across history non-PDF text/document/code file attachments
+# (`source.kind == "file"`, excluding `video/`, `audio/`, and `application/pdf`).
+MAX_HISTORY_TEXT_FILE_BYTES: Final[int] = 200_000
+
+# Max cumulative raw bytes across all history `source.kind == "file"` attachments (including PDF,
+# video, and audio uploaded via Files API), measured from Discord-reported `AttachmentSource.size`.
+MAX_HISTORY_FILE_BYTES: Final[int] = 20_000_000
 
 # --------------------------------------------------------------------------------------
 # Inlined attachment bytes (`InlineRenderer`; Gemini rejects base64 payloads ~77-97 MB)

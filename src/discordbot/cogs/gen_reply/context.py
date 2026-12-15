@@ -11,7 +11,7 @@ members.
 import time
 from typing import TYPE_CHECKING
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime
 
 import logfire
 from nextcord import Message
@@ -62,12 +62,15 @@ from discordbot.cogs.gen_reply.toolkit import ReplyToolkit, HistoryWindowAnchor
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
     HISTORY_MESSAGE_LIMIT,
+    MAX_HISTORY_FILE_BYTES,
     MAX_HISTORY_MEDIA_PARTS,
     HISTORY_ANCHOR_MAX_CHARS,
     MAX_HISTORY_INLINE_BYTES,
+    MAX_HISTORY_TEXT_FILE_BYTES,
     MEMORY_CONTEXT_TARGET_USERS,
     HISTORY_PER_MESSAGE_OVERHEAD,
     MAX_RESTRICTION_REASON_CHARS,
+    MAX_HISTORY_MEDIA_AGE_SECONDS,
     MAX_RESTRICTION_CONTEXT_USERS,
     MAX_HISTORY_ANCHOR_MEDIA_PARTS,
     MAX_SCHEDULE_PROMPT_CONTEXT_CHARS,
@@ -322,17 +325,53 @@ def trim_history_to_budget(
     return kept
 
 
+def _normalize_utc(value: datetime) -> datetime:
+    """Returns `value` as timezone-aware UTC, treating naive datetimes as UTC."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(tz=UTC)
+
+
+def _is_history_media_expired(created_at: datetime, current_at: datetime | None) -> bool:
+    """Returns whether a history message's attachments are older than `MAX_HISTORY_MEDIA_AGE_SECONDS`."""
+    if current_at is None:
+        return False
+    age_seconds = (
+        _normalize_utc(value=current_at) - _normalize_utc(value=created_at)
+    ).total_seconds()
+    return age_seconds > MAX_HISTORY_MEDIA_AGE_SECONDS
+
+
+def _source_file_bytes(sources: "Sequence[AttachmentSource]") -> tuple[int, int]:
+    """Returns `(text_file_bytes, total_file_bytes)` across `kind == "file"` items in `sources`.
+
+    Measures Discord-reported `AttachmentSource.size` so Files API URI handles (only ~65 bytes
+    rendered) cannot bypass raw-byte caps. Non-PDF, non-video, non-audio files count toward both.
+    """
+    text_file_bytes = 0
+    total_file_bytes = 0
+    for source in sources:
+        if source.kind != "file" or not source.size or source.size < 0:
+            continue
+        total_file_bytes += source.size
+        mime = source.content_type.split(";")[0].strip().lower()
+        if not (mime.startswith(("video/", "audio/")) or mime == "application/pdf"):
+            text_file_bytes += source.size
+    return text_file_bytes, total_file_bytes
+
+
 def history_media_over_budget(
     builder: MessageInputBuilder,
     hist_messages: list[Message],
     supported_by_id: dict[int, list[AttachmentSource]] | None = None,
+    current_at: datetime | None = None,
 ) -> dict[int, int]:
     """Returns a mapping of over-budget history message ids to their supported attachment counts.
 
-    Walks newest-first against `MAX_HISTORY_MEDIA_PARTS` using `supported_by_id` when pre-classified,
-    else `count_supported_sources`. The newest attachment-bearing message is exempt, and once one
-    older message overflows, it and every earlier message are marked to render as text-only markers
-    so kept media forms an unbroken suffix.
+    Walks newest-first against `MAX_HISTORY_MEDIA_AGE_SECONDS` (when `current_at` is provided),
+    `MAX_HISTORY_TEXT_FILE_BYTES`, `MAX_HISTORY_FILE_BYTES`, and `MAX_HISTORY_MEDIA_PARTS` using
+    `supported_by_id` when pre-classified, else `builder.supported_sources`. A single fresh post
+    within both raw-byte caps is exempt from the part-count cap, while stale or byte-oversized
+    posts are never exempt. Once any message overflows, it and every earlier attachment-bearing
+    message render as text-only markers so kept media forms an unbroken suffix.
 
     Args:
         builder (MessageInputBuilder): Input builder used when `supported_by_id` is omitted.
@@ -340,29 +379,42 @@ def history_media_over_budget(
         supported_by_id (dict[int, list[AttachmentSource]] | None): Pre-classified supported
             sources keyed by message id; messages absent from it are skipped so their later render
             fails and logs once.
+        current_at (datetime | None): Timestamp of the current message for 24h attachment age
+            decay, or None to skip age decay.
     """
     over: dict[int, int] = {}
     spent = 0
+    spent_text_file_bytes = 0
+    spent_file_bytes = 0
     for candidate in reversed(hist_messages):
         if supported_by_id is not None:
             sources = supported_by_id.get(candidate.id)
             if sources is None:
                 continue
-            count = len(sources)
         else:
             try:
-                count = builder.count_supported_sources(message=candidate)
+                sources = builder.supported_sources(message=candidate)
             except Exception:  # noqa: S112
                 # Broad on purpose: runs inside `build`'s unguarded gather, so an unexpected nextcord
                 # shape must not abort the reply. Silent (S112) because leaving the message out lets
                 # `process_single_message` re-fail and log it once with id and traceback.
                 continue
+        count = len(sources)
         if not count:
             continue
-        if over or (spent and spent + count > MAX_HISTORY_MEDIA_PARTS):
+        msg_text_bytes, msg_file_bytes = _source_file_bytes(sources=sources)
+        expired = _is_history_media_expired(created_at=candidate.created_at, current_at=current_at)
+        exceeds_bytes = (
+            spent_text_file_bytes + msg_text_bytes > MAX_HISTORY_TEXT_FILE_BYTES
+            or spent_file_bytes + msg_file_bytes > MAX_HISTORY_FILE_BYTES
+        )
+        exceeds_parts = bool(spent) and spent + count > MAX_HISTORY_MEDIA_PARTS
+        if over or expired or exceeds_bytes or exceeds_parts:
             over[candidate.id] = count
             continue
         spent += count
+        spent_text_file_bytes += msg_text_bytes
+        spent_file_bytes += msg_file_bytes
     return over
 
 
@@ -925,6 +977,40 @@ class ReplyContextBuilder(BaseModel):
             )
         return await asyncio.gather(*tasks)
 
+    @staticmethod
+    def _anchor_media_within_budget(
+        anchored: list[Message],
+        degraded_media_ids: frozenset[int],
+        supported_by_id: dict[int, list[AttachmentSource]],
+        current_at: datetime,
+    ) -> bool:
+        """Returns whether active anchored media stays within age, raw-byte, and part caps."""
+        active_media_parts = 0
+        active_media_msg_count = 0
+        active_text_file_bytes = 0
+        active_file_bytes = 0
+        for m in anchored:
+            if m.id in degraded_media_ids:
+                continue
+            sources = supported_by_id.get(m.id, ())
+            if not sources:
+                continue
+            if _is_history_media_expired(created_at=m.created_at, current_at=current_at):
+                return False
+            msg_text_bytes, msg_file_bytes = _source_file_bytes(sources=sources)
+            active_text_file_bytes += msg_text_bytes
+            active_file_bytes += msg_file_bytes
+            active_media_parts += len(sources)
+            active_media_msg_count += 1
+        if (
+            active_text_file_bytes > MAX_HISTORY_TEXT_FILE_BYTES
+            or active_file_bytes > MAX_HISTORY_FILE_BYTES
+        ):
+            return False
+        return not (
+            active_media_parts > MAX_HISTORY_ANCHOR_MEDIA_PARTS and active_media_msg_count > 1
+        )
+
     async def _try_reuse_history_anchor(
         self,
         input_builder: MessageInputBuilder,
@@ -950,14 +1036,12 @@ class ReplyContextBuilder(BaseModel):
             supported_by_id=supported_by_id,
             guild_id=self.surface.guild_id,
         )
-        active_counts = [
-            len(supported_by_id.get(m.id, ()))
-            for m in anchored
-            if m.id not in existing.degraded_media_ids
-        ]
-        active_media_parts = sum(active_counts)
-        active_media_msg_count = sum(1 for count in active_counts if count > 0)
-        if active_media_parts > MAX_HISTORY_ANCHOR_MEDIA_PARTS and active_media_msg_count > 1:
+        if not self._anchor_media_within_budget(
+            anchored=anchored,
+            degraded_media_ids=existing.degraded_media_ids,
+            supported_by_id=supported_by_id,
+            current_at=self.message.created_at,
+        ):
             return None
         candidate_processed = await self._render_history_messages(
             input_builder=input_builder,
@@ -996,7 +1080,10 @@ class ReplyContextBuilder(BaseModel):
             guild_id=self.surface.guild_id,
         )
         over_budget = history_media_over_budget(
-            builder=input_builder, hist_messages=kept, supported_by_id=supported_by_id
+            builder=input_builder,
+            hist_messages=kept,
+            supported_by_id=supported_by_id,
+            current_at=self.message.created_at,
         )
         latest = latest_reply_ids(messages=kept, bot_user_id=self.bot_user_id)
         shortened = frozenset(
@@ -1114,9 +1201,10 @@ class ReplyContextBuilder(BaseModel):
 
         Reuses the active `(channel_id, model_name)` `HistoryWindowAnchor` while the anchored slice
         stays within `HISTORY_ANCHOR_MAX_CHARS`, `MAX_HISTORY_ANCHOR_MEDIA_PARTS` (when more than
-        one active attachment-bearing message is present), and `MAX_HISTORY_INLINE_BYTES`. Otherwise
-        snaps fresh to `HISTORY_CHAR_BUDGET` / `MAX_HISTORY_MEDIA_PARTS` and records the new anchor
-        monotonically so older `regen` or concurrent turns never rewind a newer snap.
+        one active attachment-bearing message is present), `MAX_HISTORY_MEDIA_AGE_SECONDS`,
+        `MAX_HISTORY_TEXT_FILE_BYTES`, `MAX_HISTORY_FILE_BYTES`, and `MAX_HISTORY_INLINE_BYTES`.
+        Otherwise snaps fresh to `HISTORY_CHAR_BUDGET` / `MAX_HISTORY_MEDIA_PARTS` and records the
+        new anchor monotonically so older `regen` or concurrent turns never rewind a newer snap.
 
         Args:
             hist_messages (list[Message]): Raw history messages ordered oldest-first.
