@@ -280,11 +280,12 @@ async def test_a_filtered_answer_raises_incomplete_without_retrying() -> None:
         opened += 1
         return await client.responses.create(model=TEST_LLM_MODEL, input="hi", stream=True)
 
-    with pytest.raises(IncompleteAnswerError, match="content filter") as raised:
+    with pytest.raises(IncompleteAnswerError, match="內容審查") as raised:
         await stream_answer(streamer=streamer, open_stream=open_stream)
 
     assert opened == 1
     assert raised.value.reason == "content_filter"
+    assert str(raised.value) == "這則回覆被模型供應商的內容審查攔截了，換個說法再試一次看看。"
     assert (streamer.input_tokens, streamer.output_tokens) == (100, 55)
 
 
@@ -307,10 +308,11 @@ async def test_an_answer_that_spent_its_output_budget_logs_and_raises_incomplete
             events=[_text_event(delta="half"), _incomplete_event(reason="max_output_tokens")]
         )
 
-    with pytest.raises(IncompleteAnswerError, match="output budget"):
+    with pytest.raises(IncompleteAnswerError, match="單次輸出長度上限") as raised:
         await stream_answer(streamer=streamer, open_stream=open_stream)
 
     assert opened == 1
+    assert str(raised.value) == "這則回覆超過單次輸出長度上限而被截斷了。"
     assert [fields for text, fields in logged if text == "gen_reply answer stream incomplete"] == [
         {
             "message_id": message.id,
@@ -339,6 +341,7 @@ async def test_a_stream_that_just_stops_raises_incomplete_without_retrying() -> 
 
     assert opened == 1
     assert raised.value.reason == "no_terminal_event"
+    assert str(raised.value) == "這次回覆還沒寫完就中斷了（no_terminal_event），請再試一次。"
 
 
 async def test_a_cut_off_answer_says_why_under_the_text_it_managed(
@@ -378,7 +381,7 @@ async def test_a_cut_off_answer_says_why_under_the_text_it_managed(
     assert reply.content == "half a sentence"
     assert reply.embed is not None
     assert reply.embed.footer.text == "IncompleteAnswerError"
-    assert "content filter" in (reply.embed.description or "")
+    assert "內容審查" in (reply.embed.description or "")
 
 
 async def test_response_failed_server_error_fails_without_retrying_and_surfaces_friendly_message() -> (
@@ -532,9 +535,14 @@ def test_answer_stream_error_masks_overload_and_quota_payloads() -> None:
         extract_friendly_error(exc=AnswerStreamError(message="Bad request", code="400"))
         == "Bad request"
     )
-    for reason in ("content_filter", "max_output_tokens", "no_terminal_event"):
+    for reason, expected_notice in (
+        ("content_filter", "這則回覆被模型供應商的內容審查攔截了，換個說法再試一次看看。"),
+        ("max_output_tokens", "這則回覆超過單次輸出長度上限而被截斷了。"),
+        ("no_terminal_event", "這次回覆還沒寫完就中斷了（no_terminal_event），請再試一次。"),
+    ):
         incomplete = IncompleteAnswerError(reason=reason)
-        assert extract_friendly_error(exc=incomplete) == str(incomplete)
+        assert str(incomplete) == expected_notice
+        assert extract_friendly_error(exc=incomplete) == expected_notice
 
 
 @pytest.mark.parametrize(
@@ -623,3 +631,4 @@ async def test_empty_stream_without_terminal_event_still_raises_no_terminal_even
 
     assert opened == 1
     assert raised.value.reason == "no_terminal_event"
+    assert str(raised.value) == "這次回覆還沒寫完就中斷了（no_terminal_event），請再試一次。"

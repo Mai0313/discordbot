@@ -73,11 +73,11 @@ class IncompleteAnswerError(Exception):
                 status, `incomplete`, or `no_terminal_event`).
         """
         if reason == "content_filter":
-            notice = "The provider's content filter stopped this answer before it finished."
+            notice = "這則回覆被模型供應商的內容審查攔截了，換個說法再試一次看看。"
         elif reason == "max_output_tokens":
-            notice = "This answer used up its whole output budget before it finished."
+            notice = "這則回覆超過單次輸出長度上限而被截斷了。"
         else:
-            notice = f"The answer stream ended before the answer finished ({reason})."
+            notice = f"這次回覆還沒寫完就中斷了（{reason}），請再試一次。"
         super().__init__(notice)
         self.reason = reason
 
