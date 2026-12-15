@@ -95,6 +95,7 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
         config.global_config.models.memory.effort,
     ) == ("gemini-4-neon", "medium")
     assert config.global_config.models.slow.display_name == ""
+    assert config.global_config.models.slow.show_effort is False
     assert [(c.name, c.effort, c.weight) for c in config.global_config.models.slow.candidates] == [
         ("gemini-4-neon", "low", 1.0)
     ]
@@ -123,6 +124,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
             '[global.models]\nimage = "gemini-image-override"\n'
             'fast = { effort = "medium" }\n\n'
             '[global.models.slow]\ndisplay_name = "Gemini Next"\n'
+            "show_effort = true\n"
             "candidates = [\n"
             '  { name = "gemini-4-neon", effort = "low" },\n'
             '  { name = "gemini-4-hydrogen", effort = "medium" },\n'
@@ -159,6 +161,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "medium",
     )
     assert config.global_config.models.slow.display_name == "Gemini Next"
+    assert config.global_config.models.slow.show_effort is True
     assert [(c.name, c.effort) for c in config.global_config.models.slow.candidates] == [
         ("gemini-4-neon", "low"),
         ("gemini-4-hydrogen", "medium"),
@@ -211,6 +214,8 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         '[global.models.slow]\ncandidates = [{ name = "gemini-4-neon", effort = "low", weight = 0 }]\n',
         '[global.models.slow]\ncandidates = [{ name = "gemini-4-neon", effort = "low", weight = 0 }, { name = "gemini-4-hydrogen", effort = "medium", weight = 0.0 }]\n',
         '[global.models.slow]\ndisplay_name = "line1\\nline2"\n',
+        '[global.models.slow]\nshow_effort = "false"\n',
+        "[global.models.slow]\nshow_effort = 1\n",
         "[server]\nunknown_server = true\n",
         "[server.auto_expand]\nbilibili = true\n",
     ],
@@ -256,6 +261,8 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "slow-single-zero-weight",
         "slow-all-zero-weights",
         "slow-multiline-display-name",
+        "slow-str-show-effort",
+        "slow-int-show-effort",
         "server",
         "auto-expand",
     ],

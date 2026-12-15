@@ -490,6 +490,53 @@ async def test_streamer_footer_shows_route_effort() -> None:
     assert USAGE_FOOTER_RE.sub("", result) == "hello from stream"
 
 
+@pytest.mark.parametrize(
+    ("model_display_name", "show_effort", "expected_prefix"),
+    [
+        ("", False, f"-# {TEST_LLM_MODEL} · ⬆ "),
+        ("", True, f"-# {TEST_LLM_MODEL} (high) · ⬆ "),
+        ("Gemini Next", False, "-# Gemini Next · ⬆ "),
+        ("Gemini Next", True, "-# Gemini Next (high) · ⬆ "),
+    ],
+    ids=["real-no-effort", "real-with-effort", "masked-no-effort", "masked-with-effort"],
+)
+async def test_streamer_footer_label_and_effort_are_orthogonal(
+    monkeypatch: pytest.MonkeyPatch,
+    model_display_name: str,
+    show_effort: bool,
+    expected_prefix: str,
+) -> None:
+    """`model_display_name` and `show_effort` compose independently while logs and pricing stay real."""
+    rates = {
+        TEST_LLM_MODEL: ModelPriceEntry(input_cost_per_token=1e-6, output_cost_per_token=2e-6)
+    }
+    monkeypatch.setattr("discordbot.utils.model_pricing.load_model_info", lambda: rates)
+    recorded = capture_logs(monkeypatch=monkeypatch, level="info")
+    message = FakeMessage()
+
+    result = await _stream(
+        streamer=_streamer(
+            message=message,
+            model_display_name=model_display_name,
+            model_effort="high",
+            show_effort=show_effort,
+        ),
+        responses=_stream_events_from(
+            events=[_text_event(delta="hi"), _completed_event(input_tokens=100, output_tokens=50)]
+        ),
+    )
+
+    footer_line = result.splitlines()[-1]
+    assert footer_line.startswith(expected_prefix)
+    assert "$" in footer_line
+    assert USAGE_FOOTER_RE.sub("", result) == "hi"
+    finalized = [fields for _, fields in recorded if "effort" in fields]
+    assert len(finalized) == 1
+    assert finalized[0]["model"] == TEST_LLM_MODEL
+    assert finalized[0]["effort"] == "high"
+    assert finalized[0]["cost"] == pytest.approx(0.0002)
+
+
 async def test_streamer_footer_prices_the_model_it_labels_with_the_effort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

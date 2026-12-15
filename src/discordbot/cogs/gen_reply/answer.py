@@ -1148,6 +1148,7 @@ class AnswerTurn(BaseModel):
             memory_lookups=context.memory_credits,
             model_display_name=model_display_name,
             model_effort=resolved_slow_model.effort,
+            show_effort=toolkit.runtime_models.slow_show_effort,
             backend=backend,
             streaming=streaming,
             voice_generator=voice_generator,

@@ -168,6 +168,7 @@ def test_runtime_model_catalog_reads_local_config_overrides(bot_config_isolated:
             '[global.models]\nantigravity_reasoning = "gemini-4-neon"\n'
             'memory = { name = "gemini-4-hydrogen", effort = "medium" }\n\n'
             '[global.models.slow]\ndisplay_name = "Gemini Next"\n'
+            "show_effort = true\n"
             "candidates = [\n"
             '  { name = "gemini-4-neon", effort = "low" },\n'
             '  { name = "gemini-4-hydrogen", effort = "medium" },\n'
@@ -181,6 +182,7 @@ def test_runtime_model_catalog_reads_local_config_overrides(bot_config_isolated:
     assert catalog.antigravity_reasoning_model.name == "gemini-4-neon"
     assert catalog.memory_model == ModelSettings(name="gemini-4-hydrogen", effort="medium")
     assert catalog.slow_display_name == "Gemini Next"
+    assert catalog.slow_show_effort is True
     assert catalog.slow_candidates == (
         SlowModelSettings(name="gemini-4-neon", effort="low"),
         SlowModelSettings(name="gemini-4-hydrogen", effort="medium"),
@@ -207,6 +209,7 @@ def test_runtime_model_catalog_filters_zero_weight_slow_candidates(
     clear_bot_config_cache()
 
     catalog = RuntimeModelCatalog()
+    assert catalog.slow_show_effort is False
     assert catalog.slow_candidates == (
         SlowModelSettings(name="gemini-4-neon", effort="low", weight=70.0),
         SlowModelSettings(name="gemini-4-hydrogen", effort="medium", weight=30.0),
