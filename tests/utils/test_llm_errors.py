@@ -1,6 +1,7 @@
 """Tests for reading a provider's message and status out of an LLM failure."""
 
 import json
+from types import SimpleNamespace
 
 import httpx2
 from openai import (
@@ -24,10 +25,12 @@ from google.genai._gaos.lib.compat_errors import APIConnectionError as Interacti
 
 from discordbot.utils.llm_errors import (
     HIGH_DEMAND_ERROR_NOTICE,
+    CONTEXT_WINDOW_ERROR_NOTICE,
     llm_status_code,
     extract_friendly_error,
     is_retryable_llm_error,
 )
+from discordbot.cogs.gen_reply.interactions import interactions_api_error
 
 from tests.helpers.casting import make_invalid_form_body
 
@@ -306,3 +309,92 @@ def test_is_retryable_llm_error_reads_the_status_out_of_every_wrapper_shape() ->
     assert is_retryable_llm_error(exc=nested_503) is True
     assert llm_status_code(exc=non_ascii) is None
     assert llm_status_code(exc=bool_code) is None
+
+
+def test_extract_friendly_error_maps_context_window_overflow_to_friendly_notice() -> None:
+    """Context-window and long-YouTube token overflows map to `CONTEXT_WINDOW_ERROR_NOTICE`."""
+    request = httpx2.Request(method="POST", url="http://proxy/v1/responses")
+    response_400 = httpx2.Response(status_code=400, request=request, json={})
+
+    # Responses API `context_length_exceeded` code in body or on `exc.code`.
+    responses_code = BadRequestError(
+        "Error code: 400 - context length exceeded",
+        response=response_400,
+        body={
+            "message": "Your input exceeds the context window of this model.",
+            "code": "context_length_exceeded",
+        },
+    )
+    assert extract_friendly_error(exc=responses_code) == CONTEXT_WINDOW_ERROR_NOTICE
+
+    # LiteLLM `ContextWindowExceededError` wrapper (caught even before wrapper prefix peeling,
+    # and even when `type` is `"None"` like a mid-stream SSE error frame).
+    litellm_wrapped = APIError(
+        message="short",
+        request=request,
+        body={
+            "message": "litellm.ContextWindowExceededError: litellm.BadRequestError: prompt too long",
+            "type": "None",
+            "code": "400",
+        },
+    )
+    assert extract_friendly_error(exc=litellm_wrapped) == CONTEXT_WINDOW_ERROR_NOTICE
+
+    # Gemini/Vertex 1048576 token-limit 400 (direct `ClientError` and LiteLLM-wrapped `b'...'` JSON).
+    gemini_msg = (
+        "The input token count (1234567) exceeds the maximum number of tokens allowed (1048576)."
+    )
+    gemini_body = {"error": {"code": 400, "message": gemini_msg, "status": "INVALID_ARGUMENT"}}
+    assert extract_friendly_error(exc=ClientError(400, gemini_body, None)) == (
+        CONTEXT_WINDOW_ERROR_NOTICE
+    )
+    proxied_gemini = BadRequestError(
+        "Error code: 400",
+        response=response_400,
+        body={
+            "message": (
+                f"litellm.BadRequestError: Vertex_ai_betaException - "
+                f"{json.dumps(obj=gemini_body).encode()!r}"
+            ),
+            "code": "400",
+        },
+    )
+    assert extract_friendly_error(exc=proxied_gemini) == CONTEXT_WINDOW_ERROR_NOTICE
+
+    # Interactions API `invalid_request` for long-YouTube token overflow (SSE error & HTTP 400).
+    ix_sse_exceeds = interactions_api_error(
+        failure=SimpleNamespace(code="invalid_request", message=gemini_msg),
+        fallback_message="Interactions stream failed.",
+    )
+    assert extract_friendly_error(exc=ix_sse_exceeds) == CONTEXT_WINDOW_ERROR_NOTICE
+
+    ix_sse_count = interactions_api_error(
+        failure=SimpleNamespace(
+            code="invalid_request", message="Input token count exceeds model limit."
+        ),
+        fallback_message="Interactions stream failed.",
+    )
+    assert extract_friendly_error(exc=ix_sse_count) == CONTEXT_WINDOW_ERROR_NOTICE
+
+    ix_http_400 = InteractionsAPIError.generate(
+        status_code=400,
+        body={"error": {"code": "invalid_request", "message": gemini_msg}},
+        message=gemini_msg,
+        response=response_400,
+    )
+    assert extract_friendly_error(exc=ix_http_400) == CONTEXT_WINDOW_ERROR_NOTICE
+
+    # Masked operator/backend errors still win over context-window phrases, and unrelated
+    # `invalid_request` 400s remain unwrapped.
+    masked_429 = RateLimitError(
+        "Error code: 429 - context_length_exceeded",
+        response=httpx2.Response(status_code=429, request=request, json={}),
+        body={"error": {"code": 429, "message": gemini_msg}},
+    )
+    assert extract_friendly_error(exc=masked_429) == HIGH_DEMAND_ERROR_NOTICE
+
+    other_ix_400 = interactions_api_error(
+        failure=SimpleNamespace(code="invalid_request", message="Unsupported video URL"),
+        fallback_message="Interactions stream failed.",
+    )
+    assert extract_friendly_error(exc=other_ix_400) == "Unsupported video URL"

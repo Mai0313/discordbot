@@ -35,6 +35,7 @@ HIGH_DEMAND_ERROR_NOTICE = (
     "This model is currently experiencing high demand. Spikes in demand are usually "
     "temporary. Please try again later."
 )
+CONTEXT_WINDOW_ERROR_NOTICE = "這次對話加上附件或影片的內容超過模型單次處理上限，請精簡檔案、換一支較短的影片，或開新話題再試一次。"
 _MASKED_CLIENT_STATUSES = frozenset({401, 402, 403, 404, 429})
 _MASKED_OVERLOAD_CODES = frozenset({
     "authentication_error",
@@ -44,6 +45,13 @@ _MASKED_OVERLOAD_CODES = frozenset({
     "insufficient_quota",
     "server_error",
 })
+_CONTEXT_WINDOW_CODES = frozenset({"context_length_exceeded", "context_window_exceeded"})
+_CONTEXT_WINDOW_PHRASES = (
+    "contextwindowexceedederror",
+    "context_length_exceeded",
+    "exceeds the maximum number of tokens allowed",
+    "input token count exceeds",
+)
 
 
 def _is_masked_status(status: int | None) -> bool:
@@ -107,8 +115,37 @@ def _provider_message(payload: object) -> str | None:
     return None
 
 
+def _is_context_window_code(value: object) -> bool:
+    """Returns whether `value` is a provider error code or type denoting context-window overflow."""
+    return isinstance(value, str) and value.lower() in _CONTEXT_WINDOW_CODES
+
+
+def _has_context_window_phrase(text: str) -> bool:
+    """Returns whether `text` matches a known context-window or token-limit overflow message."""
+    lowered = text.lower()
+    return any(phrase in lowered for phrase in _CONTEXT_WINDOW_PHRASES)
+
+
+def _is_context_window_payload(payload: object) -> bool:
+    """Returns whether a decoded error payload denotes context-window or token-limit overflow."""
+    if not isinstance(payload, dict):
+        return False
+    if _is_context_window_code(value=payload.get("code")) or _is_context_window_code(
+        value=payload.get("type")
+    ):
+        return True
+    error = payload.get("error")
+    if isinstance(error, dict) and (
+        _is_context_window_code(value=error.get("code"))
+        or _is_context_window_code(value=error.get("type"))
+    ):
+        return True
+    message = _provider_message(payload=payload)
+    return message is not None and _has_context_window_phrase(text=message)
+
+
 def _extract_bytes_literal_error(raw: str) -> str | None:
-    """Returns a masked notice or provider message from an embedded `b'...'` JSON literal."""
+    """Returns a masked notice, context-window notice, or provider message from an embedded `b'...'` JSON literal."""
     for match in _BYTES_LITERAL_RE.finditer(string=raw):
         try:
             decoded = ast.literal_eval(node_or_string=match.group(0)).decode(
@@ -119,6 +156,8 @@ def _extract_bytes_literal_error(raw: str) -> str | None:
             continue
         if _is_masked_payload(payload=data):
             return HIGH_DEMAND_ERROR_NOTICE
+        if _is_context_window_payload(payload=data):
+            return CONTEXT_WINDOW_ERROR_NOTICE
         if (message := _provider_message(payload=data)) is not None:
             return message
     return None
@@ -131,28 +170,44 @@ def _is_masked_connection_error(exc: BaseException) -> bool:
     )
 
 
+def _is_masked_exception(exc: BaseException) -> bool:
+    """Returns whether `exc` carries a masked HTTP status, error code, or non-timeout connect error."""
+    outer_code = getattr(exc, "code", None)
+    return (
+        _is_masked_status(status=llm_status_code(exc=exc))
+        or _is_masked_connection_error(exc=exc)
+        or (isinstance(outer_code, str) and outer_code in _MASKED_OVERLOAD_CODES)
+    )
+
+
 def extract_friendly_error(exc: BaseException) -> str:
     """Returns the user-facing provider error message for `exc`, masking operator/backend errors.
 
     Masks `401`/`402`/`403`/`404`/`429`/`5xx` statuses, matching error codes, and non-timeout
     connection errors behind `HIGH_DEMAND_ERROR_NOTICE` so auth, billing, or backend details never
-    reach Discord. Otherwise reads the decoded body off the exception, peels any LiteLLM wrapper
-    prefix chain, and parses any embedded `b'...'` JSON bytes literal, falling back to `str(exc)`.
+    reach Discord. Maps context-window and token-limit overflow errors to
+    `CONTEXT_WINDOW_ERROR_NOTICE`. Otherwise reads the decoded body off the exception, peels any
+    LiteLLM wrapper prefix chain, and parses any embedded `b'...'` JSON bytes literal, falling back
+    to `str(exc)`.
 
     Args:
         exc (BaseException): Exception carrying a decoded error body, wrapper chain, or embedded
             provider JSON.
     """
-    if _is_masked_status(status=llm_status_code(exc=exc)) or _is_masked_connection_error(exc=exc):
-        return HIGH_DEMAND_ERROR_NOTICE
-    outer_code = getattr(exc, "code", None)
-    if isinstance(outer_code, str) and outer_code in _MASKED_OVERLOAD_CODES:
+    if _is_masked_exception(exc=exc):
         return HIGH_DEMAND_ERROR_NOTICE
     raw = str(exc)
+    is_context_overflow = (
+        _is_context_window_code(value=getattr(exc, "code", None))
+        or _has_context_window_phrase(text=type(exc).__name__)
+        or _has_context_window_phrase(text=raw)
+    )
     for attribute in _DECODED_BODY_ATTRIBUTES:
         payload = getattr(exc, attribute, None)
         if _is_masked_payload(payload=payload):
             return HIGH_DEMAND_ERROR_NOTICE
+        if _is_context_window_payload(payload=payload):
+            is_context_overflow = True
         if (message := _provider_message(payload=payload)) is not None:
             raw = message
             break
@@ -160,9 +215,13 @@ def extract_friendly_error(exc: BaseException) -> str:
         peeled := raw[prefix.end() :].strip()
     ):
         raw = peeled
-    if (embedded := _extract_bytes_literal_error(raw=raw)) is not None:
-        return embedded
-    return raw
+    resolved = _extract_bytes_literal_error(raw=raw)
+    if resolved == HIGH_DEMAND_ERROR_NOTICE:
+        return HIGH_DEMAND_ERROR_NOTICE
+    message = resolved if resolved is not None else raw
+    if is_context_overflow or _has_context_window_phrase(text=message):
+        return CONTEXT_WINDOW_ERROR_NOTICE
+    return message
 
 
 def llm_status_code(exc: BaseException) -> int | None:
