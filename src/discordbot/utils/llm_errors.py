@@ -31,10 +31,7 @@ _RETRYABLE_CLIENT_STATUSES = frozenset({408, 409, 429})
 # Statuses, error codes, and non-timeout connection errors whose raw provider message (auth,
 # billing, quota, capacity, backend 5xx) is masked behind a generic high-demand notice for
 # Discord users; callers log the full exception before calling `extract_friendly_error`.
-HIGH_DEMAND_ERROR_NOTICE = (
-    "This model is currently experiencing high demand. Spikes in demand are usually "
-    "temporary. Please try again later."
-)
+HIGH_DEMAND_ERROR_NOTICE = "目前上游 AI 模型伺服器尖峰負載過高或暫時異常，請稍後再試一次。"
 CONTEXT_WINDOW_ERROR_NOTICE = "這次對話加上附件或影片的內容超過模型單次處理上限，請精簡檔案、換一支較短的影片，或開新話題再試一次。"
 _MASKED_CLIENT_STATUSES = frozenset({401, 402, 403, 404, 429})
 _MASKED_OVERLOAD_CODES = frozenset({
