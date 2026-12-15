@@ -86,7 +86,6 @@ flowchart TD
 | `/ask <question> [attachment]`              | 在机器人看不到对话的地方和 AI 聊天：机器人没加入的服务器、群组 DM，或你和别人的 DM。                            |
 | `/deep_research <topic>`                    | 在自己开的讨论串里产出一份附引用的长篇研究报告；只能在机器人所在服务器的普通文字频道使用。                      |
 | _Threads URL_                               | 自动展开 Threads 贴文与媒体；被 tag 时改为连留言一起读过再回答。                                                |
-| `/clean_threads_url <url>`                  | 私密地把 Threads 分享链接还原成贴文本身的网址，转贴时不会带出分享者。                                           |
 | _Facebook URL_                              | 自动展开公开帖子、图片与视频；被 tag 时改为读过帖子再回答。带 `comment_id` 的链接会多显示那则评论。             |
 | _Instagram URL_                             | 自动展开公开帖子、轮播图片与视频（含 Reel）；被 tag 时改为读过帖子再回答。指向评论的链接会多显示那则评论。      |
 | _Twitter URL_                               | 自动展开帖子、图片、视频与上面的整串；被 tag 时改为连同热门回复读过再回答。                                     |
@@ -141,7 +140,7 @@ docker compose up -d
 - `memory`：`/memory` 指令与独立的长期记忆重启恢复生命周期
 - `research`：`/deep_research` 深度研究讨论串
 - `settings`：`/settings` 服务器级功能覆盖设置（`data/database/settings.db`）
-- `parse_threads`、`parse_facebook`、`parse_instagram`、`parse_twitter`、`parse_douyin`：社交链接自动展开（`parse_threads` 另提供 `/clean_threads_url`）
+- `parse_threads`、`parse_facebook`、`parse_instagram`、`parse_twitter`、`parse_douyin`：社交链接自动展开
 - `video`：`/download_video` 视频与抖音图文下载
 - `economy`：虚拟欢乐豆、发言奖励、VIP、借贷与排行榜
 - `games`：多人 Blackjack 与射龙门赌场牌桌

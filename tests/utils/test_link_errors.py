@@ -107,7 +107,7 @@ def test_an_ambiguous_refusal_keeps_the_plain_error(status: int) -> None:
 
 
 def test_every_classified_error_is_still_a_runtime_error() -> None:
-    """Callers already catch `RuntimeError` around a parse, `/clean_threads_url` among them."""
+    """Callers already catch `RuntimeError` around a parse."""
     assert issubclass(LinkReadError, RuntimeError)
     assert issubclass(LinkRetryableError, LinkReadError)
     assert issubclass(LinkUnavailableError, LinkReadError)
