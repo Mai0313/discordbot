@@ -28,7 +28,7 @@ Ask it to animate that same picture and it returns a short video.
 
 ```mermaid
 flowchart TD
-    U(["@mention · DM · /ask · schedule"]) --> UP & RT & CX
+    U(["@mention · DM · schedule"]) --> UP & RT & CX
 
     UP["Upload attachments"]
     RT["Route + effort + tools + recall"]
@@ -83,7 +83,6 @@ Blue steps run on the OpenAI-compatible proxy; orange ones call the provider dir
 | Command                                     | What it does                                                                                                                                                                   |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `@bot <message>`                            | Chat with the AI. Attach supported files or images when you want the bot to inspect them.                                                                                      |
-| `/ask <question> [attachment]`              | Chats with the AI where the bot cannot see the conversation: a server it was never added to, a group DM, or a DM with someone else.                                            |
 | `/deep_research <topic>`                    | Starts a long, cited research report in a thread of its own; only in an ordinary text channel of a server the bot is in.                                                       |
 | _Threads URL_                               | Automatically expands Threads posts and media, unless the bot is mentioned (then it answers about the comments too).                                                           |
 | _Facebook URL_                              | Automatically expands a public post, its pictures and videos, unless the bot is mentioned (then it answers about it). A `comment_id` link also shows that comment.             |
@@ -136,7 +135,7 @@ docker compose up -d
 
 The entry point (`src/discordbot/cli.py`) is feature-agnostic and auto-loads every cog directory under `src/discordbot/cogs/` (each containing `__init__.py` and `cog.py`). Optional cogs upgrade their own SQLite databases in `setup()` and can be added or removed cleanly, and bot presence and status/reaction emojis default to neutral values in `src/discordbot/config.toml` (overridable via `./data/config.toml`) so fresh deployments work without custom Discord Application Emojis.
 
-- `gen_reply`: AI chat (`@mention`, DM, `/ask`), media generation, inline markers, feedback, and `🔄` regeneration
+- `gen_reply`: AI chat (`@mention`, DM), media generation, inline markers, feedback, and `🔄` regeneration
 - `memory`: `/memory` commands and standalone long-term memory restart-resume lifecycle
 - `research`: `/deep_research` managed research threads
 - `settings`: `/settings` per-server feature overrides (`data/database/settings.db`)

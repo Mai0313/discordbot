@@ -42,11 +42,8 @@ from discordbot.cogs.gen_reply.status_marks import (
 
 VOICE_TIMEOUT_NOTICE: Final[str] = "語音生成逾時"
 VOICE_FAILURE_NOTICE: Final[str] = "語音生成失敗"
-IMAGE_TIMEOUT_NOTICE: Final[str] = "圖片生成逾時"
 IMAGE_FAILURE_NOTICE: Final[str] = "圖片生成失敗"
-MUSIC_TIMEOUT_NOTICE: Final[str] = "音樂生成逾時"
 MUSIC_FAILURE_NOTICE: Final[str] = "音樂生成失敗"
-VIDEO_TIMEOUT_NOTICE: Final[str] = "影片生成逾時"
 VIDEO_FAILURE_NOTICE: Final[str] = "影片生成失敗"
 MEDIA_ATTACH_FAILURE_NOTICE: Final[str] = "媒體附加失敗"
 MEDIA_OVERSIZE_FAILURE_NOTICE: Final[str] = "媒體過大無法傳送"
@@ -90,9 +87,9 @@ class InlineMediaResult(BaseModel):
 class InlineMediaAttacher(BaseModel):
     """Synthesizes and attaches inline-marker media (voice, image, music, video) onto a reply.
 
-    Runs requested generators concurrently under the surface's delivery budget, plans native
-    attachments vs URL hosting through `media_delivery`, and lands files or hosted links
-    best-effort without raising into the reply pipeline.
+    Runs requested generators concurrently, plans native attachments vs URL hosting through
+    `media_delivery`, and lands files or hosted links best-effort without raising into the reply
+    pipeline.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -101,7 +98,7 @@ class InlineMediaAttacher(BaseModel):
         ..., description="Triggering Discord message providing author, guild, and log correlation."
     )
     surface: TurnSurface = Field(
-        ..., description="Turn surface carrying status reactions, budget, and follow-ups."
+        ..., description="Turn surface carrying status reactions and follow-ups."
     )
     markers: InlineMarkers = Field(
         ..., description="Extracted inline markers deciding which media types to generate."
@@ -305,7 +302,7 @@ class InlineMediaAttacher(BaseModel):
             return default
 
     async def _collect_generated_media(self) -> list[MediaItem]:
-        """Runs inline media builders under the surface budget, cancelling stragglers on exit."""
+        """Runs inline media builders concurrently, cancelling stragglers on cancellation."""
         # Share one source-image fetch across inline image and video builders.
         source_images_task = (
             asyncio.ensure_future(self._load_marker_source_images())
@@ -321,8 +318,7 @@ class InlineMediaAttacher(BaseModel):
         image_task = asyncio.ensure_future(
             self._build_image_candidates(source_images_task=source_images_task)
         )
-        # Bound builders to /ask's budget so timed-out media still leaves room to write notices;
-        # cancel and drain pending builds and `source_images_task` in finally because
+        # Cancel and drain pending builds and `source_images_task` in finally because
         # `asyncio.wait` does not cancel on outer cancellation.
         builds: set[asyncio.Task[MediaItem | None] | asyncio.Task[list[MediaItem]]] = {
             voice_task,
@@ -331,9 +327,7 @@ class InlineMediaAttacher(BaseModel):
             image_task,
         }
         try:
-            done, pending = await asyncio.wait(
-                builds, timeout=self.surface.delivery_budget_seconds()
-            )
+            done, _ = await asyncio.wait(builds)
         finally:
             to_drain: list[asyncio.Task[object]] = []
             for task in builds:
@@ -345,20 +339,6 @@ class InlineMediaAttacher(BaseModel):
                 to_drain.append(source_images_task)
             if to_drain:
                 await asyncio.gather(*to_drain, return_exceptions=True)
-        if pending:
-            logfire.warn(
-                "gen_reply inline media outlived the /ask window; dropping it",
-                message_id=self.message.id,
-                pending=len(pending),
-            )
-            for task, notice in (
-                (voice_task, VOICE_TIMEOUT_NOTICE),
-                (music_task, MUSIC_TIMEOUT_NOTICE),
-                (video_task, VIDEO_TIMEOUT_NOTICE),
-                (image_task, IMAGE_TIMEOUT_NOTICE),
-            ):
-                if task in pending:
-                    self._record_failure(notice=notice)
         voice_candidate = self._take_media_result(
             task=voice_task,
             completed=voice_task in done,
@@ -489,7 +469,7 @@ class InlineMediaAttacher(BaseModel):
     async def attach(
         self, reply: Message | None, reply_deleted: bool, render_with_hosted: Callable[[str], str]
     ) -> InlineMediaResult:
-        """Builds inline media within the surface budget and attaches or hosts them in one edit.
+        """Builds inline media and attaches or hosts them in one edit.
 
         Args:
             reply (Message | None): Primary reply message, or None when no reply landed.
@@ -512,9 +492,7 @@ class InlineMediaAttacher(BaseModel):
             return InlineMediaResult(failure_notices=list(self._failure_notices))
         plan = await self.media_delivery.plan(
             items=items,
-            upload_limit=upload_limit_for(
-                guild=self.message.guild, interaction=self.surface.interaction
-            ),
+            upload_limit=upload_limit_for(guild=self.message.guild),
             envelope_margin=MEDIA_ENVELOPE_MARGIN,
         )
         if plan.dropped_items or plan.clamped_items:

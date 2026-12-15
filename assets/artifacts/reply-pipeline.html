@@ -426,7 +426,7 @@ footer.end{
     </p>
     <div class="meta-row">
       <span><b>視角</b> 使用者端，不是模組結構</span>
-      <span><b>入口</b> @提及 / 私訊 / <code>/ask</code> / 🔄 重新生成</span>
+      <span><b>入口</b> @提及 / 私訊 / 排程 / 🔄 重新生成</span>
       <span><b>路線</b> QA · IMAGE · VIDEO</span>
       <span><b>對照</b> 目前 main 分支</span>
     </div>
@@ -524,7 +524,7 @@ footer.end{
 
           <!-- entry -->
           <a class="n bg" href="#s4"><rect class="box" x="40" y="16" width="280" height="56" rx="6"/><rect class="pill" x="42" y="24" width="3" height="40" rx="1.5"/><text class="t" x="58" y="40">🔄 重新生成</text><text class="d" x="58" y="59">原發問者 · 固定 QA · 成功才刪舊</text></a>
-          <a class="n" href="#s1"><rect class="box" x="360" y="16" width="280" height="56" rx="6"/><rect class="pill" x="362" y="24" width="3" height="40" rx="1.5"/><text class="t" x="378" y="40">收到訊息</text><text class="d" x="378" y="59">伺服器 @提及 · 私訊 · /ask</text></a>
+          <a class="n" href="#s1"><rect class="box" x="360" y="16" width="280" height="56" rx="6"/><rect class="pill" x="362" y="24" width="3" height="40" rx="1.5"/><text class="t" x="378" y="40">收到訊息</text><text class="d" x="378" y="59">伺服器 @提及 · 私訊 · 排程</text></a>
           <a class="n flag" href="#s1"><rect class="box" x="680" y="16" width="280" height="56" rx="6"/><rect class="pill" x="682" y="24" width="3" height="40" rx="1.5"/><text class="t" x="698" y="40">不回應，固定提示，或只回 ?</text><text class="d" x="698" y="59">bot 發話 · 封鎖名單 · 沒有 @ · 研究佔用 · 空訊息</text></a>
 
           <!-- parallel -->
@@ -570,7 +570,7 @@ footer.end{
       </figcaption>
     </figure>
 
-    <p class="map-note">語氣偏好每則回覆都帶，所以不算分支。對話發生在哪裡（私訊、公開頻道、私密頻道、群組私訊、<code>/ask</code>）改變的是記憶隔間、伺服器記憶與時間額度，它是情境而不是步驟，寫在 <a href="#s1">01</a> 與 <a href="#s12">12</a>。<code>/deep_research</code> 指令也會開研究，那條路不經過這張圖，寫在 <a href="#s9">09</a>。</p>
+    <p class="map-note">語氣偏好每則回覆都帶，所以不算分支。對話發生在哪裡（私訊、公開頻道、私密頻道、排程回合）改變的是記憶隔間、伺服器記憶與可用標記，它是情境而不是步驟，寫在 <a href="#s1">01</a> 與 <a href="#s12">12</a>。<code>/deep_research</code> 指令也會開研究，那條路不經過這張圖，寫在 <a href="#s9">09</a>。</p>
   </section>
 
   <!-- ══════════════════════════════════════════════ 00 -->
@@ -608,9 +608,9 @@ footer.end{
   <!-- ══════════════════════════════════════════════ 01 -->
   <section id="s1">
     <div class="s-head"><span class="s-num">01</span><h2>什麼時候 bot 才會理你</h2></div>
-    <p class="lede">兩個入口通往同一條流水線。差別只在「回覆要送去哪裡」、「讀得到什麼歷史」、「能不能對來源訊息按表情」。</p>
+    <p class="lede">Gateway 訊息事件與排程觸發通往同一條流水線；排程回合走合成訊息且強制 QA、關閉即時預覽編輯與狀態表情。</p>
 
-    <h3>入口 A · Gateway 訊息事件</h3>
+    <h3>Gateway 訊息事件</h3>
     <div class="tree">
       <ul>
         <li><span class="q">發話的是 bot？</span>
@@ -641,22 +641,6 @@ footer.end{
       <span class="tag">轉發訊息</span>
       <p>Discord 的轉發會把 <code>content</code>、<code>embeds</code>、<code>attachments</code> 全部清空，真正的內容躺在快照裡。所以轉發不會被當成空訊息擋掉，而且快照裡的文字會<strong>併進</strong>使用者提示詞（接在轉發者自己的留言後面）——這樣「@bot 幫我」轉發一張「畫隻貓」才有辦法真的走到 IMAGE 路線。</p>
     </div>
-
-    <h3>入口 B · <code>/ask</code> 指令</h3>
-    <p><code>/ask</code> 存在的唯一理由，是有三個地方永遠不會有 gateway 訊息事件：<strong>bot 沒被加進去的伺服器</strong>、<strong>群組私訊</strong>、<strong>兩個別人之間的私訊</strong>。在那些地方提及 bot、回覆 bot、貼連結全都沒有反應。</p>
-    <div class="tw"><table>
-      <thead><tr><th>面向</th><th>Gateway 訊息</th><th><code>/ask</code></th></tr></thead>
-      <tbody>
-        <tr><td class="nowrap"><b>回覆去處</b></td><td>回覆到來源訊息</td><td>編輯互動的原始回應；超出的部分用 follow-up</td></tr>
-        <tr><td class="nowrap"><b>歷史來源</b></td><td>直接走頻道歷史</td><td>無（單輪對話；bot 不在頻道裡、沒有讀取歷史權限，也不另外留存對話紀錄，但個人長期記憶與語氣偏好仍會套用）</td></tr>
-        <tr><td class="nowrap"><b>狀態表情</b></td><td>有，一整串</td><td>沒有。合成出來的訊息在 Discord 上不存在，加表情只會 404。改由 Discord 自己的「思考中」狀態和就地串流的回覆來代替</td></tr>
-        <tr><td class="nowrap"><b>訊息額度</b></td><td>無上限</td><td>編輯原始回應不限次，但<strong>只能再發 5 則 follow-up</strong>。超過大約一萬二千字的答案會被截斷並註明</td></tr>
-        <tr><td class="nowrap"><b>時間額度</b></td><td>無</td><td>互動 token <strong>15 分鐘</strong>後失效，之後連失敗通知都送不出去。所以 IMAGE / VIDEO 生成、QA 答案串流與 QA 回覆的內嵌媒體都被綁在「token 剩餘時間扣掉 60 秒」之內：生成或答案來不及就說明 Discord 視窗關了，內嵌媒體來不及就丟掉並在回覆文末寫上對應的「生成逾時」小字。IMAGE / VIDEO 交付後的人格回話刻意不綁，它沒有失敗通知需要留這段餘裕；VIDEO 人格回話看片用的 Files 上傳與記憶結果那行的事後編輯也沒綁</td></tr>
-        <tr><td class="nowrap"><b>伺服器記憶</b></td><td>會讀也會寫（限公開頻道）</td><td>完全不碰。bot 不在頻道裡，判斷不了誰看得到，寫得進去卻讀不回來的社群記憶只會默默過期</td></tr>
-        <tr><td class="nowrap"><b>回饋與重抽按鈕</b></td><td>開啟 <code>global.reply.feedback_enabled</code> 時附帶 👍 / 👎；QA 回覆在未達重抽上限前另附 🔄</td><td>開啟 <code>global.reply.feedback_enabled</code> 時附帶 👍 / 👎，但不提供 🔄（沒有可重抓的來源訊息）</td></tr>
-        <tr><td class="nowrap"><b>封鎖與暫時冷卻</b></td><td>統一查 <code>reply.db</code> 的 <code>user_restriction</code>（永久封鎖 &gt; 暫時封鎖 &gt; <code>cooldown_enabled</code> 開啟時的暫時冷卻），於路由前直接擋下並帶出 <code>{reason}</code>／<code>{remaining}</code>：同頻道每 5 分鐘最多公開回覆一次提示，其餘靜音；點擊 👍 / 👎 / 🔄 一律以僅本人可見拒絕且不寫入資料庫，非擁有者於 60 秒內狂戳超過 6 次按鈕則自動套用 600 秒冷卻</td><td>在 <code>defer()</code> 前即擋下：同頻道 5 分鐘冷卻外公開回覆封鎖或冷卻提示，冷卻內改為僅本人可見回覆（與 Gateway、<code>/deep_research</code>、<code>/memory regenerate</code>、<code>/memory server catchup</code> 共用同一個每頻道 5 分鐘防洗版視窗）</td></tr>
-      </tbody>
-    </table></div>
   </section>
 
   <!-- ══════════════════════════════════════════════ 02 -->
@@ -777,16 +761,16 @@ footer.end{
     <h3>送進答案模型的東西，順序是固定的</h3>
     <ol class="flow">
       <li><span class="st">能力說明文件</span><span class="sd">放最前面，以 <code>role="system"</code> 送出（Gemini 由 LiteLLM 併入 <code>system_instruction</code> 擴大跨頻道隱式快取，Anthropic 則映成 1 小時 TTL 系統快取區塊，內文前言明示僅作參考而非規則）。同一個部署的每則回覆它都完全一樣，擺前面對前綴快取最划算。它照部署的開關與金鑰改寫：沒有直連金鑰時省略音樂、影片、YouTube、深度研究，關閉 <code>global.reply.file_api_enabled</code> 或缺金鑰時改寫抖音與 Bilibili 為純文字，關閉 <code>global.reply.feedback_enabled</code> 時拿掉回饋按鈕說明；全部就緒時就是原文。這份英文文件是唯一描述「這隻 bot 會什麼」的地方，取代了被刪掉的 <code>/help</code>。只有 QA 帶它——交付一張生成圖時不是在回答「你會什麼」。</span></li>
-      <li><span class="st">伺服器記憶</span><span class="sd">排在頻道歷史前面，讓整個公會的連續回合共享同一段靜態前綴。每個公會一份，直接讀檔沒有選取階段。私訊和 <code>/ask</code> 沒有。</span></li>
-      <li><span class="st">頻道歷史（錨定追加視窗）</span><span class="sd">排在使用者記憶與語氣偏好前面，讓同頻道不同發話者都能共享 <code>能力說明 ＋ 伺服器記憶 ＋ 頻道歷史</code> 的前綴快取。每個 <code>(channel_id, model_name)</code> 維護一個只往後追加的視窗錨點（<code>HistoryWindowAnchor</code>），避免連續回合因為滑動裁切、回溯縮短舊回覆或回溯降級舊附件而破壞前綴快取。單次向 Discord 抓取最多 100 則歷史（不增加 API 呼叫）；全新切齊時受三個軸限制：最多 50 則、4000 字（每則額外算 40 字開銷）、最多 5 個真實附件（以及內嵌約 24 MB 上限）；後續回合沿用同一個起點與縮短/降級集合在 100 則緩衝內持續往後追加，直到超過高水位（16000 字、12 個有效附件且超過 1 則帶附件訊息、或內嵌溢位）才往前重新切齊。<code>/ask</code> 空歷史不改動錨點，舊訊息的 <code>🔄</code> 重新生成也不會倒退較新的錨點。</span></li>
+      <li><span class="st">伺服器記憶</span><span class="sd">排在頻道歷史前面，讓整個公會的連續回合共享同一段靜態前綴。每個公會一份，直接讀檔沒有選取階段。私訊沒有。</span></li>
+      <li><span class="st">頻道歷史（錨定追加視窗）</span><span class="sd">排在使用者記憶與語氣偏好前面，讓同頻道不同發話者都能共享 <code>能力說明 ＋ 伺服器記憶 ＋ 頻道歷史</code> 的前綴快取。每個 <code>(channel_id, model_name)</code> 維護一個只往後追加的視窗錨點（<code>HistoryWindowAnchor</code>），避免連續回合因為滑動裁切、回溯縮短舊回覆或回溯降級舊附件而破壞前綴快取。單次向 Discord 抓取最多 100 則歷史（不增加 API 呼叫）；全新切齊時受三個軸限制：最多 50 則、4000 字（每則額外算 40 字開銷）、最多 5 個真實附件（以及內嵌約 24 MB 上限）；後續回合沿用同一個起點與縮短/降級集合在 100 則緩衝內持續往後追加，直到超過高水位（16000 字、12 個有效附件且超過 1 則帶附件訊息、或內嵌溢位）才往前重新切齊。空歷史不改動錨點，舊訊息的 <code>🔄</code> 重新生成也不會倒退較新的錨點。</span></li>
       <li><span class="st">使用者記憶</span><span class="sd">排在頻道歷史之後，避免換人發話、提及對象變動或記憶更新就整段打掉歷史快取。程式端固定解析：發話者、被回覆訊息的作者、當前訊息裡明確提及的人，再加上公開頻道裡分類挑中的第三人。目標 8 人：程式端確定的人不受限，挑中的人只補剩下的名額。</span></li>
       <li><span class="st">語氣偏好</span><span class="sd">只讀發話者一個人的，每一則回覆都無條件帶上，不做選取。它會覆蓋預設的嘴賤人格——但只管「怎麼講」，不管「講什麼」。</span></li>
       <li><span class="st">被回覆的訊息</span><span class="sd">緊貼在記憶之後，附一段分隔說明：當前訊息指涉不明的東西就在這裡，包含它的附件。只會有一則，Discord 不會巢狀傳遞更上層的父訊息。</span></li>
       <li><span class="st">連結貼文區塊</span><span class="sd">被路由選中的來源才有，按註冊順序排。</span></li>
-      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、開啟 <code>feedback_enabled</code> 與 <code>feedback_context_enabled</code> 時嚴格限定本伺服器／本私訊且經白名單過濾的參與者回饋歷史（發言次數、明確 👍 / 👎 與最近淨化倒讚原因，不含模型名與總分）、公會回合中相關參與者的有效 AI 封鎖／冷卻狀態（<code>user_restriction</code>；採台北絕對時間戳記與淨化後的公開原因，不輸出 <code>comment</code> 與跨伺服器冷卻原因，無相符者時完全省略）、發話者持有的進行中／已暫停排程摘要（開啟 <code>schedules_enabled</code> 且至少有 1 筆時才注入；0 筆時完全省略不佔 token；排程觸發回合則改為注入當次排程觸發說明）、距離最後一則歷史超過 30 分鐘的間隔標記、當輪掛載的內建工具清單（<code>Available tools</code>），以及當輪可用的內嵌標記清單（<code>Available tags</code>，含深度研究、公開頻道伺服器記憶與僅限一般提及／私訊的排程標記每輪資格判斷）。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、<code>/ask</code>、排程觸發回合、討論串與伺服器頻道維持 100% 部署靜態，對前綴快取零影響。</span></li>
+      <li><span class="st">當前輪次上下文</span><span class="sd">緊貼在當前訊息上方，攜帶地點（僅放公會 id 或私訊，不放公會名稱）、台北時間戳記、開啟 <code>feedback_enabled</code> 與 <code>feedback_context_enabled</code> 時嚴格限定本伺服器／本私訊且經白名單過濾的參與者回饋歷史（發言次數、明確 👍 / 👎 與最近淨化倒讚原因，不含模型名與總分）、公會回合中相關參與者的有效 AI 封鎖／冷卻狀態（<code>user_restriction</code>；採台北絕對時間戳記與淨化後的公開原因，不輸出 <code>comment</code> 與跨伺服器冷卻原因，無相符者時完全省略）、發話者持有的進行中／已暫停排程摘要（開啟 <code>schedules_enabled</code> 且至少有 1 筆時才注入；0 筆時完全省略不佔 token；排程觸發回合則改為注入當次排程觸發說明）、距離最後一則歷史超過 30 分鐘的間隔標記、當輪掛載的內建工具清單（<code>Available tools</code>），以及當輪可用的內嵌標記清單（<code>Available tags</code>，含深度研究、公開頻道伺服器記憶與僅限一般提及／私訊的排程標記每輪資格判斷）。把這些每輪變動的欄位移到尾端後，頂層 <code>instructions</code> 跨私訊、排程觸發回合、討論串與伺服器頻道維持 100% 部署靜態，對前綴快取零影響。</span></li>
       <li><span class="st">當前訊息</span><span class="sd">永遠放最後，模型答的就是它。</span></li>
     </ol>
-    <p class="mut">前綴快取按供應商分流：Claude 在 QA 的全域靜態 <code>capabilities</code>（<code>role="system"</code>）加上 1 小時 TTL（<code>{"type": "ephemeral", "ttl": "1h"}</code>），在 <code>server_memory_block</code>（若有）與最後一則非空 <code>hist_messages</code>（若有）加上 5 分鐘 <code>cache_control: ephemeral</code>，並在缺少伺服器記憶（私訊 / <code>/ask</code>）或無歷史而未滿 3 個項目級斷點時補給使用者記憶／語氣偏好尾端（項目級最多 3 個），搭配頂層 5 分鐘自動快取（共不超過 4 個）；媒體人格回話則最多在最後一則非空歷史與使用者記憶／語氣偏好尾端各加 1 個 5 分鐘斷點。OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
+    <p class="mut">前綴快取按供應商分流：Claude 在 QA 的全域靜態 <code>capabilities</code>（<code>role="system"</code>）加上 1 小時 TTL（<code>{"type": "ephemeral", "ttl": "1h"}</code>），在 <code>server_memory_block</code>（若有）與最後一則非空 <code>hist_messages</code>（若有）加上 5 分鐘 <code>cache_control: ephemeral</code>，並在缺少伺服器記憶（私訊）或無歷史而未滿 3 個項目級斷點時補給使用者記憶／語氣偏好尾端（項目級最多 3 個），搭配頂層 5 分鐘自動快取（共不超過 4 個）；媒體人格回話則最多在最後一則非空歷史與使用者記憶／語氣偏好尾端各加 1 個 5 分鐘斷點。OpenAI 傳原生的 <code>prompt_cache_key</code>（依頻道穩定分桶）；Gemini 與 Grok 不傳任何快取參數，由 Gemini 隱式快取自動生效。快取命中與寫入 token 數會一併記入 <code>gen_reply reply finalized</code> 並反映在頁尾費用估算。</p>
 
     <h3>答案的兩個後端</h3>
     <div class="branch">
@@ -817,7 +801,7 @@ footer.end{
     <h3>候選池抽樣與 🔄 重新生成</h3>
     <div class="kv">
       <dt>候選池與顯示名稱</dt><dd><code>[global.models.slow].candidates</code> 定義每一輪 QA 按 <code>weight</code> 加權抽樣的候選清單（<code>weight</code> 預設 <code>1</code>，<code>0</code> 可暫停候選而不必刪除；每個模型各自帶一顆僅在路由失敗時生效的 fallback <code>effort</code>）。若設定非空的 <code>[global.models.slow].display_name</code>（例如 <code>Gemini Next</code>），系統提示詞與頁尾可見的模型名稱會改顯示該名稱並隱藏思考強度；計費、日誌與 <code>reply.db</code> 快照仍記錄真實回答模型與強度。</dd>
-      <dt>🔄 按鈕範圍</dt><dd>僅在開啟 <code>global.reply.feedback_enabled</code> 的伺服器與私訊 QA 回覆上出現（<code>/ask</code>、IMAGE、VIDEO 一律不提供），且只顯示到達到重抽上限為止：單一啟用候選（<code>weight &gt; 0</code>）最多重抽 1 次；多個啟用候選最多重抽 <code>啟用候選數 - 1</code> 次，每一輪會排除同條重抽鏈上已抽過的模型。</dd>
+      <dt>🔄 按鈕範圍</dt><dd>僅在開啟 <code>global.reply.feedback_enabled</code> 的伺服器與私訊 QA 回覆上出現（排程、IMAGE、VIDEO 一律不提供），且只顯示到達到重抽上限為止：單一啟用候選（<code>weight &gt; 0</code>）最多重抽 1 次；多個啟用候選最多重抽 <code>啟用候選數 - 1</code> 次，每一輪會排除同條重抽鏈上已抽過的模型。</dd>
       <dt>重抽與刪舊順序</dt><dd>僅限原發問者（或 bot 擁有者）點擊，同一則回覆以鎖序列化防連點。重抽時會重取原始發問訊息、保留原思考強度並強制走 QA 路線（仍執行分類以保留 YouTube、連結貼文與第三人記憶判定）。只有在新回覆順利落地並寫入 <code>reply.db</code> 後，才會對舊回合補記一筆 <code>regen</code> 隱含倒讚（若使用者原本已點過明確 👎 則保留原原因不覆寫）並由後往前刪除舊分段訊息；任何失敗都會保留舊回覆與評分原狀。</dd>
     </div>
 
@@ -825,7 +809,7 @@ footer.end{
     <div class="note warn">
       <span class="tag">哪些路徑會由 bot 端重試</span>
       <p>LiteLLM 的 router 負責非串流與串流路徑的 fallback（<code>num_retries: 0</code>），SDK 端維持各自預設重試（<code>OpenAI</code> 與 <code>google-genai</code>）；bot 端不再為答案串流加外層重試迴圈。唯一保留 bot 端重試的是圖像生成（<code>ImageGenerator</code>），回傳空結果時會自動重試一次才報錯。</p>
-      <p>QA 答案與 IMAGE / VIDEO 交付後的人格化回話預設透過單次的 <code>stream_answer</code> 串流（<code>global.reply.streaming_enabled = false</code> 時改走 <code>non_streaming.py</code> 一次取回完整結果、不做即時預覽編輯）：在 <code>/ask</code> 上，QA 答案呼叫綁在 token 剩餘時間扣掉 60 秒的交付視窗內，逾時直接回報 Discord 視窗關閉；若串流中途失敗或未收到完成事件（如內容過濾、輸出預算用盡），回覆會保留已寫出的文字並在底下附上錯誤 embed。</p>
+      <p>QA 答案與 IMAGE / VIDEO 交付後的人格化回話預設透過單次的 <code>stream_answer</code> 串流（<code>global.reply.streaming_enabled = false</code> 時改走 <code>non_streaming.py</code> 一次取回完整結果、不做即時預覽編輯）：若串流中途失敗或未收到完成事件（如內容過濾、輸出預算用盡），回覆會保留已寫出的文字並在底下附上錯誤 embed。</p>
     </div>
   </section>
 
@@ -845,7 +829,7 @@ footer.end{
         <tr><td class="nowrap"><code>write-memory</code></td><td>記一件關於對話者的事</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>每則最多 5 條</td></tr>
         <tr><td class="nowrap"><code>forget-memory</code></td><td>指出哪件事該不算了</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>寫成「遺忘請求」的證據，不是直接刪除</td></tr>
         <tr><td class="nowrap"><code>write-server-memory</code></td><td>記一件關於這個社群的事</td><td>整段刪掉</td><td><span class="chip local">背景</span></td><td>規則固定留在靜態提示詞，由尾端 <code>Current Turn Context</code> 的 <code>Available tags</code> 告知是否為公開頻道，並由程式端以 <code>channel_is_public</code> 把關（私訊與非公開頻道仍會丟棄）</td></tr>
-        <tr><td class="nowrap"><code>set-schedule</code></td><td>以 JSON 為發話者建立單次／間隔／日曆排程（台北時間，含獨立 <code>prompt</code>）或恢復已暫停排程（<code>resume_id</code>）；修改排程時可與 <code>remove-schedule</code> 同輪輸出</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>每人最多 3 個進行中排程（已暫停不計）、間隔至少 1 小時；僅限一般伺服器提及與私訊（<code>/ask</code> 與排程觸發回合皆省略以防遞迴）；到期由背景排程器檢查封鎖與頻道權限後走完整 QA 路線送出（單次發送以保留提及通知，不開即時預覽編輯）</td></tr>
+        <tr><td class="nowrap"><code>set-schedule</code></td><td>以 JSON 為發話者建立單次／間隔／日曆排程（台北時間，含獨立 <code>prompt</code>）或恢復已暫停排程（<code>resume_id</code>）；修改排程時可與 <code>remove-schedule</code> 同輪輸出</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>每人最多 3 個進行中排程（已暫停不計）、間隔至少 1 小時；僅限一般伺服器提及與私訊（排程觸發回合省略以防遞迴）；到期由背景排程器檢查封鎖與頻道權限後走完整 QA 路線送出（單次發送以保留提及通知，不開即時預覽編輯）</td></tr>
         <tr><td class="nowrap"><code>stop-schedule</code></td><td>暫停發話者自己的某個進行中排程（保留資料供檢視、恢復或刪除，不佔 3 個進行中額度）</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>僅能操作發話者本人擁有的排程，結果以 <code>-# ⏰</code> 頁尾回報</td></tr>
         <tr><td class="nowrap"><code>remove-schedule</code></td><td>永久刪除發話者自己的排程</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>僅能操作發話者本人擁有的排程；與 <code>set-schedule</code> 同輪修改時先驗證新排程再刪除舊筆，避免驗證失敗遺失原排程</td></tr>
         <tr><td class="nowrap"><code>cooldown</code></td><td>對明顯浪費時間、跳針洗頻或亂刷回饋者套用 600 秒暫時 AI 冷卻（支援選填 <code>user_id</code> 屬性，標記內原因為公開顯示的繁體中文短因）</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>每則最多 1 筆；受 <code>cooldown_enabled</code> 與本輪參與者白名單把關，且豁免 bot 自己、擁有者、已封鎖或已在冷卻中的帳號</td></tr>
@@ -854,8 +838,8 @@ footer.end{
 
     <div class="kv">
       <dt>時機</dt><dd>全部在文字上畫面之後才跑，所以對文字的延遲是零。所有附件用<strong>一次</strong>編輯掛上去（Discord 的編輯會整組取代附件清單）。</dd>
-      <dt>不可用的直連功能</dt><dd>未設定 <code>GEMINI_API_KEY</code> 時，提示詞裡<strong>不會提到</strong>對應標記（音樂、影片、深度研究），能力文件也不會寫成做得到。已設定金鑰但在私訊、討論串、<code>/ask</code> 或缺權限頻道時，深度研究（與公開頻道限定的 <code>write-server-memory</code>）規則仍留在靜態提示詞以維持跨頻道前綴快取，並由尾端 <code>Current Turn Context</code> 的 <code>Available tags</code> 明確告知當輪可用標記、同時在程式端把關拒絕執行。</dd>
-      <dt>失敗</dt><dd>語音、圖、音樂、影片任一失敗或逾時（或附件掛載／託管連結發送失敗），主要交付物照留，統一在 bot 回覆文末（用量頁尾之前）寫上純文字小字（如 <code>-# 圖片生成失敗</code>、<code>-# 語音生成逾時</code>、<code>-# 媒體附加失敗</code>；不含 ⏱️ / ⚠️ 表情，gateway、<code>/ask</code> 與排程回合一致）。<code>/ask</code> 上四種共用 token 剩下的時間：到點前做好的照樣掛上，還在算的放掉並各自標註對應的「生成逾時」小字。</dd>
+      <dt>不可用的直連功能</dt><dd>未設定 <code>GEMINI_API_KEY</code> 時，提示詞裡<strong>不會提到</strong>對應標記（音樂、影片、深度研究），能力文件也不會寫成做得到。已設定金鑰但在私訊、討論串、排程回合或缺權限頻道時，深度研究（與公開頻道限定的 <code>write-server-memory</code>）規則仍留在靜態提示詞以維持跨頻道前綴快取，並由尾端 <code>Current Turn Context</code> 的 <code>Available tags</code> 明確告知當輪可用標記、同時在程式端把關拒絕執行。</dd>
+      <dt>失敗</dt><dd>語音、圖、音樂、影片任一失敗或逾時（或附件掛載／託管連結發送失敗），主要交付物照留，統一在 bot 回覆文末（用量頁尾之前）寫上純文字小字（如 <code>-# 圖片生成失敗</code>、<code>-# 語音生成逾時</code>、<code>-# 媒體附加失敗</code>；不含 ⏱️ / ⚠️ 表情，gateway 與排程回合一致）。</dd>
       <dt>太大</dt><dd>先試著上傳到外部靜態站變成連結貼出來；連這個都做不到或超過單則附件上限被裁切時，才丟棄並在回覆文末加上 <code>-# 媒體過大無法傳送</code>。</dd>
       <dt>記憶標記的歸屬</dt><dd>由<strong>訊息的作者與公會</strong>決定，標記內容永遠沒有發言權。這是隔間邊界能維持結構性的關鍵。</dd>
     </div>
@@ -1213,12 +1197,12 @@ footer.end{
       <dt>📖 讀了</dt><dd>這則回覆讀了誰的記憶。超過兩個人會收斂成「等 N 人」。</dd>
       <dt>✏️ 記下了 / 🩹 不再記得</dt><dd>背景審查完（或遺忘強制整併完成後）才會出現，換掉那句「正在整理記憶⋯」。個人與公開頻道的伺服器記憶（「群組記憶：⋯」）會合併成同一組狀態行；遺忘只有在實際刪除事實或語氣偏好時才顯示「不再記得」，否則如實回報未找到對應記憶或未刪除任何記憶，且這些狀態行不會進入之後的對話歷史。</dd>
       <dt>媒體過大，改用連結</dt><dd>附件超過該處的上傳上限，改成託管網址。放在用量頁尾<strong>之前</strong>，否則之後的歷史渲染會把頁尾當成回覆內容的一部分。</dd>
-      <dt>媒體失敗小字</dt><dd>內嵌語音、圖片、音樂、影片生成失敗或逾時，或超過大小／附件上限無法送出、附件掛載失敗時，以純文字小字（如 <code>-# 圖片生成失敗</code>、<code>-# 語音生成逾時</code>、<code>-# 媒體過大無法傳送</code>、<code>-# 媒體附加失敗</code>）去重後寫在用量頁尾<strong>之前</strong>（不加 ⏱️ / ⚠️ 表情），跨 gateway、<code>/ask</code> 與排程回合一致。不會進入當輪回傳給記憶審查的文字，但會留在 Discord 對話歷史中，讓後續回合如實得知該媒體未送出。</dd>
+      <dt>媒體失敗小字</dt><dd>內嵌語音、圖片、音樂、影片生成失敗或逾時，或超過大小／附件上限無法送出、附件掛載失敗時，以純文字小字（如 <code>-# 圖片生成失敗</code>、<code>-# 語音生成逾時</code>、<code>-# 媒體過大無法傳送</code>、<code>-# 媒體附加失敗</code>）去重後寫在用量頁尾<strong>之前</strong>（不加 ⏱️ / ⚠️ 表情），跨 gateway 與排程回合一致。不會進入當輪回傳給記憶審查的文字，但會留在 Discord 對話歷史中，讓後續回合如實得知該媒體未送出。</dd>
     </div>
 
     <div class="note">
-      <span class="tag">/ask 上沒有表情</span>
-      <p>合成訊息在 Discord 上不存在，所以整條狀態鏈與所有常駐標記全部無聲跳過；至於內嵌媒體的<strong>失敗與逾時提示</strong>，原本就統一以純文字小字寫在回覆文末（不依賴來源訊息表情）。視窗快到期時還在算的媒體會被提早放掉，留下的那段餘裕就是用來把這些逾時小字寫上去的。</p>
+      <span class="tag">排程回合沒有表情</span>
+      <p>排程觸發的合成訊息在 Discord 上不存在，所以整條狀態鏈與所有常駐標記全部無聲跳過；至於內嵌媒體的<strong>失敗與逾時提示</strong>，統一以純文字小字寫在回覆文末（不依賴來源訊息表情）。</p>
     </div>
   </section>
 

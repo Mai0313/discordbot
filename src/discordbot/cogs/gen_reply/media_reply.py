@@ -1,7 +1,7 @@
 """The IMAGE and VIDEO routes: generate media, deliver it, then stream a best-effort persona reply.
 
-Media generation runs inside `TurnSurface.delivery_budget_seconds` on the hard error path; once
-delivered, the persona reply (`answer.py`) is best-effort and leaves the media on screen.
+Media generation runs on the hard error path; once delivered, the persona reply (`answer.py`) is
+best-effort and leaves the media on screen.
 """
 
 import time
@@ -29,7 +29,6 @@ from discordbot.cogs.gen_reply.prompts import (
     IMAGE_REPLY_PROMPT,
     VIDEO_REPLY_PROMPT,
 )
-from discordbot.cogs.gen_reply.surface import WINDOW_EXPIRED_NOTICE
 from discordbot.typings.context_budgets import (
     MAX_VIDEO_REFERENCE_IMAGES,
     MEDIA_REFINE_HISTORY_LIMIT,
@@ -98,10 +97,7 @@ class MediaReplyRoutes(BaseModel):
         """Delivers generated media, returning the sent message or None when hosted as a URL."""
         item = MediaItem(source=data, filename=filename)
         plan = await self.answer.media_delivery.plan(
-            items=[item],
-            upload_limit=upload_limit_for(
-                guild=self.message.guild, interaction=self.answer.surface.interaction
-            ),
+            items=[item], upload_limit=upload_limit_for(guild=self.message.guild)
         )
         if plan.native:
             return await self.answer.reply_or_send(
@@ -117,20 +113,14 @@ class MediaReplyRoutes(BaseModel):
         return None
 
     @contextlib.asynccontextmanager
-    async def _delivery_window(
+    async def _drain_context_on_error(
         self, context_task: asyncio.Task[ReplyContext]
-    ) -> AsyncGenerator[asyncio.Timeout]:
-        """Yields the surface delivery timeout and drains `context_task` on error.
-
-        Caller must enter the timeout around generation only, leaving upload delivery outside.
-        """
-        window = asyncio.timeout(delay=self.answer.surface.delivery_budget_seconds())
+    ) -> AsyncGenerator[None]:
+        """Drains `context_task` when media generation or delivery raises before the persona reply."""
         try:
-            yield window
-        except Exception as exc:
+            yield
+        except Exception:
             await discard_task(task=context_task, label="prep", message_id=self.message.id)
-            if window.expired():
-                raise TimeoutError(WINDOW_EXPIRED_NOTICE) from exc
             raise
 
     async def _load_refine_context(self) -> str | None:
@@ -184,7 +174,7 @@ class MediaReplyRoutes(BaseModel):
     ) -> None:
         """Generates or edits an image, delivers it, and streams a best-effort persona reply.
 
-        Awaits `context_task` only after delivery; `_delivery_window` drains it on error.
+        Awaits `context_task` only after delivery; `_drain_context_on_error` drains it on error.
 
         Args:
             user_prompt (str): Mention-stripped request text from the user.
@@ -194,39 +184,38 @@ class MediaReplyRoutes(BaseModel):
         message = self.message
         toolkit = self.answer.toolkit
         started = time.monotonic()
-        async with self._delivery_window(context_task=context_task) as window:
-            async with window:
-                image_bytes_list = [
-                    loaded.data
-                    for loaded in await toolkit.input_builder.get_turn_image_sources(
-                        message=message,
-                        replied_to=replied_to_message(message=message),
-                        guild_id=self.answer.surface.guild_id,
-                    )
-                ]
-                # Logged after loading sources so has_source_images reflects edit vs fresh render.
-                logfire.info(
-                    "gen_reply image generation start",
-                    message_id=message.id,
-                    model=toolkit.runtime_models.image_model.name,
-                    has_source_images=bool(image_bytes_list),
+        async with self._drain_context_on_error(context_task=context_task):
+            image_bytes_list = [
+                loaded.data
+                for loaded in await toolkit.input_builder.get_turn_image_sources(
+                    message=message,
+                    replied_to=replied_to_message(message=message),
+                    guild_id=self.answer.surface.guild_id,
                 )
-                conversation_context = await self._load_refine_context()
-                refined_prompt = await toolkit.prompt_generator.refine(
-                    user_prompt=user_prompt,
-                    instructions=IMAGE_PROMPT,
-                    end_user_id=message.author.name,
-                    image_bytes_list=image_bytes_list or None,
-                    conversation_context=conversation_context,
-                )
-                # Prompt refinement is best-effort; failures past here belong to image_model.
-                dispatched_model.set(toolkit.runtime_models.image_model.name)
-                set_turn_diagnostics(backend="responses")
-                image_bytes = await toolkit.image_generator.render(
-                    prompt=refined_prompt,
-                    end_user_id=message.author.name,
-                    image_bytes_list=image_bytes_list or None,
-                )
+            ]
+            # Logged after loading sources so has_source_images reflects edit vs fresh render.
+            logfire.info(
+                "gen_reply image generation start",
+                message_id=message.id,
+                model=toolkit.runtime_models.image_model.name,
+                has_source_images=bool(image_bytes_list),
+            )
+            conversation_context = await self._load_refine_context()
+            refined_prompt = await toolkit.prompt_generator.refine(
+                user_prompt=user_prompt,
+                instructions=IMAGE_PROMPT,
+                end_user_id=message.author.name,
+                image_bytes_list=image_bytes_list or None,
+                conversation_context=conversation_context,
+            )
+            # Prompt refinement is best-effort; failures past here belong to image_model.
+            dispatched_model.set(toolkit.runtime_models.image_model.name)
+            set_turn_diagnostics(backend="responses")
+            image_bytes = await toolkit.image_generator.render(
+                prompt=refined_prompt,
+                end_user_id=message.author.name,
+                image_bytes_list=image_bytes_list or None,
+            )
             reply = await self._deliver(data=image_bytes, filename=INLINE_IMAGE_FILENAME)
             elapsed_seconds = time.monotonic() - started
             logfire.info(
@@ -273,43 +262,42 @@ class MediaReplyRoutes(BaseModel):
             message_id=message.id,
             model=toolkit.runtime_models.video_model.name,
         )
-        async with self._delivery_window(context_task=context_task) as window:
-            async with window:
-                replied_to = replied_to_message(message=message)
-                # Check for a source video first (current, then replied-to) before fetching images.
-                source_video = await toolkit.input_builder.get_turn_video_source(
-                    message=message, replied_to=replied_to, guild_id=self.answer.surface.guild_id
+        async with self._drain_context_on_error(context_task=context_task):
+            replied_to = replied_to_message(message=message)
+            # Check for a source video first (current, then replied-to) before fetching images.
+            source_video = await toolkit.input_builder.get_turn_video_source(
+                message=message, replied_to=replied_to, guild_id=self.answer.surface.guild_id
+            )
+            # Prompt refinement is best-effort; failures past here belong to video_model.
+            dispatched_model.set(toolkit.runtime_models.video_model.name)
+            set_turn_diagnostics(backend="interactions")
+            if source_video is not None:
+                # task="edit" skips refinement (director sees images only) and drops reference
+                # images (omni takes one video input).
+                video_bytes = await toolkit.video_generator.render(
+                    prompt=user_prompt, reference_image_sources=[], source_video=source_video
                 )
-                # Prompt refinement is best-effort; failures past here belong to video_model.
-                dispatched_model.set(toolkit.runtime_models.video_model.name)
-                set_turn_diagnostics(backend="interactions")
-                if source_video is not None:
-                    # task="edit" skips refinement (director sees images only) and drops reference
-                    # images (omni takes one video input).
-                    video_bytes = await toolkit.video_generator.render(
-                        prompt=user_prompt, reference_image_sources=[], source_video=source_video
+            else:
+                # Cap reference images before refinement so the director sees the exact frames
+                # passed to render.
+                images = (
+                    await toolkit.input_builder.get_turn_image_sources(
+                        message=message,
+                        replied_to=replied_to,
+                        guild_id=self.answer.surface.guild_id,
                     )
-                else:
-                    # Cap reference images before refinement so the director sees the exact frames
-                    # passed to render.
-                    images = (
-                        await toolkit.input_builder.get_turn_image_sources(
-                            message=message,
-                            replied_to=replied_to,
-                            guild_id=self.answer.surface.guild_id,
-                        )
-                    )[:MAX_VIDEO_REFERENCE_IMAGES]
-                    conversation_context = await self._load_refine_context()
-                    refined_prompt = await toolkit.prompt_generator.refine(
-                        user_prompt=user_prompt,
-                        instructions=VIDEO_PROMPT,
-                        end_user_id=message.author.name,
-                        image_bytes_list=[loaded.data for loaded in images] or None,
-                        conversation_context=conversation_context,
-                    )
-                    video_bytes = await toolkit.video_generator.render(
-                        prompt=refined_prompt, reference_image_sources=images
-                    )
+                )[:MAX_VIDEO_REFERENCE_IMAGES]
+                conversation_context = await self._load_refine_context()
+                refined_prompt = await toolkit.prompt_generator.refine(
+                    user_prompt=user_prompt,
+                    instructions=VIDEO_PROMPT,
+                    end_user_id=message.author.name,
+                    image_bytes_list=[loaded.data for loaded in images] or None,
+                    conversation_context=conversation_context,
+                )
+                video_bytes = await toolkit.video_generator.render(
+                    prompt=refined_prompt, reference_image_sources=images
+                )
             reply = await self._deliver(data=video_bytes, filename=INLINE_VIDEO_FILENAME)
             elapsed_seconds = time.monotonic() - started
             logfire.info(

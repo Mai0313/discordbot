@@ -7,21 +7,18 @@ from types import SimpleNamespace
 import base64
 from typing import TYPE_CHECKING, Any, Literal, cast
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 import itertools
 
 from PIL import Image
 import httpx2
 from openai import Omit, APIError
-import nextcord
-from nextcord import File, Embed, Message
 from openai.types.responses.response_input_param import EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.memory import MemoryOwner, MemorySection, MemoryDurability
 from discordbot.typings.models import RouteClassification, RuntimeModelCatalog
 from discordbot.utils.reactions import ReactionStatusChain
-from discordbot.typings.timeouts import INTERACTION_DELIVERY_MARGIN_SECONDS
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.cogs.gen_reply.answer import AnswerTurn
@@ -54,8 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
     import pytest
-    from nextcord import Attachment
-    from nextcord.ext import commands
+    from nextcord import File, Embed, Message, Attachment
     from openai.types.responses import ResponseStreamEvent
     from openai.types.responses.response_input_param import ResponseInputParam
 
@@ -752,24 +748,6 @@ def _media_routes(
     """The IMAGE / VIDEO routes `ReplyPipeline` would build for this message."""
     return MediaReplyRoutes(
         answer=_answer(cog=cog, message=message, toolkit=toolkit, surface=surface)
-    )
-
-
-def _expiring_surface(message: Message, seconds_left: float) -> TurnSurface:
-    """A `/ask` surface with `seconds_left` of useful time before its token runs out.
-
-    Only `expires_at` is modelled, because the media routes read the interaction for nothing
-    else and a route that reaches this bound never gets as far as sending.
-    """
-    return TurnSurface(
-        message=message,
-        interaction=cast(
-            "nextcord.Interaction[commands.Bot]",
-            SimpleNamespace(
-                expires_at=nextcord.utils.utcnow()
-                + timedelta(seconds=seconds_left + INTERACTION_DELIVERY_MARGIN_SECONDS)
-            ),
-        ),
     )
 
 

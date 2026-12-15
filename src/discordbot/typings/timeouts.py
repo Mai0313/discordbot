@@ -188,8 +188,8 @@ YTDLP_RETRIES: Final[int] = 3
 # settlement or skip cleanup.
 GAME_FINAL_EDIT_TIMEOUT_SECONDS: Final[float] = 8.0
 
-# Reserve subtracted from `Interaction.expires_at` (15m) on `/ask` so delivery or its
-# failure notice finishes before the interaction token expires (excludes media persona).
+# Reserve subtracted from `Interaction.expires_at` (15m) so deferred slash-command delivery or its
+# failure notice finishes before the interaction token expires.
 INTERACTION_DELIVERY_MARGIN_SECONDS: Final[float] = 60.0
 
 # --------------------------------------------------------------------------------------

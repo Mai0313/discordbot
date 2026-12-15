@@ -8,7 +8,6 @@ from unittest.mock import MagicMock
 import pytest
 import nextcord
 from nextcord import Message
-from nextcord.enums import InteractionContextType
 
 from discordbot.cogs.gen_reply.recall import (
     NO_STORED_MEMORY,
@@ -39,7 +38,6 @@ from discordbot.cogs.gen_reply.surface import TurnSurface
 from tests.helpers.casting import as_message
 from tests.helpers.reply_fakes import FakeAuthor, FakeMessage, _cog, _seed_fact, _context_builder
 from tests.helpers.user_memory import _fact
-from tests.helpers.ask_interaction import ASKER_ID, GUILD_ID, _toolkit, _interaction
 
 
 @pytest.mark.parametrize(
@@ -406,45 +404,6 @@ async def test_deterministic_memory_lookup_skips_locked_author_memory() -> None:
 
     assert context.memory_block is None
     assert context.memory_credits.total == 0
-
-
-@pytest.mark.usefixtures("memory_isolated_dir")
-@pytest.mark.parametrize(
-    ("context", "guild_id", "expected"),
-    [
-        (
-            InteractionContextType.guild,
-            GUILD_ID,
-            RecallContext(guild_id=GUILD_ID, dm_partner_id=None),
-        ),
-        (
-            InteractionContextType.bot_dm,
-            None,
-            RecallContext(guild_id=None, dm_partner_id=ASKER_ID),
-        ),
-        (
-            InteractionContextType.private_channel,
-            None,
-            RecallContext(guild_id=None, dm_partner_id=None),
-        ),
-    ],
-)
-def test_an_ask_turn_reads_memory_scoped_to_where_it_happens(
-    context: InteractionContextType, guild_id: int | None, expected: RecallContext
-) -> None:
-    """The recall plan takes both facts off the surface, since the message carries neither.
-
-    `Message.guild` is None on this route whatever the interaction says, so a plan reading it
-    would take a group DM for the asker's own DM, handing a channel full of strangers every
-    compartment the asker has, and would drop a server turn's guild compartment.
-    """
-    interaction = _interaction(guild_id=guild_id, context=context)
-    builder = ReplyContextBuilder(
-        toolkit=_toolkit(interaction=interaction),
-        surface=TurnSurface.for_interaction(interaction=interaction, question="在幹嘛"),
-    )
-
-    assert builder.plan_recall().recall_context == expected
 
 
 def test_plan_recall_parses_server_alias_table_once(monkeypatch: pytest.MonkeyPatch) -> None:

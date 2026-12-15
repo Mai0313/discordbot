@@ -36,7 +36,7 @@ FeedbackVote = Literal["up", "down"]
 DownvoteReasonTag = Literal["off_topic", "inaccurate", "tone", "verbose", "other"]
 FeedbackReasonTag = DownvoteReasonTag | Literal["regen"]
 ReplyRoute = Literal["QA", "IMAGE", "VIDEO"]
-ReplySurface = Literal["gateway", "ask", "scheduled"]
+ReplySurface = Literal["gateway", "scheduled"]
 FeedbackAction = Literal["set", "change", "clear"]
 FAILURE_ERROR_MESSAGE_MAX_CHARS = 1000
 
@@ -283,7 +283,9 @@ class RegenChainState(BaseModel):
     )
     channel_id: int = Field(..., description="Discord channel id where the reply lives.")
     author_id: int = Field(..., description="Discord user id who originally asked the prompt.")
-    surface: str = Field(..., description="Surface that ran the turn (`gateway` or `ask`).")
+    surface: str = Field(
+        ..., description="Surface that ran the turn (`gateway`, `scheduled`, or historical `ask`)."
+    )
     route: str = Field(..., description="Pipeline route (`QA`, `IMAGE`, or `VIDEO`).")
     effort: str = Field(..., description="Reasoning effort recorded on the reply turn.")
     reply_message_ids: str | None = Field(
@@ -483,11 +485,11 @@ async def record_reply_turn(  # noqa: PLR0913 -- one snapshot row's columns are 
 
     Args:
         reply_message_id (int): Discord message id carrying the feedback buttons.
-        source_message_id (int): Triggering message or `/ask` interaction id.
+        source_message_id (int): Triggering Discord message id.
         guild_id (int | None): Guild id from the turn surface, or None in a DM.
         channel_id (int): Channel id where the turn ran.
         author_id (int): Discord user id who asked the prompt.
-        surface (ReplySurface): `"gateway"`, `"ask"`, or `"scheduled"`.
+        surface (ReplySurface): `"gateway"` or `"scheduled"`.
         route (ReplyRoute): `"QA"`, `"IMAGE"`, or `"VIDEO"`.
         model (str): Actual model name (post-fallback for QA; media generator for IMAGE/VIDEO).
         effort (str): Reasoning effort string, or empty for non-reasoning media routes.
@@ -602,11 +604,11 @@ async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full tu
     """Persists one unhandled turn failure row in `reply.db` for error-rate diagnostics.
 
     Args:
-        source_message_id (int): Triggering Discord message or `/ask` interaction id.
+        source_message_id (int): Triggering Discord message id.
         guild_id (int | None): Guild id from the turn surface, or None in a DM.
         channel_id (int): Channel id where the turn ran.
         author_id (int): Discord user id who asked the prompt.
-        surface (ReplySurface): `"gateway"`, `"ask"`, or `"scheduled"`.
+        surface (ReplySurface): `"gateway"` or `"scheduled"`.
         streaming (bool): Whether live answer streaming was enabled for the turn.
         error_type (str): Exception class name of the unhandled failure.
         error_message (str): Raw exception string; truncated to `FAILURE_ERROR_MESSAGE_MAX_CHARS`.

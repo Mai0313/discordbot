@@ -361,15 +361,18 @@ async def test_exclusions_never_archive_stickers_embeds_non_media_bots_or_empty_
     assert list(attachment_archive_isolated_dir.rglob("*")) == []  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
 
 
-async def test_ask_guild_id_fallback_when_message_guild_is_none() -> None:
-    """When `message.guild` is None (synthesized `/ask`), the surface `guild_id` is archived."""
+async def test_guild_id_fallback_when_message_guild_is_none() -> None:
+    """When `message.guild` is None, the explicit surface `guild_id` is archived."""
     cog = _cog()
     builder = cog.toolkit.input_builder
-    message = FakeMessage(content="ask with image", author=FakeAuthor(user_id=88))
+    message = FakeMessage(content="message with image", author=FakeAuthor(user_id=88))
     message.guild = None
     message.attachments = [
         FakeAttachment(
-            attachment_id=7001, filename="ask.png", content_type="image/png", payload=_png_bytes()
+            attachment_id=7001,
+            filename="photo.png",
+            content_type="image/png",
+            payload=_png_bytes(),
         )
     ]
 

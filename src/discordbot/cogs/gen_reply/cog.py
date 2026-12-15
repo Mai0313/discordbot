@@ -1,9 +1,7 @@
-"""Cog that routes Discord messages and `/ask` invocations through the AI reply pipeline.
+"""Cog that routes Discord messages and scheduled turns through the AI reply pipeline.
 
 Holds process-wide state (gateway listeners, cached clients and toolkit, restart memory resume,
-and last-resort failure reporting), while per-turn execution lives in `pipeline.py`. `/ask`
-enters the same pipeline through an interaction-backed `TurnSurface` where gateway message events
-never arrive (unjoined servers, group DMs, and other users' DMs).
+and last-resort failure reporting), while per-turn execution lives in `pipeline.py`.
 """
 
 import time
@@ -13,20 +11,7 @@ from functools import cached_property
 
 from openai import AsyncOpenAI
 import logfire
-import nextcord
-from nextcord import (
-    File,
-    Embed,
-    Locale,
-    Message,
-    NotFound,
-    Forbidden,
-    Attachment,
-    Interaction,
-    SlashOption,
-    HTTPException,
-    AllowedMentions,
-)
+from nextcord import File, Embed, Message, NotFound, Forbidden, HTTPException, AllowedMentions
 from nextcord.ext import tasks, commands
 
 from discordbot.typings.llm import LLMConfig
@@ -35,14 +20,12 @@ from discordbot.utils.ai_ban import (
     record_access_denial,
     check_ai_access_denial,
     allow_public_ban_notice,
-    reject_restricted_slash_interaction,
 )
 from discordbot.typings.colors import DISCORD_RED
 from discordbot.utils.mentions import is_addressed_to_bot
 from discordbot.utils.timezone import database_now
 from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.usage_log import UsageRecorder
-from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
 from discordbot.utils.llm_errors import llm_status_code, extract_friendly_error
 from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.asyncio_locks import spawn_tracked
@@ -463,65 +446,6 @@ class ReplyGeneratorCogs(commands.Cog):
             reactions=reactions,
             regen=regen,
         ).run()
-
-    @nextcord.slash_command(
-        name="ask",
-        description="Talk to me anywhere, even where I cannot see the conversation.",
-        name_localizations={Locale.zh_TW: "問", Locale.ja: "質問"},
-        description_localizations={
-            Locale.zh_TW: "在我讀不到對話的地方跟我說話,例如我沒被加進去的伺服器或群組私訊",
-            Locale.ja: "会話を読めない場所でも話しかけられます（未参加のサーバーやグループDMなど）。",
-        },
-        nsfw=False,
-        integration_types=INSTALL_CONTEXTS,
-        contexts=INTERACTION_CONTEXTS,
-    )
-    async def ask(
-        self,
-        interaction: Interaction[commands.Bot],
-        question: str = SlashOption(
-            name="question",
-            description="What you want to say or ask.",
-            name_localizations={Locale.zh_TW: "訊息", Locale.ja: "メッセージ"},
-            description_localizations={
-                Locale.zh_TW: "想跟我說或問的事",
-                Locale.ja: "話しかけたい内容や質問。",
-            },
-            required=True,
-            min_length=1,
-        ),
-        attachment: Attachment | None = SlashOption(
-            name="attachment",
-            description="An image, video, audio clip or document to send with it.",
-            name_localizations={Locale.zh_TW: "附件", Locale.ja: "添付"},
-            description_localizations={
-                Locale.zh_TW: "要一起傳給我的圖片、影片、音檔或文件",
-                Locale.ja: "一緒に送る画像・動画・音声・ファイル。",
-            },
-            required=False,
-        ),
-    ) -> None:
-        """Answers one message through the interaction, where no gateway event ever arrives.
-
-        Defers non-ephemerally up front so the interaction token stays valid across the turn and
-        group-DM replies remain visible to the conversation.
-
-        Args:
-            interaction (Interaction[commands.Bot]): The invocation to answer through.
-            question (str): What the user wants to say.
-            attachment (Attachment | None): Optional file attached to the invocation.
-        """
-        if await reject_restricted_slash_interaction(
-            interaction=interaction,
-            config=self.config,
-            log_event="gen_reply ask blocked restricted user",
-            surface="ask",
-            content=question,
-        ):
-            return
-        await interaction.response.defer()
-        surface = TurnSurface.for_interaction(interaction=interaction, question=question)
-        await self._run_turn(surface=surface, content=question)
 
     @commands.Cog.listener()
     async def on_message(self, message: Message) -> None:

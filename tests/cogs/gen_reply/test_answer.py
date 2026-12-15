@@ -11,13 +11,11 @@ from datetime import UTC, datetime, timedelta
 import httpx2
 from openai import APIError, AsyncOpenAI
 import pytest
-from nextcord.enums import InteractionContextType
 from openai.types.responses.response_input_param import EasyInputMessageParam
 from openai.types.responses.response_input_file_param import ResponseInputFileParam
 from openai.types.responses.response_input_text_param import ResponseInputTextParam
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
-from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import get_active_restriction, record_user_restriction
 from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import (
@@ -30,22 +28,14 @@ from discordbot.typings.models import (
 )
 from discordbot.utils.model_pricing import TokenPricing
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
-from discordbot.cogs.gen_reply.answer import (
-    AnswerTurn,
-    count_media_parts,
-    apply_anthropic_cache_control,
-)
+from discordbot.cogs.gen_reply.answer import count_media_parts, apply_anthropic_cache_control
 from discordbot.services.memory.store import user_scope, server_scope
 from discordbot.cogs.gen_reply.context import ReplyContext, render_turn_context_block
 from discordbot.cogs.gen_reply.prompts import COOLDOWN_INSTRUCTION
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.services.memory.writer import MemoryWriterAI, RawMemoryDraft, MemoryObservation
 from discordbot.services.memory.prompts import PHASE1_EVALUATOR_PROMPT
-from discordbot.cogs.gen_reply.streaming import (
-    MEMORY_PENDING_NOTE,
-    ResponseStreamer,
-    IncompleteAnswerError,
-)
+from discordbot.cogs.gen_reply.streaming import MEMORY_PENDING_NOTE, IncompleteAnswerError
 from discordbot.cogs.gen_reply.generation import ImageGenerator, VoiceGenerator
 from discordbot.cogs.gen_reply.status_marks import YOUTUBE_EMOJI
 from discordbot.cogs.gen_reply.feedback_store import load_reply_turn
@@ -73,8 +63,6 @@ from tests.helpers.reply_fakes import (
     _mid_stream_unavailable,
     _assert_runtime_time_context,
 )
-from tests.helpers.link_sources import hosting_off_planner
-from tests.helpers.ask_interaction import ASKER_ID, GUILD_ID, _toolkit, _interaction
 from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
@@ -431,52 +419,6 @@ async def test_a_memory_note_is_reviewed_under_its_scopes_own_prompt(
 
 
 @pytest.mark.parametrize(
-    ("context", "guild_id", "expected_source"),
-    [
-        (InteractionContextType.guild, GUILD_ID, f"source: guild {GUILD_ID}"),
-        (InteractionContextType.bot_dm, None, "source: dm"),
-    ],
-)
-def test_an_ask_turn_stamps_its_memory_with_where_it_happens(
-    monkeypatch: pytest.MonkeyPatch,
-    context: InteractionContextType,
-    guild_id: int | None,
-    expected_source: str,
-) -> None:
-    """The read and the write must name the same compartment, or memory goes in and never out.
-
-    `Message.guild` is None here whatever the interaction says, so a source stamp taken from
-    the message would file a server turn's `source_only` observations under `dm/` while the next
-    turn in the same server read only `global` and that guild's own.
-    """
-    scheduled: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        "discordbot.cogs.gen_reply.answer.schedule_memory_update",
-        lambda **kwargs: scheduled.append(kwargs),
-    )
-    interaction = _interaction(guild_id=guild_id, context=context)
-    surface = TurnSurface.for_interaction(interaction=interaction, question="在幹嘛")
-    turn = AnswerTurn(
-        config=LLMConfig.model_construct(),
-        media_delivery=hosting_off_planner(),
-        toolkit=_toolkit(interaction=interaction),
-        surface=surface,
-    )
-
-    turn._schedule_memory_updates(
-        context=ReplyContext(),
-        full_reply="好",
-        streamer=ResponseStreamer(
-            message=surface.message, surface=surface, media_delivery=hosting_off_planner()
-        ),
-    )
-
-    assert [update["subject"] for update in scheduled] == [
-        f"target_user_id: {ASKER_ID}\n{expected_source}"
-    ]
-
-
-@pytest.mark.parametrize(
     ("failure", "expected_trace"),
     [
         (make_forbidden(message="Missing Access", code=50001), False),
@@ -487,15 +429,10 @@ def test_an_ask_turn_stamps_its_memory_with_where_it_happens(
 async def test_media_persona_reply_drops_forbidden_trace_and_keeps_not_found_trace(
     monkeypatch: pytest.MonkeyPatch, failure: Exception, expected_trace: bool
 ) -> None:
-    """Media persona failures drop 403 tracebacks while preserving `/ask` 404 traces at `warn`."""
-    interaction = _interaction()
-    surface = TurnSurface.for_interaction(interaction=interaction, question="畫一隻貓")
-    turn = AnswerTurn(
-        config=LLMConfig.model_construct(),
-        media_delivery=hosting_off_planner(),
-        toolkit=_toolkit(interaction=interaction),
-        surface=surface,
-    )
+    """Media persona failures drop 403 tracebacks while preserving 404 traces at `warn`."""
+    cog = _cog()
+    message = as_message(fake=FakeMessage(content="畫一隻貓"))
+    turn = _answer(cog=cog, message=message)
     warns = capture_logs(monkeypatch=monkeypatch, level="warn")
 
     async def failing_context() -> ReplyContext:
@@ -1208,7 +1145,7 @@ async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_a
     assert await get_active_restriction(user_id=55) is None
 
 
-@pytest.mark.parametrize("surface_kind", ["public_guild", "private_guild", "dm", "ask"])
+@pytest.mark.parametrize("surface_kind", ["public_guild", "private_guild", "dm"])
 async def test_server_memory_only_turn_gates_pending_note_and_report_by_channel_eligibility(
     monkeypatch: pytest.MonkeyPatch, surface_kind: str
 ) -> None:
@@ -1227,30 +1164,17 @@ async def test_server_memory_only_turn_gates_pending_note_and_report_by_channel_
         ]
     ]
 
-    if surface_kind == "ask":
-        interaction = _interaction(guild_id=GUILD_ID, context=InteractionContextType.guild)
-        await interaction.response.defer()
-        surface = TurnSurface.for_interaction(interaction=interaction, question="記下來")
-        turn = AnswerTurn(
-            config=cog.config,
-            media_delivery=cog.media_delivery,
-            toolkit=cog.toolkit,
-            surface=surface,
+    message = FakeMessage(content="<@999> 記下來", author=FakeAuthor(user_id=77))
+    if surface_kind == "dm":
+        message.guild = None
+    elif surface_kind == "private_guild":
+        monkeypatch.setattr(
+            "discordbot.cogs.gen_reply.answer.channel_is_public", lambda **_: False
         )
-        await turn.stream_answer(system_prompt="SYS", context=ReplyContext())
-        reply_content = str(interaction.edits[-1]["content"])
-    else:
-        message = FakeMessage(content="<@999> 記下來", author=FakeAuthor(user_id=77))
-        if surface_kind == "dm":
-            message.guild = None
-        elif surface_kind == "private_guild":
-            monkeypatch.setattr(
-                "discordbot.cogs.gen_reply.answer.channel_is_public", lambda **_: False
-            )
-        await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
-            system_prompt="SYS", context=ReplyContext()
-        )
-        reply_content = message.replies[0].content or ""
+    await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+        system_prompt="SYS", context=ReplyContext()
+    )
+    reply_content = message.replies[0].content or ""
 
     expected_server = surface_kind == "public_guild"
     assert (MEMORY_PENDING_NOTE in reply_content) is expected_server

@@ -153,7 +153,7 @@ async def list_user_schedules(
     """Returns schedules owned by `user_id` filtered to `statuses` and optional compartment.
 
     Outside 1:1 DMs (`include_all_compartments=False`), guild turns see only schedules belonging to
-    that guild and guildless non-DM turns (`guild_id is None`, such as group-DM `/ask`) see none.
+    that guild and guildless non-DM turns (`guild_id is None`) see none.
 
     Args:
         user_id (int): Discord user ID whose schedules to read.

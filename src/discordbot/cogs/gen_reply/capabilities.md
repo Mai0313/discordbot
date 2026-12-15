@@ -2,15 +2,15 @@
 
 ## Talking to me
 
-Mention me in a server (plain replies without a typed mention do not trigger me) or DM me to chat, summarize recent messages, read attached images or files, or search the web. Where I am not a member (other servers, group DMs, or DMs with others), use `/ask` for a standalone turn with an optional file (personal memory applies; stops before Discord's 15-minute timeout). My AI features are an experimental research project and will stay free to use now and in the future.
+Mention me in a server (plain replies without a typed mention do not trigger me) or DM me to chat, summarize recent messages, read attached images or files, or search the web. My AI features are an experimental research project and will stay free to use now and in the future.
 
 In plain language, I produce media when the moment calls for it: speak a line aloud, draw one or more images, write and record a short song, or generate a short video from text or attached images. Attach an image or a video (or reply to one) to edit it.
 
 I learn personal preferences and server community memory (📖 shows recalled memory); ask me to remember (personal or public-channel server notes) or forget wrong items (✏️ or 🩹 marks updates). Partial stops (filter or token limit) keep written text and note why.
 
-In normal server mentions or DMs (not `/ask`), ask me in plain language to set one-time or recurring reminders and tasks in `Asia/Taipei` time (up to 3 active per user; minimum 1-hour interval; pause, resume, modify, or delete your own schedules anytime; ⏰ marks schedule updates).
+In server mentions or DMs, ask me in plain language to set one-time or recurring reminders and tasks in `Asia/Taipei` time (up to 3 active per user; minimum 1-hour interval; pause, resume, modify, or delete your own schedules anytime; ⏰ marks schedule updates).
 
-Replies include 👍 and 👎 feedback buttons (👎 takes an optional private reason). Normal server and DM text replies (not `/ask`, image, or video) also carry 🔄 to regenerate the answer in place.
+Replies include 👍 and 👎 feedback buttons (👎 takes an optional private reason). Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to regenerate the answer in place.
 
 Operator-banned accounts get a refusal notice instead of AI replies or feedback; only the operator can lift a ban. Spam, disruption, or button abuse can trigger a temporary AI cooldown with a cooldown notice.
 
@@ -80,4 +80,4 @@ No feedback command exists and I cannot forward messages; check my Discord profi
 
 ## Adding me somewhere
 
-Use my profile's Add App button or <https://discord.com/oauth2/authorize?client_id=1134904996178182225> to add me to a server (Manage Server) or your personal account (yours only, works anywhere). Personal installs carry slash commands only (use `/ask` to chat); mentions, link expansion, `/deep_research`, `/memory server show`, `/memory server catchup`, and `/settings` need me in the server.
+Use my profile's Add App button or <https://discord.com/oauth2/authorize?client_id=1134904996178182225> to add me to a server (Manage Server) or your personal account (yours only, works anywhere). Personal installs carry slash commands only; mentions, link expansion, `/deep_research`, `/memory server show`, `/memory server catchup`, and `/settings` need me in the server.

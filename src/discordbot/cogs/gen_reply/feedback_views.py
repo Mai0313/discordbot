@@ -1,8 +1,8 @@
 """Persistent thumbs-up / thumbs-down feedback buttons and ephemeral downvote reason picker.
 
 `ReplyFeedbackView` is registered once on the bot at startup with fixed `custom_id`s so buttons on
-replies keep working across restarts and in `/ask` contexts. All SQLite writes run only after the
-interaction has been acknowledged.
+replies keep working across restarts. All SQLite writes run only after the interaction has been
+acknowledged.
 """
 
 from typing import ClassVar

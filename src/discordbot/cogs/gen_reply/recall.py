@@ -57,10 +57,6 @@ def build_recall_context(
 ) -> RecallContext:
     """Returns the memory-read context for one turn from the surface's location and DM status.
 
-    `guild_id` and `is_direct_message` come from `TurnSurface` rather than `message`, whose
-    synthesized `/ask` form carries `guild=None` and a `PartialMessageable` channel in servers,
-    group DMs, and 1:1 DMs alike.
-
     Args:
         author_id (int): Discord user id of the user being replied to.
         guild_id (int | None): Guild id where the conversation happens, or None outside guilds.

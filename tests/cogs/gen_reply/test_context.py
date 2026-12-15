@@ -740,7 +740,7 @@ async def test_anchored_history_persists_payload_capped_ids_and_snaps_on_overflo
 
 
 async def test_empty_history_and_older_regen_do_not_clobber_or_rewind_anchor() -> None:
-    """`/ask` empty history leaves the channel anchor intact and older `regen` never rewinds it."""
+    """Empty history leaves the channel anchor intact and older `regen` never rewinds it."""
     cog = _cog(bot_user_id=BOT_ID)
     older = _said(content="older", author_id=1, minutes=0)
     newer = _said(content="newer", author_id=1, minutes=1)
@@ -754,7 +754,7 @@ async def test_empty_history_and_older_regen_do_not_clobber_or_rewind_anchor() -
     assert pinned is not None
     assert pinned.anchor_message_id == newer.id
 
-    # Empty history (e.g. /ask) returns [] without clearing or modifying the anchor.
+    # Empty history returns [] without clearing or modifying the anchor.
     assert (
         await _context_builder(cog=cog, message=as_message(fake=cur)).render_history(
             hist_messages=[]
@@ -796,7 +796,7 @@ async def test_context_build_tracks_history_message_count_and_anchor_reuse() -> 
             recall_picks=picks,
         )
 
-    empty_ctx = await _build_with(raw=[], current=FakeMessage(content="ask"))
+    empty_ctx = await _build_with(raw=[], current=FakeMessage(content="empty"))
     assert empty_ctx.history_message_count == 0
     assert empty_ctx.anchor_reused is None
 

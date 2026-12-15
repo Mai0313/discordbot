@@ -19,7 +19,7 @@ from discordbot.typings.models import AnswerToolName, SlowModelSettings, Runtime
 from discordbot.utils.llm_errors import HIGH_DEMAND_ERROR_NOTICE, extract_friendly_error
 from discordbot.utils.preview_editor import CadencePreviewEditor
 from discordbot.cogs.gen_reply.context import ReplyContext
-from discordbot.cogs.gen_reply.surface import WINDOW_EXPIRED_NOTICE, TurnSurface
+from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.streaming import (
     ResponseStreamer,
     AnswerStreamError,
@@ -43,9 +43,7 @@ from tests.helpers.reply_fakes import (
     _recorded,
     _streamer,
     _config_stub,
-    _expiring_surface,
 )
-from tests.helpers.link_sources import hosting_off_planner
 from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
@@ -232,73 +230,6 @@ async def test_complete_responses_answer_raises_on_non_completed_status(
     assert warnings[0]["reasoning_chars"] == len("partial thought")
 
 
-async def test_complete_responses_answer_honors_ask_delivery_window() -> None:
-    """An `/ask` non-streaming Responses call expiring its delivery budget raises `WINDOW_EXPIRED_NOTICE`."""
-    message = FakeMessage()
-    typed = as_message(fake=message)
-    streamer = ResponseStreamer(
-        message=typed,
-        surface=_expiring_surface(message=typed, seconds_left=0.05),
-        media_delivery=hosting_off_planner(),
-        streaming=False,
-    )
-
-    async def slow_fetch() -> Response:
-        await asyncio.sleep(5)
-        return _responses_result()
-
-    with pytest.raises(TimeoutError) as raised:
-        await asyncio.wait_for(
-            complete_responses_answer(streamer=streamer, fetch=slow_fetch), timeout=5
-        )
-
-    assert str(raised.value) == WINDOW_EXPIRED_NOTICE
-
-
-async def test_complete_responses_answer_own_timeout_is_not_blamed_on_ask_window() -> None:
-    """A provider timeout inside a healthy `/ask` window keeps its own error."""
-    message = FakeMessage()
-    typed = as_message(fake=message)
-    streamer = ResponseStreamer(
-        message=typed,
-        surface=_expiring_surface(message=typed, seconds_left=300),
-        media_delivery=hosting_off_planner(),
-        streaming=False,
-    )
-
-    async def timing_out_fetch() -> Response:
-        raise TimeoutError
-
-    with pytest.raises(TimeoutError) as raised:
-        await complete_responses_answer(streamer=streamer, fetch=timing_out_fetch)
-
-    assert str(raised.value) != WINDOW_EXPIRED_NOTICE
-
-
-async def test_complete_interactions_answer_honors_ask_delivery_window() -> None:
-    """An `/ask` non-streaming Interactions call expiring its delivery budget raises `WINDOW_EXPIRED_NOTICE`."""
-    message = FakeMessage()
-    typed = as_message(fake=message)
-    streamer = ResponseStreamer(
-        message=typed,
-        surface=_expiring_surface(message=typed, seconds_left=0.05),
-        media_delivery=hosting_off_planner(),
-        backend="interactions",
-        streaming=False,
-    )
-
-    async def slow_fetch() -> object:
-        await asyncio.sleep(5)
-        return SimpleNamespace(status="completed", output_text="late")
-
-    with pytest.raises(TimeoutError) as raised:
-        await asyncio.wait_for(
-            complete_interactions_answer(streamer=streamer, fetch=slow_fetch), timeout=5
-        )
-
-    assert str(raised.value) == WINDOW_EXPIRED_NOTICE
-
-
 async def test_complete_interactions_answer_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fetches a non-streaming Interactions answer and extracts text, reasoning, usage, and tool use."""
     logged = capture_logs(monkeypatch=monkeypatch, level="info")
@@ -459,7 +390,7 @@ async def test_complete_interactions_answer_keeps_completed_reply_despite_diagno
 async def test_create_interactions_answer_bounds_stalled_gateway_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stalled direct-to-Google non-streaming call times out even without an `/ask` deadline."""
+    """A stalled direct-to-Google non-streaming call times out via `INTERACTIONS_ANSWER_TIMEOUT_SECONDS`."""
     monkeypatch.setattr(non_streaming_module, "INTERACTIONS_ANSWER_TIMEOUT_SECONDS", 0.05)
 
     class _StalledInteractions:
@@ -482,12 +413,10 @@ async def test_create_interactions_answer_bounds_stalled_gateway_call(
             effort="medium",
         )
 
-    with pytest.raises(TimeoutError) as raised:
+    with pytest.raises(TimeoutError):
         await asyncio.wait_for(
             complete_interactions_answer(streamer=streamer, fetch=fetch), timeout=5
         )
-
-    assert str(raised.value) != WINDOW_EXPIRED_NOTICE
 
 
 async def test_complete_interactions_answer_raises_incomplete_on_non_completed_status(

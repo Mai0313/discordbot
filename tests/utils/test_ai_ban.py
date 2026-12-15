@@ -764,7 +764,7 @@ async def test_record_access_denial_swallows_sqlite_error_and_warns(
 
     result = await record_access_denial(
         restriction="ban",
-        surface="ask",
+        surface="deep_research",
         user_id=803,
         channel_id=22,
         notice_sent="public",
@@ -818,7 +818,7 @@ async def test_reject_restricted_slash_interaction_acks_before_recording_and_sur
         interaction=as_interaction(fake=first),
         config=cfg,
         log_event="test blocked",
-        surface="ask",
+        surface="deep_research",
         content="secret prompt",
     )
     assert blocked is True
@@ -855,7 +855,7 @@ async def test_reject_restricted_slash_interaction_acks_before_recording_and_sur
         interaction=as_interaction(fake=second),
         config=cfg,
         log_event="test blocked",
-        surface="ask",
+        surface="deep_research",
         content="second prompt",
     )
     assert blocked_again is True
@@ -917,7 +917,7 @@ async def test_access_denial_and_button_spam_upsert_reply_user_global_profile() 
         interaction=as_interaction(fake=slash_interaction),
         config=LLMConfig.model_construct(banned_user_notice="blocked"),
         log_event="test blocked",
-        surface="ask",
+        surface="deep_research",
     )
     assert blocked is True
 

@@ -16,7 +16,6 @@ from discordbot.typings.media import INLINE_IMAGE_FILENAME, INLINE_VIDEO_FILENAM
 from discordbot.cogs.gen_reply import streaming as streaming_module
 from discordbot.cogs.gen_reply.context import ReplyContext
 from discordbot.cogs.gen_reply.prompts import IMAGE_PROMPT, VIDEO_PROMPT
-from discordbot.cogs.gen_reply.surface import WINDOW_EXPIRED_NOTICE
 from discordbot.typings.context_budgets import (
     MAX_VIDEO_REFERENCE_IMAGES,
     MEDIA_REFINE_HISTORY_LIMIT,
@@ -43,7 +42,6 @@ from tests.helpers.reply_fakes import (
     _png_bytes,
     _media_routes,
     _recorded_video,
-    _expiring_surface,
     _install_streamer,
     _ready_context_task,
     _mid_stream_unavailable,
@@ -536,79 +534,6 @@ async def test_handle_video_reply_single_image_sends_mime_no_aspect_ratio() -> N
     assert image_parts[0].get("mime_type", "").startswith("image/")
     assert "aspect_ratio" not in _recorded_video(cog).create_response_formats[0]
     assert _recorded_video(cog).create_configs[0] is None
-
-
-class _NeverFinishes:
-    """A generator whose render outlasts any window a `/ask` turn could give it."""
-
-    async def render(self, **kwargs: object) -> bytes:
-        """Sleeps far past the bound under test rather than returning."""
-        del kwargs
-        await asyncio.sleep(60)
-        return b""
-
-
-async def test_a_video_outliving_the_ask_window_says_so_instead_of_hanging() -> None:
-    """Out of surface before out of work, the route stops while it can still be heard.
-
-    The render is left running rather than made to fail: what is pinned here is that the route
-    gives up on it. A clip that lands after the interaction token dies is delivered into a 404,
-    and so is the notice that would have explained it, so the turn ends in silence under a
-    thinking state that never resolves.
-    """
-    cog = _cog()
-    cog.toolkit.__dict__["video_generator"] = _NeverFinishes()
-    message = as_message(fake=FakeMessage(content="拍一段影片", author=FakeAuthor(user_id=1)))
-
-    with pytest.raises(TimeoutError) as raised:
-        await _media_routes(
-            cog=cog, message=message, surface=_expiring_surface(message=message, seconds_left=0.05)
-        ).handle_video(user_prompt="video", context_task=_ready_context_task())
-
-    # The message is the whole point: a bare TimeoutError reaches the user as an empty code block.
-    assert str(raised.value) == WINDOW_EXPIRED_NOTICE
-
-
-async def test_an_image_outliving_the_ask_window_says_so_too() -> None:
-    """The IMAGE route shares the failure and the fix: its render carries no bound of its own."""
-    cog = _cog()
-    cog.toolkit.__dict__["image_generator"] = _NeverFinishes()
-    message = as_message(fake=FakeMessage(content="畫一隻貓", author=FakeAuthor(user_id=1)))
-
-    with pytest.raises(TimeoutError) as raised:
-        await _media_routes(
-            cog=cog, message=message, surface=_expiring_surface(message=message, seconds_left=0.05)
-        ).handle_image(user_prompt="draw a cat", context_task=_ready_context_task())
-
-    assert str(raised.value) == WINDOW_EXPIRED_NOTICE
-
-
-async def test_a_generators_own_timeout_is_not_blamed_on_the_ask_window() -> None:
-    """A slow provider inside a healthy window keeps its own failure, so the window is not blamed.
-
-    `VideoGenerator.render` bounds itself with `VIDEO_RENDER_TIMEOUT_SECONDS` and raises the very
-    same `TimeoutError`, which is why the route reads `expired()` rather than the exception type.
-    Reading the type instead would report every slow render as Discord having closed the command.
-    """
-    cog = _cog()
-
-    class _TimesOutOnItsOwn:
-        """A render that hits its own bound while the surface has plenty of time left."""
-
-        async def render(self, **kwargs: object) -> bytes:
-            """Fails the way `render` does past `VIDEO_RENDER_TIMEOUT_SECONDS`."""
-            del kwargs
-            raise TimeoutError
-
-    cog.toolkit.__dict__["video_generator"] = _TimesOutOnItsOwn()
-    message = as_message(fake=FakeMessage(content="拍一段影片", author=FakeAuthor(user_id=1)))
-
-    with pytest.raises(TimeoutError) as raised:
-        await _media_routes(
-            cog=cog, message=message, surface=_expiring_surface(message=message, seconds_left=300)
-        ).handle_video(user_prompt="video", context_task=_ready_context_task())
-
-    assert str(raised.value) != WINDOW_EXPIRED_NOTICE
 
 
 @pytest.mark.parametrize(

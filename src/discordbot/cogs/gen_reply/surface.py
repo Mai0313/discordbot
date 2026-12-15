@@ -1,7 +1,7 @@
-"""Discord surface abstraction separating gateway message replies from `/ask` interactions.
+"""Discord surface abstraction separating gateway message replies from scheduled turns.
 
 `TurnSurface` encapsulates message sending, overflow follow-ups, history loading, reactions, and
-guild/DM identity across both paths. Progress reactions are no-ops on `/ask` and scheduled turns.
+guild/DM identity across both paths. Progress reactions are no-ops on scheduled turns.
 `send_or_unparented` handles the deleted-target fallback, accepting fresh-file factories or
 rewinding seekable `nextcord.File` payloads on retry.
 """
@@ -11,28 +11,14 @@ from datetime import datetime
 from collections.abc import Callable
 
 import logfire
-from nextcord import (
-    File,
-    Embed,
-    Message,
-    DMChannel,
-    ClientUser,
-    Interaction,
-    HTTPException,
-    AllowedMentions,
-)
-from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
+from nextcord import File, Embed, Message, DMChannel, ClientUser, HTTPException, AllowedMentions
+from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from nextcord.ui import View
-from nextcord.ext import commands
-from nextcord.enums import InteractionContextType
-from nextcord.utils import utcnow
 
 from discordbot.utils.reactions import ReactionStatusChain, update_reaction
-from discordbot.typings.timeouts import INTERACTION_DELIVERY_MARGIN_SECONDS
 from discordbot.utils.discord_errors import is_reply_target_gone
-from discordbot.cogs.gen_reply.ask_message import build_ask_message
 
-TurnSurfaceKind = Literal["gateway", "ask", "scheduled"]
+TurnSurfaceKind = Literal["gateway", "scheduled"]
 
 
 class ScheduledTurnTrigger(BaseModel):
@@ -55,17 +41,6 @@ class ScheduledTurnTrigger(BaseModel):
             "briefly note the delay."
         ),
     )
-
-
-# Discord caps user-installed app follow-up POSTs at 5 per interaction outside bot guilds;
-# editing the original response or existing follow-ups is uncapped.
-INTERACTION_FOLLOWUP_LIMIT = 5
-
-# Explicit message for /ask TimeoutError so extract_friendly_error avoids an empty code block.
-WINDOW_EXPIRED_NOTICE = (
-    "This took longer than Discord keeps a slash command open, "
-    "so there was nowhere left to deliver it."
-)
 
 
 def _payload(  # noqa: PLR0913 -- mirrors Discord send/edit payload fields
@@ -96,11 +71,8 @@ class TurnSurface(BaseModel):
     message: SkipValidation[Message] = Field(
         ...,
         description=(
-            "The turn's source message, real on the gateway path and synthesized on `/ask`."
+            "The turn's source message, real on gateway turns and synthesized on scheduled turns."
         ),
-    )
-    interaction: SkipValidation[Interaction[commands.Bot] | None] = Field(
-        default=None, description="The `/ask` invocation, or None for a gateway message."
     )
     guild_id: int | None = Field(
         default=None,
@@ -116,10 +88,6 @@ class TurnSurface(BaseModel):
         description="Scheduled-task metadata when this turn was triggered by the background scheduler.",
     )
 
-    # First /ask send edits the deferred response; later sends consume follow-up slots.
-    _original_consumed: bool = PrivateAttr(default=False)
-    _followups_spent: int = PrivateAttr(default=0)
-
     @property
     def is_scheduled(self) -> bool:
         """Returns whether this turn was triggered by the background scheduler."""
@@ -127,41 +95,10 @@ class TurnSurface(BaseModel):
 
     @property
     def kind(self) -> TurnSurfaceKind:
-        """Returns the normalized surface category (`gateway`, `ask`, or `scheduled`)."""
-        if self.interaction is not None:
-            return "ask"
+        """Returns the normalized surface category (`gateway` or `scheduled`)."""
         if self.scheduled_trigger is not None:
             return "scheduled"
         return "gateway"
-
-    def answer_capacity(self, has_landed_reply: bool) -> int | None:
-        """Returns how many messages one answer may occupy on this surface, or None when unbounded.
-
-        Counts the remaining interaction follow-up POSTs plus one for the original response when it
-        has not been consumed yet or when `has_landed_reply` is already occupying it.
-
-        Args:
-            has_landed_reply (bool): Whether the current answer has already created its parent
-                reply message.
-        """
-        if self.interaction is None:
-            return None
-        remaining = max(0, INTERACTION_FOLLOWUP_LIMIT - self._followups_spent)
-        if has_landed_reply or not self._original_consumed:
-            return remaining + 1
-        return remaining
-
-    def delivery_budget_seconds(self) -> float | None:
-        """Returns seconds remaining to produce a deliverable before the surface expires, or None.
-
-        Returns None on the gateway path. On `/ask`, returns time until `interaction.expires_at`
-        minus `INTERACTION_DELIVERY_MARGIN_SECONDS`, clamped to `0.0`. Assumes the interaction is
-        deferred.
-        """
-        if self.interaction is None:
-            return None
-        remaining = (self.interaction.expires_at - utcnow()).total_seconds()
-        return max(0.0, remaining - INTERACTION_DELIVERY_MARGIN_SECONDS)
 
     @classmethod
     def for_message(cls, message: Message) -> "TurnSurface":
@@ -174,29 +111,6 @@ class TurnSurface(BaseModel):
             message=message,
             guild_id=message.guild.id if message.guild else None,
             is_direct_message=message.guild is None and isinstance(message.channel, DMChannel),
-        )
-
-    @classmethod
-    def for_interaction(
-        cls, interaction: Interaction[commands.Bot], question: str
-    ) -> "TurnSurface":
-        """Returns an `/ask` `TurnSurface` backed by `interaction` and a synthesized source message.
-
-        Only `InteractionContextType.bot_dm` counts as a 1:1 DM; `private_channel` also covers
-        group DMs and other users' DMs, which share the same `PartialMessageable` channel type.
-
-        Args:
-            interaction (Interaction[commands.Bot]): Deferred `/ask` slash-command interaction.
-            question (str): User prompt text passed to `/ask`.
-
-        Raises:
-            RuntimeError: `interaction` has no channel or no user.
-        """
-        return cls(
-            message=build_ask_message(interaction=interaction, question=question),
-            interaction=interaction,
-            guild_id=interaction.guild_id,
-            is_direct_message=interaction.context is InteractionContextType.bot_dm,
         )
 
     @classmethod
@@ -239,7 +153,7 @@ class TurnSurface(BaseModel):
         allowed_mentions: AllowedMentions | None = None,
         view: View | None = None,
     ) -> Message:
-        """Returns the sent message, replying on gateway, posting unparented on scheduled, or editing/following up on `/ask`.
+        """Returns the sent message, replying on gateway or posting unparented on scheduled turns.
 
         Args:
             content (str | None): Message text content.
@@ -259,15 +173,7 @@ class TurnSurface(BaseModel):
         )
         if self.is_scheduled:
             return await self.message.channel.send(**payload)
-        if self.interaction is None:
-            return await self.message.reply(**payload)
-        if not self._original_consumed:
-            sent = await self.interaction.edit_original_message(**payload)
-            self._original_consumed = True
-            return sent
-        sent = await self.interaction.followup.send(**payload, wait=True)
-        self._followups_spent += 1
-        return sent
+        return await self.message.reply(**payload)
 
     async def send_unparented(  # noqa: PLR0913 -- mirrors Discord send fields
         self,
@@ -279,8 +185,6 @@ class TurnSurface(BaseModel):
         view: View | None = None,
     ) -> Message:
         """Returns a message sent to the channel without a reply reference when the source was deleted.
-
-        On `/ask`, delegates to `send`.
 
         Args:
             content (str | None): Message text content.
@@ -298,8 +202,6 @@ class TurnSurface(BaseModel):
             allowed_mentions=self._effective_allowed_mentions(allowed_mentions=allowed_mentions),
             view=view,
         )
-        if self.interaction is not None:
-            return await self.send(**payload)
         return await self.message.channel.send(**payload)
 
     async def send_or_unparented(  # noqa: PLR0913 -- mirrors Discord send fields plus fallback log
@@ -337,7 +239,7 @@ class TurnSurface(BaseModel):
                 view=view,
             )
         except HTTPException as exc:
-            if self.interaction is not None or not is_reply_target_gone(error=exc):
+            if not is_reply_target_gone(error=exc):
                 raise
             if unparented_log:
                 logfire.info(unparented_log, message_id=self.message.id)
@@ -359,9 +261,6 @@ class TurnSurface(BaseModel):
     ) -> Message:
         """Returns the message sent as the next overflow chunk after `previous`.
 
-        Replies to `previous` on the gateway path, and sends an interaction follow-up on `/ask`
-        where `previous.channel` is a `PartialMessageable` the bot cannot post into directly.
-
         Args:
             previous (Message): Preceding chunk's message.
             content (str): Text content for this overflow chunk.
@@ -376,22 +275,14 @@ class TurnSurface(BaseModel):
             allowed_mentions=self._effective_allowed_mentions(allowed_mentions=allowed_mentions),
             view=view,
         )
-        if self.interaction is None:
-            return await previous.reply(**payload)
-        sent = await self.interaction.followup.send(**payload, wait=True)
-        self._followups_spent += 1
-        return sent
+        return await previous.reply(**payload)
 
     async def fetch_history(self, limit: int) -> list[Message]:
         """Returns up to `limit` conversation messages before this turn, oldest first.
 
-        Reads channel history on the gateway path, and returns an empty list on `/ask`.
-
         Args:
             limit (int): Maximum number of historical messages to return.
         """
-        if self.interaction is not None:
-            return []
         # Fetch newest first and reverse: oldest_first=True reverses each 100-message page.
         history = [m async for m in self.message.channel.history(limit=limit, before=self.message)]
         history.reverse()
@@ -410,7 +301,7 @@ class TurnSurface(BaseModel):
     async def mark(self, emoji: str) -> None:
         """Adds a status or provenance reaction `emoji` to `message` on the gateway path.
 
-        No-op on `/ask` and scheduled turns, where the synthesized message does not exist on Discord.
+        No-op on scheduled turns, where the synthesized message does not exist on Discord.
 
         Args:
             emoji (str): Reaction emoji to add.

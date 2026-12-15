@@ -17,7 +17,6 @@ from openai.types.shared.reasoning_effort import ReasoningEffort
 from discordbot.utils.llm import output_text_or_empty
 from discordbot.typings.models import AnswerToolName
 from discordbot.typings.timeouts import INTERACTIONS_ANSWER_TIMEOUT_SECONDS
-from discordbot.cogs.gen_reply.surface import WINDOW_EXPIRED_NOTICE
 from discordbot.cogs.gen_reply.streaming import (
     ResponseStreamer,
     AnswerStreamError,
@@ -76,22 +75,6 @@ type ResponsesAnswerFetcher = Callable[[], Awaitable[Response]]
 type InteractionsAnswerFetcher = Callable[[], Awaitable[object]]
 
 
-async def _run_within_delivery_window[T](
-    streamer: ResponseStreamer, fetch: Callable[[], Awaitable[T]]
-) -> T:
-    """Awaits `fetch` inside the `/ask` delivery window when `streamer.carries_turn_notices`."""
-    window = asyncio.timeout(
-        delay=streamer.surface.delivery_budget_seconds() if streamer.carries_turn_notices else None
-    )
-    try:
-        async with window:
-            return await fetch()
-    except Exception as exc:
-        if window.expired():
-            raise TimeoutError(WINDOW_EXPIRED_NOTICE) from exc
-        raise
-
-
 def _responses_reasoning_summary(responses: Response) -> str:
     """Returns concatenated reasoning-summary text across reasoning items in `responses.output`."""
     return "".join(
@@ -132,20 +115,17 @@ async def complete_responses_answer(
 ) -> str:
     """Returns the finalized reply text after fetching one non-streaming Responses API answer.
 
-    Runs `fetch` inside `streamer.surface.delivery_budget_seconds()` when
-    `streamer.carries_turn_notices` is True; `finalize_reply` runs outside that window without
-    starting any live preview editor.
+    Finalizes `streamer` without starting any live preview editor.
 
     Args:
         streamer (ResponseStreamer): Streamer that finalizes the reply onto Discord.
         fetch (ResponsesAnswerFetcher): Factory issuing `responses.create(..., stream=False)`.
 
     Raises:
-        TimeoutError: The `/ask` delivery window expired, carrying `WINDOW_EXPIRED_NOTICE`.
         AnswerStreamError: The response reported `status == "failed"`.
         IncompleteAnswerError: The response ended with a non-`"completed"` status.
     """
-    responses = await _run_within_delivery_window(streamer=streamer, fetch=fetch)
+    responses = await fetch()
     input_tokens = responses.usage.input_tokens if responses.usage is not None else 0
     output_tokens = responses.usage.output_tokens if responses.usage is not None else 0
     input_details = getattr(responses.usage, "input_tokens_details", None)
@@ -252,20 +232,17 @@ async def complete_interactions_answer(
 ) -> str:
     """Returns the finalized reply text after fetching one non-streaming Interactions API answer.
 
-    Runs `fetch` inside `streamer.surface.delivery_budget_seconds()` when
-    `streamer.carries_turn_notices` is True; `finalize_reply` runs outside that window without
-    starting any live preview editor.
+    Finalizes `streamer` without starting any live preview editor.
 
     Args:
         streamer (ResponseStreamer): Streamer that finalizes the reply onto Discord.
         fetch (InteractionsAnswerFetcher): Factory issuing `interactions.create(..., stream=False)`.
 
     Raises:
-        TimeoutError: The `/ask` delivery window expired, carrying `WINDOW_EXPIRED_NOTICE`.
         APIError: A non-completed interaction carried an error entry in `errors`.
         IncompleteAnswerError: The interaction ended with a non-`"completed"` status and no errors.
     """
-    raw = await _run_within_delivery_window(streamer=streamer, fetch=fetch)
+    raw = await fetch()
     interaction = cast("_AnswerInteractionResult", raw)
     usage = interaction.usage
     input_tokens = (usage.total_input_tokens or 0) if usage is not None else 0
