@@ -11,7 +11,16 @@ from functools import cached_property
 
 from openai import AsyncOpenAI
 import logfire
-from nextcord import File, Embed, Message, NotFound, Forbidden, HTTPException, AllowedMentions
+from nextcord import (
+    File,
+    Embed,
+    Message,
+    NotFound,
+    Forbidden,
+    HTTPException,
+    AllowedMentions,
+    ClientException,
+)
 from nextcord.ext import tasks, commands
 
 from discordbot.typings.llm import LLMConfig
@@ -32,7 +41,12 @@ from discordbot.utils.asyncio_locks import spawn_tracked
 from discordbot.utils.model_pricing import MODEL_INFO_REFRESH_MINUTES, refresh_model_info
 from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.cogs.gen_reply.regen import ReplyRegenerator
-from discordbot.utils.discord_embeds import embed_spacer_payload
+from discordbot.utils.discord_embeds import (
+    DISCORD_MESSAGE_LIMIT,
+    embed_spacer_url,
+    clip_to_utf16_limit,
+    embed_spacer_payload,
+)
 from discordbot.utils.discord_errors import is_reply_target_gone, report_discord_failure
 from discordbot.utils.media_delivery import MediaDeliveryPlanner, build_media_delivery_planner
 from discordbot.cogs.gen_reply.answer import RegenOptions
@@ -80,6 +94,20 @@ def _message_log_fields(surface: TurnSurface) -> _MessageLogFields:
         "guild_id": surface.guild_id,
         "guild_name": guild.name if guild else None,
     }
+
+
+def _failure_embed_as_text(embed: Embed) -> str:
+    """Formats `embed`'s title, description, and footer as clipped plain text for 403 fallback."""
+    parts: list[str] = []
+    if embed.title:
+        parts.append(f"**{embed.title}**")
+    if embed.description:
+        parts.append(embed.description)
+    if embed.footer and embed.footer.text:
+        parts.append(f"-# {embed.footer.text}")
+    return clip_to_utf16_limit(
+        text="\n".join(parts) or "Something went wrong", limit=DISCORD_MESSAGE_LIMIT, notice="…"
+    )
 
 
 class ReplyGeneratorCogs(commands.Cog):
@@ -210,22 +238,81 @@ class ReplyGeneratorCogs(commands.Cog):
             )
 
     async def _deliver_failure_notice(self, surface: TurnSurface, error_embed: Embed) -> None:
-        """Delivers `error_embed` onto the in-progress answer message or as a fresh surface reply."""
+        """Delivers `error_embed` onto the in-progress answer message or as a fresh surface reply.
+
+        Falls back from spacer-attached embed to a plain embed (without `attachment://...` spacer)
+        and finally to plain text when Discord refuses a send with `Forbidden`.
+        """
         streamer = current_answer_streamer.get()
         if streamer is not None and await streamer.land_failure(embed=error_embed):
             return
         message = surface.message
+        unparented_log = "Source message deleted before failure notice; sending unparented"
+        used_spacer = False
 
         def _spacer_files() -> list[File] | None:
-            return embed_spacer_payload(embeds=[error_embed], is_edit=False, target=message).get(
-                "files"
-            )
+            nonlocal used_spacer
+            try:
+                files = embed_spacer_payload(
+                    embeds=[error_embed], is_edit=False, target=message
+                ).get("files")
+            except ClientException:
+                files = embed_spacer_payload(embeds=[error_embed], is_edit=False, target=None).get(
+                    "files"
+                )
+            used_spacer = bool(files)
+            return files
 
-        await surface.send_or_unparented(
-            embed=error_embed,
-            files=_spacer_files,
-            unparented_log="Source message deleted before failure notice; sending unparented",
+        try:
+            await surface.send_or_unparented(
+                embed=error_embed, files=_spacer_files, unparented_log=unparented_log
+            )
+            return
+        except Forbidden as exc:
+            if used_spacer:
+                report_discord_failure(
+                    error=exc,
+                    forbidden_message=(
+                        "Failure notice embed with spacer refused; retrying without spacer"
+                    ),
+                    other_message="Failed to send failure notice embed with spacer",
+                    message_id=message.id,
+                    channel_id=message.channel.id,
+                    guild_id=surface.guild_id,
+                )
+                if error_embed.image and error_embed.image.url == embed_spacer_url():
+                    error_embed.set_image(url=None)
+                try:
+                    await surface.send_or_unparented(
+                        embed=error_embed, unparented_log=unparented_log
+                    )
+                    return
+                except Forbidden as embed_exc:
+                    embed_error = embed_exc
+            else:
+                embed_error = exc
+
+        report_discord_failure(
+            error=embed_error,
+            forbidden_message="Failure notice embed refused; retrying as plain text",
+            other_message="Failed to send failure notice embed",
+            message_id=message.id,
+            channel_id=message.channel.id,
+            guild_id=surface.guild_id,
         )
+        try:
+            await surface.send_or_unparented(
+                content=_failure_embed_as_text(embed=error_embed), unparented_log=unparented_log
+            )
+        except Forbidden as text_exc:
+            report_discord_failure(
+                error=text_exc,
+                forbidden_message="Failure notice plain text refused; giving up",
+                other_message="Failed to send failure notice plain text",
+                message_id=message.id,
+                channel_id=message.channel.id,
+                guild_id=surface.guild_id,
+            )
 
     async def _record_turn_failure(  # noqa: PLR0913 -- maps turn context and failure details to reply_failure
         self,

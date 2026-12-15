@@ -11,6 +11,7 @@ import contextlib
 import httpx2
 from openai import APIError
 import pytest
+from nextcord import Embed, Thread, ClientException
 from sqlalchemy import select
 
 from discordbot.typings.llm import LLMConfig
@@ -19,8 +20,10 @@ from discordbot.cogs.gen_reply import cog as gen_reply_cog
 from discordbot.typings.models import SlowModelSettings, RouteClassification, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
 from discordbot.utils.sqlite_config import open_reply_session
+from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, utf16_length, embed_spacer_url
 from discordbot.cogs.gen_reply.context import ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.routing import RouteClassifier
+from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
 from discordbot.cogs.gen_reply.streaming import AnswerStreamError
 from discordbot.cogs.gen_reply.turn_state import (
@@ -714,3 +717,173 @@ async def test_run_turn_records_post_route_pre_dispatch_failure_with_model_none(
     assert row.error_message == "history fetch exploded"
     assert row.had_reasoning is False
     assert row.had_content is False
+
+
+async def test_deliver_failure_notice_retries_without_spacer_on_forbidden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the spacer-attached error embed gets 403, retries a plain embed without attachment://."""
+    cog = _cog()
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+    message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=20))
+    surface = TurnSurface.for_message(message=as_message(fake=message))
+    error_embed = Embed(title="Something went wrong", description="```\nboom\n```")
+    error_embed.set_footer(text="RuntimeError")
+
+    original_reply = message.reply
+    seen_spacer_flags: list[tuple[bool, str | None]] = []
+
+    async def _refuse_files(**kwargs: object) -> object:
+        embed = cast("Embed | None", kwargs.get("embed"))
+        has_files = bool(kwargs.get("files"))
+        image_url = embed.image.url if embed and embed.image else None
+        seen_spacer_flags.append((has_files, image_url))
+        if has_files:
+            raise make_forbidden()
+        return await original_reply(**cast("dict[str, Any]", kwargs))
+
+    monkeypatch.setattr(message, "reply", _refuse_files)
+
+    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
+
+    # order-contract: `_deliver_failure_notice` tries spacer embed first, then plain embed on 403.
+    assert seen_spacer_flags == [(True, embed_spacer_url()), (False, None)]
+    assert len(message.replies) == 1
+    delivered = message.replies[0]
+    assert delivered.embed is error_embed
+    assert delivered.files is None
+    assert not (delivered.embed.image and delivered.embed.image.url)
+    assert len(warned) == 1
+    _, fields = warned[0]
+    assert fields["message_id"] == message.id
+    assert fields["channel_id"] == message.channel.id
+    assert "_exc_info" not in fields
+
+
+async def test_deliver_failure_notice_falls_back_to_plain_text_when_embed_also_forbidden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falls back from spacer embed -> plain embed -> plain text when Discord refuses embeds."""
+    cog = _cog()
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+    message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=21))
+    surface = TurnSurface.for_message(message=as_message(fake=message))
+    error_embed = Embed(title="Something went wrong", description="```\nprovider down\n```")
+    error_embed.set_footer(text="APIError")
+
+    original_reply = message.reply
+    attempt_shapes: list[tuple[bool, bool, bool]] = []
+
+    async def _refuse_embeds(**kwargs: object) -> object:
+        has_files = bool(kwargs.get("files"))
+        has_embed = kwargs.get("embed") is not None
+        has_content = bool(kwargs.get("content"))
+        attempt_shapes.append((has_files, has_embed, has_content))
+        if has_embed:
+            raise make_forbidden()
+        return await original_reply(**cast("dict[str, Any]", kwargs))
+
+    monkeypatch.setattr(message, "reply", _refuse_embeds)
+
+    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
+
+    # order-contract: fallback ladder is strictly spacer embed -> plain embed -> plain text.
+    assert attempt_shapes == [(True, True, False), (False, True, False), (False, False, True)]
+    assert len(message.replies) == 1
+    delivered = message.replies[0]
+    assert delivered.embed is None
+    assert delivered.files is None
+    assert delivered.content is not None
+    assert "Something went wrong" in delivered.content
+    assert "provider down" in delivered.content
+    assert "APIError" in delivered.content
+    assert utf16_length(value=delivered.content) <= DISCORD_MESSAGE_LIMIT
+    assert len(warned) == 2
+    assert all("_exc_info" not in fields for _, fields in warned)
+
+
+async def test_deliver_failure_notice_skips_duplicate_embed_and_clips_long_plain_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When attach_files is already known false, 403 goes straight to clipped plain text."""
+    cog = _cog()
+    message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=22))
+    assert message.guild is not None
+    monkeypatch.setattr(message.guild, "me", SimpleNamespace(id=999), raising=False)
+    monkeypatch.setattr(
+        message.channel, "permissions_for", lambda _member: SimpleNamespace(attach_files=False)
+    )
+    surface = TurnSurface.for_message(message=as_message(fake=message))
+    error_embed = Embed(
+        title="Something went wrong", description="A" * (DISCORD_MESSAGE_LIMIT + 500)
+    )
+    error_embed.set_footer(text="RuntimeError")
+
+    original_reply = message.reply
+    attempt_shapes: list[tuple[bool, bool, bool]] = []
+
+    async def _refuse_embed(**kwargs: object) -> object:
+        attempt_shapes.append((
+            bool(kwargs.get("files")),
+            kwargs.get("embed") is not None,
+            bool(kwargs.get("content")),
+        ))
+        if kwargs.get("embed") is not None:
+            raise make_forbidden()
+        return await original_reply(**cast("dict[str, Any]", kwargs))
+
+    monkeypatch.setattr(message, "reply", _refuse_embed)
+
+    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
+
+    # order-contract: initial send already had no spacer, so 403 moves directly to plain text.
+    assert attempt_shapes == [(False, True, False), (False, False, True)]
+    assert len(message.replies) == 1
+    delivered_text = message.replies[0].content or ""
+    assert utf16_length(value=delivered_text) <= DISCORD_MESSAGE_LIMIT
+    assert delivered_text.endswith("…")
+
+
+async def test_deliver_failure_notice_swallows_forbidden_even_on_plain_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When even plain text gets 403, logs warn without traceback and returns cleanly."""
+    cog = _cog()
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+    message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=23))
+    message.reply_error = make_forbidden()
+    surface = TurnSurface.for_message(message=as_message(fake=message))
+    error_embed = Embed(title="Something went wrong", description="boom")
+
+    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
+
+    assert message.replies == []
+    assert len(warned) == 3
+    assert all(
+        fields["message_id"] == message.id and "_exc_info" not in fields for _, fields in warned
+    )
+
+
+async def test_deliver_failure_notice_survives_uncached_thread_client_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Uncached-parent `Thread` raising `ClientException` during spacer build still delivers."""
+    cog = _cog()
+    message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=24))
+    assert message.guild is not None
+    bot_member = SimpleNamespace(id=999)
+    monkeypatch.setattr(message.guild, "me", bot_member, raising=False)
+    thread = Thread.__new__(Thread)
+    monkeypatch.setattr(thread, "id", 555, raising=False)
+    monkeypatch.setattr(thread, "guild", message.guild, raising=False)
+    monkeypatch.setattr(thread, "parent_id", 444, raising=False)
+    with pytest.raises(ClientException, match="Parent channel not found"):
+        thread.permissions_for(cast("Any", bot_member))
+    message.channel = cast("Any", thread)
+    surface = TurnSurface.for_message(message=as_message(fake=message))
+    error_embed = Embed(title="Something went wrong", description="boom")
+
+    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
+
+    assert len(message.replies) == 1
+    assert message.replies[0].embed is error_embed
