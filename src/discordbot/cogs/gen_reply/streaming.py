@@ -195,14 +195,23 @@ class ResponseStreamer(BaseModel):
     model_display_name: str = Field(
         default="",
         description=(
-            "Optional display label shown in the Discord usage footer in place of `model_name` "
-            "(also hiding `model_effort`); pricing, logs, and `reply_turn` still read the real "
-            "`model_name` and `model_effort`."
+            "Optional display label shown in the Discord usage footer in place of `model_name`; "
+            "pricing, logs, and `reply_turn` still read the real `model_name`."
         ),
     )
     model_effort: str = Field(
         default="",
-        description="Route-decided reasoning effort shown next to the model in the footer.",
+        description=(
+            "Route-decided reasoning effort recorded in logs and optionally shown next to the "
+            "model label in the footer when `show_effort` is true."
+        ),
+    )
+    show_effort: bool = Field(
+        default=True,
+        description=(
+            "Whether to append `(<model_effort>)` to the visible model label in the Discord "
+            "usage footer; logs and `reply_turn` always record the real `model_effort`."
+        ),
     )
     backend: Literal["responses", "interactions"] = Field(
         default="responses",
@@ -588,14 +597,14 @@ class ResponseStreamer(BaseModel):
     async def finalize_reply(self) -> str:
         """Returns the finalized reply text after extracting inline markers, writing the footer, and attaching media."""
         # Price using the stream's reported model so LiteLLM fallbacks reflect what answered;
-        # `model_display_name` masks the visible model and effort label (cost stays visible by
-        # design).
-        if self.model_display_name:
-            label = self.model_display_name
-        elif self.model_effort:
-            label = f"{self.model_name} ({self.model_effort})"
-        else:
-            label = self.model_name
+        # `model_display_name` and `show_effort` control only the visible footer label (cost stays
+        # visible by design).
+        base_label = self.model_display_name or self.model_name
+        label = (
+            f"{base_label} ({self.model_effort})"
+            if self.show_effort and self.model_effort
+            else base_label
+        )
         usage_line, cost = render_usage_footer(
             model_name=self.model_name,
             label=label,

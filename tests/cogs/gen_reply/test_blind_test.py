@@ -229,13 +229,14 @@ async def test_unmasked_multi_candidate_pool_shows_drawn_model_in_prompt_and_foo
     assert "(gemini-4-hydrogen)" in seen_instructions[0]
     assert "gemini-4-neon" not in seen_instructions[0]
     reply_text = message.replies[0].content or ""
-    assert "-# gemini-4-hydrogen (low)" in reply_text
+    assert "-# gemini-4-hydrogen · ⬆ 10 ⬇ 5" in reply_text
+    assert "(low)" not in reply_text
 
 
 async def test_default_single_candidate_dispatches_primary_model_with_visible_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Packaged defaults dispatch the single slow model and display its real name and effort."""
+    """Packaged defaults dispatch the single slow model and display its real name without effort."""
     cog = _cog()
     message = FakeMessage(content="<@999> normal turn")
     expected_model = RuntimeModelCatalog().slow_model.name
@@ -262,7 +263,65 @@ async def test_default_single_candidate_dispatches_primary_model_with_visible_na
 
     assert seen_models == [expected_model]
     reply_text = message.replies[0].content or ""
-    assert f"-# {expected_model} (low)" in reply_text
+    assert f"-# {expected_model} · ⬆ 10 ⬇ 5" in reply_text
+    assert "(low)" not in reply_text
+
+
+@pytest.mark.parametrize(
+    ("display_name", "expected_footer_prefix"),
+    [
+        ("", "-# gemini-4-hydrogen (high) · ⬆ 10 ⬇ 5"),
+        ("Gemini Next", "-# Gemini Next (high) · ⬆ 10 ⬇ 5"),
+    ],
+    ids=["unmasked-show-effort", "masked-show-effort"],
+)
+async def test_slow_pool_show_effort_true_appends_effort_to_visible_label(
+    bot_config_isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    display_name: str,
+    expected_footer_prefix: str,
+) -> None:
+    """`[global.models.slow].show_effort = true` appends effort to real or masked QA footers."""
+    bot_config_isolated.write_text(  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
+        data=(
+            f'[global.models.slow]\ndisplay_name = "{display_name}"\n'
+            "show_effort = true\n"
+            "candidates = [\n"
+            '  { name = "gemini-4-neon", effort = "low" },\n'
+            '  { name = "gemini-4-hydrogen", effort = "medium" },\n'
+            "]\n"
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+    cog = _cog()
+    message = FakeMessage(content="<@999> show effort")
+
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.answer._SYSTEM_RANDOM.choices",
+        lambda population, **_kwargs: [population[1]],
+    )
+
+    async def fake_create(**_kwargs: object) -> AsyncIterator[ResponseStreamEvent]:
+        completed = _completed_event(input_tokens=10, output_tokens=5)
+        completed.response.model = "gemini-4-hydrogen"
+        return _stream_events_from(events=[_text_event(delta="ok"), completed])
+
+    monkeypatch.setattr(cog.openai_client.responses, "create", fake_create)
+    monkeypatch.setattr(AnswerTurn, "_schedule_memory_updates", lambda *_args, **_kwargs: None)
+
+    turn = AnswerTurn(
+        config=cog.config,
+        media_delivery=hosting_off_planner(),
+        toolkit=cog.toolkit,
+        surface=TurnSurface.for_message(message=as_message(fake=message)),
+    )
+    await turn.stream_answer(
+        system_prompt=REPLY_PROMPT, context=ReplyContext(), effort="high", question="show effort"
+    )
+
+    reply_text = message.replies[0].content or ""
+    assert expected_footer_prefix in reply_text
 
 
 @pytest.mark.parametrize(
@@ -499,7 +558,10 @@ async def test_media_persona_reply_formats_fast_model_identity_label(
 
     assert len(seen_instructions) == 1
     assert "{model_label}" not in seen_instructions[0]
-    assert f"({cog.toolkit.runtime_models.fast_model.name})" in seen_instructions[0]
+    fast = cog.toolkit.runtime_models.fast_model
+    assert f"({fast.name})" in seen_instructions[0]
+    # `[global.models.slow].show_effort = false` applies to QA only, not media persona replies.
+    assert f"-# {fast.name} ({fast.effort}) · ⬆ 10 ⬇ 5" in (message.replies[0].content or "")
 
 
 def test_select_slow_model_passes_weights_skips_zero_and_honors_exclusions(

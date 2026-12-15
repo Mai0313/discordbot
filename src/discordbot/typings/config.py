@@ -434,7 +434,7 @@ class SlowModelCandidate(BaseModel):
 
 
 class SlowModelsConfig(BaseModel):
-    """QA answer candidate pool and optional display-label mask loaded from `[global.models.slow]`."""
+    """QA answer candidate pool and footer display settings loaded from `[global.models.slow]`."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -442,9 +442,18 @@ class SlowModelsConfig(BaseModel):
         default="",
         description=(
             "Optional single-line display label shown in the system prompt and Discord usage "
-            "footer in place of the real model and effort (empty leaves them unmasked)."
+            "footer in place of the real model name (empty shows the real model name)."
         ),
         examples=["", "Gemini Next"],
+    )
+    show_effort: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Whether to append the active reasoning effort (e.g. `(low)`) to the QA Discord "
+            "usage footer; logs and `reply_turn` always record the real effort."
+        ),
+        examples=[False, True],
     )
     candidates: list[SlowModelCandidate] = Field(
         default_factory=lambda: [SlowModelCandidate(name="gemini-4-neon", effort="low")],

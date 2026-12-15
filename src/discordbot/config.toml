@@ -109,9 +109,11 @@ fast = { name = "gemini-4-hydrogen", effort = "low" }
 memory = { name = "gemini-4-neon", effort = "medium" }
 
 [global.models.slow]
-# Non-empty masks the visible model label (and hides effort) in the system prompt and usage footer,
+# Non-empty masks the visible model label in the system prompt and usage footer,
 # e.g. "Gemini Next", while pricing, logs, and reply.db still record the real model and effort.
 display_name = ""
+# Whether to show the active reasoning effort (e.g. `(low)`) in the QA usage footer.
+show_effort = false
 # Weighted-sampled per QA turn (`weight` defaults to 1; 0 parks a candidate without removing it);
 # each candidate's `effort` is used only when routing fails.
 candidates = [

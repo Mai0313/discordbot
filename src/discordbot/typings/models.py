@@ -199,8 +199,13 @@ class RuntimeModelCatalog(BaseModel):
 
     @property
     def slow_display_name(self) -> str:
-        """Optional visible model label masking the real QA model and effort, or empty."""
+        """Optional visible model label masking the real QA model name, or empty."""
         return self._models().slow.display_name
+
+    @property
+    def slow_show_effort(self) -> bool:
+        """Whether QA replies append the active reasoning effort to the Discord usage footer."""
+        return self._models().slow.show_effort
 
     @property
     def slow_model(self) -> SlowModelSettings:
