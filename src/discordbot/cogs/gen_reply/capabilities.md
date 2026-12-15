@@ -14,6 +14,8 @@ Replies include 👍 and 👎 feedback buttons (👎 takes an optional private r
 
 Operator-banned accounts get a refusal notice instead of AI replies or feedback; only the operator can lift a ban. Spam, disruption, or button abuse can trigger a temporary AI cooldown with a cooldown notice.
 
+Slow replies or temporary high-demand errors come from upstream AI model congestion during global peak hours (typically Taiwan afternoon through late night, especially 20:00 to 01:00 Asia/Taipei, as Europe and North America start their workday), not an invalid API key, billing or quota issue, or operator hardware problem; Taiwan morning through midday is usually fastest.
+
 ### Links I open on my own
 
 - **YouTube**: mention me (or in a reply) to watch the video and answer.

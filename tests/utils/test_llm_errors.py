@@ -76,7 +76,10 @@ def test_extract_friendly_error_peels_a_flattened_litellm_wrapper_chain() -> Non
     statuses surface their unwrapped sentence while 503 overload collapses to the generic notice.
     """
     request = httpx2.Request(method="POST", url="http://proxy/v1/responses")
-    high_demand = HIGH_DEMAND_ERROR_NOTICE
+    high_demand = (
+        "This model is currently experiencing high demand. Spikes in demand are usually "
+        "temporary. Please try again later."
+    )
     chain = "litellm.MidStreamFallbackError: litellm.ServiceUnavailableError: Vertex_ai_beta"
 
     def _mid_stream(message: str, code: str = "503") -> APIError:
