@@ -8,6 +8,8 @@ activity = "Discord"
 [global.logging]
 # Lowest severity written to stdout and ./data/logs ("debug" keeps full traces; raise to "info" for outcomes only).
 level = "debug"
+# Days to retain ./data/logs/*.log files before pruning expired files on startup (0 disables pruning).
+retention_days = 14
 
 [global.usage]
 # Append-only monthly JSONL feature-usage records (separate from ./data/logs).

@@ -38,7 +38,7 @@ class DiscordConfig(BaseSettings):
 
 
 class LoggingConfig(BaseModel):
-    """Console and log-file verbosity loaded from `[global.logging]`."""
+    """Console and log-file settings loaded from `[global.logging]`."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -52,6 +52,16 @@ class LoggingConfig(BaseModel):
             ),
             examples=["debug", "info"],
         )
+    )
+    retention_days: int = Field(
+        default=14,
+        ge=0,
+        strict=True,
+        description=(
+            "Number of days to keep `./data/logs/*.log` files before pruning expired files on "
+            "startup; 0 disables automatic pruning."
+        ),
+        examples=[14, 0],
     )
 
 

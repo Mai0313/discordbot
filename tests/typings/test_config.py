@@ -29,6 +29,21 @@ def test_log_level_setting_accepts_only_real_logfire_levels() -> None:
     assert accepted == set(LEVEL_NUMBERS)
 
 
+def test_logging_retention_days_accepts_zero_and_positive_overrides(tmp_path: Path) -> None:
+    """`[global.logging].retention_days` accepts `0` (disabled) and positive integers."""
+    disabled_file = tmp_path / "disabled.toml"
+    disabled_file.write_text(data="[global.logging]\nretention_days = 0\n", encoding="utf-8")
+    disabled = load_bot_config(local_path=disabled_file)
+    assert disabled.global_config.logging.retention_days == 0
+    assert disabled.global_config.logging.level == "debug"
+
+    custom_file = tmp_path / "custom.toml"
+    custom_file.write_text(data="[global.logging]\nretention_days = 30\n", encoding="utf-8")
+    custom = load_bot_config(local_path=custom_file)
+    assert custom.global_config.logging.retention_days == 30
+    assert custom.global_config.logging.level == "debug"
+
+
 def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     """Packaged `src/discordbot/config.toml` validates cleanly with neutral defaults."""
     assert DEFAULT_CONFIG_PATH.is_file()
@@ -38,6 +53,7 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     assert isinstance(config, BotConfig)
     assert config.global_config.bot.activity == "Discord"
     assert config.global_config.logging.level == "debug"
+    assert config.global_config.logging.retention_days == 14
     assert config.global_config.usage.enabled is True
     assert config.global_config.usage.directory == "./data/usage"
     assert config.global_config.attachment_archive.enabled is True
@@ -121,6 +137,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
 
     assert config.global_config.bot.activity == "破貓上線"
     assert config.global_config.logging.level == "info"
+    assert config.global_config.logging.retention_days == 14
     assert config.global_config.usage.enabled is False
     assert config.global_config.usage.directory == "./data/usage"
     assert config.global_config.attachment_archive.enabled is True
@@ -159,6 +176,11 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "[global]\nunknown_global = true\n",
         "[global.bot]\nunknown_bot = true\n",
         "[global.logging]\nunknown_logging = true\n",
+        "[global.logging]\nretention_days = -1\n",
+        "[global.logging]\nretention_days = true\n",
+        "[global.logging]\nretention_days = false\n",
+        '[global.logging]\nretention_days = "14"\n',
+        "[global.logging]\nretention_days = 14.0\n",
         "[global.usage]\nunknown_usage = true\n",
         "[global.attachment_archive]\nunknown_archive = true\n",
         '[global.attachment_archive]\ndirectory = ""\n',
@@ -198,6 +220,11 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "global",
         "bot",
         "logging",
+        "logging-negative-retention-days",
+        "logging-bool-true-retention-days",
+        "logging-bool-false-retention-days",
+        "logging-str-retention-days",
+        "logging-float-retention-days",
         "usage",
         "attachment-archive-extra",
         "attachment-archive-empty-dir",
