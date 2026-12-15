@@ -44,6 +44,8 @@ from tests.helpers.logfire_capture import capture_logs
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from nextcord import Guild
+
     from discordbot.cogs.gen_reply.attachment.base import AttachmentSource
 
 
@@ -1194,3 +1196,34 @@ async def test_get_turn_video_source_checks_current_then_replied_to_and_skips_fa
         message=as_message(fake=current), replied_to=as_message(fake=replied)
     )
     assert loaded == LoadedMedia(data=b"new-clip", mime_type="video/mp4")
+
+
+def test_get_user_prompt_strips_managed_role_mentions_and_keeps_other_roles() -> None:
+    """Strips `<@&bot_role_id>` for the bot's own managed role while leaving other roles intact."""
+    cog = _cog()
+    guild = cast(
+        "Guild",
+        SimpleNamespace(
+            id=1,
+            roles=[
+                SimpleNamespace(id=501, mentionable=False, tags=SimpleNamespace(bot_id=999)),
+                SimpleNamespace(id=502, mentionable=False, tags=SimpleNamespace(bot_id=888)),
+                SimpleNamespace(id=503, mentionable=True, tags=None),
+            ],
+        ),
+    )
+
+    builder = cog.toolkit.input_builder
+    assert builder.get_user_prompt(content="<@&501> hello <@&503>", guild=guild) == "hello <@&503>"
+    assert (
+        builder.get_user_prompt(content="<@999> <@&501> ping <@&502>", guild=guild)
+        == "ping <@&502>"
+    )
+    assert builder.get_user_prompt(content="  <@&501>  ", guild=guild) == ""
+    assert builder.get_user_prompt(content="<@&501> hello", guild=None) == "<@&501> hello"
+    assert (
+        builder.get_user_prompt(
+            content="<@&501> hello", guild=cast("Guild", SimpleNamespace(id=1))
+        )
+        == "<@&501> hello"
+    )

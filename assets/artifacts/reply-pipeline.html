@@ -619,7 +619,7 @@ footer.end{
         <li><span class="q">這是私訊嗎？</span>
           <ul>
             <li><span class="a">是 →</span> 一律回應，不需要提及</li>
-            <li><span class="a">否 →</span> 訊息<strong>內文</strong>必須出現 <code>&lt;@bot&gt;</code>。只看內文不看 mentions 欄位，因為回覆通知會把 bot 塞進 mentions，那會讓「回覆 bot 貼的 Threads 展開」也被誤判成在叫它</li>
+            <li><span class="a">否 →</span> 訊息<strong>內文</strong>必須出現 <code>&lt;@bot&gt;</code> 或 bot 自己的託管身分組 <code>&lt;@&amp;role&gt;</code>（由伺服器身分組的 <code>role.tags.bot_id</code> 比對）。只看內文不看 mentions / role_mentions 欄位，因為回覆通知會把 bot 塞進 mentions（避免誤判回覆 Threads 展開），且不可被一般成員提及的託管身分組也不會出現在 role_mentions</li>
           </ul>
         </li>
         <li><span class="q">發話者在 <code>reply.db</code> 的 <code>user_restriction</code> 中有生效的封鎖或暫時冷卻嗎？</span>

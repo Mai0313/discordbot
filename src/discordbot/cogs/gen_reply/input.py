@@ -7,7 +7,7 @@ from mimetypes import guess_type
 from urllib.parse import urlsplit
 
 import logfire
-from nextcord import Embed, Message, Attachment, StickerItem, MessageSnapshot
+from nextcord import Embed, Guild, Message, Attachment, StickerItem, MessageSnapshot
 from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
 from nextcord.ext import commands
 from openai.types.responses.response_input_param import EasyInputMessageParam
@@ -21,7 +21,7 @@ from discordbot.typings.media import (
     RenderedAttachment,
 )
 from discordbot.typings.models import RuntimeModelCatalog
-from discordbot.utils.mentions import bot_mention_pattern
+from discordbot.utils.mentions import bot_mention_pattern, bot_managed_role_ids
 from discordbot.utils.model_pricing import get_supported_modalities
 from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, embed_spacer_url
 from discordbot.utils.llm_transcript import (
@@ -155,14 +155,18 @@ class MessageInputBuilder(BaseModel):
         """Replaces the rendered-part cache with `cache` to share uploads across same-provider models."""
         self._attachment_cache = cache
 
-    def get_user_prompt(self, content: str) -> str:
-        """Returns `content` with bot mention syntax removed and surrounding whitespace stripped.
+    def get_user_prompt(self, content: str, guild: Guild | None = None) -> str:
+        """Returns `content` with bot and managed-role mention syntax removed and whitespace stripped.
 
         Args:
             content (str): Raw message text.
+            guild (Guild | None): Guild used to resolve the bot's managed role mentions, or None.
         """
         if self.bot.user:
-            content = bot_mention_pattern(bot_id=self.bot.user.id).sub(repl="", string=content)
+            role_ids = bot_managed_role_ids(guild=guild, bot_user=self.bot.user)
+            content = bot_mention_pattern(bot_id=self.bot.user.id, role_ids=role_ids).sub(
+                repl="", string=content
+            )
         return content.strip()
 
     @staticmethod
