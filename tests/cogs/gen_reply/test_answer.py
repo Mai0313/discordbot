@@ -856,50 +856,6 @@ async def test_media_persona_turn_persists_non_contaminating_telemetry() -> None
 
 
 @pytest.mark.usefixtures("no_memory_review")
-async def test_non_streaming_qa_persists_cost_and_null_ttfr_ttft(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Non-streaming QA persists `streaming=False`, `cost_usd`, and `None` for TTFR/TTFT."""
-    cog = _cog()
-    cog.config = _config_stub(answer_streaming_enabled=False, feedback_enabled=True)
-    monkeypatch.setattr(
-        "discordbot.utils.llm_transcript.get_token_pricing",
-        lambda **_kwargs: TokenPricing(input_cost_per_token=1e-6, output_cost_per_token=2e-6),
-    )
-    _recorded(cog).responses.response_queue = [
-        SimpleNamespace(
-            status="completed",
-            model="gemini-4-neon",
-            output_text="Non-stream answer",
-            output=[],
-            usage=SimpleNamespace(
-                input_tokens=1500,
-                output_tokens=200,
-                input_tokens_details=SimpleNamespace(cached_tokens=500, cache_write_tokens=0),
-            ),
-        )
-    ]
-    msg = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=30))
-    reply_id = await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
-        system_prompt="SYS",
-        context=ReplyContext(history_message_count=2, anchor_reused=False),
-        question="hi",
-        slow_model=SlowModelSettings(name="gemini-4-neon", effort="low"),
-    )
-    assert reply_id is not None
-    row = await load_reply_turn(reply_message_id=reply_id)
-    assert row is not None
-    assert row.streaming is False
-    assert row.first_reasoning_seconds is None
-    assert row.first_token_seconds is None
-    assert row.input_tokens == 1500
-    assert row.output_tokens == 200
-    assert row.cached_tokens == 500
-    assert row.cost_usd is not None
-    assert row.cost_usd > 0
-
-
-@pytest.mark.usefixtures("no_memory_review")
 async def test_deep_research_instructions_stay_static_while_turn_context_signals_availability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1004,41 +960,16 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
     assert "deep-research" not in str(dispatches[1]["markers"]).split(",")
 
 
-@pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "non-streaming"])
 @pytest.mark.usefixtures("no_memory_review")
-async def test_cooldown_marker_persists_on_both_streaming_and_non_streaming_paths(
-    streaming: bool,
-) -> None:
-    """`<cooldown>` applies for speaker or whitelisted user on both streaming and non-streaming QA."""
+async def test_cooldown_marker_persists_on_qa_turn() -> None:
+    """`<cooldown>` applies for speaker or whitelisted user on streaming QA turns."""
     cog = _cog()
-    cog.config = _config_stub(
-        answer_streaming_enabled=streaming, cooldown_enabled=True, cooldown_seconds=600
-    )
+    cog.config = _config_stub(cooldown_enabled=True, cooldown_seconds=600)
     msg = FakeMessage(content="<@999> 刷屏", author=FakeAuthor(user_id=50))
     raw_text = '下去冷靜冷靜，送你六百秒大禮包<cooldown user_id="60">repeated spam</cooldown>'
-    if streaming:
-        _recorded(cog).responses.stream_queue = [
-            [_text_event(delta=raw_text), _completed_event(input_tokens=10, output_tokens=5)]
-        ]
-    else:
-        _recorded(cog).responses.response_queue = [
-            SimpleNamespace(
-                status="completed",
-                model="gemini-4-neon",
-                output_text=raw_text,
-                output=[
-                    SimpleNamespace(
-                        type="message",
-                        content=[
-                            SimpleNamespace(type="output_text", text=raw_text, annotations=[])
-                        ],
-                    )
-                ],
-                usage=SimpleNamespace(input_tokens=10, output_tokens=5, input_tokens_details=None),
-                error=None,
-                incomplete_details=None,
-            )
-        ]
+    _recorded(cog).responses.stream_queue = [
+        [_text_event(delta=raw_text), _completed_event(input_tokens=10, output_tokens=5)]
+    ]
 
     await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
         system_prompt="SYS", context=ReplyContext(scoped_user_ids=frozenset({50, 60}))
@@ -1258,15 +1189,14 @@ async def test_combined_user_and_server_memory_turn_merges_both_footers_end_to_e
     assert USAGE_FOOTER_RE.sub("", content) == "了解"
 
 
-@pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "non-streaming"])
 @pytest.mark.usefixtures("no_memory_review")
 async def test_answer_turn_omits_empty_tools_and_injects_available_tools_into_turn_context(
-    monkeypatch: pytest.MonkeyPatch, streaming: bool
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`selected_tools` controls attached tools and `Available tools:` while keeping `instructions` static."""
     logged = capture_logs(monkeypatch=monkeypatch, level="info")
     cog = _cog()
-    cog.config = _config_stub(gemini_api_key="test-key", answer_streaming_enabled=streaming)
+    cog.config = _config_stub(gemini_api_key="test-key")
     model = SlowModelSettings(name="gemini-4-neon", effort="medium")
     msg = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
     turn_context = render_turn_context_block(message_created_at=msg.created_at, guild_id=123)
@@ -1288,28 +1218,6 @@ async def test_answer_turn_omits_empty_tools_and_injects_available_tools_into_tu
             "web_search,url_fetch",
         ),
     ]
-    if not streaming:
-        for _ in cases:
-            _recorded(cog).responses.response_queue.append(
-                SimpleNamespace(
-                    status="completed",
-                    model=model.name,
-                    output=[
-                        SimpleNamespace(
-                            type="message",
-                            content=[
-                                SimpleNamespace(type="output_text", text="ok", annotations=[])
-                            ],
-                        )
-                    ],
-                    output_text="ok",
-                    usage=SimpleNamespace(
-                        input_tokens=5, output_tokens=3, input_tokens_details=None
-                    ),
-                    error=None,
-                    incomplete_details=None,
-                )
-            )
 
     for selected_tools, _, _, _ in cases:
         await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
@@ -1349,9 +1257,19 @@ async def test_qa_response_serializes_no_tools_key_when_selected_tools_is_empty(
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))
-        return httpx2.Response(
-            status_code=200,
-            json={
+        delta_event = {
+            "type": "response.output_text.delta",
+            "sequence_number": 0,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "ok",
+            "logprobs": [],
+        }
+        completed_event = {
+            "type": "response.completed",
+            "sequence_number": 1,
+            "response": {
                 "id": "resp_1",
                 "object": "response",
                 "created_at": 0,
@@ -1377,10 +1295,19 @@ async def test_qa_response_serializes_no_tools_key_when_selected_tools_is_empty(
                     "total_tokens": 2,
                 },
             },
+        }
+        sse_body = (
+            f"event: response.output_text.delta\ndata: {json.dumps(delta_event)}\n\n"
+            f"event: response.completed\ndata: {json.dumps(completed_event)}\n\n"
+        )
+        return httpx2.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_body.encode("utf-8"),
         )
 
     cog = _cog()
-    cog.config = _config_stub(answer_streaming_enabled=False)
+    cog.config = _config_stub()
     cog.toolkit.__dict__["openai_client"] = AsyncOpenAI(
         api_key="test",
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler=handler)),

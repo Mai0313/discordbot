@@ -147,14 +147,6 @@ class LLMConfig(BaseModel):
             "answers the same question for every uploader."
         ),
     )
-    answer_streaming_enabled: bool = Field(
-        default=True,
-        description=(
-            "Whether QA replies and media-persona follow-ups stream live preview edits onto "
-            "Discord; when false they fetch complete non-streaming responses and post them once "
-            "finished without live preview edits."
-        ),
-    )
     banned_user_notice: str = Field(
         default=DEFAULT_BANNED_USER_NOTICE,
         description=(
@@ -206,7 +198,6 @@ class LLMConfig(BaseModel):
             "cooldown_seconds": reply.cooldown_seconds,
             "cooldown_notice": reply.cooldown_notice,
             "file_api_enabled": reply.file_api_enabled,
-            "answer_streaming_enabled": reply.streaming_enabled,
             "banned_user_notice": reply.banned_user_notice,
             "temp_banned_user_notice": reply.temp_banned_user_notice,
         }

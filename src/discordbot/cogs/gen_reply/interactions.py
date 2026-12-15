@@ -242,27 +242,6 @@ def _note_tool_use(
         _note_url_citations(annotations=part.annotations, citations=citations)
 
 
-def record_interactions_tool_use(steps: Sequence[Step], tool_use: AnswerToolUse) -> None:
-    """Records search queries, URL fetches, and citations from completed Interactions `steps`.
-
-    Args:
-        steps (Sequence[Step]): Steps returned on a completed non-streaming `Interaction`.
-        tool_use (AnswerToolUse): The streamer's record of the answer's tool use.
-    """
-    queries: set[str] = set()
-    urls: set[str] = set()
-    citations: list[tuple[str, str]] = []
-    for step in steps:
-        _note_tool_use(part=step, queries=queries, urls=urls, citations=citations)
-        if step.type == "model_output":
-            for item in step.content or []:
-                if item.type == "text":
-                    _note_url_citations(annotations=item.annotations, citations=citations)
-    tool_use.web_search_queries = len(queries)
-    tool_use.url_fetches = len(urls)
-    tool_use.record_citations(citations=citations)
-
-
 async def _record_tool_use(
     stream: "AsyncIterator[InteractionSSEEvent]", tool_use: AnswerToolUse
 ) -> "AsyncIterator[InteractionSSEEvent]":

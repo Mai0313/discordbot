@@ -228,8 +228,7 @@ class ResponseStreamer(BaseModel):
     streaming: bool = Field(
         default=True,
         description=(
-            "Whether this reply streamed live preview edits; logged on finalization so streaming "
-            "and non-streaming turns are distinguishable in telemetry."
+            "Whether this reply streamed from the model; logged on finalization for telemetry."
         ),
     )
     tool_use: AnswerToolUse = Field(
@@ -331,44 +330,6 @@ class ResponseStreamer(BaseModel):
     def answer_seconds(self) -> float:
         """Returns elapsed seconds from streamer creation through stream completion."""
         return self._answer_seconds
-
-    def populate_answer(  # noqa: PLR0913 -- mirrors completed response fields and token counters
-        self,
-        text: str,
-        reasoning: str = "",
-        model_name: str = "",
-        input_tokens: int = 0,
-        output_tokens: int = 0,
-        cached_tokens: int = 0,
-        cache_write_tokens: int = 0,
-    ) -> None:
-        """Populates completed non-streaming answer state and stamps elapsed answer latency.
-
-        Args:
-            text (str): Completed reply text before marker stripping.
-            reasoning (str): Optional reasoning-summary text for telemetry.
-            model_name (str): Model name reported by the completed response.
-            input_tokens (int): Billed input tokens reported by the response.
-            output_tokens (int): Billed output tokens reported by the response.
-            cached_tokens (int): Cached input read tokens reported by the response.
-            cache_write_tokens (int): Cache-creation input tokens reported by the response.
-        """
-        if model_name:
-            self.model_name = model_name
-        self.input_tokens += input_tokens
-        self.output_tokens += output_tokens
-        self.cached_tokens += cached_tokens
-        self.cache_write_tokens += cache_write_tokens
-        cleaned_reasoning = reasoning.lstrip("\n")
-        if cleaned_reasoning:
-            self.reasoning_content = cleaned_reasoning
-        cleaned_text = text.lstrip("\n")
-        if cleaned_text:
-            self.content_started = True
-            self.stored_content = cleaned_text
-        self._answer_seconds = time.monotonic() - self.created_at
-        if self.carries_turn_notices:
-            current_answer_streamer.set(self)
 
     def _render_preview(self) -> str:
         """Returns the preview text: scrubbed content once started, else a reasoning tail."""
@@ -477,7 +438,8 @@ class ResponseStreamer(BaseModel):
                 message_id=self.message.id,
             )
         self.reasoning_content += delta
-        self._preview_editor().start()
+        if not self.surface.is_scheduled:
+            self._preview_editor().start()
 
     def _on_content_delta(self, delta: str) -> None:
         """Accumulates one content delta, logging the first one's latency."""
@@ -495,7 +457,8 @@ class ResponseStreamer(BaseModel):
                 message_id=self.message.id,
             )
         self.stored_content += delta
-        self._preview_editor().start()
+        if not self.surface.is_scheduled:
+            self._preview_editor().start()
 
     async def land_failure(self, embed: Embed) -> bool:
         """Returns whether `embed` was landed under the partial answer on the in-progress `reply`.
