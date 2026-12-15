@@ -23,9 +23,9 @@
 
 ## Usage Records
 
-- **Usage records (`utils/usage_log.py`, #429) cover slash invocations and AI replies only**: a research run gets no record of its own, since its launch is already a `reply.db` `research` row and the `/deep_research` or `QA` turn that started it is recorded as usual. `admin/usage_report.py` names only what was used, so a zero-use inventory comes from `gen_reply/capabilities.md`.
+- **Usage records (`utils/usage_log.py`, #429) live in `data/database/reply.db` (`feature_usage`) and cover slash invocations, AI replies, and delivered social link auto-expansions**: a research run gets no record of its own, since its launch is already a `reply.db` `research` row and the `/deep_research` or `QA` turn that started it is recorded as usual. `admin/usage_report.py` names only what was used, so a zero-use inventory comes from `gen_reply/capabilities.md`.
 
 ## SQLAlchemy ORM Modules
 
-- **Omit `from __future__ import annotations` in SQLAlchemy ORM modules**: postponed evaluation causes ruff's `TC` rules to move annotation-only imports such as `datetime` under `TYPE_CHECKING`, breaking `Mapped[datetime]` mapper resolution at import time (`cogs/gen_reply/feedback_store.py`, `cogs/research/database.py`, `services/memory/database.py`, `utils/ai_ban.py`, `utils/reply_users.py`, `utils/server_settings.py`).
+- **Omit `from __future__ import annotations` in SQLAlchemy ORM modules**: postponed evaluation causes ruff's `TC` rules to move annotation-only imports such as `datetime` under `TYPE_CHECKING`, breaking `Mapped[datetime]` mapper resolution at import time (`cogs/gen_reply/feedback_store.py`, `cogs/research/database.py`, `services/memory/database.py`, `utils/ai_ban.py`, `utils/reply_users.py`, `utils/server_settings.py`, `utils/usage_log.py`).
 - **Drop and recreate `reply_user_summary` around table-rebuilding `reply.db` migrations**: SQLite 3.25+ validates and rewrites VIEW definitions during `ALTER TABLE ... RENAME TO ...`, so any future `batch_alter_table` rebuild on a table referenced by `reply_user_summary` must run `DROP VIEW IF EXISTS reply_user_summary` before the batch block and recreate the view afterward (`tests/guards/test_migrations.py`).

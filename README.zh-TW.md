@@ -145,7 +145,7 @@ docker compose up -d
 - `games`：多人 Blackjack 與射龍門賭場牌桌
 - `log_msg`：頻道與 DM 訊息記錄（`data/database/messages.db`）
 - `media_cleanup`：外部託管媒體目錄的定期容量與過期清理
-- `usage`：依指令與依回覆的使用統計記錄（`data/usage/`）
+- `usage`：依指令、依回覆與依連結展開的使用統計記錄（`data/database/reply.db` 的 `feature_usage` 表）
 - `template`：`/ping` 延遲測試與簡單關鍵字反應
 
 增刪 cog 時的守衛合約與檢查清單請見 [CONTRIBUTING.md](./.github/CONTRIBUTING.md) 中的 Adding or Removing a Cog 章節。

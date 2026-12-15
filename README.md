@@ -145,7 +145,7 @@ The entry point (`src/discordbot/cli.py`) is feature-agnostic and auto-loads eve
 - `games`: multiplayer Blackjack and Dragon Gate casino tables
 - `log_msg`: channel and DM message logger (`data/database/messages.db`)
 - `media_cleanup`: periodic size and age reaper for hosted oversized media
-- `usage`: per-command and per-reply usage log writer (`data/usage/`)
+- `usage`: per-command, per-reply, and per-expansion usage recorder (`data/database/reply.db`, table `feature_usage`)
 - `template`: `/ping` latency check and simple keyword reactions
 
 See the "Adding or Removing a Cog" section in [CONTRIBUTING.md](./.github/CONTRIBUTING.md) for the guard-enforced contracts when extending or trimming cogs.

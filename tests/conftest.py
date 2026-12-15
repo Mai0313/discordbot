@@ -186,9 +186,9 @@ def reply_isolated_db(
 ) -> None:
     """Points the shared `reply.db` engine at a throwaway copy for every store using it.
 
-    Autouse because expansion placeholders, finalized reply snapshots, research
-    sessions, and staged memory turns write best-effort to `reply.db`, so a test missing the swap
-    would pass green while polluting the live database.
+    Autouse because expansion placeholders, feature usage records, finalized reply snapshots,
+    research sessions, and staged memory turns write best-effort to `reply.db`, so a test missing
+    the swap would pass green while polluting the live database.
     """
     _isolate_engine(
         monkeypatch=monkeypatch,
@@ -278,19 +278,6 @@ def button_spam_tracker_reset() -> Iterator[None]:
     reset_button_spam_tracker()
     yield
     reset_button_spam_tracker()
-
-
-@pytest.fixture(autouse=True)
-def usage_log_isolated_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Points every usage recorder built during a test at a throwaway directory.
-
-    Autouse because `UsageRecorder`'s default config writes under the working directory, so
-    any cog a test constructs would otherwise append to the live `data/usage` file — the one
-    store in this repo that nothing ever prunes.
-    """
-    usage_dir = tmp_path / "usage"
-    monkeypatch.setattr("discordbot.utils.usage_log._DEFAULT_USAGE_DIR_OVERRIDE", usage_dir)
-    return usage_dir
 
 
 @pytest.fixture(autouse=True)

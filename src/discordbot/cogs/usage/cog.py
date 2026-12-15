@@ -10,6 +10,7 @@ from nextcord import Interaction, InteractionType, ApplicationCommandOptionType
 from nextcord.ext import commands
 
 from discordbot.utils.usage_log import UsageRecorder
+from discordbot.utils.sqlite_config import ensure_database_upgraded
 
 if TYPE_CHECKING:
     from nextcord.types.interactions import ApplicationCommandInteractionData
@@ -43,7 +44,7 @@ def command_path(data: "ApplicationCommandInteractionData") -> str:
 
 
 class UsageCogs(commands.Cog):
-    """Records each application-command invocation to the usage file.
+    """Records each application-command invocation to `reply.db`.
 
     Attributes:
         bot (commands.Bot): The Discord bot instance that owns this cog.
@@ -86,9 +87,10 @@ class UsageCogs(commands.Cog):
 
 
 def setup(bot: commands.Bot) -> None:
-    """Adds `UsageCogs` to the bot.
+    """Upgrades `reply.db` and adds `UsageCogs` to the bot.
 
     Args:
         bot (commands.Bot): The Discord bot instance.
     """
+    ensure_database_upgraded(section="reply")
     bot.add_cog(UsageCogs(bot), override=True)

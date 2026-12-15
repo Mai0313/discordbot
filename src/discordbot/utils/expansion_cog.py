@@ -31,6 +31,7 @@ from discordbot.typings.emojis import LINK_SOURCE_EMOJIS
 from discordbot.utils.mentions import is_addressed_to_bot
 from discordbot.utils.timezone import database_now
 from discordbot.utils.reactions import update_reaction
+from discordbot.utils.usage_log import UsageRecorder
 from discordbot.typings.timeouts import (
     CARD_IMAGE_FETCH_TIMEOUT_SECONDS,
     EXPANSION_VIDEO_READ_TIMEOUT_SECONDS,
@@ -463,6 +464,7 @@ class ExpansionCog[ParsedT](commands.Cog):
         self.card_image_planner = MediaDeliveryPlanner(
             media_hosting=MediaHostingService(config=MediaHostingConfig(enabled=False))
         )
+        self.usage_recorder = UsageRecorder()
         self._resume_started = False
         # Captured before on_ready so the restart sweep skips expansions from this process.
         self._started_at = database_now()
@@ -771,6 +773,14 @@ class ExpansionCog[ParsedT](commands.Cog):
             bot_user=self.bot.user,
             emoji=EXPANSION_DONE_EMOJI,
             previous=current_emoji,
+        )
+        await self.usage_recorder.record(
+            kind="expand",
+            name=self.SOURCE,
+            user_id=message.author.id,
+            user_name=message.author.name,
+            guild_id=message.guild.id if message.guild is not None else None,
+            channel_id=message.channel.id,
         )
 
 

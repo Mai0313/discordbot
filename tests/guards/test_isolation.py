@@ -16,7 +16,6 @@ import requests
 
 from discordbot.utils import (
     ai_ban,
-    usage_log,
     expansion_cog,
     model_pricing,
     sqlite_config,
@@ -86,11 +85,6 @@ def _assert_button_spam_tracker_reset(tmp_path: Path) -> None:
     """Checks `button_spam_tracker_reset` starts each test with an empty press tracker."""
     del tmp_path
     assert len(ai_ban._button_spam_tracker._press_times) == 0
-
-
-def _assert_usage_log_isolated(tmp_path: Path) -> None:
-    """Checks `usage_log_isolated_dir` redirects default usage writes into `tmp_path`."""
-    assert Path(usage_log.default_usage_log_config().directory) == tmp_path / "usage"
 
 
 def _assert_attachment_archive_isolated(tmp_path: Path) -> None:
@@ -171,7 +165,6 @@ _AUTOUSE_CHECKS: dict[str, Callable[[Path], None]] = {
     "bot_config_isolated": _assert_bot_config_isolated,
     "ban_notice_cooldown_reset": _assert_ban_notice_cooldown_reset,
     "button_spam_tracker_reset": _assert_button_spam_tracker_reset,
-    "usage_log_isolated_dir": _assert_usage_log_isolated,
     "attachment_archive_isolated_dir": _assert_attachment_archive_isolated,
     "model_price_mirror_isolated": _assert_model_price_mirror_isolated,
     "upgraded_sections_reset": _assert_upgraded_sections_reset,
