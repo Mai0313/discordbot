@@ -808,8 +808,8 @@ footer.end{
     <h3>重試與錯誤承接</h3>
     <div class="note warn">
       <span class="tag">哪些路徑會由 bot 端重試</span>
-      <p>LiteLLM 的 router 負責非串流與串流路徑的 fallback（<code>num_retries: 0</code>），SDK 端維持各自預設重試（<code>OpenAI</code> 與 <code>google-genai</code>）；bot 端不再為答案串流加外層重試迴圈。唯一保留 bot 端重試的是圖像生成（<code>ImageGenerator</code>），回傳空結果時會自動重試一次才報錯。</p>
-      <p>QA 答案與 IMAGE / VIDEO 交付後的人格化回話預設透過單次的 <code>stream_answer</code> 串流（<code>global.reply.streaming_enabled = false</code> 時改走 <code>non_streaming.py</code> 一次取回完整結果、不做即時預覽編輯）：若串流中途失敗或未收到完成事件（如內容過濾、輸出預算用盡），回覆會保留已寫出的文字並在底下附上錯誤 embed。</p>
+      <p>SDK 端維持各自預設重試（<code>OpenAI</code> 與 <code>google-genai</code>），LiteLLM 的 router 負責代理層重試與 fallback；bot 端僅保留兩處單次重試：<code>stream_answer</code> 在尚未輸出正文前遇到可重試的非逾時串流錯誤時重試一次（重用同一則回覆訊息），以及圖像生成（<code>ImageGenerator</code>）在回傳空結果時自動重試一次才報錯。</p>
+      <p>QA 答案與 IMAGE / VIDEO 交付後的人格化回話預設透過 <code>stream_answer</code> 串流（正文開始後不再重試；<code>global.reply.streaming_enabled = false</code> 時改走單次的 <code>non_streaming.py</code>，僅依賴 SDK 預設重試、不做即時預覽編輯）：若串流在重試後仍失敗、正文開始後中斷，或未收到完成事件（如內容過濾、輸出預算用盡），回覆會保留已寫出的文字並在底下附上錯誤 embed。</p>
     </div>
   </section>
 

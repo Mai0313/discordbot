@@ -8,17 +8,19 @@ from typing import TYPE_CHECKING, cast
 import asyncio
 
 import httpx2
-from openai import APIError, AsyncOpenAI, BadRequestError
+from openai import APIError, AsyncOpenAI, APITimeoutError, BadRequestError
 import pytest
 from nextcord import Embed
 
 from discordbot.cogs.gen_reply import streaming as streaming_module
 from discordbot.utils.llm_errors import (
     HIGH_DEMAND_ERROR_NOTICE,
+    InteractionsTimeoutError,
     llm_status_code,
     extract_friendly_error,
 )
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
+from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
 from discordbot.cogs.gen_reply.streaming import (
     AnswerStreamError,
     IncompleteAnswerError,
@@ -63,15 +65,17 @@ def _paced_stream_events(
     return cast("AsyncIterator[ResponseStreamEvent]", _iter())
 
 
-async def test_a_provider_stream_error_propagates_without_retrying() -> None:
-    """Both transient 5xx and 400 refusals surface directly on the single attempt."""
+async def test_a_provider_stream_error_retries_once_when_transient_and_fails_directly_on_refusal() -> (
+    None
+):
+    """A pre-content 5xx retries once before surfacing, while a 400 refusal fails directly."""
     request = httpx2.Request(method="POST", url="http://proxy/v1/responses")
     refusal = BadRequestError(
         "blocked", response=httpx2.Response(status_code=400, request=request, json={}), body=None
     )
-    for error, expected_type in (
-        (_mid_stream_unavailable(), APIError),
-        (refusal, BadRequestError),
+    for error, expected_type, expected_attempts in (
+        (_mid_stream_unavailable(), APIError, 2),
+        (refusal, BadRequestError, 1),
     ):
         message = FakeMessage()
         streamer = _streamer(message=message)
@@ -85,7 +89,7 @@ async def test_a_provider_stream_error_propagates_without_retrying() -> None:
         with pytest.raises(expected_type):
             await stream_answer(streamer=streamer, open_stream=open_stream)
 
-        assert opened == 1
+        assert opened == expected_attempts
 
 
 async def test_a_failed_answer_lands_its_error_on_the_reply_it_was_streaming_into(
@@ -384,10 +388,8 @@ async def test_a_cut_off_answer_says_why_under_the_text_it_managed(
     assert "內容審查" in (reply.embed.description or "")
 
 
-async def test_response_failed_server_error_fails_without_retrying_and_surfaces_friendly_message() -> (
-    None
-):
-    """A LiteLLM `response.failed` `server_error` fails directly and surfaces the masked notice."""
+async def test_response_failed_server_error_retries_once_then_surfaces_friendly_message() -> None:
+    """A pre-content LiteLLM `response.failed` `server_error` retries once, resets tokens, and masks the notice."""
     high_demand = (
         "This model is currently experiencing high demand. Spikes in demand are usually "
         "temporary. Please try again later."
@@ -410,7 +412,7 @@ async def test_response_failed_server_error_fails_without_retrying_and_surfaces_
             }
         ]
     )
-    client = _proxy_sse_client(streams=[failed_sse])
+    client = _proxy_sse_client(streams=[failed_sse, failed_sse])
     message = FakeMessage()
     streamer = _streamer(message=message)
     opened = 0
@@ -423,7 +425,7 @@ async def test_response_failed_server_error_fails_without_retrying_and_surfaces_
     with pytest.raises(AnswerStreamError) as raised:
         await stream_answer(streamer=streamer, open_stream=open_stream)
 
-    assert opened == 1
+    assert opened == 2
     assert raised.value.code == "server_error"
     assert raised.value.status_code == 500
     assert llm_status_code(exc=raised.value) == 500
@@ -433,47 +435,54 @@ async def test_response_failed_server_error_fails_without_retrying_and_surfaces_
 
 
 @pytest.mark.parametrize(
-    ("code", "expected_status", "upstream_message", "expected_friendly"),
+    ("code", "expected_status", "expected_attempts", "upstream_message", "expected_friendly"),
     [
-        ("server_error", 500, "temporary failure", HIGH_DEMAND_ERROR_NOTICE),
-        ("rate_limit_exceeded", 429, "temporary failure", HIGH_DEMAND_ERROR_NOTICE),
-        ("request_timeout", 408, "Request timed out", "Request timed out"),
-        ("503", 503, "temporary failure", HIGH_DEMAND_ERROR_NOTICE),
-        ("429", 429, "temporary failure", HIGH_DEMAND_ERROR_NOTICE),
-        ("408", 408, "Request timed out", "Request timed out"),
-        ("409", 409, "Conflict", "Conflict"),
-        ("invalid_request_error", 400, "Unsupported parameter", "Unsupported parameter"),
-        ("invalid_prompt", 400, "Invalid prompt", "Invalid prompt"),
-        ("insufficient_quota", 402, "You exceeded your current quota", HIGH_DEMAND_ERROR_NOTICE),
-        ("authentication_error", 401, "Invalid API key", HIGH_DEMAND_ERROR_NOTICE),
-        ("permission_error", 403, "Forbidden", HIGH_DEMAND_ERROR_NOTICE),
-        ("not_found_error", 404, "Model not found", HIGH_DEMAND_ERROR_NOTICE),
-        ("400", 400, "Bad request", "Bad request"),
-        (None, None, "Unknown stream failure", "Unknown stream failure"),
-        ("bio_policy", None, "Policy violation", "Policy violation"),
+        ("server_error", 500, 2, "temporary failure", HIGH_DEMAND_ERROR_NOTICE),
+        ("rate_limit_exceeded", 429, 2, "temporary failure", HIGH_DEMAND_ERROR_NOTICE),
+        ("request_timeout", 408, 2, "Request timed out", "Request timed out"),
+        ("503", 503, 2, "temporary failure", HIGH_DEMAND_ERROR_NOTICE),
+        ("429", 429, 2, "temporary failure", HIGH_DEMAND_ERROR_NOTICE),
+        ("408", 408, 2, "Request timed out", "Request timed out"),
+        ("409", 409, 2, "Conflict", "Conflict"),
+        ("invalid_request_error", 400, 1, "Unsupported parameter", "Unsupported parameter"),
+        ("invalid_prompt", 400, 1, "Invalid prompt", "Invalid prompt"),
+        (
+            "insufficient_quota",
+            402,
+            1,
+            "You exceeded your current quota",
+            HIGH_DEMAND_ERROR_NOTICE,
+        ),
+        ("authentication_error", 401, 1, "Invalid API key", HIGH_DEMAND_ERROR_NOTICE),
+        ("permission_error", 403, 1, "Forbidden", HIGH_DEMAND_ERROR_NOTICE),
+        ("not_found_error", 404, 1, "Model not found", HIGH_DEMAND_ERROR_NOTICE),
+        ("400", 400, 1, "Bad request", "Bad request"),
+        (None, None, 1, "Unknown stream failure", "Unknown stream failure"),
+        ("bio_policy", None, 1, "Policy violation", "Policy violation"),
     ],
 )
-async def test_response_failed_codes_map_status_and_fail_without_retrying(
-    code: str | None, expected_status: int | None, upstream_message: str, expected_friendly: str
+async def test_response_failed_codes_map_status_and_retry_only_transient_statuses(
+    code: str | None,
+    expected_status: int | None,
+    expected_attempts: int,
+    upstream_message: str,
+    expected_friendly: str,
 ) -> None:
-    """`response.failed` maps error codes to HTTP statuses and fails directly without retrying."""
-    client = _proxy_sse_client(
-        streams=[
-            _proxy_sse(
-                events=[
-                    {
-                        "type": "response.failed",
-                        "sequence_number": 1,
-                        "response": _proxy_response(
-                            status="failed",
-                            usage={"input_tokens": 5, "output_tokens": 0},
-                            error={"code": code, "message": upstream_message},
-                        ),
-                    }
-                ]
-            )
+    """`response.failed` maps error codes to HTTP statuses and retries only transient ones once."""
+    failed_sse = _proxy_sse(
+        events=[
+            {
+                "type": "response.failed",
+                "sequence_number": 1,
+                "response": _proxy_response(
+                    status="failed",
+                    usage={"input_tokens": 5, "output_tokens": 0},
+                    error={"code": code, "message": upstream_message},
+                ),
+            }
         ]
     )
+    client = _proxy_sse_client(streams=[failed_sse] * expected_attempts)
     message = FakeMessage()
     streamer = _streamer(message=message)
     opened = 0
@@ -486,7 +495,7 @@ async def test_response_failed_codes_map_status_and_fail_without_retrying(
     with pytest.raises(AnswerStreamError) as raised:
         await stream_answer(streamer=streamer, open_stream=open_stream)
 
-    assert opened == 1
+    assert opened == expected_attempts
     assert raised.value.code == code
     assert raised.value.status_code == expected_status
     assert extract_friendly_error(exc=raised.value) == expected_friendly
@@ -546,18 +555,18 @@ def test_answer_stream_error_masks_overload_and_quota_payloads() -> None:
 
 
 @pytest.mark.parametrize(
-    ("code", "expected_status"),
+    ("code", "expected_status", "expected_attempts"),
     [
-        ("rate_limit_exceeded", 429),
-        ("503", 503),
-        ("insufficient_quota", 402),
-        ("invalid_request_error", 400),
+        ("rate_limit_exceeded", 429, 2),
+        ("503", 503, 2),
+        ("insufficient_quota", 402, 1),
+        ("invalid_request_error", 400, 1),
     ],
 )
-async def test_response_error_event_raises_answer_stream_error_without_retrying(
-    code: str, expected_status: int
+async def test_response_error_event_retries_only_transient_codes(
+    code: str, expected_status: int, expected_attempts: int
 ) -> None:
-    """`ResponseErrorEvent` (`type="error"`) surfaces as `AnswerStreamError` on a single attempt."""
+    """`ResponseErrorEvent` (`type="error"`) retries once for transient codes and fails directly otherwise."""
     error_sse = _proxy_sse(
         events=[
             {
@@ -569,7 +578,7 @@ async def test_response_error_event_raises_answer_stream_error_without_retrying(
             }
         ]
     )
-    client = _proxy_sse_client(streams=[error_sse])
+    client = _proxy_sse_client(streams=[error_sse] * expected_attempts)
     message = FakeMessage()
     streamer = _streamer(message=message)
     opened = 0
@@ -582,7 +591,7 @@ async def test_response_error_event_raises_answer_stream_error_without_retrying(
     with pytest.raises(AnswerStreamError) as raised:
         await stream_answer(streamer=streamer, open_stream=open_stream)
 
-    assert opened == 1
+    assert opened == expected_attempts
     assert raised.value.code == code
     assert raised.value.status_code == expected_status
     assert str(raised.value) == f"upstream {code}"
@@ -632,3 +641,263 @@ async def test_empty_stream_without_terminal_event_still_raises_no_terminal_even
     assert opened == 1
     assert raised.value.reason == "no_terminal_event"
     assert str(raised.value) == "這次回覆還沒寫完就中斷了（no_terminal_event），請再試一次。"
+
+
+async def test_pre_content_server_error_after_reasoning_retries_once_and_reuses_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-thinking `server_error` retries once, reuses the reply message, and resets attempt state."""
+    logged = capture_logs(monkeypatch=monkeypatch, level="warn")
+    message = FakeMessage()
+    streamer = _streamer(message=message, preview_interval_seconds=0.01)
+    opened = 0
+
+    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
+        nonlocal opened
+        opened += 1
+        if opened == 1:
+            return _paced_stream_events(
+                events=[
+                    SimpleNamespace(
+                        type="response.created", response=SimpleNamespace(model="attempt-1-model")
+                    ),
+                    SimpleNamespace(
+                        type="response.reasoning_summary_text.delta", delta="stale thought"
+                    ),
+                    SimpleNamespace(
+                        type="response.failed",
+                        response=SimpleNamespace(
+                            model="attempt-1-model",
+                            usage=SimpleNamespace(
+                                input_tokens=77,
+                                output_tokens=13,
+                                input_tokens_details=SimpleNamespace(
+                                    cached_tokens=50, cache_write_tokens=10
+                                ),
+                            ),
+                            error=SimpleNamespace(code="server_error", message="503 overloaded"),
+                        ),
+                    ),
+                ],
+                pause=0.05,
+            )
+        return _stream_events_from(
+            events=[
+                SimpleNamespace(
+                    type="response.created", response=SimpleNamespace(model=TEST_LLM_MODEL)
+                ),
+                SimpleNamespace(
+                    type="response.reasoning_summary_text.delta", delta="fresh thought"
+                ),
+                _text_event(delta="recovered answer"),
+                _completed_event(input_tokens=20, output_tokens=5),
+            ]
+        )
+
+    final_text = await stream_answer(streamer=streamer, open_stream=open_stream)
+
+    assert opened == 2
+    assert final_text.startswith("recovered answer")
+    # Attempt 1 posted a thinking preview; attempt 2 edited that same message without duplicating it.
+    assert len(message.replies) == 1
+    assert streamer.reply is not None
+    assert streamer.reply.id == message.replies[0].id
+    assert message.replies[0].content is not None
+    assert message.replies[0].content.startswith("recovered answer")
+    assert streamer.reasoning_content == "fresh thought"
+    assert streamer.model_name == TEST_LLM_MODEL
+    assert (
+        streamer.input_tokens,
+        streamer.output_tokens,
+        streamer.cached_tokens,
+        streamer.cache_write_tokens,
+    ) == (20, 5, 0, 0)
+    retry_logs = [
+        fields
+        for text, fields in logged
+        if text == "gen_reply answer stream failed before content; retrying once"
+    ]
+    assert len(retry_logs) == 1
+    assert retry_logs[0]["message_id"] == message.id
+    assert retry_logs[0]["model"] == "attempt-1-model"
+    assert retry_logs[0]["backend"] == "responses"
+    assert retry_logs[0]["error_type"] == "AnswerStreamError"
+    assert retry_logs[0]["status_code"] == 500
+    assert retry_logs[0]["had_reasoning"] is True
+
+
+async def test_pre_content_server_error_on_both_attempts_raises_after_two_attempts() -> None:
+    """When both attempts fail with a retryable error before content, `stream_answer` stops at two."""
+    message = FakeMessage()
+    streamer = _streamer(message=message)
+    opened = 0
+
+    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
+        nonlocal opened
+        opened += 1
+        return _stream_events_from(
+            events=[
+                SimpleNamespace(type="response.reasoning_summary_text.delta", delta="thinking"),
+                SimpleNamespace(
+                    type="response.failed",
+                    response=SimpleNamespace(
+                        model=TEST_LLM_MODEL,
+                        usage=None,
+                        error=SimpleNamespace(code="server_error", message="still unavailable"),
+                    ),
+                ),
+            ]
+        )
+
+    with pytest.raises(AnswerStreamError, match="still unavailable"):
+        await stream_answer(streamer=streamer, open_stream=open_stream)
+
+    assert opened == 2
+
+
+async def test_answer_stream_error_after_content_started_does_not_retry() -> None:
+    """Once any answer text delta has arrived, a `server_error` surfaces without retrying."""
+    message = FakeMessage()
+    streamer = _streamer(message=message)
+    opened = 0
+
+    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
+        nonlocal opened
+        opened += 1
+        return _stream_events_from(
+            events=[
+                _text_event(delta="partial reply"),
+                SimpleNamespace(
+                    type="response.failed",
+                    response=SimpleNamespace(
+                        model=TEST_LLM_MODEL,
+                        usage=None,
+                        error=SimpleNamespace(code="server_error", message="mid-answer failure"),
+                    ),
+                ),
+            ]
+        )
+
+    with pytest.raises(AnswerStreamError, match="mid-answer failure"):
+        await stream_answer(streamer=streamer, open_stream=open_stream)
+
+    assert opened == 1
+    assert streamer.content_started is True
+    assert streamer.stored_content == "partial reply"
+
+
+@pytest.mark.parametrize(
+    ("events", "raised_error", "expected_type"),
+    [
+        pytest.param(
+            [_incomplete_event(reason="content_filter")],
+            None,
+            IncompleteAnswerError,
+            id="incomplete-content-filter",
+        ),
+        pytest.param(
+            [
+                SimpleNamespace(
+                    type="response.failed",
+                    response=SimpleNamespace(
+                        model=TEST_LLM_MODEL,
+                        usage=None,
+                        error=SimpleNamespace(code="400", message="bad request"),
+                    ),
+                )
+            ],
+            None,
+            AnswerStreamError,
+            id="answer-stream-400",
+        ),
+        pytest.param([], TimeoutError("stream timed out"), TimeoutError, id="timeout-error"),
+        pytest.param(
+            [],
+            APITimeoutError(
+                request=httpx2.Request(method="POST", url="http://proxy/v1/responses")
+            ),
+            APITimeoutError,
+            id="api-timeout-error",
+        ),
+        pytest.param(
+            [],
+            InteractionsTimeoutError(
+                request=httpx2.Request(
+                    method="POST",
+                    url="https://generativelanguage.googleapis.com/v1beta/interactions",
+                )
+            ),
+            InteractionsTimeoutError,
+            id="interactions-timeout-error",
+        ),
+    ],
+)
+async def test_non_retryable_and_timeout_failures_before_content_do_not_retry(
+    events: list[SimpleNamespace], raised_error: Exception | None, expected_type: type[Exception]
+) -> None:
+    """Incomplete answers, 400 stream errors, and timeout errors never retry even before content."""
+    message = FakeMessage()
+    streamer = _streamer(message=message)
+    opened = 0
+
+    async def open_stream() -> AsyncIterator[ResponseStreamEvent]:
+        nonlocal opened
+        opened += 1
+        if raised_error is not None:
+            return _stream_events_then_raise(events=events, error=raised_error)
+        return _stream_events_from(events=events)
+
+    with pytest.raises(expected_type):
+        await stream_answer(streamer=streamer, open_stream=open_stream)
+
+    assert opened == 1
+
+
+def test_reset_for_retry_clears_per_attempt_state_and_keeps_reply_surface() -> None:
+    """`reset_for_retry` wipes attempt accumulators while preserving reply state and turn start."""
+    message = FakeMessage()
+    reply = FakeReply()
+    streamer = _streamer(message=message, reply=as_message(fake=reply))
+    original_created_at = streamer.created_at
+    streamer.displayed_content = "-# Thinking..."
+    streamer.reply_messages = [as_message(fake=reply)]
+    streamer._reply_deleted = True
+    streamer.stored_content = "stale"
+    streamer.reasoning_content = "stale thought"
+    streamer.content_started = True
+    streamer.model_name = "attempt-1"
+    streamer.tool_use = AnswerToolUse(web_search_queries=2, url_fetches=1, url_citations=1)
+    streamer.input_tokens = 10
+    streamer.output_tokens = 20
+    streamer.cached_tokens = 3
+    streamer.cache_write_tokens = 4
+    streamer.cost_usd = 0.05
+    streamer.first_reasoning_seconds = 1.2
+    streamer.first_token_seconds = 2.3
+    streamer._answer_seconds = 3.4
+    streamer._preview_editor()
+
+    streamer.reset_for_retry()
+
+    assert streamer.stored_content == ""
+    assert streamer.reasoning_content == ""
+    assert streamer.content_started is False
+    assert streamer.model_name == ""
+    assert streamer.tool_use == AnswerToolUse()
+    assert (
+        streamer.input_tokens,
+        streamer.output_tokens,
+        streamer.cached_tokens,
+        streamer.cache_write_tokens,
+    ) == (0, 0, 0, 0)
+    assert streamer.cost_usd is None
+    assert streamer.first_reasoning_seconds is None
+    assert streamer.first_token_seconds is None
+    assert streamer.answer_seconds == 0.0
+    assert streamer._editor is None
+    # Preserved turn/surface fields.
+    assert streamer.reply is as_message(fake=reply)
+    assert streamer.displayed_content == "-# Thinking..."
+    assert streamer.reply_messages == [as_message(fake=reply)]
+    assert streamer._reply_deleted is True
+    assert streamer.created_at == original_created_at
