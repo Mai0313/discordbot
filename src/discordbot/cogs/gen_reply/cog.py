@@ -4,6 +4,7 @@ Holds process-wide state (gateway listeners, cached clients and toolkit, restart
 and last-resort failure reporting), while per-turn execution lives in `pipeline.py`.
 """
 
+import math
 import time
 from typing import TypedDict
 import asyncio
@@ -50,9 +51,11 @@ from discordbot.utils.discord_embeds import (
 from discordbot.utils.discord_errors import is_reply_target_gone, report_discord_failure
 from discordbot.utils.media_delivery import MediaDeliveryPlanner, build_media_delivery_planner
 from discordbot.cogs.gen_reply.answer import RegenOptions
+from discordbot.cogs.gen_reply.context import current_turn_text_file_bytes
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
+from discordbot.typings.context_budgets import MAX_CURRENT_TURN_TEXT_FILE_BYTES
 from discordbot.cogs.gen_reply.scheduler import SCHEDULER_POLL_INTERVAL_SECONDS, TaskScheduler
 from discordbot.services.memory.pipeline import resume_after_restart
 from discordbot.cogs.gen_reply.turn_state import (
@@ -479,6 +482,48 @@ class ReplyGeneratorCogs(commands.Cog):
             turn_diagnostics.set(None)
             await reactions.flush()
 
+    @staticmethod
+    async def _refuse_oversized_text_files(
+        surface: TurnSurface, text_file_bytes: int, notify: bool
+    ) -> None:
+        """Logs a turn refused over `MAX_CURRENT_TURN_TEXT_FILE_BYTES`, replying when `notify` is set."""
+        message = surface.message
+        logfire.info(
+            "gen_reply refused oversized text attachments",
+            **_message_log_fields(surface=surface),
+            text_file_bytes=text_file_bytes,
+            limit_bytes=MAX_CURRENT_TURN_TEXT_FILE_BYTES,
+            notify=notify,
+        )
+        if not notify:
+            return
+        # Rounded up so a total just past the limit never reads as equal to it.
+        size_kb = math.ceil(text_file_bytes / 100) / 10
+        limit_kb = MAX_CURRENT_TURN_TEXT_FILE_BYTES // 1000
+        try:
+            await surface.send(
+                content=(
+                    f"這次要讀的文字或程式碼檔案（含回覆或轉發訊息裡的）合計約 {size_kb:,.1f} KB，"
+                    f"超過單次 {limit_kb} KB 的上限，這則先不處理。"
+                    "請把檔案拆成幾次傳，或只貼出需要看的部分。"
+                )
+            )
+        except HTTPException as exc:
+            # The notice means nothing without its message, so it is not sent unparented.
+            if is_reply_target_gone(error=exc):
+                logfire.info(
+                    "gen_reply oversized text attachments' message is gone", message_id=message.id
+                )
+                return
+            report_discord_failure(
+                error=exc,
+                forbidden_message="gen_reply cannot send the oversized text attachment notice",
+                other_message="failed to send the oversized text attachment notice",
+                message_id=message.id,
+                channel_id=message.channel.id,
+                guild_id=surface.guild_id,
+            )
+
     async def _start_turn(
         self,
         surface: TurnSurface,
@@ -486,7 +531,11 @@ class ReplyGeneratorCogs(commands.Cog):
         reactions: ReactionStatusChain,
         regen: RegenOptions | None = None,
     ) -> int | None:
-        """Dispatches `ReplyPipeline` on the turn's prompt, or replies with `?` when empty."""
+        """Dispatches `ReplyPipeline` on the turn's prompt, or replies with `?` when empty.
+
+        Refuses a turn over `MAX_CURRENT_TURN_TEXT_FILE_BYTES` before the pipeline starts, returning
+        None (a regen gets no channel notice, as its caller reports the None).
+        """
         message = surface.message
         guild = message.guild
         if (
@@ -530,6 +579,14 @@ class ReplyGeneratorCogs(commands.Cog):
             sticker_count=len(message.stickers),
             is_dm=surface.guild_id is None,
         )
+        text_file_bytes = current_turn_text_file_bytes(
+            builder=self.toolkit.input_builder, message=message, guild_id=surface.guild_id
+        )
+        if text_file_bytes > MAX_CURRENT_TURN_TEXT_FILE_BYTES:
+            await self._refuse_oversized_text_files(
+                surface=surface, text_file_bytes=text_file_bytes, notify=regen is None
+            )
+            return None
         return await ReplyPipeline(
             config=self.config,
             media_delivery=self.media_delivery,

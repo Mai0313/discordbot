@@ -1,8 +1,9 @@
-"""Per-request content caps that reduce what a model sees without failing the call.
+"""Per-request content caps that reduce what a model sees, or refuse input it would see.
 
 A constant belongs here when its binding leaves the model seeing less content while the
 request still goes out (fewer messages, attachments, or linked posts; shorter memory or
-transcript). Excluded by rule:
+transcript), or refuses a turn's input before any request goes out
+(`MAX_CURRENT_TURN_TEXT_FILE_BYTES`). Excluded by rule:
 
 - Write-side disk clamps (`TONE_FILE_MAX_BYTES`): stay beside the write path.
 - Prompt rewrite targets/triggers (`COMPACTION_TARGET_CHARS`, `COMPACTION_TRIGGER_CHARS`).
@@ -52,6 +53,11 @@ MAX_HISTORY_MEDIA_AGE_SECONDS: Final[int] = 24 * 60 * 60
 # Max cumulative raw bytes across history non-PDF text/document/code file attachments
 # (`source.kind == "file"`, excluding `video/`, `audio/`, and `application/pdf`).
 MAX_HISTORY_TEXT_FILE_BYTES: Final[int] = 200_000
+
+# Max cumulative raw bytes across the current turn's text/document/code file attachments (same
+# classification as `MAX_HISTORY_TEXT_FILE_BYTES`), counting the triggering message, the message it
+# replies to, and their forwarded snapshots. Past it the turn is refused before any model call.
+MAX_CURRENT_TURN_TEXT_FILE_BYTES: Final[int] = 200_000
 
 # Max cumulative raw bytes across all history `source.kind == "file"` attachments (including PDF,
 # video, and audio uploaded via Files API), measured from Discord-reported `AttachmentSource.size`.

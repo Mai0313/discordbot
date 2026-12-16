@@ -400,19 +400,32 @@ class MessageInputBuilder(BaseModel):
         """Returns the model name gating attachment modalities for this builder."""
         return self.model_name or self.runtime_models.slow_model.name
 
+    def accepted_sources(
+        self, message: Message, guild_id: int | None = None
+    ) -> list[AttachmentSource]:
+        """Returns the attachment sources on `message` accepted by the slow model and renderer.
+
+        Metadata only, like `collect_attachment_sources`, and logs no skips.
+
+        Args:
+            message (Message): Message whose attachment sources are classified and filtered.
+            guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
+        """
+        sources = self.collect_attachment_sources(message=message, guild_id=guild_id)
+        if not sources:
+            return []
+        accepted, _ = self._split_on_modality(
+            sources=sources, model_name=self._effective_model_name()
+        )
+        return accepted
+
     def count_supported_sources(self, message: Message) -> int:
         """Returns the number of attachment sources on `message` accepted by the slow model and renderer.
 
         Args:
             message (Message): Message whose supported attachment sources are counted.
         """
-        sources = self.collect_attachment_sources(message=message)
-        if not sources:
-            return 0
-        accepted, _ = self._split_on_modality(
-            sources=sources, model_name=self._effective_model_name()
-        )
-        return len(accepted)
+        return len(self.accepted_sources(message=message))
 
     def _supported_sources(
         self, sources: list[AttachmentSource], message_id: int
