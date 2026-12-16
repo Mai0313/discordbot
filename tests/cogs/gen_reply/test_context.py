@@ -25,9 +25,11 @@ from discordbot.cogs.gen_reply.context import (
     ActiveRestrictionEntry,
     gap_separator,
     latest_reply_ids,
+    is_history_omitted_doc,
     trim_history_to_budget,
     history_media_over_budget,
     render_turn_context_block,
+    format_omitted_history_files,
     format_active_restriction_lines,
 )
 from discordbot.typings.context_budgets import (
@@ -36,7 +38,6 @@ from discordbot.typings.context_budgets import (
     MAX_HISTORY_FILE_BYTES,
     MAX_HISTORY_MEDIA_PARTS,
     HISTORY_ANCHOR_MAX_CHARS,
-    MAX_HISTORY_TEXT_FILE_BYTES,
     HISTORY_PER_MESSAGE_OVERHEAD,
     MAX_RESTRICTION_REASON_CHARS,
     MAX_HISTORY_MEDIA_AGE_SECONDS,
@@ -46,6 +47,7 @@ from discordbot.typings.context_budgets import (
 )
 from discordbot.cogs.gen_reply.capabilities import render_capabilities_block
 from discordbot.cogs.gen_reply.feedback_store import record_reply_turn, record_downvote_with_reason
+from discordbot.cogs.gen_reply.attachment.base import AttachmentSource
 
 from tests.helpers.casting import as_message, step_dicts
 from tests.helpers.reply_fakes import (
@@ -311,7 +313,12 @@ async def test_render_history_holds_inlined_attachment_bytes_to_the_budget(
     posts = [FakeMessage(content=f"notes {i}", author=FakeAuthor(user_id=1)) for i in range(3)]
     for index, post in enumerate(posts):
         post.attachments = [
-            FakeAttachment(filename=f"{index}.txt", payload=b"x" * 3_000, attachment_id=index)
+            FakeAttachment(
+                filename=f"{index}.gif",
+                content_type="image/gif",
+                payload=b"x" * 2_500,
+                attachment_id=index,
+            )
         ]
     logged = capture_logs(monkeypatch=monkeypatch, level="info")
 
@@ -322,7 +329,7 @@ async def test_render_history_holds_inlined_attachment_bytes_to_the_budget(
     # rendered[0] is the history header; the rest follow the posts, oldest first.
     assert [
         step_dicts(steps=message["content"])[1:]
-        == [{"type": "input_text", "text": "[attachment: file]"}]
+        == [{"type": "input_text", "text": "[attachment: image]"}]
         for message in rendered[1:]
     ] == [True] * (3 - kept) + [False] * kept
     assert [
@@ -517,7 +524,11 @@ async def test_an_earlier_reply_degraded_to_markers_is_still_shortened(
     monkeypatch.setattr("discordbot.cogs.gen_reply.context.MAX_HISTORY_INLINE_BYTES", 2_000)
     reply = "早" * (HISTORY_EARLIER_REPLY_MAX_CHARS + 200)
     earlier = _said(content=reply, author_id=BOT_ID)
-    earlier.attachments = [FakeAttachment(filename="0.txt", payload=b"x" * 3_000, attachment_id=0)]
+    earlier.attachments = [
+        FakeAttachment(
+            filename="0.gif", content_type="image/gif", payload=b"x" * 2_500, attachment_id=0
+        )
+    ]
     latest = _said(content="latest" + FOOTER, author_id=BOT_ID)
 
     rendered = await _context_builder(
@@ -526,7 +537,7 @@ async def test_an_earlier_reply_degraded_to_markers_is_still_shortened(
     ).render_history(hist_messages=[as_message(fake=m) for m in (earlier, latest)])
 
     assert _text(block=rendered[1]) == (
-        f"Tester (tester) [id: {BOT_ID}]: {shorten_earlier_reply(text=reply)}[attachment: file]"
+        f"Tester (tester) [id: {BOT_ID}]: {shorten_earlier_reply(text=reply)}[attachment: image]"
     )
 
 
@@ -546,7 +557,9 @@ async def test_render_history_logs_unsupported_attachment_once_when_payload_capp
     monkeypatch.setattr("discordbot.cogs.gen_reply.context.MAX_HISTORY_INLINE_BYTES", 2_000)
     post = _said(content="mixed", author_id=1)
     post.attachments = [
-        FakeAttachment(filename="0.txt", payload=b"x" * 3_000, attachment_id=1),
+        FakeAttachment(
+            filename="0.gif", content_type="image/gif", payload=b"x" * 2_500, attachment_id=1
+        ),
         FakeAttachment(
             filename="doc.docx",
             content_type=(
@@ -562,7 +575,7 @@ async def test_render_history_logs_unsupported_attachment_once_when_payload_capp
         message=as_message(fake=_said(content="hi")),
     ).render_history(hist_messages=[as_message(fake=post)])
 
-    assert "[attachment: file]" in _text(block=rendered[1])
+    assert "[attachment: image]" in _text(block=rendered[1])
     skips = [
         fields["cache_key"]
         for text, fields in logged
@@ -707,9 +720,17 @@ async def test_anchored_history_persists_payload_capped_ids_and_snaps_on_overflo
     logged = capture_logs(monkeypatch=monkeypatch, level="info")
 
     p1 = _said(content="p1", author_id=1, minutes=0)
-    p1.attachments = [FakeAttachment(filename="1.txt", payload=b"a" * 3_000, attachment_id=1)]
+    p1.attachments = [
+        FakeAttachment(
+            filename="1.gif", content_type="image/gif", payload=b"a" * 2_500, attachment_id=1
+        )
+    ]
     p2 = _said(content="p2", author_id=1, minutes=1)
-    p2.attachments = [FakeAttachment(filename="2.txt", payload=b"b" * 3_000, attachment_id=2)]
+    p2.attachments = [
+        FakeAttachment(
+            filename="2.gif", content_type="image/gif", payload=b"b" * 2_500, attachment_id=2
+        )
+    ]
     c1 = _said(content="c1", author_id=1, minutes=2)
     c2 = _said(content="c2", author_id=1, minutes=3)
 
@@ -721,9 +742,13 @@ async def test_anchored_history_persists_payload_capped_ids_and_snaps_on_overflo
         hist_messages=[as_message(fake=p1), as_message(fake=p2), as_message(fake=c1)]
     )
 
-    # Turn 3 adds p3 (3_000 bytes) which overflows inline bytes with p2 -> snaps fresh!
+    # Turn 3 adds p3 (~3.3 KB base64) which overflows inline bytes with p2 -> snaps fresh!
     p3 = _said(content="p3", author_id=1, minutes=4)
-    p3.attachments = [FakeAttachment(filename="3.txt", payload=b"c" * 3_000, attachment_id=3)]
+    p3.attachments = [
+        FakeAttachment(
+            filename="3.gif", content_type="image/gif", payload=b"c" * 2_500, attachment_id=3
+        )
+    ]
     c3 = _said(content="c3", author_id=1, minutes=5)
     await _context_builder(cog=cog, message=as_message(fake=c3)).render_history(
         hist_messages=[
@@ -1661,56 +1686,66 @@ def test_history_media_budget_enforces_24h_age_decay_and_naive_aware_mix() -> No
     ) == {stale.id: 1}
 
 
-def test_history_media_budget_enforces_raw_text_file_and_total_file_byte_caps() -> None:
-    """Raw file byte caps degrade oversized files without exempting a single newest history post."""
+def test_history_media_budget_enforces_raw_media_file_byte_cap_and_ignores_docs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raw file byte caps govern video/audio in history while omitted docs spend zero budget."""
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image", "video", "audio"},
+    )
     assert MAX_HISTORY_MEDIA_PARTS == 3
     assert MAX_HISTORY_ANCHOR_MEDIA_PARTS == 6
     builder = _cog().toolkit.input_builder
 
-    # Single newest text file over 200 KB is NOT exempted.
-    huge_txt = _file_post(
-        index=0,
-        filename="log.txt",
-        content_type="text/plain",
-        size=MAX_HISTORY_TEXT_FILE_BYTES + 1,
+    # Omitted document/text files never count against media parts or raw file bytes.
+    huge_docs = [
+        _file_post(
+            index=0, filename="log.txt", content_type="text/plain", size=MAX_HISTORY_FILE_BYTES + 1
+        ),
+        _file_post(index=1, filename="notes.md", content_type="text/markdown", size=500_000),
+        _file_post(index=2, filename="app.py", content_type="text/x-python", size=500_000),
+        _file_post(
+            index=3,
+            filename="book.pdf",
+            content_type="application/pdf",
+            size=MAX_HISTORY_FILE_BYTES + 1,
+        ),
+    ]
+    assert (
+        history_media_over_budget(
+            builder=builder, hist_messages=[as_message(fake=m) for m in huge_docs]
+        )
+        == {}
     )
-    assert history_media_over_budget(
-        builder=builder, hist_messages=[as_message(fake=huge_txt)]
-    ) == {huge_txt.id: 1}
 
-    # Cumulative text files over 200 KB keep newest and degrade older.
-    old_py = _file_post(index=1, filename="old.py", content_type="text/x-python", size=120_000)
-    new_json = _file_post(
-        index=2, filename="new.json", content_type="application/json", size=100_000
+    # Earlier images are not displaced by newer omitted document posts.
+    older_imgs = _image_post(index=4, count=MAX_HISTORY_MEDIA_PARTS)
+    assert (
+        history_media_over_budget(
+            builder=builder,
+            hist_messages=[as_message(fake=older_imgs), *[as_message(fake=m) for m in huge_docs]],
+        )
+        == {}
     )
-    assert history_media_over_budget(
-        builder=builder, hist_messages=[as_message(fake=old_py), as_message(fake=new_json)]
-    ) == {old_py.id: 1}
 
-    # Single newest PDF over 20 MB is NOT exempted.
-    huge_pdf = _file_post(
-        index=3,
-        filename="book.pdf",
-        content_type="application/pdf",
-        size=MAX_HISTORY_FILE_BYTES + 1,
+    # Single newest video over 20 MB is NOT exempted.
+    huge_video = _file_post(
+        index=5, filename="clip.mp4", content_type="video/mp4", size=MAX_HISTORY_FILE_BYTES + 1
     )
     assert history_media_over_budget(
-        builder=builder, hist_messages=[as_message(fake=huge_pdf)]
-    ) == {huge_pdf.id: 1}
+        builder=builder, hist_messages=[as_message(fake=huge_video)]
+    ) == {huge_video.id: 1}
 
-    # PDF/video do not count against the 200 KB text-file cap, only the 20 MB total file cap.
-    older_pdf = _file_post(
-        index=4, filename="a.pdf", content_type="application/pdf", size=11_000_000
-    )
-    newer_pdf = _file_post(
-        index=5, filename="b.pdf", content_type="application/pdf", size=10_000_000
-    )
+    # Cumulative video + audio over 20 MB keeps newest and degrades older.
+    older_video = _file_post(index=6, filename="a.mp4", content_type="video/mp4", size=11_000_000)
+    newer_audio = _file_post(index=7, filename="b.mp3", content_type="audio/mpeg", size=10_000_000)
     assert history_media_over_budget(
-        builder=builder, hist_messages=[as_message(fake=older_pdf), as_message(fake=newer_pdf)]
-    ) == {older_pdf.id: 1}
+        builder=builder, hist_messages=[as_message(fake=older_video), as_message(fake=newer_audio)]
+    ) == {older_video.id: 1}
 
     # Single fresh post with > MAX_HISTORY_MEDIA_PARTS small photos stays exempt (0 file bytes).
-    four_photos = _image_post(index=6, count=MAX_HISTORY_MEDIA_PARTS + 1)
+    four_photos = _image_post(index=8, count=MAX_HISTORY_MEDIA_PARTS + 1)
     assert (
         history_media_over_budget(builder=builder, hist_messages=[as_message(fake=four_photos)])
         == {}
@@ -1720,7 +1755,7 @@ def test_history_media_budget_enforces_raw_text_file_and_total_file_byte_caps() 
 async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalidates_anchor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Files API attachments obey 24h age decay and raw-byte caps on both fresh snap and anchor reuse."""
+    """Files API media obeys 24h age decay and 20 MB caps on fresh snap and anchor reuse."""
     monkeypatch.setattr(
         RuntimeModelCatalog,
         "slow_candidates",
@@ -1758,15 +1793,21 @@ async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalid
     ]
     assert age_flags == [False, False, True]
 
-    # Text-only messages older than 24h do not invalidate an anchor.
+    # Text-only and doc-only messages older than 24h do not invalidate an anchor.
     logged.clear()
     cog_text_only = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
-    old_text = _said(content="old text", author_id=1, minutes=0)
+    old_doc = _file_post(
+        index=2,
+        filename="old.md",
+        content_type="text/markdown",
+        size=85 * 1024,
+        created_at=FAKE_MESSAGE_CREATED_AT,
+    )
     await _context_builder(cog=cog_text_only, message=as_message(fake=c1)).render_history(
-        hist_messages=[as_message(fake=old_text)]
+        hist_messages=[as_message(fake=old_doc)]
     )
     await _context_builder(cog=cog_text_only, message=as_message(fake=c2)).render_history(
-        hist_messages=[as_message(fake=old_text), as_message(fake=c1)]
+        hist_messages=[as_message(fake=old_doc), as_message(fake=c1)]
     )
     assert [
         fields["anchor_reused"]
@@ -1774,46 +1815,21 @@ async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalid
         if text == "gen_reply history render done"
     ] == [False, True]
 
-    # 2) Raw text-file >200 KB triggers anchor invalidation even with tiny Files API URI handles.
-    logged.clear()
-    cog_txt = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
-    t1 = _file_post(index=10, filename="a.txt", content_type="text/plain", size=120_000)
-    t1.created_at = FAKE_MESSAGE_CREATED_AT
-    t2 = _file_post(index=11, filename="b.txt", content_type="text/plain", size=100_000)
-    t2.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=2)
-    cur1 = _said(content="cur1", author_id=1, minutes=1)
-    cur2 = _said(content="cur2", author_id=1, minutes=3)
-
-    await _context_builder(cog=cog_txt, message=as_message(fake=cur1)).render_history(
-        hist_messages=[as_message(fake=t1)]
-    )
-    r_txt = await _context_builder(cog=cog_txt, message=as_message(fake=cur2)).render_history(
-        hist_messages=[as_message(fake=t1), as_message(fake=cur1), as_message(fake=t2)]
-    )
-    # t1 degraded to marker; t2 kept uploaded as input_file.
-    assert "[attachment: file]" in _text(block=r_txt[1])
-    assert "[attachment: file]" not in _text(block=r_txt[3])
-    assert [
-        fields["anchor_reused"]
-        for text, fields in logged
-        if text == "gen_reply history render done"
-    ] == [False, False]
-
-    # 3) Cumulative Files API PDF/video >20 MB triggers anchor invalidation and degrades the older post.
+    # 2) Cumulative Files API video/audio >20 MB triggers anchor invalidation and degrades older.
     logged.clear()
     cog_bin = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
-    pdf1 = _file_post(
-        index=20, filename="one.pdf", content_type="application/pdf", size=12_000_000
-    )
-    pdf1.created_at = FAKE_MESSAGE_CREATED_AT
+    cur1 = _said(content="cur1", author_id=1, minutes=1)
+    cur2 = _said(content="cur2", author_id=1, minutes=3)
+    aud1 = _file_post(index=20, filename="one.mp3", content_type="audio/mpeg", size=12_000_000)
+    aud1.created_at = FAKE_MESSAGE_CREATED_AT
     vid2 = _file_post(index=21, filename="two.mp4", content_type="video/mp4", size=10_000_000)
     vid2.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=2)
 
     await _context_builder(cog=cog_bin, message=as_message(fake=cur1)).render_history(
-        hist_messages=[as_message(fake=pdf1)]
+        hist_messages=[as_message(fake=aud1)]
     )
     r_bin = await _context_builder(cog=cog_bin, message=as_message(fake=cur2)).render_history(
-        hist_messages=[as_message(fake=pdf1), as_message(fake=cur1), as_message(fake=vid2)]
+        hist_messages=[as_message(fake=aud1), as_message(fake=cur1), as_message(fake=vid2)]
     )
     assert "[attachment: file]" in _text(block=r_bin[1])
     assert "[attachment: file]" not in _text(block=r_bin[3])
@@ -1827,7 +1843,302 @@ async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalid
 async def test_direct_reply_reference_message_stays_unaffected_by_history_media_caps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicitly replying to a stale or oversized attachment still renders it in `reference_messages`."""
+    """Explicitly replying to an omitted doc or stale/oversized video still attaches it."""
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-test", effort="high"),)),
+    )
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image", "video", "audio"},
+    )
+    cog = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
+    old_doc = _file_post(
+        index=30,
+        filename="archive.txt",
+        content_type="text/plain",
+        size=250_000,
+        created_at=FAKE_MESSAGE_CREATED_AT,
+    )
+    current = _said(content="read this old file", author_id=1, minutes=48 * 60)
+    current.reference = FakeReference(resolved=old_doc)
+    builder = _context_builder(cog=cog, message=as_message(fake=current))
+
+    hist_blocks = await builder.render_history(hist_messages=[as_message(fake=old_doc)])
+    reference_messages, _current_message = await builder.render_parts(text_only=False)
+
+    # Omitted in passive history with a lightweight placeholder; never downloaded there.
+    assert "[earlier file omitted: archive.txt (244 KB); reply to that message to include it]" in (
+        _text(block=hist_blocks[1])
+    )
+    assert isinstance(hist_blocks[1]["content"], str)
+    # Direct reply keeps the real uploaded `input_file` part.
+    ref_parts = step_dicts(steps=reference_messages[1]["content"])
+    assert any(part.get("type") == "input_file" for part in ref_parts)
+    assert "[earlier file omitted:" not in _text(block=reference_messages[1])
+
+    # Stale/oversized video degrades in history but stays attached on direct reply.
+    old_vid = _file_post(
+        index=31,
+        filename="clip.mp4",
+        content_type="video/mp4",
+        size=MAX_HISTORY_FILE_BYTES + 1,
+        created_at=FAKE_MESSAGE_CREATED_AT,
+    )
+    current_vid = _said(content="watch this clip", author_id=1, minutes=48 * 60)
+    current_vid.reference = FakeReference(resolved=old_vid)
+    vid_builder = _context_builder(cog=cog, message=as_message(fake=current_vid))
+    vid_hist = await vid_builder.render_history(hist_messages=[as_message(fake=old_vid)])
+    vid_ref, _ = await vid_builder.render_parts(text_only=False)
+    assert "[attachment: file]" in _text(block=vid_hist[1])
+    assert any(
+        part.get("type") == "input_file" for part in step_dicts(steps=vid_ref[1]["content"])
+    )
+
+
+def test_is_history_omitted_doc_and_placeholder_formatting() -> None:
+    """Classifies only non-video/non-audio `kind='file'` sources as omitted and defuses fences."""
+
+    def _src(
+        kind: str, content_type: str, filename: str = "x", size: int | None = 1024
+    ) -> AttachmentSource:
+        return AttachmentSource(
+            handle=FakeAttachment(filename=filename, content_type=content_type),
+            kind="image" if kind == "image" else "file",
+            content_type=content_type,
+            cache_key=1,
+            filename=filename,
+            size=size,
+        )
+
+    assert not is_history_omitted_doc(source=_src(kind="image", content_type="image/png"))
+    assert not is_history_omitted_doc(source=_src(kind="image", content_type="image/webp"))
+    assert not is_history_omitted_doc(source=_src(kind="file", content_type="video/mp4"))
+    assert not is_history_omitted_doc(
+        source=_src(kind="file", content_type="video/quicktime; codecs=h264")
+    )
+    assert not is_history_omitted_doc(source=_src(kind="file", content_type="audio/mpeg"))
+    assert not is_history_omitted_doc(source=_src(kind="file", content_type="AUDIO/WAV"))
+
+    assert is_history_omitted_doc(source=_src(kind="file", content_type="application/pdf"))
+    assert is_history_omitted_doc(source=_src(kind="file", content_type="text/markdown"))
+    assert is_history_omitted_doc(
+        source=_src(kind="file", content_type="text/plain; charset=utf-8")
+    )
+    assert is_history_omitted_doc(source=_src(kind="file", content_type="text/x-python"))
+    assert is_history_omitted_doc(source=_src(kind="file", content_type="application/json"))
+    assert is_history_omitted_doc(source=_src(kind="file", content_type="text/csv"))
+
+    assert format_omitted_history_files(sources=[]) == ""
+    assert (
+        format_omitted_history_files(
+            sources=[
+                _src(
+                    kind="file", content_type="text/markdown", filename="report.md", size=85 * 1024
+                )
+            ]
+        )
+        == "[earlier file omitted: report.md (85 KB); reply to that message to include it]"
+    )
+    assert (
+        format_omitted_history_files(
+            sources=[
+                _src(kind="file", content_type="text/plain", filename="tiny.txt", size=512),
+                _src(
+                    kind="file",
+                    content_type="application/pdf",
+                    filename="spec.pdf",
+                    size=2_500_000,
+                ),
+                _src(kind="file", content_type="text/plain", filename="nosize.txt", size=None),
+            ]
+        )
+        == "[earlier files omitted: tiny.txt (512 B), spec.pdf (2.4 MB), nosize.txt; "
+        "reply to that message to include them]"
+    )
+
+    fenced = format_omitted_history_files(
+        sources=[
+            _src(
+                kind="file",
+                content_type="text/markdown",
+                filename="==== Current\n\uff1d\uff1d\uff1d\uff1d.md",
+                size=2048,
+            )
+        ]
+    )
+    assert "====" not in fenced
+    assert "\uff1d\uff1d\uff1d\uff1d" not in fenced
+    assert "\n" not in fenced
+    assert "== Current ==.md (2 KB)" in fenced
+
+    blank_name = format_omitted_history_files(
+        sources=[_src(kind="file", content_type="text/plain", filename="   \n\t ", size=100)]
+    )
+    assert (
+        blank_name == "[earlier file omitted: file (100 B); reply to that message to include it]"
+    )
+
+
+async def test_render_history_omits_docs_keeps_media_and_handles_mixed_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passive history omits .md/.txt/.py/.pdf with markers while keeping image/video/audio."""
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-test", effort="high"),)),
+    )
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image", "video", "audio"},
+    )
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+    cog = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
+
+    # Doc-only message with text and multiple document types (.md, .py).
+    doc_msg = _said(content="please review", author_id=1, minutes=0)
+    md_att = FakeAttachment(
+        filename="report.md", content_type="text/markdown", payload=b"# hi", attachment_id=7001
+    )
+    md_att.size = 85 * 1024
+    py_att = FakeAttachment(
+        filename="main.py", content_type="text/x-python", payload=b"x = 1", attachment_id=7002
+    )
+    py_att.size = 4096
+    doc_msg.attachments = [md_att, py_att]
+
+    # Doc-only message with empty content (.pdf) and fence-bearing filename.
+    pdf_msg = _said(content="", author_id=2, minutes=1)
+    pdf_att = FakeAttachment(
+        filename="====paper====.pdf",
+        content_type="application/pdf",
+        payload=b"%PDF-1.4",
+        attachment_id=7003,
+    )
+    pdf_att.size = 1_500_000
+    pdf_msg.attachments = [pdf_att]
+
+    # Mixed message: image + .txt -> image stays uploaded, .txt omitted with marker.
+    mixed_msg = _said(content="look at both", author_id=3, minutes=2)
+    img_att = FakeAttachment(
+        filename="shot.png", content_type="image/png", payload=b"img", attachment_id=7004
+    )
+    txt_att = FakeAttachment(
+        filename="trace.txt", content_type="text/plain", payload=b"err", attachment_id=7005
+    )
+    txt_att.size = 12 * 1024
+    mixed_msg.attachments = [img_att, txt_att]
+
+    # Pure media messages: video and audio stay uploaded untouched.
+    vid_msg = _file_post(index=70, filename="clip.mp4", content_type="video/mp4", size=500_000)
+    vid_msg.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=3)
+    aud_msg = _file_post(index=71, filename="song.mp3", content_type="audio/mpeg", size=300_000)
+    aud_msg.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=4)
+
+    cur = _said(content="what happened?", author_id=4, minutes=5)
+    rendered = await _context_builder(cog=cog, message=as_message(fake=cur)).render_history(
+        hist_messages=[as_message(fake=m) for m in (doc_msg, pdf_msg, mixed_msg, vid_msg, aud_msg)]
+    )
+
+    # None of the omitted documents were downloaded or uploaded.
+    assert md_att.read_count == 0
+    assert py_att.read_count == 0
+    assert pdf_att.read_count == 0
+    assert txt_att.read_count == 0
+    assert img_att.read_count == 1
+    assert vid_msg.attachments[0].read_count == 1
+    assert aud_msg.attachments[0].read_count == 1
+
+    # Doc-only messages stay plain strings with their text + omitted marker.
+    assert isinstance(rendered[1]["content"], str)
+    assert (
+        "please review\n[earlier files omitted: report.md (85 KB), main.py (4 KB);"
+        in (rendered[1]["content"])
+    )
+    assert isinstance(rendered[2]["content"], str)
+    assert "====" not in rendered[2]["content"]
+    assert (
+        "[earlier file omitted: ==paper==.pdf (1.4 MB); reply to that message to include it]"
+        in (rendered[2]["content"])
+    )
+
+    # Mixed message keeps its uploaded image part AND appends the omitted-file marker.
+    mixed_parts = step_dicts(steps=rendered[3]["content"])
+    assert [part.get("filename") for part in mixed_parts if part.get("type") == "input_file"] == [
+        "shot.png"
+    ]
+    assert (
+        "look at both\n[earlier file omitted: trace.txt (12 KB); reply to that message to include it]"
+        in (_text(block=rendered[3]))
+    )
+
+    # Video and audio stay uploaded as input_file parts with no omission marker.
+    for block in (rendered[4], rendered[5]):
+        parts = step_dicts(steps=block["content"])
+        assert any(part.get("type") == "input_file" for part in parts)
+        assert "[earlier file" not in _text(block=block)
+
+    omitted_counts = [
+        fields["omitted_doc_files"]
+        for text, fields in logged
+        if text == "gen_reply history render done"
+    ]
+    assert omitted_counts == [4]
+
+
+async def test_mixed_history_message_preserves_omitted_doc_marker_when_image_degrades(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a mixed message's image degrades (age or inline cap), the omitted-doc marker stays."""
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-test", effort="high"),)),
+    )
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image"},
+    )
+    monkeypatch.setattr("discordbot.cogs.gen_reply.context.MAX_HISTORY_INLINE_BYTES", 2_000)
+    cog = _cog(bot_user_id=BOT_ID, file_api_enabled=False)
+
+    mixed = _said(content="check", author_id=1, minutes=0)
+    gif_att = FakeAttachment(
+        filename="big.gif", content_type="image/gif", payload=b"g" * 2_500, attachment_id=7101
+    )
+    md_att = FakeAttachment(
+        filename="notes.md", content_type="text/markdown", payload=b"hello", attachment_id=7102
+    )
+    md_att.size = 5120
+    mixed.attachments = [gif_att, md_att]
+
+    # Payload-capped inline re-render preserves both `[attachment: image]` and omitted-doc marker.
+    rendered = await _context_builder(
+        cog=cog, message=as_message(fake=_said(content="hi", author_id=2, minutes=1))
+    ).render_history(hist_messages=[as_message(fake=mixed)])
+    assert md_att.read_count == 0
+    assert "[attachment: image]" in _text(block=rendered[1])
+    assert "[earlier file omitted: notes.md (5 KB); reply to that message to include it]" in (
+        _text(block=rendered[1])
+    )
+
+    # 24h-expired mixed message also degrades image to marker while keeping omitted-doc marker.
+    cog2 = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
+    stale_rendered = await _context_builder(
+        cog=cog2, message=as_message(fake=_said(content="hi later", author_id=2, minutes=30 * 60))
+    ).render_history(hist_messages=[as_message(fake=mixed)])
+    assert "[attachment: image]" in _text(block=stale_rendered[1])
+    assert "[earlier file omitted: notes.md (5 KB); reply to that message to include it]" in (
+        _text(block=stale_rendered[1])
+    )
+
+
+async def test_current_and_reference_attach_docs_without_poisoning_history_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit reply and current message attach .md/.pdf normally; history cache never leaks them."""
     monkeypatch.setattr(
         RuntimeModelCatalog,
         "slow_candidates",
@@ -1838,23 +2149,110 @@ async def test_direct_reply_reference_message_stays_unaffected_by_history_media_
         lambda model_name: {"text", "image"},
     )
     cog = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
-    old_large = _file_post(
-        index=30,
-        filename="archive.txt",
-        content_type="text/plain",
-        size=MAX_HISTORY_TEXT_FILE_BYTES + 50_000,
-        created_at=FAKE_MESSAGE_CREATED_AT,
+
+    mixed = _said(content="earlier post", author_id=1, minutes=0)
+    img_att = FakeAttachment(
+        filename="pic.png", content_type="image/png", payload=b"img", attachment_id=7201
     )
-    current = _said(content="read this old file", author_id=1, minutes=48 * 60)
-    current.reference = FakeReference(resolved=old_large)
+    md_att = FakeAttachment(
+        filename="design.md", content_type="text/markdown", payload=b"# spec", attachment_id=7202
+    )
+    mixed.attachments = [img_att, md_att]
+
+    current = _said(content="compare with my pdf", author_id=2, minutes=5)
+    pdf_att = FakeAttachment(
+        filename="new.pdf", content_type="application/pdf", payload=b"%PDF", attachment_id=7203
+    )
+    current.attachments = [pdf_att]
+    current.reference = FakeReference(resolved=mixed)
+
     builder = _context_builder(cog=cog, message=as_message(fake=current))
 
-    hist_blocks = await builder.render_history(hist_messages=[as_message(fake=old_large)])
-    reference_messages, _current_message = await builder.render_parts(text_only=False)
+    # 1) Passive history omits design.md while uploading pic.png.
+    hist_before = await builder.render_history(hist_messages=[as_message(fake=mixed)])
+    assert md_att.read_count == 0
+    assert "[earlier file omitted: design.md" in _text(block=hist_before[1])
+    assert [
+        part.get("filename")
+        for part in step_dicts(steps=hist_before[1]["content"])
+        if part.get("type") == "input_file"
+    ] == ["pic.png"]
 
-    # Degraded in history due to both 24h age and >200 KB raw text-file cap.
-    assert "[attachment: file]" in _text(block=hist_blocks[1])
-    # Direct reply keeps the real uploaded `input_file` part.
-    ref_parts = step_dicts(steps=reference_messages[1]["content"])
-    assert any(part.get("type") == "input_file" for part in ref_parts)
-    assert "[attachment: file]" not in _text(block=reference_messages[1])
+    # 2) Explicit reply + current message attach BOTH design.md and new.pdf as input_file.
+    ref_blocks, cur_blocks = await builder.render_parts(text_only=False)
+    ref_parts = step_dicts(steps=ref_blocks[1]["content"])
+    cur_parts = step_dicts(steps=cur_blocks[1]["content"])
+    assert md_att.read_count == 1
+    assert pdf_att.read_count == 1
+    assert [part.get("filename") for part in ref_parts if part.get("type") == "input_file"] == [
+        "pic.png",
+        "design.md",
+    ]
+    assert [part.get("filename") for part in cur_parts if part.get("type") == "input_file"] == [
+        "new.pdf"
+    ]
+    assert "[earlier file omitted:" not in _text(block=ref_blocks[1])
+    assert "[earlier file omitted:" not in _text(block=cur_blocks[1])
+
+    # 3) Later passive history turn for another speaker still omits design.md (no cache leak).
+    later = _said(content="hey everyone", author_id=3, minutes=6)
+    hist_after = await _context_builder(cog=cog, message=as_message(fake=later)).render_history(
+        hist_messages=[as_message(fake=mixed), as_message(fake=current)]
+    )
+    assert hist_after[: len(hist_before)] == hist_before
+    assert [
+        part.get("filename")
+        for part in step_dicts(steps=hist_after[1]["content"])
+        if part.get("type") == "input_file"
+    ] == ["pic.png"]
+    assert isinstance(hist_after[2]["content"], str)
+    assert "[earlier file omitted: new.pdf" in hist_after[2]["content"]
+
+
+async def test_anchored_history_with_omitted_docs_stays_deterministic_across_speakers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Different speakers in the same channel get byte-identical history prefixes and anchor reuse."""
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-test", effort="high"),)),
+    )
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image", "video", "audio"},
+    )
+    logged = capture_logs(monkeypatch=monkeypatch, level="info")
+    cog = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
+
+    doc_msg = _file_post(index=80, filename="spec.md", content_type="text/markdown", size=40_000)
+    doc_msg.created_at = FAKE_MESSAGE_CREATED_AT
+    mixed_msg = _said(content="chart + csv", author_id=10, minutes=1)
+    mixed_msg.attachments = [
+        FakeAttachment(
+            filename="chart.png", content_type="image/png", payload=b"img", attachment_id=8001
+        ),
+        FakeAttachment(
+            filename="data.csv", content_type="text/csv", payload=b"a,b\n1,2", attachment_id=8002
+        ),
+    ]
+    speaker_a = _said(content="turn a", author_id=10, minutes=2)
+    speaker_b = _said(content="turn b", author_id=20, minutes=3)
+
+    r1 = await _context_builder(cog=cog, message=as_message(fake=speaker_a)).render_history(
+        hist_messages=[as_message(fake=doc_msg), as_message(fake=mixed_msg)]
+    )
+    r2 = await _context_builder(cog=cog, message=as_message(fake=speaker_b)).render_history(
+        hist_messages=[
+            as_message(fake=doc_msg),
+            as_message(fake=mixed_msg),
+            as_message(fake=speaker_a),
+        ]
+    )
+
+    assert r2[: len(r1)] == r1
+    assert [
+        fields["anchor_reused"]
+        for text, fields in logged
+        if text == "gen_reply history render done"
+    ] == [False, True]
