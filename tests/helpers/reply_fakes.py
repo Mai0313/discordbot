@@ -107,6 +107,8 @@ class FakeChannel:
         self.id = 555
         self._view_channel = view_channel
         self.sent: list[FakeReply] = []
+        # Newest message id the gateway cache saw in this channel; None means nothing cached.
+        self.last_message_id: int | None = None
 
     def permissions_for(self, role: object) -> SimpleNamespace:
         """Returns the @everyone permissions for this channel."""
@@ -157,6 +159,8 @@ class FakeReply:
         self.replies: list[FakeReply] = []
         self.edits: list[str] = []
         self.deleted = False
+        # When set, delete() raises this instead of recording (simulates a refused delete).
+        self.delete_error: Exception | None = None
         # When set, edit() raises this instead of recording (simulates a deleted reply).
         self.edit_error: Exception | None = None
         # When set, reply() raises this instead of recording (simulates a failed follow-up).
@@ -167,6 +171,8 @@ class FakeReply:
 
     async def delete(self) -> None:
         """Records that this reply was deleted (e.g. the orphaned persona-base cleanup)."""
+        if self.delete_error is not None:
+            raise self.delete_error
         self.deleted = True
 
     async def edit(  # noqa: PLR0913 -- one keyword per field of `Message.edit` a caller writes

@@ -3,7 +3,7 @@
 import re
 from http import HTTPStatus
 import time
-from typing import Literal, NoReturn, TypedDict
+from typing import Final, Literal, NoReturn, TypedDict
 from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
 from openai import APITimeoutError
@@ -59,6 +59,10 @@ MEMORY_PENDING_NOTE = f"-# {MEMORY_WRITE_EMOJI} 正在整理記憶⋯"
 # Window caps for the live thinking preview; char budget bounds wrapped paragraphs.
 REASONING_PREVIEW_MAX_LINES = 4
 REASONING_PREVIEW_MAX_CHARS = 320
+
+# An answer that took at least this long gets `SLOW_REPLY_NOTICE` in its footer.
+SLOW_REPLY_NOTICE_SECONDS: Final[float] = 120.0
+SLOW_REPLY_NOTICE = "-# ⏳ 這次回覆比較久，可能是上游 AI 模型尖峰時段負載較高"
 
 
 class _EditKwargs(TypedDict, total=False):
@@ -177,6 +181,14 @@ class ResponseStreamer(BaseModel):
         description=(
             "Whether `<write-server-memory>` notes from this turn will be scheduled (public "
             "guild channels only), gating the pending memory note."
+        ),
+    )
+    repost_buried_preview: bool = Field(
+        default=False,
+        description=(
+            "Whether a thinking preview that newer channel messages buried is re-sent at the "
+            "bottom when the answer starts, so the answer does not land out of sight. False on "
+            "regenerations and media persona replies; DMs and scheduled turns never repost."
         ),
     )
     memory_writes_allowed: bool = Field(
@@ -324,6 +336,8 @@ class ResponseStreamer(BaseModel):
     _hint_line: str = PrivateAttr(default="")
     # True if reply was deleted mid-stream, suppressing inline-media attachment and notices.
     _reply_deleted: bool = PrivateAttr(default=False)
+    # True while `reply` shows only the thinking preview, before any answer text landed on it.
+    _thinking_shown: bool = PrivateAttr(default=False)
     _answer_seconds: float = PrivateAttr(default=0.0)
 
     @property
@@ -363,9 +377,65 @@ class ResponseStreamer(BaseModel):
                 content=preview,
                 unparented_log="Source message deleted before reply; sending unparented",
             )
-        else:
+        elif not (self.content_started and await self._repost_buried_preview(content=preview)):
             await self.reply.edit(content=preview)
         self.displayed_content = preview
+        self._thinking_shown = not self.content_started
+
+    async def _repost_buried_preview(self, content: str, view: View | None = None) -> bool:
+        """Returns whether `content` went out as a fresh reply replacing a buried thinking preview.
+
+        Sends the new reply before deleting the old preview, so a refused send leaves the caller
+        editing the preview in place and the answer is never lost.
+        """
+        preview = self.reply
+        if (
+            preview is None
+            or not self._thinking_shown
+            or not self.repost_buried_preview
+            or self.surface.guild_id is None
+            or self.surface.is_scheduled
+        ):
+            return False
+        # Compare snowflakes, not identity: the gateway caches the preview only after its REST send
+        # returns, so `last_message_id` can still name an older message that does not bury it.
+        last_message_id = getattr(self.message.channel, "last_message_id", None)
+        if last_message_id is None or last_message_id <= preview.id:
+            return False
+        try:
+            self.reply = await self.surface.send_or_unparented(
+                content=content,
+                view=view,
+                unparented_log="Source message deleted before reposting; sending unparented",
+            )
+        except HTTPException as exc:
+            report_discord_failure(
+                error=exc,
+                not_found_message="Could not repost the buried preview; editing it in place",
+                not_found_level="warn",
+                forbidden_message="Could not repost the buried preview; editing it in place",
+                other_message="Could not repost the buried preview; editing it in place",
+                message_id=self.message.id,
+                reply_id=preview.id,
+            )
+            return False
+        logfire.info(
+            "gen_reply reposted a buried thinking preview",
+            message_id=self.message.id,
+            old_reply_id=preview.id,
+            reply_id=self.reply.id,
+        )
+        try:
+            await preview.delete()
+        except HTTPException as exc:
+            report_discord_failure(
+                error=exc,
+                forbidden_message="Could not delete the buried thinking preview",
+                other_message="Could not delete the buried thinking preview",
+                message_id=self.message.id,
+                reply_id=preview.id,
+            )
+        return True
 
     def _preview_editor(self) -> CadencePreviewEditor:
         """Returns the cadence editor driving live Discord preview edits for this streamer."""
@@ -395,7 +465,7 @@ class ResponseStreamer(BaseModel):
                 view=parent_view,
                 unparented_log="Source message deleted before reply; sending unparented",
             )
-        else:
+        elif not await self._repost_buried_preview(content=parent_content, view=parent_view):
             edit_kwargs: _EditKwargs = {"content": parent_content}
             if parent_view is not None:
                 edit_kwargs["view"] = parent_view
@@ -608,8 +678,11 @@ class ResponseStreamer(BaseModel):
         elif names:
             memory_line = f"\n-# {MEMORY_READ_EMOJI} 讀了 {', '.join(names)} 的記憶"
         policy_line = f"\n{FEEDBACK_POLICY_NOTE}" if self.feedback_view is not None else ""
+        slow_line = (
+            f"\n{SLOW_REPLY_NOTICE}" if self._answer_seconds >= SLOW_REPLY_NOTICE_SECONDS else ""
+        )
         # `utils/llm_transcript.py::USAGE_FOOTER_RE` anchors on the blank line opening the footer.
-        usage_footer = f"\n\n{usage_line}{memory_line}{policy_line}"
+        usage_footer = f"\n\n{usage_line}{slow_line}{memory_line}{policy_line}"
 
         reply_chars = len(self._body_text)
         chunked = reply_chars + len(usage_footer) > DISCORD_MESSAGE_LIMIT

@@ -11,17 +11,21 @@ import pytest
 import nextcord
 import requests
 
+from discordbot.typings.memory import MemoryCredits
 from discordbot.utils.model_pricing import ModelPriceEntry
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.cogs.gen_reply.tool_use import _citation_domain
 from discordbot.cogs.gen_reply.streaming import (
+    SLOW_REPLY_NOTICE,
+    SLOW_REPLY_NOTICE_SECONDS,
     REASONING_PREVIEW_MAX_CHARS,
     REASONING_PREVIEW_MAX_LINES,
     ResponseStreamer,
 )
 from discordbot.cogs.gen_reply.status_marks import ANSWER_EMOJI
+from discordbot.cogs.gen_reply.feedback_views import FEEDBACK_POLICY_NOTE, ReplyFeedbackView
 
 from tests.helpers.casting import (
     as_message,
@@ -744,3 +748,55 @@ async def test_streamer_scheduled_surface_skips_live_preview_and_posts_once_on_f
     assert am.everyone is False
     assert am.roles is False
     assert am.users is True
+
+
+@pytest.mark.parametrize(
+    ("answer_seconds", "noticed"),
+    [(SLOW_REPLY_NOTICE_SECONDS - 0.1, False), (SLOW_REPLY_NOTICE_SECONDS, True)],
+    ids=["fast", "slow"],
+)
+async def test_a_slow_answer_explains_itself_in_the_footer_and_strips_from_history(
+    answer_seconds: float, noticed: bool
+) -> None:
+    """The peak-hour notice sits under the usage line, beside the credit and policy lines."""
+    message = FakeMessage()
+    streamer = _streamer(
+        message=message,
+        feedback_view=ReplyFeedbackView(allow_regen=False),
+        memory_lookups=MemoryCredits(named=("Tester",)),
+    )
+    await streamer.consume(responses=_stream_events())
+    streamer._answer_seconds = answer_seconds
+
+    result = await streamer.finalize_reply()
+
+    footer = result.split("\n\n")[-1].splitlines()
+    assert (SLOW_REPLY_NOTICE in footer) is noticed
+    if noticed:
+        assert footer.index(SLOW_REPLY_NOTICE) == 1
+    assert footer[-1] == FEEDBACK_POLICY_NOTE
+    assert message.replies[0].content == result
+    assert USAGE_FOOTER_RE.sub("", result) == "hello from stream"
+
+
+async def test_a_slow_answer_keeps_its_notice_on_the_last_chunk_within_the_limit() -> None:
+    """An answer that overflows still carries the notice on its last chunk, under the cap."""
+    message = FakeMessage()
+    streamer = _streamer(message=message, feedback_view=ReplyFeedbackView(allow_regen=False))
+    await streamer.consume(
+        responses=_stream_events_from(
+            events=[
+                _text_event(delta="x" * (DISCORD_MESSAGE_LIMIT - 60)),
+                _completed_event(input_tokens=1, output_tokens=1),
+            ]
+        )
+    )
+    streamer._answer_seconds = SLOW_REPLY_NOTICE_SECONDS
+
+    await streamer.finalize_reply()
+
+    chain = _reply_chain(head=message.replies[0])
+    assert len(chain) == 2
+    assert all(len(cast("str", reply.content)) <= DISCORD_MESSAGE_LIMIT for reply in chain)
+    assert SLOW_REPLY_NOTICE in cast("str", chain[-1].content)
+    assert USAGE_FOOTER_RE.sub("", cast("str", chain[-1].content)).strip() == ""
