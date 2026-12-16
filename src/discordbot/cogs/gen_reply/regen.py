@@ -8,7 +8,6 @@ lands.
 
 from typing import Literal, Protocol, cast, runtime_checkable
 import contextlib
-from collections.abc import Callable
 
 import logfire
 from nextcord import (
@@ -84,6 +83,14 @@ class _PartialMessageChannel(Protocol):
         ...
 
 
+class SlowCandidatesForUser(Protocol):
+    """Callback returning configured QA slow candidates resolved for one triggering user."""
+
+    def __call__(self, user_id: int | None = None) -> tuple[SlowModelSettings, ...]:
+        """Returns configured QA slow candidates for `user_id`."""
+        ...
+
+
 class StartRegenTurn(Protocol):
     """Callback that executes one replacement QA turn on a resolved `TurnSurface`."""
 
@@ -122,10 +129,10 @@ class ReplyRegenerator(BaseModel):
     config: LLMConfig = Field(
         ..., description="Runtime LLM and feedback configuration governing regen limits."
     )
-    slow_candidates: Callable[[], tuple[SlowModelSettings, ...]] = Field(
+    slow_candidates: SkipValidation[SlowCandidatesForUser] = Field(
         ...,
         description=(
-            "Zero-arg provider returning configured QA slow candidates, read lazily so "
+            "Lazy provider returning configured QA slow candidates resolved for one user ID, so "
             "constructing the cog never builds the toolkit eagerly."
         ),
     )
@@ -412,21 +419,24 @@ class ReplyRegenerator(BaseModel):
         if user is None:
             return
         state = await load_regen_chain_state(reply_message_id=reply_message_id)
-        candidates = [candidate for candidate in self.slow_candidates() if candidate.weight > 0]
+        if state is None:
+            await interaction.edit_original_message(content="這則回覆已超過可重新生成範圍")
+            return
+        candidates = [
+            candidate
+            for candidate in self.slow_candidates(user_id=state.author_id)
+            if candidate.weight > 0
+        ]
         max_regens = max_regens_for(candidates=candidates)
         refusal = (
-            "這則回覆已超過可重新生成範圍"
-            if state is None
-            else "這則回覆已經重新生成過了"
+            "這則回覆已經重新生成過了"
             if state.already_regenerated
             else "已達重新生成次數上限"
             if state.chain_depth >= max_regens
             else None
         )
-        if state is None or refusal is not None:
-            await interaction.edit_original_message(
-                content=refusal or "這則回覆已超過可重新生成範圍"
-            )
+        if refusal is not None:
+            await interaction.edit_original_message(content=refusal)
             return
 
         channel = await self._resolve_channel(

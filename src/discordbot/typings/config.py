@@ -426,6 +426,98 @@ class SlowModelCandidate(BaseModel):
         return _require_non_blank(value=value)
 
 
+def _validate_single_line_display_name(value: str) -> str:
+    """Rejects multiline display labels so usage-footer parsing stays single-line."""
+    if "\n" in value or "\r" in value:
+        raise ValueError("display_name must be a single line")
+    return value.strip()
+
+
+def _validate_slow_candidates(value: list[SlowModelCandidate]) -> list[SlowModelCandidate]:
+    """Rejects empty pools, duplicate model names, and all-zero weight pools."""
+    if not value:
+        raise ValueError("slow.candidates must not be empty")
+    names = [candidate.name for candidate in value]
+    if len(set(names)) != len(names):
+        raise ValueError("slow.candidates must not contain duplicate model names")
+    if sum(candidate.weight for candidate in value) <= 0:
+        raise ValueError("slow.candidates must have a positive total weight")
+    return value
+
+
+def _validate_positive_user_id_key(raw_key: object) -> int:
+    """Parses a positive Discord user ID from an `int` or canonical ASCII digit string."""
+    if isinstance(raw_key, bool):
+        raise ValueError("slow.users keys must be positive Discord user IDs")
+    if isinstance(raw_key, int):
+        if raw_key < 1:
+            raise ValueError("slow.users keys must be positive Discord user IDs")
+        return raw_key
+    if isinstance(raw_key, str) and raw_key.isascii() and raw_key.isdigit():
+        parsed = int(raw_key)
+        if parsed >= 1 and str(parsed) == raw_key:
+            return parsed
+    raise ValueError("slow.users keys must be positive Discord user IDs")
+
+
+class SlowUserOverrideConfig(BaseModel):
+    """Per-user QA slow-model override loaded from `[global.models.slow.users.<user_id>]`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = Field(
+        default=None,
+        description=(
+            "Optional single-line display label masking the system prompt and Discord usage "
+            "footer for this user; None inherits `[global.models.slow].display_name`, empty "
+            "string explicitly unmasks to the real model name, and non-empty masks with this label."
+        ),
+        examples=[None, "", "gemini-4-neon"],
+    )
+    show_effort: bool | None = Field(
+        default=None,
+        strict=True,
+        description=(
+            "Optional override for appending the active reasoning effort to the QA Discord usage "
+            "footer for this user; None inherits `[global.models.slow].show_effort`."
+        ),
+        examples=[None, False, True],
+    )
+    max_effort: SlowEffortGrade | None = Field(
+        default=None,
+        description=(
+            "Optional ceiling clamping router-selected, fallback, and regenerated QA reasoning "
+            "efforts down to at most this grade (`low < medium < high`)."
+        ),
+        examples=[None, "low", "medium", "high"],
+    )
+    candidates: list[SlowModelCandidate] | None = Field(
+        default=None,
+        description=(
+            "Optional weighted QA candidate pool overriding `[global.models.slow].candidates` "
+            "for this user; None inherits the global pool."
+        ),
+    )
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str | None) -> str | None:
+        """Validates single-line display labels when an override is provided."""
+        if value is None:
+            return None
+        return _validate_single_line_display_name(value=value)
+
+    @field_validator("candidates")
+    @classmethod
+    def _validate_candidates(
+        cls, value: list[SlowModelCandidate] | None
+    ) -> list[SlowModelCandidate] | None:
+        """Validates non-empty, distinct, positive-weight candidate pools when provided."""
+        if value is None:
+            return None
+        return _validate_slow_candidates(value=value)
+
+
 class SlowModelsConfig(BaseModel):
     """QA answer candidate pool and footer display settings loaded from `[global.models.slow]`."""
 
@@ -456,25 +548,39 @@ class SlowModelsConfig(BaseModel):
             "entry's `effort` acts as the router-failure fallback for turns drawing that candidate."
         ),
     )
+    users: dict[int, SlowUserOverrideConfig] = Field(
+        default_factory=dict,
+        description=(
+            "Optional per-user QA overrides keyed by positive Discord user ID; omitted fields "
+            "inherit from `[global.models.slow]`."
+        ),
+    )
 
     @field_validator("display_name")
     @classmethod
     def _validate_display_name(cls, value: str) -> str:
         """Rejects multiline display labels so usage-footer parsing stays single-line."""
-        if "\n" in value or "\r" in value:
-            raise ValueError("display_name must be a single line")
-        return value.strip()
+        return _validate_single_line_display_name(value=value)
 
     @field_validator("candidates")
     @classmethod
     def _validate_candidates(cls, value: list[SlowModelCandidate]) -> list[SlowModelCandidate]:
         """Rejects duplicate model names and all-zero weight pools."""
-        names = [candidate.name for candidate in value]
-        if len(set(names)) != len(names):
-            raise ValueError("slow.candidates must not contain duplicate model names")
-        if sum(candidate.weight for candidate in value) <= 0:
-            raise ValueError("slow.candidates must have a positive total weight")
-        return value
+        return _validate_slow_candidates(value=value)
+
+    @field_validator("users", mode="before")
+    @classmethod
+    def _validate_users(cls, value: object) -> object:
+        """Parses TOML string keys to positive Discord user IDs and rejects invalid or duplicate keys."""
+        if not isinstance(value, dict):
+            return value
+        parsed: dict[int, object] = {}
+        for raw_key, entry in value.items():
+            user_id = _validate_positive_user_id_key(raw_key=raw_key)
+            if user_id in parsed:
+                raise ValueError(f"duplicate slow.users entry for user ID {user_id}")
+            parsed[user_id] = entry
+        return parsed
 
 
 class ModelsConfig(BaseModel):

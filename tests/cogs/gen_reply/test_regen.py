@@ -790,7 +790,7 @@ async def test_regen_treats_zero_weight_candidates_as_inactive(
     monkeypatch.setattr(
         cog.regenerator,
         "slow_candidates",
-        lambda: (
+        lambda user_id=None: (
             SlowModelSettings(name="gemini-4-parked", effort="low", weight=0.0),
             SlowModelSettings(name="gemini-4-neon", effort="medium", weight=70.0),
         ),
@@ -1019,3 +1019,139 @@ async def test_regen_button_spam_triggers_600s_cooldown_before_regen_and_exempts
         await cog.regenerator.handle(interaction=as_interaction(fake=owner_click))
         assert owner_click.edits[-1]["content"] == "這則回覆已超過可重新生成範圍"
     assert await get_active_restriction(user_id=owner_id) is None
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_regen_pins_overridden_user_to_override_pool_and_clamps_forced_effort(
+    bot_config_isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clicking `🔄` on an overridden user's turn stays inside that user's pool and `max_effort`, even when clicked by the owner."""
+    bot_config_isolated.write_text(  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
+        data=(
+            "[global.models.slow]\n"
+            "candidates = [\n"
+            '  { name = "gemini-4-neon", effort = "high" },\n'
+            '  { name = "claude-sonnet-5-5", effort = "high" },\n'
+            '  { name = "gpt-5.4", effort = "high" },\n'
+            "]\n\n"
+            "[global.models.slow.users.100]\n"
+            'display_name = "gemini-4-neon"\n'
+            "show_effort = false\n"
+            'max_effort = "low"\n'
+            "candidates = [\n"
+            '  { name = "gemini-4-hydrogen", effort = "low" },\n'
+            '  { name = "gemini-4-carbon", effort = "medium" },\n'
+            "]\n"
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+    cog = _cog()
+    owner_id = 7777
+
+    async def owner_check(user: object) -> bool:
+        return getattr(user, "id", None) == owner_id
+
+    monkeypatch.setattr(cog.bot, "is_owner", owner_check)
+
+    source = FakeMessage(content="<@999> regen override", author=FakeAuthor(user_id=100))
+    channel = _FakeRegenChannel(messages={source.id: source})
+    # Initial turn recorded with `effort="high"` (e.g. before `max_effort` was lowered) on candidate 1.
+    await record_reply_turn(
+        reply_message_id=4001,
+        source_message_id=source.id,
+        guild_id=1,
+        channel_id=channel.id,
+        author_id=100,
+        surface="gateway",
+        route="QA",
+        model="gemini-4-hydrogen",
+        effort="high",
+        backend="responses",
+        question="regen override",
+        answer="first answer",
+        reply_message_ids=[4001],
+    )
+
+    _recorded(cog).responses.output_parsed = RouteClassification(decision="QA", effort="high")
+    completed = _completed_event(input_tokens=10, output_tokens=5)
+    completed.response.model = "gemini-4-carbon"
+    _recorded(cog).responses.stream_queue = [[_text_event(delta="second answer"), completed]]
+
+    # Bot owner clicks `🔄` on user 100's reply: pool and effort cap still resolve for user 100 (`source.author.id`).
+    owner_click = _regen_interaction(reply_message_id=4001, user_id=owner_id, channel=channel)
+    await cog.regenerator.handle(interaction=as_interaction(fake=owner_click))
+
+    assert owner_click.edits == [
+        {"content": "正在換另一個模型重新生成中⋯（最後一次重抽）"},
+        {"content": "已重新生成回覆"},
+    ]
+    assert _recorded(cog).responses.create_models == ["gemini-4-carbon"]
+    assert _recorded(cog).responses.create_reasonings == [{"effort": "low", "summary": "auto"}]
+    assert "(gemini-4-neon)" in _recorded(cog).responses.create_instructions[0]
+    assert "-# gemini-4-neon · ⬆ 10 ⬇ 5" in (source.replies[0].content or "")
+    # User 100 has 2 candidates (`max_regens == 1`), not global's 3 (`max_regens == 2`), so no `🔄` button stays attached.
+    assert _has_regen_button(view=source.replies[0].view) is False
+
+    # Even if a second regen is triggered directly against the replacement reply, user 100's cap refuses it.
+    second_click = _regen_interaction(
+        reply_message_id=source.replies[0].id, user_id=100, channel=channel
+    )
+    await cog.regenerator.handle(interaction=as_interaction(fake=second_click))
+    assert second_click.edits[-1]["content"] == "已達重新生成次數上限"
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_regen_single_override_candidate_never_escapes_to_multi_candidate_global_pool(
+    bot_config_isolated: Path,
+) -> None:
+    """When global has multiple candidates but a user override pins one candidate, `🔄` never samples global models."""
+    bot_config_isolated.write_text(  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
+        data=(
+            "[global.models.slow]\n"
+            "candidates = [\n"
+            '  { name = "gemini-4-neon", effort = "high" },\n'
+            '  { name = "claude-sonnet-5-5", effort = "high" },\n'
+            "]\n\n"
+            "[global.models.slow.users.100]\n"
+            'max_effort = "medium"\n'
+            "candidates = [\n"
+            '  { name = "gemini-4-hydrogen", effort = "low" },\n'
+            "]\n"
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+    cog = _cog()
+
+    source = FakeMessage(content="<@999> single pinned", author=FakeAuthor(user_id=100))
+    channel = _FakeRegenChannel(messages={source.id: source})
+    await record_reply_turn(
+        reply_message_id=4101,
+        source_message_id=source.id,
+        guild_id=1,
+        channel_id=channel.id,
+        author_id=100,
+        surface="gateway",
+        route="QA",
+        model="gemini-4-hydrogen",
+        effort="high",
+        backend="responses",
+        question="single pinned",
+        answer="first pinned answer",
+        reply_message_ids=[4101],
+    )
+
+    completed = _completed_event(input_tokens=10, output_tokens=5)
+    completed.response.model = "gemini-4-hydrogen"
+    _recorded(cog).responses.stream_queue = [
+        [_text_event(delta="second pinned answer"), completed]
+    ]
+
+    click = _regen_interaction(reply_message_id=4101, user_id=100, channel=channel)
+    await cog.regenerator.handle(interaction=as_interaction(fake=click))
+
+    assert [edit["content"] for edit in click.edits] == ["正在重新生成回覆中⋯", "已重新生成回覆"]
+    assert _recorded(cog).responses.create_models == ["gemini-4-hydrogen"]
+    assert _recorded(cog).responses.create_reasonings == [{"effort": "medium", "summary": "auto"}]
+    assert _has_regen_button(view=source.replies[0].view) is False

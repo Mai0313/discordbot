@@ -26,13 +26,14 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from discordbot.typings.config import clear_bot_config_cache
+from discordbot.typings.config import SlowEffortGrade, clear_bot_config_cache
 from discordbot.typings.models import (
     ModelSettings,
     SlowModelSettings,
     RouteClassification,
     RuntimeModelCatalog,
     RecallRouteClassification,
+    clamp_slow_effort,
 )
 from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
@@ -268,3 +269,85 @@ def test_the_route_schema_exposes_select_tools_inline(
     assert tools_field["items"]["enum"] == ["web_search", "url_fetch"]
     assert route_shape.model_validate(obj={"decision": "QA"}).select_tools == []
     assert RecallRouteClassification.__doc__ is None
+
+
+@pytest.mark.parametrize(
+    ("effort", "max_effort", "expected"),
+    [
+        ("low", None, "low"),
+        ("medium", None, "medium"),
+        ("high", None, "high"),
+        ("low", "low", "low"),
+        ("medium", "low", "low"),
+        ("high", "low", "low"),
+        ("low", "medium", "low"),
+        ("medium", "medium", "medium"),
+        ("high", "medium", "medium"),
+        ("low", "high", "low"),
+        ("medium", "high", "medium"),
+        ("high", "high", "high"),
+    ],
+)
+def test_clamp_slow_effort_enforces_grade_ceiling(
+    effort: SlowEffortGrade, max_effort: SlowEffortGrade | None, expected: SlowEffortGrade
+) -> None:
+    """`clamp_slow_effort` caps effort at `max_effort` (`low < medium < high`) and leaves uncapped values alone."""
+    assert clamp_slow_effort(effort=effort, max_effort=max_effort) == expected
+
+
+def test_runtime_model_catalog_resolves_per_user_slow_overrides(bot_config_isolated: Path) -> None:
+    """`RuntimeModelCatalog` resolves per-user slow overrides with field-level inheritance and zero-weight filtering."""
+    bot_config_isolated.write_text(
+        data=(
+            "[global.models.slow]\n"
+            'display_name = "Gemini Next"\n'
+            "show_effort = true\n"
+            "candidates = [\n"
+            '  { name = "gemini-4-neon", effort = "medium", weight = 10 },\n'
+            "]\n\n"
+            "[global.models.slow.users.111]\n"
+            'display_name = "gemini-4-neon"\n'
+            "show_effort = false\n"
+            'max_effort = "low"\n'
+            "candidates = [\n"
+            '  { name = "gemini-4-parked", effort = "high", weight = 0 },\n'
+            '  { name = "gemini-4-hydrogen", effort = "high", weight = 3 },\n'
+            "]\n\n"
+            "[global.models.slow.users.222]\n"
+            'display_name = ""\n'
+            'max_effort = "medium"\n'
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+    catalog = RuntimeModelCatalog()
+
+    # Unmatched user and None inherit global slow settings with no effort cap.
+    for unknown_id in (None, 999):
+        assert catalog.slow_candidates_for(user_id=unknown_id) == (
+            SlowModelSettings(name="gemini-4-neon", effort="medium", weight=10.0),
+        )
+        assert catalog.slow_display_name_for(user_id=unknown_id) == "Gemini Next"
+        assert catalog.slow_show_effort_for(user_id=unknown_id) is True
+        assert catalog.slow_max_effort_for(user_id=unknown_id) is None
+
+    # Fully overridden user gets filtered override candidates and overridden display/effort settings.
+    assert catalog.slow_candidates_for(user_id=111) == (
+        SlowModelSettings(name="gemini-4-hydrogen", effort="high", weight=3.0),
+    )
+    assert catalog.slow_display_name_for(user_id=111) == "gemini-4-neon"
+    assert catalog.slow_show_effort_for(user_id=111) is False
+    assert catalog.slow_max_effort_for(user_id=111) == "low"
+
+    # Partial override explicitly unmasks `display_name = ""`, sets `max_effort`, and inherits `show_effort` + `candidates`.
+    assert catalog.slow_candidates_for(user_id=222) == (
+        SlowModelSettings(name="gemini-4-neon", effort="medium", weight=10.0),
+    )
+    assert catalog.slow_display_name_for(user_id=222) == ""
+    assert catalog.slow_show_effort_for(user_id=222) is True
+    assert catalog.slow_max_effort_for(user_id=222) == "medium"
+
+    # Non-QA tiers remain unaffected by slow user overrides.
+    assert catalog.triage_model.name == "gemini-3.5-flash-lite"
+    assert catalog.fast_model.name == "gemini-4-hydrogen"
+    assert catalog.memory_model.name == "gemini-4-neon"

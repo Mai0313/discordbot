@@ -12,6 +12,8 @@ from discordbot.typings.config import (
     DEFAULT_CONFIG_PATH,
     BotConfig,
     LoggingConfig,
+    SlowModelsConfig,
+    SlowUserOverrideConfig,
     load_bot_config,
     clear_bot_config_cache,
 )
@@ -95,6 +97,7 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     ) == ("gemini-4-neon", "medium")
     assert config.global_config.models.slow.display_name == ""
     assert config.global_config.models.slow.show_effort is False
+    assert config.global_config.models.slow.users == {}
     assert [(c.name, c.effort, c.weight) for c in config.global_config.models.slow.candidates] == [
         ("gemini-4-neon", "low", 1.0)
     ]
@@ -215,6 +218,23 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         '[global.models.slow]\ndisplay_name = "line1\\nline2"\n',
         '[global.models.slow]\nshow_effort = "false"\n',
         "[global.models.slow]\nshow_effort = 1\n",
+        "[global.models.slow.users.123456789012345678]\nunknown_user_key = true\n",
+        '[global.models.slow.users.0]\ndisplay_name = "x"\n',
+        '[global.models.slow.users."-1"]\ndisplay_name = "x"\n',
+        '[global.models.slow.users.abc]\ndisplay_name = "x"\n',
+        '[global.models.slow.users.0123]\ndisplay_name = "x"\n',
+        '[global.models.slow.users."+123"]\ndisplay_name = "x"\n',
+        '[global.models.slow.users."123 456"]\ndisplay_name = "x"\n',
+        '[global.models.slow.users."١٢٣"]\ndisplay_name = "x"\n',
+        '[global.models.slow.users.123456789012345678]\ndisplay_name = "line1\\nline2"\n',
+        '[global.models.slow.users.123456789012345678]\ndisplay_name = "line1\\rline2"\n',
+        '[global.models.slow.users.123456789012345678]\nshow_effort = "true"\n',
+        "[global.models.slow.users.123456789012345678]\nshow_effort = 1\n",
+        '[global.models.slow.users.123456789012345678]\nmax_effort = "minimal"\n',
+        '[global.models.slow.users.123456789012345678]\nmax_effort = "xhigh"\n',
+        "[global.models.slow.users.123456789012345678]\ncandidates = []\n",
+        '[global.models.slow.users.123456789012345678]\ncandidates = [{ name = "gemini-4-neon", effort = "low" }, { name = "gemini-4-neon", effort = "high" }]\n',
+        '[global.models.slow.users.123456789012345678]\ncandidates = [{ name = "gemini-4-neon", effort = "low", weight = 0 }]\n',
         "[server]\nunknown_server = true\n",
         "[server.auto_expand]\nbilibili = true\n",
     ],
@@ -263,6 +283,23 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "slow-multiline-display-name",
         "slow-str-show-effort",
         "slow-int-show-effort",
+        "slow-user-extra",
+        "slow-user-zero-id",
+        "slow-user-negative-id",
+        "slow-user-non-digit-id",
+        "slow-user-leading-zero-id",
+        "slow-user-plus-sign-id",
+        "slow-user-space-id",
+        "slow-user-unicode-digit-id",
+        "slow-user-multiline-lf-display-name",
+        "slow-user-multiline-cr-display-name",
+        "slow-user-str-show-effort",
+        "slow-user-int-show-effort",
+        "slow-user-invalid-max-effort-minimal",
+        "slow-user-invalid-max-effort-xhigh",
+        "slow-user-empty-candidates",
+        "slow-user-duplicate-candidates",
+        "slow-user-zero-weight-candidates",
         "server",
         "auto-expand",
     ],
@@ -473,3 +510,60 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
     ):
         with pytest.raises(ValidationError):
             LLMConfig.model_validate(obj=bad_kwargs)
+
+
+def test_slow_user_overrides_deep_merge_partial_inheritance_and_python_key_validation(
+    tmp_path: Path,
+) -> None:
+    """`[global.models.slow.users.<id>]` merges cleanly on top of packaged defaults and rejects bad keys."""
+    override = tmp_path / "user_overrides.toml"
+    override.write_text(
+        data=(
+            "[global.models.slow]\n"
+            'display_name = "Global Mask"\n'
+            "show_effort = true\n\n"
+            "[global.models.slow.users.123456789012345678]\n"
+            'display_name = "  gemini-4-neon  "\n'
+            "show_effort = false\n"
+            'max_effort = "low"\n'
+            "candidates = [\n"
+            '  { name = "gemini-4-parked", effort = "high", weight = 0 },\n'
+            '  { name = "gemini-4-hydrogen", effort = "medium", weight = 5 },\n'
+            "]\n\n"
+            '[global.models.slow.users."987654321098765432"]\n'
+            'display_name = ""\n'
+            'max_effort = "medium"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    config = load_bot_config(local_path=override)
+    slow = config.global_config.models.slow
+    assert slow.display_name == "Global Mask"
+    assert slow.show_effort is True
+    # Packaged global candidates remain untouched when only `users` and top-level display fields override.
+    assert [c.name for c in slow.candidates] == ["gemini-4-neon"]
+
+    full_user = slow.users[123456789012345678]
+    assert full_user.display_name == "gemini-4-neon"
+    assert full_user.show_effort is False
+    assert full_user.max_effort == "low"
+    assert full_user.candidates is not None
+    assert [(c.name, c.effort, c.weight) for c in full_user.candidates] == [
+        ("gemini-4-parked", "high", 0.0),
+        ("gemini-4-hydrogen", "medium", 5.0),
+    ]
+
+    partial_user = slow.users[987654321098765432]
+    assert partial_user.display_name == ""
+    assert partial_user.show_effort is None
+    assert partial_user.max_effort == "medium"
+    assert partial_user.candidates is None
+
+    # Direct Python construction accepts positive int keys and rejects bools, non-positive ints, floats, and duplicates.
+    valid_py = SlowModelsConfig(users={42: SlowUserOverrideConfig(max_effort="high")})
+    assert valid_py.users[42].max_effort == "high"
+
+    for bad_users in ({0: {}}, {-7: {}}, {True: {}}, {False: {}}, {1.5: {}}, {123: {}, "123": {}}):
+        with pytest.raises(ValidationError):
+            SlowModelsConfig.model_validate(obj={"users": bad_users})

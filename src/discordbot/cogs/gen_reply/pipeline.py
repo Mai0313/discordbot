@@ -16,7 +16,11 @@ from openai.types.responses.response_input_param import EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.emojis import LINK_SOURCE_EMOJIS, LinkSourceName
-from discordbot.typings.models import SlowModelSettings, RecallRouteClassification
+from discordbot.typings.models import (
+    SlowModelSettings,
+    RecallRouteClassification,
+    clamp_slow_effort,
+)
 from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.usage_log import UsageRecorder
 from discordbot.typings.timeouts import LINK_CONTEXT_GRACE_SECONDS
@@ -318,22 +322,32 @@ class ReplyPipeline(BaseModel):
         )
 
     def _apply_route_overrides(self, route: "RouteClassification") -> "RouteClassification":
-        """Applies regeneration, scheduled-turn QA forcing, and keyless VIDEO downgrade."""
+        """Applies regeneration, scheduled-turn QA forcing, keyless VIDEO downgrade, and effort cap."""
+        resolved = route
         if self.regen is not None:
             overrides: dict[str, object] = {"decision": "QA"}
             if self.regen.forced_effort is not None:
                 overrides["effort"] = self.regen.forced_effort
-            return route.model_copy(update=overrides)
-        if self.surface.is_scheduled:
-            return route.model_copy(update={"decision": "QA"})
-        if route.decision == "VIDEO" and not self.config.gemini_key_configured:
+            resolved = route.model_copy(update=overrides)
+        elif self.surface.is_scheduled:
+            resolved = route.model_copy(update={"decision": "QA"})
+        elif route.decision == "VIDEO" and not self.config.gemini_key_configured:
             # VIDEO renders direct to Google; without a Gemini key, downgrade to QA.
             logfire.info(
                 "gen_reply VIDEO route needs a Gemini key; answering as QA",
                 message_id=self.message.id,
             )
-            return route.model_copy(update={"decision": "QA"})
-        return route
+            resolved = route.model_copy(update={"decision": "QA"})
+        if resolved.decision == "QA":
+            clamped = clamp_slow_effort(
+                effort=resolved.effort,
+                max_effort=self.toolkit.runtime_models.slow_max_effort_for(
+                    user_id=self.message.author.id
+                ),
+            )
+            if clamped != resolved.effort:
+                resolved = resolved.model_copy(update={"effort": clamped})
+        return resolved
 
     def _finalize_route(
         self,
@@ -380,7 +394,8 @@ class ReplyPipeline(BaseModel):
         link_builds: LinkBuilds | None = None
         excluded_models = self.regen.excluded_models if self.regen is not None else frozenset()
         chosen_slow_model = select_slow_model(
-            candidates=self.toolkit.runtime_models.slow_candidates, excluded_models=excluded_models
+            candidates=self.toolkit.runtime_models.slow_candidates_for(user_id=message.author.id),
+            excluded_models=excluded_models,
         )
         context_builder = ReplyContextBuilder(
             toolkit=self.toolkit, surface=self.surface, slow_model=chosen_slow_model

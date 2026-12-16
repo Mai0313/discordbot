@@ -159,7 +159,9 @@ class ReplyGeneratorCogs(commands.Cog):
         return ReplyRegenerator(
             bot=self.bot,
             config=self.config,
-            slow_candidates=lambda: self.toolkit.runtime_models.slow_candidates,
+            slow_candidates=lambda user_id=None: self.toolkit.runtime_models.slow_candidates_for(
+                user_id=user_id
+            ),
             start_turn=self._start_turn,
         )
 
