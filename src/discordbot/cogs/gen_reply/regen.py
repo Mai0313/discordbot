@@ -381,7 +381,9 @@ class ReplyRegenerator(BaseModel):
             await reactions.flush()
         if new_reply_message_id is None:
             with contextlib.suppress(HTTPException):
-                await interaction.edit_original_message(content="原始訊息內容為空，無法重新生成")
+                await interaction.edit_original_message(
+                    content="原始訊息內容為空或附加的文字檔過大，無法重新生成"
+                )
             return None
         return new_reply_message_id
 

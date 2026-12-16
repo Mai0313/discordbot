@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 import asyncio
 from datetime import UTC, datetime, timedelta
+import itertools
 import contextlib
 
 import httpx2
@@ -21,10 +22,12 @@ from discordbot.typings.models import SlowModelSettings, RouteClassification, Ru
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, utf16_length, embed_spacer_url
+from discordbot.cogs.gen_reply.answer import RegenOptions
 from discordbot.cogs.gen_reply.context import ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.routing import RouteClassifier
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
+from discordbot.typings.context_budgets import MAX_CURRENT_TURN_TEXT_FILE_BYTES
 from discordbot.cogs.gen_reply.streaming import AnswerStreamError
 from discordbot.cogs.gen_reply.turn_state import (
     dispatched_model,
@@ -45,6 +48,8 @@ from tests.helpers.reply_fakes import (
     FakeAuthor,
     FakeMessage,
     FakeSnapshot,
+    FakeReference,
+    FakeAttachment,
     _cog,
     _route,
     _recorded,
@@ -55,7 +60,7 @@ from tests.helpers.reply_fakes import (
     _ready_context_task,
 )
 from tests.helpers.discord_mocks import FakeUser, stub_bot
-from tests.helpers.logfire_capture import capture_logs
+from tests.helpers.logfire_capture import capture_logs, capture_levels
 
 BOT_USER_ID = 999
 
@@ -994,3 +999,181 @@ async def test_start_turn_resolves_guild_roles_via_bot_get_guild_fallback(
     )
 
     assert prompts == ["answer this"]
+
+
+_SIZED_FILE_IDS = itertools.count(start=70_000)
+
+
+def _sized_file(
+    size: int, content_type: str | None = "text/plain", filename: str = "notes.txt"
+) -> FakeAttachment:
+    """Builds a file attachment whose Discord-reported size is `size` bytes."""
+    return FakeAttachment(
+        filename=filename,
+        content_type=content_type,
+        payload=b"a" * size,
+        attachment_id=next(_SIZED_FILE_IDS),
+    )
+
+
+def _text_file_turn(layout: str) -> tuple[FakeMessage, list[FakeAttachment]]:
+    """Builds a mention whose turn carries text files laid out as `layout` names."""
+    message = FakeMessage(content="<@999> look at this", author=FakeAuthor(user_id=1))
+    if layout == "current-over":
+        message.attachments = [_sized_file(size=MAX_CURRENT_TURN_TEXT_FILE_BYTES + 1)]
+    elif layout == "current-and-replied-to-over":
+        message.attachments = [_sized_file(size=150_000, filename="a.py")]
+        replied_to = FakeMessage(content="earlier", author=FakeAuthor(user_id=2))
+        replied_to.attachments = [_sized_file(size=60_000, filename="b.py")]
+        message.reference = FakeReference(resolved=replied_to)
+    elif layout == "forwarded-over":
+        message.snapshots = [FakeSnapshot(attachments=[_sized_file(size=250_000)])]
+    elif layout == "exactly-at-limit":
+        message.attachments = [
+            _sized_file(size=MAX_CURRENT_TURN_TEXT_FILE_BYTES - 1, filename="a.py"),
+            _sized_file(size=1, filename="b.py"),
+        ]
+    elif layout == "message-txt-paste":
+        message.attachments = [
+            _sized_file(
+                size=150_000, content_type="text/plain; charset=utf-8", filename="message.txt"
+            )
+        ]
+    elif layout == "large-media":
+        message.attachments = [
+            _sized_file(size=5_000_000, content_type="application/pdf", filename="paper.pdf"),
+            _sized_file(size=5_000_000, content_type="image/png", filename="shot.png"),
+            _sized_file(size=5_000_000, content_type="audio/mpeg", filename="clip.mp3"),
+            _sized_file(size=5_000_000, content_type="video/mp4", filename="clip.mp4"),
+            _sized_file(size=150_000),
+        ]
+    elif layout == "unreadable-binary":
+        message.attachments = [
+            _sized_file(size=5_000_000, content_type="application/zip", filename="src.zip"),
+            _sized_file(size=150_000),
+        ]
+    replied_to_message = message.reference.resolved if message.reference is not None else None
+    attachments = [
+        *message.attachments,
+        *(replied_to_message.attachments if replied_to_message is not None else []),
+        *(attachment for snapshot in message.snapshots for attachment in snapshot.attachments),
+    ]
+    return message, attachments
+
+
+def _record_pipeline_runs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Replaces `ReplyPipeline.run` with a recorder of the message ids it was started on."""
+    runs: list[int] = []
+
+    async def record_pipeline(self: ReplyPipeline) -> None:
+        """Records that the pipeline started."""
+        runs.append(self.message.id)
+
+    monkeypatch.setattr(ReplyPipeline, "run", record_pipeline)
+    return runs
+
+
+@pytest.mark.parametrize(
+    "layout", ["current-over", "current-and-replied-to-over", "forwarded-over"]
+)
+async def test_oversized_text_files_are_refused_before_any_model_call(
+    monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """Text files over the turn cap get a plain notice, no pipeline, no download, no reaction."""
+    cog = _cog()
+    runs = _record_pipeline_runs(monkeypatch=monkeypatch)
+    message, attachments = _text_file_turn(layout=layout)
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert runs == []
+    assert len(message.replies) == 1
+    notice = message.replies[0].content
+    assert notice is not None
+    assert "200 KB" in notice
+    assert message.replies[0].embed is None
+    assert message.added_reactions == []
+    assert [attachment.read_count for attachment in attachments] == [0] * len(attachments)
+    assert _recorded(cog).responses.parse_models == []
+    assert _recorded(cog).responses.create_models == []
+
+
+async def test_the_refusal_rounds_the_size_up_past_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A total a byte past the cap never reads as the cap itself."""
+    cog = _cog()
+    _record_pipeline_runs(monkeypatch=monkeypatch)
+    message, _ = _text_file_turn(layout="current-over")
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert "200.1 KB" in str(message.replies[0].content)
+
+
+@pytest.mark.parametrize(
+    "layout", ["exactly-at-limit", "message-txt-paste", "large-media", "unreadable-binary"]
+)
+async def test_turns_within_the_text_file_cap_reach_the_pipeline(
+    monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """The cap is inclusive and counts only text files the answer model would read."""
+    cog = _cog()
+    runs = _record_pipeline_runs(monkeypatch=monkeypatch)
+    message, _ = _text_file_turn(layout=layout)
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert runs == [message.id]
+    assert message.replies == []
+
+
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [(make_invalid_form_body(), "info"), (make_forbidden(), "warn")],
+    ids=["message-gone", "forbidden"],
+)
+async def test_an_undeliverable_refusal_is_logged_not_raised(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, level: Literal["info", "warn"]
+) -> None:
+    """A refusal that cannot land is logged and sends nothing else, failure notice included."""
+    cog = _cog()
+    runs = _record_pipeline_runs(monkeypatch=monkeypatch)
+    records = capture_levels(monkeypatch=monkeypatch, levels=("info", "warn"))
+    message, _ = _text_file_turn(layout="current-over")
+    message.reply_error = error
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert runs == []
+    assert message.channel.sent == []
+    assert message.added_reactions == []
+    delivery_levels = [
+        record_level
+        for record_level, text, _ in records
+        if "oversized text attachment" in text
+        and text != "gen_reply refused oversized text attachments"
+    ]
+    assert delivery_levels == [level]
+
+
+async def test_a_regen_of_oversized_text_files_posts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A regen over the cap returns None for its caller to report, posting nothing in channel."""
+    cog = _cog()
+    runs = _record_pipeline_runs(monkeypatch=monkeypatch)
+    message, _ = _text_file_turn(layout="current-over")
+    surface = TurnSurface.for_message(message=as_message(fake=message))
+
+    result = await cog._start_turn(
+        surface=surface,
+        content=message.content,
+        reactions=surface.status_chain(bot_user=cog.bot.user),
+        regen=RegenOptions(regen_of_reply_message_id=1, regen_count=1),
+    )
+
+    assert result is None
+    assert runs == []
+    assert message.replies == []
+    assert message.channel.sent == []

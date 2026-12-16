@@ -358,6 +358,26 @@ def _source_file_bytes(sources: "Sequence[AttachmentSource]") -> tuple[int, int]
     return text_file_bytes, total_file_bytes
 
 
+def current_turn_text_file_bytes(
+    builder: MessageInputBuilder, message: Message, guild_id: int | None = None
+) -> int:
+    """Returns the raw text/code file bytes the turn would read from `message` and its replied-to message.
+
+    Counts forwarded snapshots and classifies like `_source_file_bytes` over `builder`'s accepted
+    sources, from metadata only, so the turn can be refused before anything is downloaded.
+
+    Args:
+        builder (MessageInputBuilder): Input builder whose accepted sources are measured.
+        message (Message): The message being answered.
+        guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
+    """
+    sources: list[AttachmentSource] = []
+    for turn_message in (message, replied_to_message(message=message)):
+        if turn_message is not None:
+            sources.extend(builder.accepted_sources(message=turn_message, guild_id=guild_id))
+    return _source_file_bytes(sources=sources)[0]
+
+
 def history_media_over_budget(
     builder: MessageInputBuilder,
     hist_messages: list[Message],
