@@ -84,18 +84,42 @@ def test_render_turn_context_block_carries_time_location_and_trailing_gap() -> N
         message_created_at=message.created_at,
         guild_id=424242,
         trailing_gap="==== 2 hours later ====",
+        guild_member_count=3,
     )
     guild_text = cast("list[dict[str, str]]", guild_block["content"])[0]["text"]
     assert guild_block["role"] == "user"
     assert "2026-06-10T11:04:05+08:00" in guild_text
     assert "Treat `message_created_at_asia_taipei` as now for this reply." in guild_text
-    assert "guild id 424242" in guild_text
+    assert "guild id 424242, 3 members including bots" in guild_text
     assert "Test Guild" not in guild_text
     assert "==== 2 hours later ====" in guild_text
 
-    dm_block = render_turn_context_block(message_created_at=message.created_at, guild_id=None)
+    singular_block = render_turn_context_block(
+        message_created_at=message.created_at, guild_id=424242, guild_member_count=1
+    )
+    singular_text = cast("list[dict[str, str]]", singular_block["content"])[0]["text"]
+    assert "guild id 424242, 1 member including bots" in singular_text
+
+    no_count_block = render_turn_context_block(
+        message_created_at=message.created_at, guild_id=424242, guild_member_count=0
+    )
+    no_count_text = cast("list[dict[str, str]]", no_count_block["content"])[0]["text"]
+    assert "guild id 424242)" in no_count_text
+    assert "including bots" not in no_count_text
+
+    bool_count_block = render_turn_context_block(
+        message_created_at=message.created_at, guild_id=424242, guild_member_count=True
+    )
+    bool_count_text = cast("list[dict[str, str]]", bool_count_block["content"])[0]["text"]
+    assert "guild id 424242)" in bool_count_text
+    assert "including bots" not in bool_count_text
+
+    dm_block = render_turn_context_block(
+        message_created_at=message.created_at, guild_id=None, guild_member_count=5
+    )
     dm_text = cast("list[dict[str, str]]", dm_block["content"])[0]["text"]
     assert "424242" not in dm_text
+    assert "including bots" not in dm_text
     assert "direct message (DM)" in dm_text
     assert "later ====" not in dm_text
 
@@ -108,16 +132,19 @@ async def test_the_answer_is_told_where_its_turn_happens(guild_id: int | None) -
     message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
     message.guild = None
     typed_message = as_message(fake=message)
-    surface = TurnSurface(message=typed_message, guild_id=guild_id)
+    surface = TurnSurface(
+        message=typed_message, guild_id=guild_id, guild_member_count=3 if guild_id else None
+    )
 
     await _run_pipeline(cog=cog, message=message, surface=surface)
 
     (instructions,) = _recorded(cog).responses.create_instructions
     (answer_input,) = _recorded(cog).responses.create_inputs
     assert "424242" not in instructions
+    assert "including bots" not in instructions
     assert "2026-06-10T11:04:05+08:00" not in instructions
     input_text = str(answer_input)
-    assert ("guild id 424242" in input_text) is (guild_id is not None)
+    assert ("guild id 424242, 3 members including bots" in input_text) is (guild_id is not None)
     assert ("direct message (DM)" in input_text) is (guild_id is None)
     assert "2026-06-10T11:04:05+08:00" in input_text
 

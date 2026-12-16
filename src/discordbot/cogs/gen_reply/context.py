@@ -801,12 +801,13 @@ def render_turn_context_block(  # noqa: PLR0913 -- combines per-turn context sec
     feedback_lines: "Sequence[str]" = (),
     restriction_lines: "Sequence[str]" = (),
     schedule_lines: "Sequence[str]" = (),
+    guild_member_count: int | None = None,
 ) -> EasyInputMessageParam:
     """Returns the per-turn location, time, trailing-gap, feedback, restriction, and schedule block.
 
-    Keeping per-turn location, timestamp, trailing gap, participant feedback history, active AI
-    restrictions, and speaker schedule summaries out of `instructions` and `hist_messages`
-    preserves prefix caching across turns. Location is id-only (never guild name).
+    Keeping per-turn location, guild size, timestamp, trailing gap, participant feedback history,
+    active AI restrictions, and speaker schedule summaries out of `instructions` and
+    `hist_messages` preserves prefix caching across turns. Location never includes guild name.
 
     Args:
         message_created_at (datetime): Creation timestamp of the message being answered.
@@ -815,9 +816,22 @@ def render_turn_context_block(  # noqa: PLR0913 -- combines per-turn context sec
         feedback_lines (Sequence[str]): Optional sanitized per-participant feedback history lines.
         restriction_lines (Sequence[str]): Optional sanitized active AI restriction lines.
         schedule_lines (Sequence[str]): Optional speaker schedule summary or trigger lines.
+        guild_member_count (int | None): Optional total server member count (including bots) from
+            the cached guild; omitted when None, non-positive, or outside a guild.
     """
     if guild_id is not None:
-        conversation_location = f"a Discord server (guild id {guild_id})"
+        if (
+            isinstance(guild_member_count, int)
+            and not isinstance(guild_member_count, bool)
+            and guild_member_count > 0
+        ):
+            member_word = "member" if guild_member_count == 1 else "members"
+            conversation_location = (
+                f"a Discord server (guild id {guild_id}, "
+                f"{guild_member_count} {member_word} including bots)"
+            )
+        else:
+            conversation_location = f"a Discord server (guild id {guild_id})"
     else:
         conversation_location = "a Discord direct message (DM)"
     message_created_at_asia_taipei = message_created_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(
@@ -1588,6 +1602,7 @@ class ReplyContextBuilder(BaseModel):
             feedback_lines=feedback_lines,
             restriction_lines=restriction_lines,
             schedule_lines=schedule_lines,
+            guild_member_count=self.surface.guild_member_count,
         )
         return ReplyContext(
             hist_messages=hist_messages,

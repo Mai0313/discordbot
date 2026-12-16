@@ -63,6 +63,18 @@ def _payload(  # noqa: PLR0913 -- mirrors Discord send/edit payload fields
     return {key: value for key, value in given.items() if value is not None}
 
 
+def extract_guild_member_count(guild: object) -> int | None:
+    """Returns Discord's cached member count for `guild`, or None when unavailable.
+
+    Args:
+        guild (object): Discord guild object (or None / minimal stub).
+    """
+    raw = getattr(guild, "member_count", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return None
+
+
 class TurnSurface(BaseModel):
     """One turn's Discord surface: how it answers, what it can read, and where it is."""
 
@@ -78,6 +90,13 @@ class TurnSurface(BaseModel):
         default=None,
         description=(
             "The guild this conversation is happening in, even where `message.guild` is None."
+        ),
+    )
+    guild_member_count: int | None = Field(
+        default=None,
+        description=(
+            "Total Discord server member count (including bots) from the cached guild, "
+            "or None in DMs or when unavailable."
         ),
     )
     is_direct_message: bool = Field(
@@ -110,6 +129,7 @@ class TurnSurface(BaseModel):
         return cls(
             message=message,
             guild_id=message.guild.id if message.guild else None,
+            guild_member_count=extract_guild_member_count(guild=message.guild),
             is_direct_message=message.guild is None and isinstance(message.channel, DMChannel),
         )
 
@@ -120,6 +140,7 @@ class TurnSurface(BaseModel):
         trigger: ScheduledTurnTrigger,
         guild_id: int | None,
         is_direct_message: bool,
+        guild_member_count: int | None = None,
     ) -> "TurnSurface":
         """Returns a scheduler-triggered `TurnSurface` backed by a synthesized source message.
 
@@ -128,10 +149,25 @@ class TurnSurface(BaseModel):
             trigger (ScheduledTurnTrigger): Trigger metadata for `Current Turn Context`.
             guild_id (int | None): Guild ID where the task fires, or None in a 1:1 DM.
             is_direct_message (bool): Whether the target channel is a 1:1 DM with the task owner.
+            guild_member_count (int | None): Cached Discord server member count (including bots),
+                falling back to `message.guild.member_count` when omitted on a guild turn.
         """
+        resolved_member_count: int | None = None
+        if guild_id is not None:
+            if (
+                isinstance(guild_member_count, int)
+                and not isinstance(guild_member_count, bool)
+                and guild_member_count > 0
+            ):
+                resolved_member_count = guild_member_count
+            elif guild_member_count is None:
+                resolved_member_count = extract_guild_member_count(
+                    guild=getattr(message, "guild", None)
+                )
         return cls(
             message=message,
             guild_id=guild_id,
+            guild_member_count=resolved_member_count,
             is_direct_message=is_direct_message,
             scheduled_trigger=trigger,
         )

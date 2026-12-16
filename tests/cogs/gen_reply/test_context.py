@@ -1001,6 +1001,52 @@ def test_render_turn_context_block_appends_restriction_lines_or_omits_when_empty
     assert feedback_pos < restriction_pos < gap_pos
 
 
+def test_guild_member_count_change_preserves_answer_prefix_cache() -> None:
+    """Changing `guild_member_count` only mutates tail `turn_context_block`, preserving the cached prefix."""
+    created_at = datetime(2026, 12, 16, 6, 17, 0, tzinfo=UTC)
+    server_memory = EasyInputMessageParam(role="user", content="==== Server Memory ====")
+    history = [EasyInputMessageParam(role="user", content="earlier turn")]
+    user_memory = EasyInputMessageParam(role="user", content="user memory")
+    tone = EasyInputMessageParam(role="user", content="tone preference")
+    reference = [EasyInputMessageParam(role="user", content="referenced message")]
+    links = [EasyInputMessageParam(role="user", content="linked post")]
+    current = [EasyInputMessageParam(role="user", content="current message")]
+
+    ctx_before = ReplyContext(
+        server_memory_block=server_memory,
+        hist_messages=history,
+        memory_block=user_memory,
+        tone_block=tone,
+        reference_messages=reference,
+        link_blocks=links,
+        turn_context_block=render_turn_context_block(
+            message_created_at=created_at, guild_id=1581389674231111752, guild_member_count=3
+        ),
+        current_message=current,
+    )
+    ctx_after = ctx_before.model_copy(
+        update={
+            "turn_context_block": render_turn_context_block(
+                message_created_at=created_at, guild_id=1581389674231111752, guild_member_count=4
+            )
+        }
+    )
+
+    config = _config_stub()
+    before_items = ctx_before.answer_input(config=config)
+    after_items = ctx_after.answer_input(config=config)
+
+    turn_idx = len(before_items) - 1 - len(current)
+    assert ctx_before.turn_context_block is not None
+    assert ctx_after.turn_context_block is not None
+    assert before_items[:turn_idx] == after_items[:turn_idx]
+    assert "including bots" not in str(before_items[:turn_idx])
+    assert before_items[turn_idx] == ctx_before.turn_context_block
+    assert after_items[turn_idx] == ctx_after.turn_context_block
+    assert "3 members including bots" in _text(block=ctx_before.turn_context_block)
+    assert "4 members including bots" in _text(block=ctx_after.turn_context_block)
+
+
 def test_format_active_restriction_lines_timestamps_sanitization_and_privacy() -> None:
     """Formatting uses Taipei ISO timestamps, redacts cross-guild/DM cooldown reasons, and sanitizes."""
     assert format_active_restriction_lines(entries=[], guild_id=100) == []
