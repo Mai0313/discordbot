@@ -247,8 +247,8 @@ async def test_prompt_generator_empty_draft_falls_back_to_raw() -> None:
     assert refined == "draw a cat"
 
 
-async def test_prompt_generator_error_falls_back_to_raw() -> None:
-    """Any director error falls back to the raw prompt instead of raising into the route."""
+async def test_prompt_generator_error_propagates() -> None:
+    """A director error raises into the route instead of degrading to the raw prompt."""
     client = FakeClient()
 
     async def _boom(*args: object, **kwargs: object) -> object:
@@ -259,11 +259,10 @@ async def test_prompt_generator_error_falls_back_to_raw() -> None:
     client.responses.__dict__["create"] = _boom  # instance attr shadows the recorder method
     generator = PromptGenerator(client=client, prompt_model=RuntimeModelCatalog().fast_model)
 
-    refined = await generator.refine(
-        user_prompt="draw a cat", instructions=IMAGE_PROMPT, end_user_id="alice"
-    )
-
-    assert refined == "draw a cat"
+    with pytest.raises(RuntimeError, match="director boom"):
+        await generator.refine(
+            user_prompt="draw a cat", instructions=IMAGE_PROMPT, end_user_id="alice"
+        )
 
 
 async def test_prompt_generator_rides_source_images_as_input() -> None:

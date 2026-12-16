@@ -73,9 +73,6 @@ INLINE_IMAGE_TIMEOUT_SECONDS: Final[float] = 300.0
 # text reply is posted.
 VOICE_TIMEOUT_SECONDS: Final[float] = 300.0
 
-# Bound on IMAGE/VIDEO prompt refinement; expiry falls back to the raw user prompt.
-PROMPT_REFINE_TIMEOUT_SECONDS: Final[float] = 120.0
-
 # --------------------------------------------------------------------------------------
 # Product deadlines on LLM side calls
 # --------------------------------------------------------------------------------------

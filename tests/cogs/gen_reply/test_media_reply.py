@@ -22,6 +22,11 @@ from discordbot.typings.context_budgets import (
     MEDIA_REFINE_HISTORY_LIMIT,
     MEDIA_REFINE_CONTEXT_MAX_CHARS,
 )
+from discordbot.cogs.gen_reply.turn_state import (
+    TurnDiagnostics,
+    dispatched_model,
+    turn_diagnostics,
+)
 from discordbot.cogs.gen_reply.media_reply import MISSING_ATTACH_FILES_NOTICE
 from discordbot.cogs.gen_reply.feedback_store import ReplyTurnRow, open_session
 
@@ -148,6 +153,44 @@ async def test_handle_image_reply_refines_prompt_before_generate() -> None:
     assert _recorded(cog).responses.create_tools[0] == list(
         cog.toolkit.runtime_models.fast_model.tools
     )
+
+
+@pytest.mark.parametrize("route", ["IMAGE", "VIDEO"])
+async def test_media_route_propagates_prompt_refine_failure_without_rendering(
+    route: Literal["IMAGE", "VIDEO"],
+) -> None:
+    """A director failure raises out of the route, drains the context task, and renders nothing."""
+    cog = _cog()
+
+    async def _boom(*args: object, **kwargs: object) -> object:
+        """Fails the prompt director call."""
+        del args, kwargs
+        raise RuntimeError("director boom")
+
+    _recorded(cog).responses.__dict__["create"] = _boom
+    diagnostics = TurnDiagnostics()
+    turn_diagnostics.set(diagnostics)
+    message = FakeMessage(content="畫一隻貓", author=FakeAuthor(user_id=1))
+    release = asyncio.Event()
+
+    async def _pending_context() -> ReplyContext:
+        await release.wait()
+        return ReplyContext()
+
+    context_task = asyncio.create_task(coro=_pending_context())
+    routes = _media_routes(cog=cog, message=as_message(fake=message))
+    handle = routes.handle_image if route == "IMAGE" else routes.handle_video
+
+    with pytest.raises(RuntimeError, match="director boom"):
+        await handle(user_prompt="draw a cat", context_task=context_task)
+
+    assert context_task.cancelled()
+    assert message.replies == []
+    assert _recorded(cog).images.generate_calls == 0
+    assert _recorded_video(cog).create_inputs == []
+    assert dispatched_model.get() == cog.toolkit.prompt_generator.prompt_model.name
+    # The director runs on Responses for both routes, so a failure never reads as `interactions`.
+    assert diagnostics.backend == "responses"
 
 
 async def test_handle_image_reply_injects_only_user_memory() -> None:

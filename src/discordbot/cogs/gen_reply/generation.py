@@ -31,7 +31,6 @@ from discordbot.typings.timeouts import (
     INLINE_IMAGE_TIMEOUT_SECONDS,
     MUSIC_RENDER_TIMEOUT_SECONDS,
     VIDEO_RENDER_TIMEOUT_SECONDS,
-    PROMPT_REFINE_TIMEOUT_SECONDS,
 )
 from discordbot.utils.llm_transcript import defuse_separator_fences
 from discordbot.cogs.gen_reply.images import to_data_uri
@@ -234,7 +233,9 @@ class PromptGenerator(BaseModel):
         image_bytes_list: list[bytes] | None = None,
         conversation_context: str | None = None,
     ) -> str:
-        """Returns a refined generation prompt, falling back to `user_prompt` on failure.
+        """Returns a refined generation prompt, or `user_prompt` when the draft comes back empty.
+
+        Errors and timeouts propagate so the turn fails instead of rendering an ungrounded prompt.
 
         Args:
             user_prompt (str): Raw user generation request.
@@ -266,28 +267,17 @@ class PromptGenerator(BaseModel):
             EasyInputMessageParam(role="user", content=director_content)
         ]
         started = time.monotonic()
-        try:
-            async with asyncio.timeout(delay=PROMPT_REFINE_TIMEOUT_SECONDS):
-                with logfire.span("gen_reply prompt refine", model=self.prompt_model.name):
-                    responses = await self.client.responses.create(
-                        model=self.prompt_model.name,
-                        instructions=instructions,
-                        input=cast("ResponseInputParam", director_input),
-                        reasoning=self.prompt_model.reasoning,
-                        tools=list(self.prompt_model.tools),
-                        service_tier="auto",
-                        extra_headers={"x-litellm-end-user-id": end_user_id},
-                    )
-            refined = output_text_or_empty(responses=responses).strip()
-        except Exception as exc:
-            logfire.warn(
-                "Prompt refinement failed; using raw user prompt",
+        with logfire.span("gen_reply prompt refine", model=self.prompt_model.name):
+            responses = await self.client.responses.create(
                 model=self.prompt_model.name,
-                error_type=type(exc).__name__,
-                end_user_id=end_user_id,
-                _exc_info=exc,
+                instructions=instructions,
+                input=cast("ResponseInputParam", director_input),
+                reasoning=self.prompt_model.reasoning,
+                tools=list(self.prompt_model.tools),
+                service_tier="auto",
+                extra_headers={"x-litellm-end-user-id": end_user_id},
             )
-            return user_prompt
+        refined = output_text_or_empty(responses=responses).strip()
         logfire.info(
             "gen_reply prompt refine done",
             elapsed_seconds=time.monotonic() - started,

@@ -852,7 +852,7 @@ footer.end{
 
     <ol class="flow">
       <li><span class="st">載入來源像素</span><span class="sd">當前訊息 ＋ 被回覆訊息的圖片，直接下載原始 bytes（不是 Files API handle，因為編輯要真的餵像素進去），先縮到長邊 3072。</span></li>
-      <li class="px"><span class="st">提示詞導演</span><span class="sd"><code>gemini-4-hydrogen</code> 開著搜尋工具，把一句話的請求擴寫成一段完整、能獨立成立的生成提示。它是<strong>忠實翻譯不是美術指導</strong>：只釐清「畫什麼」，不發明沒被要求的場景、風格、光線。命名的角色或作品會實際去搜尋確認外觀。來源圖也會一起送進去當接地依據。<br>失敗或逾時就直接用原始請求，不會中斷。上限 120 秒。</span></li>
+      <li class="px"><span class="st">提示詞導演</span><span class="sd"><code>gemini-4-hydrogen</code> 開著搜尋工具，把一句話的請求擴寫成一段完整、能獨立成立的生成提示。它是<strong>忠實翻譯不是美術指導</strong>：只釐清「畫什麼」，不發明沒被要求的場景、風格、光線。命名的角色或作品會實際去搜尋確認外觀。來源圖也會一起送進去當接地依據。<br>失敗或逾時不會退回原始請求，整個回合會失敗並顯示標準錯誤訊息。</span></li>
       <li class="px"><span class="st">圖像模型渲染</span><span class="sd"><code>gemini-nano-banana-3</code>。有來源像素就走編輯端點，沒有就走生成端點。回傳空結果會自動重試一次才報錯。</span></li>
       <li><span class="st">送出</span><span class="sd">太大就改成託管連結另發一則，人格回話也另開一則，不會蓋掉那個連結。生成到這裡為止都在硬失敗路徑上——圖是交付物，失敗要讓使用者知道。</span></li>
       <li class="px"><span class="st">人格化回話（盡力而為）</span><span class="sd"><code>gemini-4-hydrogen</code>，不帶任何工具，把剛做好的圖以 base64 內嵌當焦點，串流到<strong>同一則訊息</strong>上。帶歷史與使用者記憶，<strong>不帶</strong>伺服器記憶，也不帶能力說明。這一步失敗完全靜音，圖留著。</span></li>
