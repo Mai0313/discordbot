@@ -624,9 +624,13 @@ async def test_scheduler_fires_full_qa_turn_forces_qa_and_excludes_recursive_tag
     ])
     author = FakeAuthor(user_id=701)
     guild = SimpleNamespace(
-        id=77, name="TestGuild", get_member=lambda uid: author if uid == 701 else None
+        id=77,
+        name="TestGuild",
+        member_count=12,
+        get_member=lambda uid: author if uid == 701 else None,
     )
-    channel = _FakeScheduledChannel(channel_id=770, guild=guild)
+    # Leave `channel.guild` as None so the scheduler exercises `bot.get_guild(guild_id)`.
+    channel = _FakeScheduledChannel(channel_id=770, guild=None)
     monkeypatch.setattr(
         cog.bot, "get_channel", lambda cid: channel if cid == 770 else None, raising=False
     )
@@ -668,6 +672,7 @@ async def test_scheduler_fires_full_qa_turn_forces_qa_and_excludes_recursive_tag
     assert _recorded(cog).responses.create_streams[-1] is True
     qa_text = _request_text(request=_recorded(cog).responses.create_inputs[-1])
     assert "Scheduled task trigger: task #" in qa_text
+    assert "guild id 77, 12 members including bots" in qa_text
     avail_line = next(line for line in qa_text.splitlines() if line.startswith("Available tags:"))
     for forbidden_tag in (
         SET_SCHEDULE_OPEN,

@@ -74,13 +74,15 @@ class FakeGuild:
         name: str = "Test Guild",
         members: dict[int, SimpleNamespace] | None = None,
         filesize_limit: int = 25 * 1024 * 1024,
+        member_count: int | None = None,
     ) -> None:
-        """Initializes the fake guild ID, name, @everyone sentinel, member map, upload limit."""
+        """Initializes the fake guild ID, name, @everyone sentinel, member map, upload limit, size."""
         self.id = guild_id
         self.name = name
         self.default_role = SimpleNamespace()
         self._members = members or {}
         self.filesize_limit = filesize_limit
+        self.member_count = member_count
 
     def get_member(self, user_id: int) -> SimpleNamespace | None:
         """Returns a registered member stub for mention-name resolution, else None."""

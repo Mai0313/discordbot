@@ -11,10 +11,14 @@ import pytest
 from nextcord import File
 from nextcord.iterators import history_iterator
 
-from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
+from discordbot.cogs.gen_reply.surface import (
+    TurnSurface,
+    ScheduledTurnTrigger,
+    extract_guild_member_count,
+)
 
 from tests.helpers.casting import as_message, make_server_error, make_invalid_form_body
-from tests.helpers.reply_fakes import FakeAuthor, FakeChannel, FakeMessage
+from tests.helpers.reply_fakes import FakeGuild, FakeAuthor, FakeChannel, FakeMessage
 
 
 async def test_channel_history_ends_at_the_message_just_before_past_one_page() -> None:
@@ -86,6 +90,61 @@ def test_turn_surface_kind_and_reactions_distinguish_gateway_from_scheduled() ->
     assert scheduled.is_scheduled is True
     assert scheduled.is_direct_message is True
     assert scheduled.status_chain(bot_user=None).enabled is False
+
+
+def test_turn_surface_extracts_valid_guild_member_count_and_ignores_invalid() -> None:
+    """Gateway and scheduled surfaces carry positive integer `member_count` and drop invalid values."""
+    assert extract_guild_member_count(guild=None) is None
+    assert extract_guild_member_count(guild=SimpleNamespace()) is None
+    assert extract_guild_member_count(guild=SimpleNamespace(member_count=0)) is None
+    assert extract_guild_member_count(guild=SimpleNamespace(member_count=-2)) is None
+    assert extract_guild_member_count(guild=SimpleNamespace(member_count=True)) is None
+    assert extract_guild_member_count(guild=SimpleNamespace(member_count=3)) == 3
+
+    msg = FakeMessage(content="hi", author=FakeAuthor(user_id=1))
+    msg.guild = FakeGuild(guild_id=77, member_count=3)
+    gateway = TurnSurface.for_message(message=as_message(fake=msg))
+    assert gateway.guild_id == 77
+    assert gateway.guild_member_count == 3
+
+    trigger = ScheduledTurnTrigger(
+        task_id=2,
+        owner_id=1,
+        schedule_summary="daily at 09:00",
+        scheduled_for=datetime(2026, 12, 16, 9, 0, tzinfo=UTC),
+    )
+    scheduled_fallback = TurnSurface.for_scheduled(
+        message=as_message(fake=msg), trigger=trigger, guild_id=77, is_direct_message=False
+    )
+    assert scheduled_fallback.guild_member_count == 3
+
+    scheduled_explicit = TurnSurface.for_scheduled(
+        message=as_message(fake=msg),
+        trigger=trigger,
+        guild_id=77,
+        is_direct_message=False,
+        guild_member_count=42,
+    )
+    assert scheduled_explicit.guild_member_count == 42
+
+    for invalid_count in (0, -5, True):
+        scheduled_invalid = TurnSurface.for_scheduled(
+            message=as_message(fake=msg),
+            trigger=trigger,
+            guild_id=77,
+            is_direct_message=False,
+            guild_member_count=invalid_count,
+        )
+        assert scheduled_invalid.guild_member_count is None
+
+    scheduled_dm = TurnSurface.for_scheduled(
+        message=as_message(fake=msg),
+        trigger=trigger,
+        guild_id=None,
+        is_direct_message=True,
+        guild_member_count=42,
+    )
+    assert scheduled_dm.guild_member_count is None
 
 
 def _sent_files(kwargs: dict[str, object]) -> list[File]:

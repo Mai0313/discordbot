@@ -30,7 +30,11 @@ from discordbot.utils.ai_ban import check_ai_access_denial
 from discordbot.utils.timezone import as_taipei, database_now
 from discordbot.utils.asyncio_locks import LoopLocalRegistry, spawn_tracked
 from discordbot.utils.discord_errors import report_discord_failure
-from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
+from discordbot.cogs.gen_reply.surface import (
+    TurnSurface,
+    ScheduledTurnTrigger,
+    extract_guild_member_count,
+)
 from discordbot.cogs.gen_reply.status_marks import SCHEDULE_EMOJI
 from discordbot.cogs.gen_reply.schedule_spec import (
     ONCE_DELAY_NOTICE_SECONDS,
@@ -459,11 +463,18 @@ class TaskScheduler(BaseModel):
         synthetic_message = build_scheduled_message(
             bot=self.bot, channel=channel, author=author, prompt=task.prompt, now=now
         )
+        guild_member_count = (
+            extract_guild_member_count(guild=getattr(channel, "guild", None))
+            or extract_guild_member_count(guild=self.bot.get_guild(guild_id))
+            if guild_id is not None
+            else None
+        )
         surface = TurnSurface.for_scheduled(
             message=synthetic_message,
             trigger=trigger,
             guild_id=guild_id,
             is_direct_message=is_direct_message,
+            guild_member_count=guild_member_count,
         )
         logfire.info(
             "gen_reply scheduled task firing",
