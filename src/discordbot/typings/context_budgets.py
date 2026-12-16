@@ -50,17 +50,15 @@ MAX_HISTORY_ANCHOR_MEDIA_PARTS: Final[int] = 6
 # text-only markers, while direct replies (`reference_messages`) and `current_message` stay exempt.
 MAX_HISTORY_MEDIA_AGE_SECONDS: Final[int] = 24 * 60 * 60
 
-# Max cumulative raw bytes across history non-PDF text/document/code file attachments
-# (`source.kind == "file"`, excluding `video/`, `audio/`, and `application/pdf`).
-MAX_HISTORY_TEXT_FILE_BYTES: Final[int] = 200_000
-
-# Max cumulative raw bytes across the current turn's text/document/code file attachments (same
-# classification as `MAX_HISTORY_TEXT_FILE_BYTES`), counting the triggering message, the message it
-# replies to, and their forwarded snapshots. Past it the turn is refused before any model call.
+# Max cumulative raw bytes across the current turn's non-PDF text/document/code file attachments
+# (`source.kind == "file"`, excluding `video/`, `audio/`, and `application/pdf`), counting the
+# triggering message, the message it replies to, and their forwarded snapshots. Past it the turn
+# is refused before any model call.
 MAX_CURRENT_TURN_TEXT_FILE_BYTES: Final[int] = 200_000
 
-# Max cumulative raw bytes across all history `source.kind == "file"` attachments (including PDF,
-# video, and audio uploaded via Files API), measured from Discord-reported `AttachmentSource.size`.
+# Max cumulative raw bytes across history media file attachments (`video/` and `audio/`
+# uploaded via Files API; document/text files are omitted from passive history), measured from
+# Discord-reported `AttachmentSource.size`.
 MAX_HISTORY_FILE_BYTES: Final[int] = 20_000_000
 
 # --------------------------------------------------------------------------------------

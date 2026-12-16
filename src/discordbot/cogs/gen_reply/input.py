@@ -714,7 +714,11 @@ class MessageInputBuilder(BaseModel):
         )
 
     def render_text_only(
-        self, message: Message, sources: list[AttachmentSource], shorten: bool = False
+        self,
+        message: Message,
+        sources: list[AttachmentSource],
+        shorten: bool = False,
+        extra_text: str = "",
     ) -> EasyInputMessageParam:
         """Returns `message` rendered as cleaned text plus `[attachment: ...]` markers without uploading.
 
@@ -724,8 +728,11 @@ class MessageInputBuilder(BaseModel):
             message (Message): Message to render.
             sources (list[AttachmentSource]): Modality-filtered attachment sources for `message`.
             shorten (bool): Whether to cut the text to its opening (`shorten_earlier_reply`).
+            extra_text (str): Optional notice appended after cleaned text (e.g. omitted history files).
         """
         content = self.get_cleaned_content(message=message, shorten=shorten)
+        if extra_text:
+            content = f"{content}\n{extra_text}" if content else extra_text
         markers: list[ResponseInputTextParam] = [
             ResponseInputTextParam(text=f"[attachment: {source.marker_kind}]", type="input_text")
             for source in sources
@@ -742,6 +749,7 @@ class MessageInputBuilder(BaseModel):
         shorten: bool = False,
         supported_sources: list[AttachmentSource] | None = None,
         guild_id: int | None = None,
+        extra_text: str = "",
     ) -> EasyInputMessageParam:
         """Returns `message` rendered as a Responses API input message, degrading to empty text on error.
 
@@ -755,6 +763,7 @@ class MessageInputBuilder(BaseModel):
             supported_sources (list[AttachmentSource] | None): Pre-classified supported sources for
                 `message` when the caller already classified it, avoiding duplicate skip logs.
             guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
+            extra_text (str): Optional notice appended after cleaned text (e.g. omitted history files).
         """
         try:
             sources = (
@@ -763,8 +772,12 @@ class MessageInputBuilder(BaseModel):
                 else supported_sources
             )
             if text_only:
-                return self.render_text_only(message=message, sources=sources, shorten=shorten)
+                return self.render_text_only(
+                    message=message, sources=sources, shorten=shorten, extra_text=extra_text
+                )
             content = self.get_cleaned_content(message=message, shorten=shorten)
+            if extra_text:
+                content = f"{content}\n{extra_text}" if content else extra_text
             attachment_parts = await self.get_attachment_parts(
                 message=message, sources=sources, allow_dead_cache=allow_dead_cache
             )
