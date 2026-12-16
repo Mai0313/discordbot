@@ -299,6 +299,9 @@ class MediaReplyRoutes(BaseModel):
                 has_source_images=bool(image_bytes_list),
             )
             conversation_context = await self._load_refine_context()
+            # A refine failure fails the turn and is attributed to the director on Responses.
+            dispatched_model.set(toolkit.prompt_generator.prompt_model.name)
+            set_turn_diagnostics(backend="responses")
             refined_prompt = await toolkit.prompt_generator.refine(
                 user_prompt=user_prompt,
                 instructions=IMAGE_PROMPT,
@@ -306,9 +309,8 @@ class MediaReplyRoutes(BaseModel):
                 image_bytes_list=image_bytes_list or None,
                 conversation_context=conversation_context,
             )
-            # Prompt refinement is best-effort; failures past here belong to image_model.
+            # Failures past refinement belong to image_model.
             dispatched_model.set(toolkit.runtime_models.image_model.name)
-            set_turn_diagnostics(backend="responses")
             image_bytes = await toolkit.image_generator.render(
                 prompt=refined_prompt,
                 end_user_id=message.author.name,
@@ -372,7 +374,6 @@ class MediaReplyRoutes(BaseModel):
             source_video = await toolkit.input_builder.get_turn_video_source(
                 message=message, replied_to=replied_to, guild_id=self.answer.surface.guild_id
             )
-            # Prompt refinement is best-effort; failures past here belong to video_model.
             dispatched_model.set(toolkit.runtime_models.video_model.name)
             set_turn_diagnostics(backend="interactions")
             if source_video is not None:
@@ -392,6 +393,9 @@ class MediaReplyRoutes(BaseModel):
                     )
                 )[:MAX_VIDEO_REFERENCE_IMAGES]
                 conversation_context = await self._load_refine_context()
+                # A refine failure fails the turn and is attributed to the director on Responses.
+                dispatched_model.set(toolkit.prompt_generator.prompt_model.name)
+                set_turn_diagnostics(backend="responses")
                 refined_prompt = await toolkit.prompt_generator.refine(
                     user_prompt=user_prompt,
                     instructions=VIDEO_PROMPT,
@@ -399,6 +403,8 @@ class MediaReplyRoutes(BaseModel):
                     image_bytes_list=[loaded.data for loaded in images] or None,
                     conversation_context=conversation_context,
                 )
+                dispatched_model.set(toolkit.runtime_models.video_model.name)
+                set_turn_diagnostics(backend="interactions")
                 video_bytes = await toolkit.video_generator.render(
                     prompt=refined_prompt, reference_image_sources=images
                 )

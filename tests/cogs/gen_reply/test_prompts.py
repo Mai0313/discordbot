@@ -153,6 +153,29 @@ def test_reply_prompt_gates_tool_instructions_on_available_tools_context() -> No
     assert "When a tool is NOT listed in `Available tools`" in REPLY_PROMPT
 
 
+def test_reply_prompt_forbids_claiming_search_is_broken_when_tool_absent() -> None:
+    """A missing `web_search` reflects the router's per-turn selection, never an outage."""
+    assert "only reflects what the router selected for this single turn" in REPLY_PROMPT
+    assert "never claim offline mode or broken search" in REPLY_PROMPT
+
+
+def test_route_prompt_keeps_web_search_for_retry_nudges() -> None:
+    """Retry and continuation nudges on an earlier lookup topic still select `web_search`."""
+    prompt = route_prompt(available_tools=("web_search",))
+    assert "`再講一次`" in prompt
+    assert "`卡住了`" in prompt
+    assert "`接續`" in prompt
+    # The router sees no channel history, so the nudge must not depend on a visible earlier topic.
+    assert "the topic it continues is not visible here" in prompt
+
+
+def test_image_prompt_separates_in_place_edit_from_style_reference() -> None:
+    """A style reference for another subject must not carry the reference subject's features."""
+    assert "Edit it in place" in IMAGE_PROMPT
+    assert "Borrow its art style" in IMAGE_PROMPT
+    assert "Never copy the reference subject's hair, eyes, outfit" in IMAGE_PROMPT
+
+
 def test_inline_tags_section_gates_deployment_switches_statically() -> None:
     """`inline_tags_section` unifies all 9 tags and gates only Gemini-key and cooldown switches."""
     always_on = (

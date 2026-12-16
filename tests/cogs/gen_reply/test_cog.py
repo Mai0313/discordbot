@@ -126,6 +126,38 @@ async def test_gen_reply_on_message_early_returns_and_errors(
     assert deleted.channel.sent[0].embed is not None
 
 
+@pytest.mark.usefixtures("no_memory_review", "memory_isolated_dir")
+async def test_image_turn_fails_cleanly_when_prompt_refine_raises() -> None:
+    """A director failure fails the IMAGE turn with the error notice and renders nothing."""
+    cog = _cog()
+    _recorded(cog).responses.output_parsed = RouteClassification(decision="IMAGE", effort="low")
+
+    async def _boom(*args: object, **kwargs: object) -> object:
+        """Fails the prompt director call."""
+        del args, kwargs
+        raise RuntimeError("director boom")
+
+    _recorded(cog).responses.__dict__["create"] = _boom
+    message = FakeMessage(content="<@999> draw a cat", author=FakeAuthor(user_id=1))
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert len(message.replies) == 1
+    notice = message.replies[0].embed
+    assert notice is not None
+    assert notice.footer.text == "RuntimeError"
+    assert message.replies[0].file is None
+    assert message.added_reactions[-1] == FAILED_EMOJI
+    assert _recorded(cog).images.generate_calls == 0
+    assert dispatched_model.get() is None
+    async with open_reply_session() as session:
+        (row,) = (await session.execute(select(ReplyFailureRow))).scalars()
+    assert (row.model, row.error_type) == (
+        cog.toolkit.runtime_models.fast_model.name,
+        "RuntimeError",
+    )
+
+
 async def test_a_turn_without_a_proxy_key_still_reports_its_failure() -> None:
     """Reading the request builds the toolkit, whose client the SDK refuses without a key."""
     cog = ReplyGeneratorCogs(
