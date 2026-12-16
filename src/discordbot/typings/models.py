@@ -8,12 +8,27 @@ from openai.types.responses.tool_param import ToolParam
 from openai.types.shared.reasoning_effort import ReasoningEffort
 from openai.types.shared_params.reasoning import Reasoning
 
-from discordbot.typings.config import ModelsConfig, load_bot_config
+from discordbot.typings.config import (
+    ModelsConfig,
+    SlowEffortGrade,
+    SlowUserOverrideConfig,
+    load_bot_config,
+)
 from discordbot.typings.emojis import LinkSourceName
 
 # Plain alias rather than a `type` statement so `RouteClassification`'s JSON schema inlines.
 AnswerToolName = Literal["web_search", "url_fetch"]
 ANSWER_TOOL_NAMES: tuple[AnswerToolName, ...] = ("web_search", "url_fetch")
+_SLOW_EFFORT_RANK: dict[SlowEffortGrade, int] = {"low": 0, "medium": 1, "high": 2}
+
+
+def clamp_slow_effort(
+    effort: SlowEffortGrade, max_effort: SlowEffortGrade | None
+) -> SlowEffortGrade:
+    """Caps `effort` at `max_effort` (`low < medium < high`), returning `effort` when uncapped."""
+    if max_effort is None or _SLOW_EFFORT_RANK[effort] <= _SLOW_EFFORT_RANK[max_effort]:
+        return effort
+    return max_effort
 
 
 class ModelSettings(BaseModel):
@@ -206,6 +221,48 @@ class RuntimeModelCatalog(BaseModel):
     def slow_show_effort(self) -> bool:
         """Whether QA replies append the active reasoning effort to the Discord usage footer."""
         return self._models().slow.show_effort
+
+    def _slow_user_override(self, user_id: int | None) -> SlowUserOverrideConfig | None:
+        """Returns the configured `[global.models.slow.users.<user_id>]` override, if any."""
+        if user_id is None:
+            return None
+        return self._models().slow.users.get(user_id)
+
+    def slow_candidates_for(self, user_id: int | None = None) -> tuple[SlowModelSettings, ...]:
+        """Returns active QA candidate models for `user_id`, falling back to `slow_candidates`."""
+        override = self._slow_user_override(user_id=user_id)
+        if override is not None and override.candidates is not None:
+            return tuple(
+                SlowModelSettings(
+                    name=candidate.name, effort=candidate.effort, weight=candidate.weight
+                )
+                for candidate in override.candidates
+                if candidate.weight > 0
+            )
+        return self.slow_candidates
+
+    def slow_display_name_for(self, user_id: int | None = None) -> str:
+        """Returns the visible QA model label for `user_id`, falling back to `slow_display_name`.
+
+        An explicit `display_name = ""` on the user override returns `""` (unmasking the global
+        label), while `None` inherits `slow_display_name`.
+        """
+        override = self._slow_user_override(user_id=user_id)
+        if override is not None and override.display_name is not None:
+            return override.display_name
+        return self.slow_display_name
+
+    def slow_show_effort_for(self, user_id: int | None = None) -> bool:
+        """Returns whether QA replies append reasoning effort to the footer for `user_id`."""
+        override = self._slow_user_override(user_id=user_id)
+        if override is not None and override.show_effort is not None:
+            return override.show_effort
+        return self.slow_show_effort
+
+    def slow_max_effort_for(self, user_id: int | None = None) -> SlowEffortGrade | None:
+        """Returns the optional QA reasoning-effort ceiling for `user_id`, or None when uncapped."""
+        override = self._slow_user_override(user_id=user_id)
+        return override.max_effort if override is not None else None
 
     @property
     def slow_model(self) -> SlowModelSettings:

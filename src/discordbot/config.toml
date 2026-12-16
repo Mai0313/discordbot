@@ -117,6 +117,13 @@ show_effort = false
 candidates = [
   { name = "gemini-4-neon", effort = "low" },
 ]
+# Optional per-user QA overrides keyed by Discord user ID (omitted fields inherit above;
+# set `display_name = ""` to explicitly unmask, and `max_effort` to cap reasoning effort):
+# [global.models.slow.users.123456789012345678]
+# display_name = ""
+# show_effort = false
+# max_effort = "low"
+# candidates = [{ name = "gemini-4-hydrogen", effort = "low" }]
 
 [server.auto_expand]
 # Default per-server link auto-expansion (overridable per guild via `/settings`).
