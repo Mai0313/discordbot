@@ -48,11 +48,12 @@ def gen_image(user_prompt: str, image_path: str | Path | None = None) -> None:
         console.print(f"[bold]Editing {path} with {IMAGE_MODEL.name}...[/bold]")
     else:
         console.print(f"[bold]Generating image with {IMAGE_MODEL.name}...[/bold]")
-    image_bytes = asyncio.run(
+    rendered = asyncio.run(
         main=generator.render(
             prompt=user_prompt, end_user_id="image_dev", image_bytes_list=image_bytes_list
         )
     )
+    image_bytes = rendered.data
 
     image_url = to_data_uri(data=image_bytes)
     reply_responses = client.responses.create(

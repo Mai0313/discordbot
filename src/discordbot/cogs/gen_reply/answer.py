@@ -70,6 +70,7 @@ from discordbot.cogs.gen_reply.streaming import (
 )
 from discordbot.services.memory.pipeline import schedule_memory_update
 from discordbot.utils.channel_visibility import channel_is_public
+from discordbot.cogs.gen_reply.generation import MediaRenderTelemetry
 from discordbot.cogs.gen_reply.turn_state import dispatched_model, set_turn_diagnostics
 from discordbot.cogs.gen_reply.interactions import (
     to_interactions_input,
@@ -518,7 +519,7 @@ class AnswerTurn(BaseModel):
 
         return record
 
-    async def stream_media_persona_reply(  # noqa: PLR0913 -- media route passes prompt, pixels, noun, model, question, duration
+    async def stream_media_persona_reply(  # noqa: PLR0913 -- media route passes prompt, pixels, noun, model, question, duration, telemetry
         self,
         reply: Message | None,
         context_task: asyncio.Task[ReplyContext],
@@ -528,6 +529,7 @@ class AnswerTurn(BaseModel):
         media_model: str = "",
         question: str = "",
         answer_seconds: float | None = None,
+        media_telemetry: MediaRenderTelemetry | None = None,
     ) -> None:
         """Streams a best-effort persona follow-up onto an already-delivered image or video.
 
@@ -545,6 +547,8 @@ class AnswerTurn(BaseModel):
             media_model (str): Generator model name recorded on the feedback snapshot.
             question (str): Mention-stripped user prompt recorded on the feedback snapshot.
             answer_seconds (float | None): Media generation and delivery duration in seconds.
+            media_telemetry (MediaRenderTelemetry | None): Optional usage and USD cost reported
+                by the media generator for this turn's primary render.
         """
         model = self.toolkit.runtime_models.fast_model
         base: Message | None = None
@@ -599,6 +603,16 @@ class AnswerTurn(BaseModel):
                     build_telemetry=lambda active: ReplyTurnTelemetry(
                         requested_model=media_model or None,
                         streaming=active.streaming,
+                        input_tokens=(
+                            media_telemetry.input_tokens if media_telemetry is not None else None
+                        ),
+                        output_tokens=(
+                            media_telemetry.output_tokens if media_telemetry is not None else None
+                        ),
+                        cached_tokens=(
+                            media_telemetry.cached_tokens if media_telemetry is not None else None
+                        ),
+                        cost_usd=media_telemetry.cost_usd if media_telemetry is not None else None,
                         history_count=context.history_message_count,
                         anchor_reused=context.anchor_reused,
                         has_user_memory=context.memory_block is not None,

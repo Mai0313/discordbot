@@ -59,11 +59,12 @@ def gen_video(
 
     start = time.time()
     console.print(f"[bold]Submitting omni video job to {generator.video_model.name}...[/bold]")
-    video_bytes = asyncio.run(
+    rendered = asyncio.run(
         main=generator.render(
             prompt=user_prompt, reference_image_sources=images, source_video=source_video
         )
     )
+    video_bytes = rendered.data
     output_path = Path("./data/generated.mp4")
     output_path.parent.mkdir(exist_ok=True)
     output_path.write_bytes(data=video_bytes)

@@ -451,6 +451,7 @@ class FakeImages:
         self.edit_calls = 0
         self.generate_prompts: list[str] = []
         self.edit_prompts: list[str] = []
+        self.usage: object | None = None
 
     async def generate(  # noqa: PLR0913 -- mirrors Images API generate signature
         self,
@@ -467,7 +468,7 @@ class FakeImages:
         self.generate_calls += 1
         self.generate_prompts.append(prompt)
         png = base64.b64encode(s=_png_bytes()).decode(encoding="utf-8")
-        return SimpleNamespace(data=[SimpleNamespace(b64_json=png)])
+        return SimpleNamespace(data=[SimpleNamespace(b64_json=png)], usage=self.usage)
 
     async def edit(  # noqa: PLR0913 -- mirrors Images API edit signature
         self,
@@ -485,7 +486,7 @@ class FakeImages:
         self.edit_calls += 1
         self.edit_prompts.append(prompt)
         png = base64.b64encode(s=_png_bytes()).decode(encoding="utf-8")
-        return SimpleNamespace(data=[SimpleNamespace(b64_json=png)])
+        return SimpleNamespace(data=[SimpleNamespace(b64_json=png)], usage=self.usage)
 
 
 class FakeGeminiVideoClient(FakeGeminiClient):
@@ -504,6 +505,7 @@ class FakeGeminiVideoClient(FakeGeminiClient):
         self.create_inputs: list[Any] = []
         self.create_response_formats: list[Any] = []
         self.create_configs: list[Any] = []
+        self.usage: object | None = None
         super().__init__(interactions=SimpleNamespace(create=self._interactions_create))
 
     async def _interactions_create(self, **body: object) -> SimpleNamespace:
@@ -517,6 +519,7 @@ class FakeGeminiVideoClient(FakeGeminiClient):
             output_video=SimpleNamespace(
                 uri="https://files.test/video", data=None, mime_type="video/mp4"
             ),
+            usage=self.usage,
         )
 
 

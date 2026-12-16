@@ -13,11 +13,15 @@ import requests
 from discordbot.utils.model_pricing import (
     MODEL_INFO_URL,
     MODEL_INFO_MAX_AGE_HOURS,
+    MediaUsage,
     _write_mirror,
     get_token_rates,
     load_model_info,
+    get_media_pricing,
     get_token_pricing,
     refresh_model_info,
+    estimate_image_cost_usd,
+    estimate_video_cost_usd,
     get_supported_modalities,
 )
 from discordbot.utils.llm_transcript import render_usage_footer
@@ -479,3 +483,177 @@ def test_cached_token_pricing_uses_cache_rates_and_falls_back_when_none(
     assert gemini.estimate_cost_usd(
         input_tokens=100, output_tokens=0, cached_tokens=200
     ) == pytest.approx(200 * 1.5e-7)
+
+
+def test_image_pricing_parses_modality_and_flat_fields_and_falls_back(
+    model_price_mirror_isolated: Path,
+) -> None:
+    """Image pricing uses modality token rates when usage exists, else flat per-image rates, else None."""
+    table = {
+        "gemini/gemini-nano-banana-2.1": {
+            "input_cost_per_token": 1.5e-6,
+            "cache_read_input_token_cost": 1.5e-7,
+            "input_cost_per_image": 0.0011,
+            "output_cost_per_token": 7.5e-6,
+            "output_cost_per_image_token": 3e-5,
+            "output_cost_per_image": 0.0336,
+        },
+        "gpt-image-1": {
+            "input_cost_per_token": 5e-6,
+            "input_cost_per_image_token": 1e-5,
+            "output_cost_per_image_token": 4e-5,
+        },
+        "flat-image-only": {"output_cost_per_image": 0.039},
+        "free-token-image": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+        "null-token-image": {"output_cost_per_image_token": None},
+        "empty-entry": {},
+    }
+    model_price_mirror_isolated.write_text(json.dumps(obj=table), encoding="utf-8")
+
+    # Token + modality pricing on Gemini image model (prefers gemini/ Developer API entry).
+    gemini_usage = MediaUsage(
+        input_tokens=300,
+        output_tokens=1220,
+        cached_tokens=100,
+        output_image_tokens=1120,
+        output_text_tokens=0,
+        output_reasoning_tokens=100,
+    )
+    expected_gemini = 200 * 1.5e-6 + 100 * 1.5e-7 + 1120 * 3e-5 + 100 * 7.5e-6
+    assert estimate_image_cost_usd(
+        model_name="gemini-nano-banana-2.1", usage=gemini_usage
+    ) == pytest.approx(expected_gemini)
+
+    # Without usage (or zeroed usage), falls back to flat per-image + per-input-image rates.
+    assert estimate_image_cost_usd(
+        model_name="gemini-nano-banana-2.1", usage=None, image_count=1
+    ) == pytest.approx(0.0336)
+    assert estimate_image_cost_usd(
+        model_name="gemini-nano-banana-2.1", usage=MediaUsage(), image_count=2, input_image_count=1
+    ) == pytest.approx(0.0336 * 2 + 0.0011)
+
+    # OpenAI gpt-image-1: unitemized (or zero-filled) output tokens bill at
+    # output_cost_per_image_token; missing usage stays None rather than returning $0.00.
+    openai_usage = MediaUsage(
+        input_tokens=200, output_tokens=4160, input_text_tokens=50, input_image_tokens=150
+    )
+    expected_openai = 50 * 5e-6 + 150 * 1e-5 + 4160 * 4e-5
+    assert estimate_image_cost_usd(model_name="gpt-image-1", usage=openai_usage) == pytest.approx(
+        expected_openai
+    )
+    zero_filled_details = MediaUsage(
+        input_tokens=200,
+        output_tokens=4160,
+        input_text_tokens=50,
+        input_image_tokens=150,
+        output_image_tokens=0,
+        output_text_tokens=0,
+    )
+    assert estimate_image_cost_usd(
+        model_name="gpt-image-1", usage=zero_filled_details
+    ) == pytest.approx(expected_openai)
+    assert estimate_image_cost_usd(model_name="gpt-image-1", usage=None) is None
+
+    # Hybrid model with input_tokens > 0 and output_tokens == 0 keeps flat per-image output cost.
+    assert estimate_image_cost_usd(
+        model_name="gemini-nano-banana-2.1",
+        usage=MediaUsage(input_tokens=100, output_tokens=0),
+        image_count=2,
+    ) == pytest.approx(100 * 1.5e-6 + 0.0336 * 2)
+
+    # Flat-only model ignores stray token counts instead of pricing them at default 0.0.
+    assert estimate_image_cost_usd(
+        model_name="flat-image-only", usage=MediaUsage(input_tokens=10, output_tokens=10)
+    ) == pytest.approx(0.039)
+
+    # Explicitly free token model prices at 0.0 with usage and None without usage.
+    assert estimate_image_cost_usd(
+        model_name="free-token-image", usage=MediaUsage(input_tokens=10, output_tokens=20)
+    ) == pytest.approx(0.0)
+    assert estimate_image_cost_usd(model_name="free-token-image", usage=None) is None
+
+    # Explicit null token rate, empty entry, and unlisted model stay unpriced (None).
+    assert estimate_image_cost_usd(model_name="null-token-image", usage=gemini_usage) is None
+    assert estimate_image_cost_usd(model_name="empty-entry", usage=gemini_usage) is None
+    assert get_media_pricing(model_name="unknown-image-model") is None
+    assert estimate_image_cost_usd(model_name="unknown-image-model", usage=gemini_usage) is None
+
+
+def test_video_pricing_parses_modality_flat_and_per_second_rates(
+    model_price_mirror_isolated: Path,
+) -> None:
+    """Video pricing supports video-token modality rates, flat per-video, per-second, and None."""
+    table = {
+        "gemini/gemini-omni-1.2-flash": {
+            "input_cost_per_token": 1.5e-6,
+            "input_cost_per_image_token": 1.5e-6,
+            "input_cost_per_video_token": 2.0e-6,
+            "output_cost_per_token": 9e-6,
+            "output_cost_per_reasoning_token": 9e-6,
+            "output_cost_per_video_token": 1.2e-5,
+        },
+        "flat-video-model": {"output_cost_per_video": 0.25},
+        "hybrid-flat-video": {"input_cost_per_token": 1e-6, "output_cost_per_video": 0.25},
+        "hybrid-sec-video": {"input_cost_per_token": 1e-6, "output_cost_per_second": 0.10},
+        "per-video-sec-model": {"output_cost_per_video_per_second": 0.15},
+        "per-sec-model": {"output_cost_per_second": 0.10},
+        "null-token-video": {"output_cost_per_video_token": None},
+        "empty-video-entry": {},
+    }
+    model_price_mirror_isolated.write_text(json.dumps(obj=table), encoding="utf-8")
+
+    # Itemized modality breakdown on omni video render.
+    itemized = MediaUsage(
+        input_tokens=1000,
+        output_tokens=20500,
+        input_text_tokens=200,
+        input_video_tokens=800,
+        output_video_tokens=19800,
+        output_text_tokens=200,
+        output_reasoning_tokens=500,
+    )
+    expected_itemized = 200 * 1.5e-6 + 800 * 2.0e-6 + 19800 * 1.2e-5 + 500 * 9e-6 + 200 * 9e-6
+    assert estimate_video_cost_usd(
+        model_name="gemini-omni-1.2-flash", usage=itemized
+    ) == pytest.approx(expected_itemized)
+
+    # Unitemized or zero-filled output tokens on a video render default to output_cost_per_video_token.
+    unitemized = MediaUsage(input_tokens=1000, output_tokens=20000)
+    expected_unitemized = 1000 * 1.5e-6 + 20000 * 1.2e-5
+    assert estimate_video_cost_usd(
+        model_name="gemini-omni-1.2-flash", usage=unitemized
+    ) == pytest.approx(expected_unitemized)
+    zero_filled_video = MediaUsage(
+        input_tokens=1000, output_tokens=20000, output_video_tokens=0, output_text_tokens=0
+    )
+    assert estimate_video_cost_usd(
+        model_name="gemini-omni-1.2-flash", usage=zero_filled_video
+    ) == pytest.approx(expected_unitemized)
+
+    # Token-only video model with no usage returns None rather than $0.00.
+    assert estimate_video_cost_usd(model_name="gemini-omni-1.2-flash", usage=None) is None
+
+    # Hybrid video models with input_tokens > 0 and output_tokens == 0 keep flat/per-second output cost.
+    assert estimate_video_cost_usd(
+        model_name="hybrid-flat-video", usage=MediaUsage(input_tokens=500, output_tokens=0)
+    ) == pytest.approx(500 * 1e-6 + 0.25)
+    assert estimate_video_cost_usd(
+        model_name="hybrid-sec-video",
+        usage=MediaUsage(input_tokens=500, output_tokens=0),
+        duration_seconds=4.0,
+    ) == pytest.approx(500 * 1e-6 + 0.40)
+
+    # Flat per-video and per-second fallbacks.
+    assert estimate_video_cost_usd(model_name="flat-video-model") == pytest.approx(0.25)
+    assert estimate_video_cost_usd(
+        model_name="per-video-sec-model", duration_seconds=6.0
+    ) == pytest.approx(0.90)
+    assert estimate_video_cost_usd(model_name="per-video-sec-model") is None
+    assert estimate_video_cost_usd(
+        model_name="per-sec-model", duration_seconds=5.0
+    ) == pytest.approx(0.50)
+
+    # Explicit null token rate, empty entry, and unknown model stay None.
+    assert estimate_video_cost_usd(model_name="null-token-video", usage=itemized) is None
+    assert estimate_video_cost_usd(model_name="empty-video-entry", usage=itemized) is None
+    assert estimate_video_cost_usd(model_name="unknown-video-model", usage=itemized) is None

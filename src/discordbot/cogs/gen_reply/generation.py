@@ -5,6 +5,7 @@ import time
 import base64
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 import asyncio
+from collections.abc import Mapping, Sequence
 
 from google import genai
 from openai import AsyncOpenAI, APITimeoutError
@@ -31,6 +32,11 @@ from discordbot.typings.timeouts import (
     INLINE_IMAGE_TIMEOUT_SECONDS,
     MUSIC_RENDER_TIMEOUT_SECONDS,
     VIDEO_RENDER_TIMEOUT_SECONDS,
+)
+from discordbot.utils.model_pricing import (
+    MediaUsage,
+    estimate_image_cost_usd,
+    estimate_video_cost_usd,
 )
 from discordbot.utils.llm_transcript import defuse_separator_fences
 from discordbot.cogs.gen_reply.images import to_data_uri
@@ -112,6 +118,147 @@ class VoiceClip(BaseModel):
     )
 
 
+class MediaRenderTelemetry(BaseModel):
+    """Token usage and estimated USD cost captured from one media generation call."""
+
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int | None = Field(
+        default=None, description="Billed input tokens reported by the media generator, or None."
+    )
+    output_tokens: int | None = Field(
+        default=None, description="Billed output tokens reported by the media generator, or None."
+    )
+    cached_tokens: int | None = Field(
+        default=None, description="Cached input tokens reported by the media generator, or None."
+    )
+    cost_usd: float | None = Field(
+        default=None, description="Estimated USD cost for the media generation call, or None."
+    )
+
+
+class RenderedMedia(BaseModel):
+    """Rendered media bytes paired with optional usage and cost telemetry."""
+
+    model_config = ConfigDict(frozen=True)
+
+    data: bytes = Field(..., description="Rendered media payload bytes (PNG or MP4).")
+    telemetry: MediaRenderTelemetry = Field(
+        default_factory=MediaRenderTelemetry,
+        description="Optional token usage and USD cost recorded for this render.",
+    )
+
+
+def _field_value(container: object, key: str) -> object:
+    """Reads `key` from a mapping or attribute-bearing SDK object, returning None if absent."""
+    if container is None:
+        return None
+    if isinstance(container, Mapping):
+        return container.get(key)
+    return getattr(container, key, None)
+
+
+def _optional_non_negative_int(container: object, key: str) -> int | None:
+    """Returns a non-negative integer for `key` in `container`, or None when absent or non-int."""
+    raw = _field_value(container=container, key=key)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return max(0, raw)
+
+
+def _extract_image_usage(usage: object) -> MediaUsage | None:
+    """Extracts `MediaUsage` from an OpenAI/LiteLLM `ImagesResponse.usage`, or None if absent/zero."""
+    if usage is None:
+        return None
+    input_tokens = _optional_non_negative_int(container=usage, key="input_tokens") or 0
+    output_tokens = _optional_non_negative_int(container=usage, key="output_tokens") or 0
+    if input_tokens == 0 and output_tokens == 0:
+        return None
+    in_details = _field_value(container=usage, key="input_tokens_details")
+    out_details = _field_value(container=usage, key="output_tokens_details")
+    if out_details is None:
+        out_details = _field_value(container=usage, key="completion_tokens_details")
+    return MediaUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_tokens=_optional_non_negative_int(container=in_details, key="cached_tokens") or 0,
+        input_text_tokens=_optional_non_negative_int(container=in_details, key="text_tokens"),
+        input_image_tokens=_optional_non_negative_int(container=in_details, key="image_tokens"),
+        output_text_tokens=_optional_non_negative_int(container=out_details, key="text_tokens"),
+        output_image_tokens=_optional_non_negative_int(container=out_details, key="image_tokens"),
+        output_audio_tokens=_optional_non_negative_int(container=out_details, key="audio_tokens"),
+        output_reasoning_tokens=_optional_non_negative_int(
+            container=out_details, key="reasoning_tokens"
+        ),
+    )
+
+
+def _sum_modality_tokens(entries: object) -> dict[str, int]:
+    """Aggregates `ModalityTokens` entries into `{lowercase_modality: token_count}`."""
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+        return {}
+    totals: dict[str, int] = {}
+    for entry in entries:
+        modality = _field_value(container=entry, key="modality")
+        tokens = _optional_non_negative_int(container=entry, key="tokens")
+        if isinstance(modality, str) and modality and tokens is not None:
+            key = modality.lower()
+            totals[key] = totals.get(key, 0) + tokens
+    return totals
+
+
+def _extract_interaction_usage(usage: object) -> MediaUsage | None:
+    """Extracts `MediaUsage` from a Gemini Interactions `Usage` object, or None if absent/zero."""
+    if usage is None:
+        return None
+    base_input = _optional_non_negative_int(container=usage, key="total_input_tokens") or 0
+    tool_input = _optional_non_negative_int(container=usage, key="total_tool_use_tokens") or 0
+    input_tokens = base_input + tool_input
+    base_output = _optional_non_negative_int(container=usage, key="total_output_tokens") or 0
+    thought_tokens = _optional_non_negative_int(container=usage, key="total_thought_tokens")
+    output_tokens = base_output + (thought_tokens or 0)
+    if input_tokens == 0 and output_tokens == 0:
+        return None
+    cached_tokens = _optional_non_negative_int(container=usage, key="total_cached_tokens") or 0
+
+    in_modalities = _sum_modality_tokens(
+        entries=_field_value(container=usage, key="input_tokens_by_modality")
+    )
+    for modality, count in _sum_modality_tokens(
+        entries=_field_value(container=usage, key="tool_use_tokens_by_modality")
+    ).items():
+        in_modalities[modality] = in_modalities.get(modality, 0) + count
+    out_modalities = _sum_modality_tokens(
+        entries=_field_value(container=usage, key="output_tokens_by_modality")
+    )
+    return MediaUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
+        input_text_tokens=in_modalities.get("text"),
+        input_image_tokens=in_modalities.get("image"),
+        input_video_tokens=in_modalities.get("video"),
+        input_audio_tokens=in_modalities.get("audio"),
+        output_text_tokens=out_modalities.get("text"),
+        output_image_tokens=out_modalities.get("image"),
+        output_video_tokens=out_modalities.get("video"),
+        output_audio_tokens=out_modalities.get("audio"),
+        output_reasoning_tokens=thought_tokens,
+    )
+
+
+def _telemetry_from_usage(
+    usage: MediaUsage | None, cost_usd: float | None
+) -> MediaRenderTelemetry:
+    """Builds `MediaRenderTelemetry`, keeping token columns None when no usage was reported."""
+    return MediaRenderTelemetry(
+        input_tokens=usage.input_tokens if usage is not None else None,
+        output_tokens=usage.output_tokens if usage is not None else None,
+        cached_tokens=usage.cached_tokens if usage is not None else None,
+        cost_usd=cost_usd,
+    )
+
+
 class ImageGenerator(BaseModel):
     """Image renderer through the LiteLLM proxy, in raising (`render`) and best-effort (`generate`) forms."""
 
@@ -126,8 +273,8 @@ class ImageGenerator(BaseModel):
 
     async def render(
         self, prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
-    ) -> bytes:
-        """Returns PNG bytes rendered from `prompt`, editing `image_bytes_list` when provided.
+    ) -> RenderedMedia:
+        """Returns rendered PNG bytes and telemetry from `prompt`, editing `image_bytes_list` when provided.
 
         Retries once on an empty response payload before raising `ValueError`.
 
@@ -141,7 +288,7 @@ class ImageGenerator(BaseModel):
             ValueError: Both attempts returned no image data.
         """
 
-        async def _dispatch() -> str | None:
+        async def _dispatch() -> tuple[str | None, object | None, int]:
             if image_bytes_list:
                 responses = await self.client.images.edit(
                     image=image_bytes_list,
@@ -163,12 +310,23 @@ class ImageGenerator(BaseModel):
                     size="auto",
                     extra_headers={"x-litellm-end-user-id": end_user_id},
                 )
-            return responses.data[0].b64_json if responses.data else None
+            image_b64 = responses.data[0].b64_json if responses.data else None
+            return image_b64, getattr(responses, "usage", None), len(responses.data or ())
 
         for attempt in range(2):
-            image_b64 = await _dispatch()
+            image_b64, raw_usage, image_count = await _dispatch()
             if image_b64 is not None:
-                return base64.b64decode(image_b64)
+                usage = _extract_image_usage(usage=raw_usage)
+                cost_usd = estimate_image_cost_usd(
+                    model_name=self.image_model.name,
+                    usage=usage,
+                    image_count=image_count,
+                    input_image_count=len(image_bytes_list or ()),
+                )
+                return RenderedMedia(
+                    data=base64.b64decode(image_b64),
+                    telemetry=_telemetry_from_usage(usage=usage, cost_usd=cost_usd),
+                )
             if attempt == 0:
                 logfire.info(
                     "Image operation returned an empty result; retrying once",
@@ -190,7 +348,7 @@ class ImageGenerator(BaseModel):
         started = time.monotonic()
         try:
             async with asyncio.timeout(delay=INLINE_IMAGE_TIMEOUT_SECONDS):
-                image = await self.render(
+                rendered = await self.render(
                     prompt=user_prompt, end_user_id=end_user_id, image_bytes_list=image_bytes_list
                 )
         except Exception as exc:
@@ -208,9 +366,10 @@ class ImageGenerator(BaseModel):
             "gen_reply inline image generated",
             elapsed_seconds=time.monotonic() - started,
             model=self.image_model.name,
-            image_bytes=len(image),
+            image_bytes=len(rendered.data),
+            cost=rendered.telemetry.cost_usd,
         )
-        return image
+        return rendered.data
 
 
 class PromptGenerator(BaseModel):
@@ -373,6 +532,44 @@ class _RenderedAudio(Protocol):
     def mime_type(self) -> str | None: ...
 
 
+class _InteractionModalityTokens(Protocol):
+    """Structural view of one modality token breakdown entry on an Interactions `Usage`."""
+
+    @property
+    def modality(self) -> str | None: ...
+
+    @property
+    def tokens(self) -> int | None: ...
+
+
+class _InteractionUsage(Protocol):
+    """Structural view of token usage on a completed Interactions result."""
+
+    @property
+    def total_input_tokens(self) -> int | None: ...
+
+    @property
+    def total_output_tokens(self) -> int | None: ...
+
+    @property
+    def total_cached_tokens(self) -> int | None: ...
+
+    @property
+    def total_thought_tokens(self) -> int | None: ...
+
+    @property
+    def total_tool_use_tokens(self) -> int | None: ...
+
+    @property
+    def input_tokens_by_modality(self) -> Sequence[_InteractionModalityTokens] | None: ...
+
+    @property
+    def output_tokens_by_modality(self) -> Sequence[_InteractionModalityTokens] | None: ...
+
+    @property
+    def tool_use_tokens_by_modality(self) -> Sequence[_InteractionModalityTokens] | None: ...
+
+
 class _InteractionResult(Protocol):
     """Structural view of a non-streaming `interactions.create` result.
 
@@ -391,6 +588,9 @@ class _InteractionResult(Protocol):
 
     @property
     def output_audio(self) -> _RenderedAudio | None: ...
+
+    @property
+    def usage(self) -> _InteractionUsage | None: ...
 
 
 class VideoGenerator(BaseModel):
@@ -411,8 +611,8 @@ class VideoGenerator(BaseModel):
         prompt: str,
         reference_image_sources: list[LoadedMedia],
         source_video: LoadedMedia | None = None,
-    ) -> bytes:
-        """Returns MP4 bytes rendered via the native Gemini (omni) Interactions API.
+    ) -> RenderedMedia:
+        """Returns rendered MP4 bytes and telemetry via the native Gemini (omni) Interactions API.
 
         Uploads `source_video` to the Files API for `task="edit"` when present; otherwise lets
         omni infer the task from `prompt` and up to `MAX_VIDEO_REFERENCE_IMAGES` reference
@@ -483,13 +683,21 @@ class VideoGenerator(BaseModel):
                 f"Video generation failed: status={responses.status} "
                 f"note={responses.output_text!r}"
             )
+        usage = _extract_interaction_usage(usage=getattr(responses, "usage", None))
+        cost_usd = estimate_video_cost_usd(model_name=self.video_model.name, usage=usage)
+        telemetry = _telemetry_from_usage(usage=usage, cost_usd=cost_usd)
         logfire.debug(
             "gen_reply video job done",
             model=self.video_model.name,
             task=task_label,
             render_seconds=time.monotonic() - started,
+            input_tokens=telemetry.input_tokens,
+            output_tokens=telemetry.output_tokens,
+            cached_tokens=telemetry.cached_tokens,
+            cost=telemetry.cost_usd,
         )
-        return await self._download_output_video(uri=video.uri)
+        video_bytes = await self._download_output_video(uri=video.uri)
+        return RenderedMedia(data=video_bytes, telemetry=telemetry)
 
     async def generate(
         self, user_prompt: str, reference_image_sources: list[LoadedMedia] | None = None
@@ -502,7 +710,7 @@ class VideoGenerator(BaseModel):
         """
         started = time.monotonic()
         try:
-            video = await self.render(
+            rendered = await self.render(
                 prompt=user_prompt, reference_image_sources=reference_image_sources or []
             )
         except Exception as exc:
@@ -518,9 +726,10 @@ class VideoGenerator(BaseModel):
             "gen_reply inline video generated",
             elapsed_seconds=time.monotonic() - started,
             model=self.video_model.name,
-            video_bytes=len(video),
+            video_bytes=len(rendered.data),
+            cost=rendered.telemetry.cost_usd,
         )
-        return video
+        return rendered.data
 
     async def _download_output_video(self, uri: str) -> bytes:
         """Downloads a URI-delivered clip within `FILES_READY_TIMEOUT_SECONDS`, retrying while it finalizes."""

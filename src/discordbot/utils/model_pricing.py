@@ -49,10 +49,418 @@ class ModelPriceEntry(BaseModel):
         default=None,
         description="Per-token cache write input price in USD; None falls back to input rate.",
     )
+    input_cost_per_image_token: float | None = Field(
+        default=None,
+        description="Per-token image input price in USD; None falls back to input token rate.",
+    )
+    input_cost_per_video_token: float | None = Field(
+        default=None,
+        description="Per-token video input price in USD; None falls back to input token rate.",
+    )
+    input_cost_per_audio_token: float | None = Field(
+        default=None,
+        description="Per-token audio input price in USD; None falls back to input token rate.",
+    )
+    input_cost_per_image: float | None = Field(
+        default=None,
+        description="Flat per-input-image price in USD for flat-priced image edits, or None.",
+    )
+    output_cost_per_image: float | None = Field(
+        default=None,
+        description="Flat per-generated-image price in USD when token usage is absent, or None.",
+    )
+    output_cost_per_image_token: float | None = Field(
+        default=None,
+        description="Per-token image output price in USD; None falls back to output token rate.",
+    )
+    output_cost_per_video: float | None = Field(
+        default=None,
+        description="Flat per-generated-video price in USD when token usage is absent, or None.",
+    )
+    output_cost_per_video_token: float | None = Field(
+        default=None,
+        description="Per-token video output price in USD; None falls back to output token rate.",
+    )
+    output_cost_per_audio_token: float | None = Field(
+        default=None,
+        description="Per-token audio output price in USD; None falls back to output token rate.",
+    )
+    output_cost_per_reasoning_token: float | None = Field(
+        default=None,
+        description="Per-token reasoning output price in USD; None falls back to output token rate.",
+    )
+    output_cost_per_video_per_second: float | None = Field(
+        default=None,
+        description="Per-second video output price in USD when duration is known, or None.",
+    )
+    output_cost_per_second: float | None = Field(
+        default=None,
+        description="Generic per-second output price in USD when duration is known, or None.",
+    )
     supported_modalities: list[str] | None = Field(
         default=None,
         description="Input modalities the model accepts; None when the entry lists none.",
     )
+
+
+_TOKEN_PRICE_FIELDS = frozenset({
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "input_cost_per_image_token",
+    "input_cost_per_video_token",
+    "input_cost_per_audio_token",
+    "output_cost_per_image_token",
+    "output_cost_per_video_token",
+    "output_cost_per_audio_token",
+    "output_cost_per_reasoning_token",
+})
+
+
+class MediaUsage(BaseModel):
+    """Token and optional modality breakdown extracted from one image or video render."""
+
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int = Field(
+        default=0, ge=0, description="Total input tokens reported by the media generator."
+    )
+    output_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Total output tokens reported by the media generator (including reasoning).",
+    )
+    cached_tokens: int = Field(
+        default=0, ge=0, description="Cached input tokens reported by the media generator."
+    )
+    input_text_tokens: int | None = Field(
+        default=None, ge=0, description="Text input tokens when itemized by the response."
+    )
+    input_image_tokens: int | None = Field(
+        default=None, ge=0, description="Image input tokens when itemized by the response."
+    )
+    input_video_tokens: int | None = Field(
+        default=None, ge=0, description="Video input tokens when itemized by the response."
+    )
+    input_audio_tokens: int | None = Field(
+        default=None, ge=0, description="Audio input tokens when itemized by the response."
+    )
+    output_text_tokens: int | None = Field(
+        default=None, ge=0, description="Text output tokens when itemized by the response."
+    )
+    output_image_tokens: int | None = Field(
+        default=None, ge=0, description="Image output tokens when itemized by the response."
+    )
+    output_video_tokens: int | None = Field(
+        default=None, ge=0, description="Video output tokens when itemized by the response."
+    )
+    output_audio_tokens: int | None = Field(
+        default=None, ge=0, description="Audio output tokens when itemized by the response."
+    )
+    output_reasoning_tokens: int | None = Field(
+        default=None, ge=0, description="Reasoning or thought output tokens when itemized."
+    )
+
+    @property
+    def has_tokens(self) -> bool:
+        """Returns whether any non-zero input or output token count was reported."""
+        return self.input_tokens > 0 or self.output_tokens > 0
+
+
+class MediaPricing(BaseModel):
+    """Per-token, per-modality, flat, and per-second USD rates for one media model."""
+
+    model_config = ConfigDict(frozen=True)
+
+    input_cost_per_token: float = Field(
+        default=0.0, description="Per-token uncached text input price in USD."
+    )
+    output_cost_per_token: float = Field(
+        default=0.0, description="Per-token text output price in USD."
+    )
+    cache_read_input_token_cost: float | None = Field(
+        default=None,
+        description="Per-token cached input read price in USD, or None to fall back to input rate.",
+    )
+    input_cost_per_image_token: float | None = Field(
+        default=None,
+        description="Per-token image input price in USD, or None to fall back to input rate.",
+    )
+    input_cost_per_video_token: float | None = Field(
+        default=None,
+        description="Per-token video input price in USD, or None to fall back to input rate.",
+    )
+    input_cost_per_audio_token: float | None = Field(
+        default=None,
+        description="Per-token audio input price in USD, or None to fall back to input rate.",
+    )
+    input_cost_per_image: float | None = Field(
+        default=None,
+        description="Flat per-input-image price in USD for flat-priced image edits, or None.",
+    )
+    output_cost_per_image: float | None = Field(
+        default=None,
+        description="Flat per-generated-image price in USD when token usage is absent, or None.",
+    )
+    output_cost_per_image_token: float | None = Field(
+        default=None,
+        description="Per-token image output price in USD, or None to fall back to output rate.",
+    )
+    output_cost_per_video: float | None = Field(
+        default=None,
+        description="Flat per-generated-video price in USD when token usage is absent, or None.",
+    )
+    output_cost_per_video_token: float | None = Field(
+        default=None,
+        description="Per-token video output price in USD, or None to fall back to output rate.",
+    )
+    output_cost_per_audio_token: float | None = Field(
+        default=None,
+        description="Per-token audio output price in USD, or None to fall back to output rate.",
+    )
+    output_cost_per_reasoning_token: float | None = Field(
+        default=None,
+        description="Per-token reasoning output price in USD, or None to fall back to output rate.",
+    )
+    output_cost_per_video_per_second: float | None = Field(
+        default=None,
+        description="Per-second video output price in USD when duration is known, or None.",
+    )
+    output_cost_per_second: float | None = Field(
+        default=None,
+        description="Generic per-second output price in USD when duration is known, or None.",
+    )
+    has_explicit_token_rates: bool = Field(
+        default=False,
+        description="Whether the underlying price entry explicitly listed any per-token rate.",
+    )
+
+    def _estimate_input_token_cost(self, usage: MediaUsage) -> float:
+        """Returns estimated input-side USD cost across text, image, video, audio, and cache."""
+        cached = min(usage.cached_tokens, usage.input_tokens)
+        remaining = max(0, usage.input_tokens - cached)
+        in_image = min(usage.input_image_tokens or 0, remaining)
+        remaining = max(0, remaining - in_image)
+        in_video = min(usage.input_video_tokens or 0, remaining)
+        remaining = max(0, remaining - in_video)
+        in_audio = min(usage.input_audio_tokens or 0, remaining)
+        in_text = max(0, remaining - in_audio)
+
+        cache_read_rate = (
+            self.cache_read_input_token_cost
+            if self.cache_read_input_token_cost is not None
+            else self.input_cost_per_token
+        )
+        image_rate = (
+            self.input_cost_per_image_token
+            if self.input_cost_per_image_token is not None
+            else self.input_cost_per_token
+        )
+        video_rate = (
+            self.input_cost_per_video_token
+            if self.input_cost_per_video_token is not None
+            else self.input_cost_per_token
+        )
+        audio_rate = (
+            self.input_cost_per_audio_token
+            if self.input_cost_per_audio_token is not None
+            else self.input_cost_per_token
+        )
+        return (
+            in_text * self.input_cost_per_token
+            + in_image * image_rate
+            + in_video * video_rate
+            + in_audio * audio_rate
+            + cached * cache_read_rate
+        )
+
+    def estimate_image_cost_usd(
+        self, usage: MediaUsage | None = None, image_count: int = 1, input_image_count: int = 0
+    ) -> float | None:
+        """Returns estimated USD cost for an image render, or None when no applicable rate exists.
+
+        Prefers token-and-modality pricing when `usage` carries non-zero tokens and the model
+        defines token rates; otherwise falls back to flat per-image pricing.
+        """
+        has_positive_token_rate = any(
+            rate > 0
+            for rate in (
+                self.input_cost_per_token,
+                self.output_cost_per_token,
+                self.input_cost_per_image_token or 0.0,
+                self.input_cost_per_audio_token or 0.0,
+                self.output_cost_per_image_token or 0.0,
+                self.output_cost_per_audio_token or 0.0,
+                self.output_cost_per_reasoning_token or 0.0,
+            )
+        )
+        if (
+            usage is not None
+            and usage.has_tokens
+            and (
+                has_positive_token_rate
+                or (self.has_explicit_token_rates and self.output_cost_per_image is None)
+            )
+        ):
+            input_cost = self._estimate_input_token_cost(usage=usage)
+            if usage.output_tokens == 0 and self.output_cost_per_image is not None:
+                return input_cost + self.output_cost_per_image * max(0, image_count)
+            out_reasoning = min(usage.output_reasoning_tokens or 0, usage.output_tokens)
+            remaining = max(0, usage.output_tokens - out_reasoning)
+            has_output_modalities = (
+                (usage.output_image_tokens or 0)
+                + (usage.output_text_tokens or 0)
+                + (usage.output_audio_tokens or 0)
+            ) > 0
+            if has_output_modalities:
+                out_image = min(usage.output_image_tokens or 0, remaining)
+                remaining = max(0, remaining - out_image)
+                out_audio = min(usage.output_audio_tokens or 0, remaining)
+                out_text = max(0, remaining - out_audio)
+            else:
+                # Unitemized output tokens on an image render are billed at the image-token rate.
+                out_image = remaining
+                out_audio = 0
+                out_text = 0
+
+            image_out_rate = (
+                self.output_cost_per_image_token
+                if self.output_cost_per_image_token is not None
+                else self.output_cost_per_token
+            )
+            reasoning_rate = (
+                self.output_cost_per_reasoning_token
+                if self.output_cost_per_reasoning_token is not None
+                else self.output_cost_per_token
+            )
+            audio_out_rate = (
+                self.output_cost_per_audio_token
+                if self.output_cost_per_audio_token is not None
+                else self.output_cost_per_token
+            )
+            output_cost = (
+                out_image * image_out_rate
+                + out_reasoning * reasoning_rate
+                + out_audio * audio_out_rate
+                + out_text * self.output_cost_per_token
+            )
+            return input_cost + output_cost
+
+        if self.output_cost_per_image is not None:
+            cost = self.output_cost_per_image * max(0, image_count)
+            if self.input_cost_per_image is not None and input_image_count > 0:
+                cost += self.input_cost_per_image * input_image_count
+            return cost
+        return None
+
+    def estimate_video_cost_usd(
+        self, usage: MediaUsage | None = None, duration_seconds: float | None = None
+    ) -> float | None:
+        """Returns estimated USD cost for a video render, or None when no applicable rate exists.
+
+        Prefers token-and-modality pricing when `usage` carries non-zero tokens and the model
+        defines token rates; otherwise falls back to flat per-video or per-second pricing.
+        """
+        has_positive_token_rate = any(
+            rate > 0
+            for rate in (
+                self.input_cost_per_token,
+                self.output_cost_per_token,
+                self.input_cost_per_image_token or 0.0,
+                self.input_cost_per_video_token or 0.0,
+                self.input_cost_per_audio_token or 0.0,
+                self.output_cost_per_video_token or 0.0,
+                self.output_cost_per_image_token or 0.0,
+                self.output_cost_per_audio_token or 0.0,
+                self.output_cost_per_reasoning_token or 0.0,
+            )
+        )
+        has_non_token_rate = any(
+            rate is not None
+            for rate in (
+                self.output_cost_per_video,
+                self.output_cost_per_video_per_second,
+                self.output_cost_per_second,
+            )
+        )
+        per_second = (
+            self.output_cost_per_video_per_second
+            if self.output_cost_per_video_per_second is not None
+            else self.output_cost_per_second
+        )
+        if (
+            usage is not None
+            and usage.has_tokens
+            and (
+                has_positive_token_rate
+                or (self.has_explicit_token_rates and not has_non_token_rate)
+            )
+        ):
+            input_cost = self._estimate_input_token_cost(usage=usage)
+            if usage.output_tokens == 0:
+                if self.output_cost_per_video is not None:
+                    return input_cost + self.output_cost_per_video
+                if (
+                    per_second is not None
+                    and duration_seconds is not None
+                    and duration_seconds > 0
+                ):
+                    return input_cost + per_second * duration_seconds
+            out_reasoning = min(usage.output_reasoning_tokens or 0, usage.output_tokens)
+            remaining = max(0, usage.output_tokens - out_reasoning)
+            has_output_modalities = (
+                (usage.output_video_tokens or 0)
+                + (usage.output_text_tokens or 0)
+                + (usage.output_audio_tokens or 0)
+                + (usage.output_image_tokens or 0)
+            ) > 0
+            if has_output_modalities:
+                out_video = min(usage.output_video_tokens or 0, remaining)
+                remaining = max(0, remaining - out_video)
+                out_audio = min(usage.output_audio_tokens or 0, remaining)
+                remaining = max(0, remaining - out_audio)
+                out_image = min(usage.output_image_tokens or 0, remaining)
+                out_text = max(0, remaining - out_image)
+            else:
+                # Unitemized output tokens on a video render are billed at the video-token rate.
+                out_video = remaining
+                out_audio = 0
+                out_image = 0
+                out_text = 0
+
+            video_out_rate = (
+                self.output_cost_per_video_token
+                if self.output_cost_per_video_token is not None
+                else self.output_cost_per_token
+            )
+            reasoning_rate = (
+                self.output_cost_per_reasoning_token
+                if self.output_cost_per_reasoning_token is not None
+                else self.output_cost_per_token
+            )
+            audio_out_rate = (
+                self.output_cost_per_audio_token
+                if self.output_cost_per_audio_token is not None
+                else self.output_cost_per_token
+            )
+            image_out_rate = (
+                self.output_cost_per_image_token
+                if self.output_cost_per_image_token is not None
+                else self.output_cost_per_token
+            )
+            output_cost = (
+                out_video * video_out_rate
+                + out_reasoning * reasoning_rate
+                + out_audio * audio_out_rate
+                + out_image * image_out_rate
+                + out_text * self.output_cost_per_token
+            )
+            return input_cost + output_cost
+
+        if self.output_cost_per_video is not None:
+            return self.output_cost_per_video
+        if per_second is not None and duration_seconds is not None and duration_seconds > 0:
+            return per_second * duration_seconds
+        return None
 
 
 class TokenPricing(BaseModel):
@@ -344,6 +752,76 @@ def get_token_pricing(model_name: str) -> TokenPricing | None:
         cache_read_input_token_cost=info.cache_read_input_token_cost,
         cache_creation_input_token_cost=info.cache_creation_input_token_cost,
     )
+
+
+def get_media_pricing(model_name: str) -> MediaPricing | None:
+    """Returns `MediaPricing` (token, modality, flat, and per-second rates) for `model_name`, or None.
+
+    Args:
+        model_name (str): Model identifier to look up in the cached price table.
+    """
+    info = _price_entry(model_name=model_name)
+    if info is None:
+        return None
+    return MediaPricing(
+        input_cost_per_token=info.input_cost_per_token,
+        output_cost_per_token=info.output_cost_per_token,
+        cache_read_input_token_cost=info.cache_read_input_token_cost,
+        input_cost_per_image_token=info.input_cost_per_image_token,
+        input_cost_per_video_token=info.input_cost_per_video_token,
+        input_cost_per_audio_token=info.input_cost_per_audio_token,
+        input_cost_per_image=info.input_cost_per_image,
+        output_cost_per_image=info.output_cost_per_image,
+        output_cost_per_image_token=info.output_cost_per_image_token,
+        output_cost_per_video=info.output_cost_per_video,
+        output_cost_per_video_token=info.output_cost_per_video_token,
+        output_cost_per_audio_token=info.output_cost_per_audio_token,
+        output_cost_per_reasoning_token=info.output_cost_per_reasoning_token,
+        output_cost_per_video_per_second=info.output_cost_per_video_per_second,
+        output_cost_per_second=info.output_cost_per_second,
+        has_explicit_token_rates=any(
+            getattr(info, field) is not None
+            for field in info.model_fields_set & _TOKEN_PRICE_FIELDS
+        ),
+    )
+
+
+def estimate_image_cost_usd(
+    model_name: str,
+    usage: MediaUsage | None = None,
+    image_count: int = 1,
+    input_image_count: int = 0,
+) -> float | None:
+    """Returns estimated USD cost for an image render on `model_name`, or None when unpriced.
+
+    Args:
+        model_name (str): Image model identifier to look up in the cached price table.
+        usage (MediaUsage | None): Optional token/modality usage reported by the image endpoint.
+        image_count (int): Number of rendered output images (used for flat per-image fallback).
+        input_image_count (int): Number of source input images edited (used for flat input fallback).
+    """
+    pricing = get_media_pricing(model_name=model_name)
+    if pricing is None:
+        return None
+    return pricing.estimate_image_cost_usd(
+        usage=usage, image_count=image_count, input_image_count=input_image_count
+    )
+
+
+def estimate_video_cost_usd(
+    model_name: str, usage: MediaUsage | None = None, duration_seconds: float | None = None
+) -> float | None:
+    """Returns estimated USD cost for a video render on `model_name`, or None when unpriced.
+
+    Args:
+        model_name (str): Video model identifier to look up in the cached price table.
+        usage (MediaUsage | None): Optional token/modality usage reported by the video endpoint.
+        duration_seconds (float | None): Known output video duration in seconds for per-second rates.
+    """
+    pricing = get_media_pricing(model_name=model_name)
+    if pricing is None:
+        return None
+    return pricing.estimate_video_cost_usd(usage=usage, duration_seconds=duration_seconds)
 
 
 def get_supported_modalities(model_name: str) -> set[str]:

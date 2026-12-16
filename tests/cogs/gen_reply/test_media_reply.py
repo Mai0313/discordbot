@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 import asyncio
@@ -58,7 +59,7 @@ from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from collections.abc import Callable, Awaitable
+    from collections.abc import Mapping, Callable, Awaitable
 
     from aiohttp import ClientResponse
 
@@ -1040,3 +1041,109 @@ async def test_media_routes_degrade_cleanly_on_mid_generation_forbidden(
         and "_exc_info" not in fields
         for _, fields in warned
     )
+
+
+def _write_price_table(path: Path, table: Mapping[str, object]) -> None:
+    """Writes a JSON price-table mirror synchronously outside async test bodies."""
+    path.write_text(data=json.dumps(obj=table), encoding="utf-8")
+
+
+async def test_media_routes_record_cost_and_usage_in_reply_turn(
+    monkeypatch: pytest.MonkeyPatch, model_price_mirror_isolated: Path
+) -> None:
+    """IMAGE and VIDEO routes persist generator usage and USD cost into `reply_turn` (or None if unpriced)."""
+    monkeypatch.setattr("discordbot.utils.model_pricing._LOADED_TABLE", None)
+    cog = _cog()
+    cog.config.feedback_enabled = True
+    img_model = cog.toolkit.runtime_models.image_model.name
+    vid_model = cog.toolkit.runtime_models.video_model.name
+    table = {
+        f"gemini/{img_model}": {
+            "input_cost_per_token": 1.5e-6,
+            "output_cost_per_token": 7.5e-6,
+            "output_cost_per_image_token": 3e-5,
+            "output_cost_per_image": 0.0336,
+        },
+        f"gemini/{vid_model}": {
+            "input_cost_per_token": 1.5e-6,
+            "output_cost_per_token": 9e-6,
+            "output_cost_per_reasoning_token": 9e-6,
+            "output_cost_per_video_token": 1.2e-5,
+        },
+    }
+    _write_price_table(path=model_price_mirror_isolated, table=table)
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.media_reply.upload_as_input_file",
+        lambda **_kwargs: asyncio.sleep(
+            0, result={"type": "input_file", "file_id": "https://x/files/v"}
+        ),
+    )
+
+    # 1. Token-priced IMAGE render with usage metadata.
+    _recorded(cog).images.usage = SimpleNamespace(
+        input_tokens=100,
+        output_tokens=1120,
+        input_tokens_details=SimpleNamespace(text_tokens=100, image_tokens=0, cached_tokens=20),
+        output_tokens_details=SimpleNamespace(image_tokens=1120, text_tokens=0),
+    )
+    img_tok_msg = FakeMessage(content="畫貓", author=FakeAuthor(user_id=1))
+    await _media_routes(cog=cog, message=as_message(fake=img_tok_msg)).handle_image(
+        user_prompt="draw a cat", context_task=_ready_context_task()
+    )
+
+    # 2. Flat-priced IMAGE render when usage is absent.
+    _recorded(cog).images.usage = None
+    img_flat_msg = FakeMessage(content="畫狗", author=FakeAuthor(user_id=2))
+    await _media_routes(cog=cog, message=as_message(fake=img_flat_msg)).handle_image(
+        user_prompt="draw a dog", context_task=_ready_context_task()
+    )
+
+    # 3. Token-priced VIDEO render via Interactions usage.
+    _recorded_video(cog).usage = SimpleNamespace(
+        total_input_tokens=500,
+        total_output_tokens=10000,
+        total_thought_tokens=200,
+        total_cached_tokens=0,
+        output_tokens_by_modality=[SimpleNamespace(modality="video", tokens=10000)],
+    )
+    vid_msg = FakeMessage(content="做影片", author=FakeAuthor(user_id=3))
+    await _media_routes(cog=cog, message=as_message(fake=vid_msg)).handle_video(
+        user_prompt="make a video", context_task=_ready_context_task()
+    )
+
+    # 4. Missing price entry leaves cost_usd as None (never fabricates rates).
+    monkeypatch.setattr("discordbot.utils.model_pricing._LOADED_TABLE", None)
+    _write_price_table(path=model_price_mirror_isolated, table={})
+    img_unpriced_msg = FakeMessage(content="畫鳥", author=FakeAuthor(user_id=4))
+    await _media_routes(cog=cog, message=as_message(fake=img_unpriced_msg)).handle_image(
+        user_prompt="draw a bird", context_task=_ready_context_task()
+    )
+
+    async with open_session() as session:
+        img_tok_row = await session.get(entity=ReplyTurnRow, ident=img_tok_msg.replies[0].id)
+        img_flat_row = await session.get(entity=ReplyTurnRow, ident=img_flat_msg.replies[0].id)
+        vid_row = await session.get(entity=ReplyTurnRow, ident=vid_msg.replies[0].id)
+        img_unpriced_row = await session.get(
+            entity=ReplyTurnRow, ident=img_unpriced_msg.replies[0].id
+        )
+
+    assert img_tok_row is not None
+    assert img_tok_row.input_tokens == 100
+    assert img_tok_row.output_tokens == 1120
+    assert img_tok_row.cached_tokens == 20
+    assert img_tok_row.cost_usd == pytest.approx(100 * 1.5e-6 + 1120 * 3e-5)
+
+    assert img_flat_row is not None
+    assert img_flat_row.input_tokens is None
+    assert img_flat_row.output_tokens is None
+    assert img_flat_row.cached_tokens is None
+    assert img_flat_row.cost_usd == pytest.approx(0.0336)
+
+    assert vid_row is not None
+    assert vid_row.input_tokens == 500
+    assert vid_row.output_tokens == 10200
+    assert vid_row.cached_tokens == 0
+    assert vid_row.cost_usd == pytest.approx(500 * 1.5e-6 + 10000 * 1.2e-5 + 200 * 9e-6)
+
+    assert img_unpriced_row is not None
+    assert img_unpriced_row.cost_usd is None
