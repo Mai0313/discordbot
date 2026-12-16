@@ -27,7 +27,12 @@ from openai.types.responses.response_input_image_param import ResponseInputImage
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import is_bot_owner, get_active_restriction, record_user_restriction
 from discordbot.typings.memory import MemoryWriteSummary
-from discordbot.typings.models import ModelSettings, AnswerToolName, SlowModelSettings
+from discordbot.typings.models import (
+    ModelSettings,
+    AnswerToolName,
+    SlowModelSettings,
+    clamp_slow_effort,
+)
 from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.llm_transcript import (
@@ -717,22 +722,27 @@ class AnswerTurn(BaseModel):
         """Returns `(slow_model, system_prompt, model_display_name)` for one QA turn.
 
         Uses `slow_model` when already selected by the pipeline, otherwise samples one from
-        `slow_candidates` (excluding `excluded_models` while untried models remain). Substitutes
-        the visible identity label (`slow_display_name` when configured, else the real model name)
-        into `system_prompt` while leaving pricing, logs, and `reply_turn.model` on the real model.
+        `slow_candidates_for(user_id=...)` (excluding `excluded_models` while untried models
+        remain). Clamps the resolved effort against any per-user `max_effort` ceiling, and
+        substitutes the visible identity label (`slow_display_name_for(user_id=...)` when
+        configured, else the real model name) into `system_prompt` while leaving pricing, logs,
+        and `reply_turn.model` on the real model.
         """
         runtime_models = self.toolkit.runtime_models
+        user_id = self.message.author.id
         chosen = (
             slow_model
             if slow_model is not None
             else select_slow_model(
-                candidates=runtime_models.slow_candidates, excluded_models=excluded_models
+                candidates=runtime_models.slow_candidates_for(user_id=user_id),
+                excluded_models=excluded_models,
             )
         )
-        resolved_effort: Literal["low", "medium", "high"] = (
-            effort if effort is not None else chosen.effort
+        resolved_effort = clamp_slow_effort(
+            effort=effort if effort is not None else chosen.effort,
+            max_effort=runtime_models.slow_max_effort_for(user_id=user_id),
         )
-        display_name = runtime_models.slow_display_name
+        display_name = runtime_models.slow_display_name_for(user_id=user_id)
         formatted_prompt = format_identity_model(
             system_prompt=system_prompt, model_label=display_name or chosen.name
         )
@@ -964,12 +974,11 @@ class AnswerTurn(BaseModel):
         )
         regen_count = regen.regen_count if regen is not None else 0
         regen_of_reply_message_id = regen.regen_of_reply_message_id if regen is not None else None
-        excluded_models = regen.excluded_models if regen is not None else frozenset()
         resolved_slow_model, system_prompt, model_display_name = self._resolve_qa_model(
-            effort=effort,
+            effort=effort if effort is not None else (regen.forced_effort if regen else None),
             system_prompt=system_prompt,
             slow_model=slow_model,
-            excluded_models=excluded_models,
+            excluded_models=regen.excluded_models if regen is not None else frozenset(),
         )
         resolved_tools = resolved_slow_model.normalize_selected_tools(
             selected=(
@@ -1021,8 +1030,9 @@ class AnswerTurn(BaseModel):
             # this REST round trip does not inflate answer latency measured from `created_at`.
             await self.surface.mark(emoji=YOUTUBE_EMOJI)
 
+        user_id = self.message.author.id
         allow_regen = self.surface.kind == "gateway" and regen_count < max_regens_for(
-            candidates=toolkit.runtime_models.slow_candidates
+            candidates=toolkit.runtime_models.slow_candidates_for(user_id=user_id)
         )
         media_parts_count = count_media_parts(answer_input=answer_input)
         triage = self.triage
@@ -1035,7 +1045,7 @@ class AnswerTurn(BaseModel):
             memory_lookups=context.memory_credits,
             model_display_name=model_display_name,
             model_effort=resolved_slow_model.effort,
-            show_effort=toolkit.runtime_models.slow_show_effort,
+            show_effort=toolkit.runtime_models.slow_show_effort_for(user_id=user_id),
             backend=backend,
             voice_generator=voice_generator,
             image_generator=image_generator,

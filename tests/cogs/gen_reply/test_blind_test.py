@@ -36,7 +36,9 @@ from discordbot.cogs.gen_reply.attachment.anthropic_file_api import AnthropicFil
 from tests.helpers.casting import as_message
 from tests.helpers.gen_reply import FakeGeminiFiles
 from tests.helpers.reply_fakes import (
+    FakeAuthor,
     FakeClient,
+    FakeChannel,
     FakeMessage,
     FakeAttachment,
     FakeGeminiClient,
@@ -648,3 +650,239 @@ def test_max_regens_for_counts_only_active_candidates() -> None:
         )
         == 2
     )
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_per_user_slow_override_masks_clamps_effort_and_isolates_peers_and_anchors(
+    bot_config_isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Overridden user gets overridden pool, label mask, effort cap, and isolated history anchor while peers stay global."""
+    bot_config_isolated.write_text(  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
+        data=(
+            "[global.models.slow]\n"
+            'display_name = ""\n'
+            "show_effort = true\n"
+            "candidates = [\n"
+            '  { name = "gemini-4-neon", effort = "high" },\n'
+            "]\n\n"
+            "[global.models.slow.users.101]\n"
+            'display_name = "gemini-4-neon"\n'
+            "show_effort = false\n"
+            'max_effort = "low"\n'
+            "candidates = [\n"
+            '  { name = "gemini-4-hydrogen", effort = "high" },\n'
+            "]\n"
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+    cog = _cog()
+    finalized_logs: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.streaming.logfire.info",
+        lambda msg, **kwargs: (
+            finalized_logs.append(kwargs) if msg == "gen_reply reply finalized" else None
+        ),
+    )
+    monkeypatch.setattr(
+        "discordbot.utils.model_pricing._LOADED_TABLE",
+        _LoadedTable(
+            prices={
+                "gemini/gemini-4-hydrogen": ModelPriceEntry(
+                    input_cost_per_token=1e-6, output_cost_per_token=5e-6
+                ),
+                "gemini/gemini-4-neon": ModelPriceEntry(
+                    input_cost_per_token=4e-6, output_cost_per_token=2e-5
+                ),
+            },
+            served_at=0.0,
+        ),
+    )
+
+    shared_channel_id = 777
+    history_msg = FakeMessage(content="earlier chat", author=FakeAuthor(user_id=300))
+    history_msg.channel.id = shared_channel_id
+
+    async def _shared_history(
+        limit: int = 50, before: object = None
+    ) -> AsyncIterator[FakeMessage]:
+        del limit, before
+        yield history_msg
+
+    def _channel_msg(content: str, author: FakeAuthor) -> FakeMessage:
+        msg = FakeMessage(content=content, author=author)
+        msg.channel = FakeChannel(history=_shared_history)
+        msg.channel.id = shared_channel_id
+        return msg
+
+    # Overridden user 101: router `high` clamped to `low`; masked as `gemini-4-neon`, priced as `gemini-4-hydrogen`.
+    msg_overridden = _channel_msg(
+        content="<@999> complex question", author=FakeAuthor(user_id=101)
+    )
+    _recorded(cog).responses.output_parsed = RouteClassification(decision="QA", effort="high")
+    completed_101 = _completed_event(input_tokens=100, output_tokens=20)
+    completed_101.response.model = "gemini-4-hydrogen"
+    _recorded(cog).responses.stream_queue = [[_text_event(delta="answer 101"), completed_101]]
+    await _run_pipeline(cog=cog, message=msg_overridden)
+
+    assert _recorded(cog).responses.parse_models == ["gemini-3.5-flash-lite"]
+    assert _recorded(cog).responses.create_models == ["gemini-4-hydrogen"]
+    assert _recorded(cog).responses.create_reasonings == [{"effort": "low", "summary": "auto"}]
+    assert "(gemini-4-neon)" in _recorded(cog).responses.create_instructions[0]
+    assert "gemini-4-hydrogen" not in _recorded(cog).responses.create_instructions[0]
+    reply_101 = msg_overridden.replies[0].content or ""
+    assert "-# gemini-4-neon · ⬆ 100 ⬇ 20 · $0.00020000" in reply_101
+    assert "(low)" not in reply_101
+    assert "gemini-4-hydrogen" not in reply_101
+
+    # Non-overridden peer in the SAME channel stays on global pool with uncapped `high` and its own history anchor.
+    msg_peer = _channel_msg(content="<@999> peer question", author=FakeAuthor(user_id=202))
+    _recorded(cog).responses.output_parsed = RouteClassification(decision="QA", effort="high")
+    completed_peer = _completed_event(input_tokens=100, output_tokens=20)
+    completed_peer.response.model = "gemini-4-neon"
+    _recorded(cog).responses.stream_queue = [[_text_event(delta="answer peer"), completed_peer]]
+    await _run_pipeline(cog=cog, message=msg_peer)
+
+    assert _recorded(cog).responses.create_models[-1] == "gemini-4-neon"
+    assert _recorded(cog).responses.create_reasonings[-1] == {"effort": "high", "summary": "auto"}
+    assert "-# gemini-4-neon (high) · ⬆ 100 ⬇ 20 · $0.00080000" in (
+        msg_peer.replies[0].content or ""
+    )
+    assert (
+        cog.toolkit.history_anchors.peek(key=(shared_channel_id, "gemini-4-hydrogen")) is not None
+    )
+    assert cog.toolkit.history_anchors.peek(key=(shared_channel_id, "gemini-4-neon")) is not None
+
+    async with open_session() as session:
+        rows = list((await session.execute(select(ReplyTurnRow))).scalars())
+    by_author = {row.author_id: row for row in rows}
+    assert (by_author[101].model, by_author[101].requested_model, by_author[101].effort) == (
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "low",
+    )
+    assert (by_author[202].model, by_author[202].effort) == ("gemini-4-neon", "high")
+    assert (finalized_logs[0]["model"], finalized_logs[0]["effort"]) == (
+        "gemini-4-hydrogen",
+        "low",
+    )
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_per_user_max_effort_clamps_router_and_fallback_efforts(
+    bot_config_isolated: Path,
+) -> None:
+    """`max_effort` clamps both router-selected efforts and router-failure candidate fallbacks."""
+    bot_config_isolated.write_text(  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
+        data=(
+            "[global.models.slow]\n"
+            "show_effort = true\n"
+            "candidates = [\n"
+            '  { name = "gemini-4-neon", effort = "high" },\n'
+            "]\n\n"
+            "[global.models.slow.users.101]\n"
+            'max_effort = "low"\n'
+            "candidates = [\n"
+            '  { name = "gemini-4-hydrogen", effort = "high" },\n'
+            "]\n\n"
+            "[global.models.slow.users.102]\n"
+            'max_effort = "medium"\n'
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+    cog = _cog()
+
+    # Router failure (`output_parsed=None`) falls back to candidate's `high`, clamped to user 101's `low`.
+    msg_fallback = FakeMessage(content="<@999> fallback test", author=FakeAuthor(user_id=101))
+    _recorded(cog).responses.output_parsed = None
+    completed_fail = _completed_event(input_tokens=10, output_tokens=5)
+    completed_fail.response.model = "gemini-4-hydrogen"
+    _recorded(cog).responses.stream_queue = [[_text_event(delta="fallback ok"), completed_fail]]
+    await _run_pipeline(cog=cog, message=msg_fallback)
+
+    assert _recorded(cog).responses.create_models[-1] == "gemini-4-hydrogen"
+    assert _recorded(cog).responses.create_reasonings[-1] == {"effort": "low", "summary": "auto"}
+
+    # Router `medium` also clamps to `low` for user 101.
+    msg_med = FakeMessage(content="<@999> medium to low", author=FakeAuthor(user_id=101))
+    _recorded(cog).responses.output_parsed = RouteClassification(decision="QA", effort="medium")
+    completed_med = _completed_event(input_tokens=10, output_tokens=5)
+    completed_med.response.model = "gemini-4-hydrogen"
+    _recorded(cog).responses.stream_queue = [[_text_event(delta="med ok"), completed_med]]
+    await _run_pipeline(cog=cog, message=msg_med)
+
+    assert _recorded(cog).responses.create_reasonings[-1] == {"effort": "low", "summary": "auto"}
+
+    # User 102 (`max_effort = "medium"`, inherits global candidates): router `high` clamped to `medium`.
+    msg_102 = FakeMessage(content="<@999> medium cap", author=FakeAuthor(user_id=102))
+    _recorded(cog).responses.output_parsed = RouteClassification(decision="QA", effort="high")
+    completed_102 = _completed_event(input_tokens=10, output_tokens=5)
+    completed_102.response.model = "gemini-4-neon"
+    _recorded(cog).responses.stream_queue = [[_text_event(delta="answer 102"), completed_102]]
+    await _run_pipeline(cog=cog, message=msg_102)
+
+    assert _recorded(cog).responses.create_models[-1] == "gemini-4-neon"
+    assert _recorded(cog).responses.create_reasonings[-1] == {
+        "effort": "medium",
+        "summary": "auto",
+    }
+    assert "-# gemini-4-neon (medium) · ⬆ 10 ⬇ 5" in (msg_102.replies[0].content or "")
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_per_user_empty_display_name_unmasks_global_label_and_works_in_dm(
+    bot_config_isolated: Path,
+) -> None:
+    """Explicit `display_name = ""` unmasks a global mask in both prompt and footer, including DMs."""
+    bot_config_isolated.write_text(  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
+        data=(
+            "[global.models.slow]\n"
+            'display_name = "Gemini Next"\n'
+            "candidates = [\n"
+            '  { name = "gemini-4-neon", effort = "low" },\n'
+            "]\n\n"
+            "[global.models.slow.users.501]\n"
+            'display_name = ""\n'
+            'max_effort = "low"\n'
+            "candidates = [\n"
+            '  { name = "gemini-4-hydrogen", effort = "low" },\n'
+            "]\n\n"
+            "[global.models.slow.users.502]\n"
+            'max_effort = "low"\n'
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+    cog = _cog()
+
+    # User 501 in a DM: explicit `""` unmasks global `"Gemini Next"` and dispatches override model.
+    dm_501 = FakeMessage(content="hello in dm", author=FakeAuthor(user_id=501))
+    dm_501.guild = None
+    _recorded(cog).responses.output_parsed = RouteClassification(decision="QA", effort="medium")
+    completed_501 = _completed_event(input_tokens=15, output_tokens=10)
+    completed_501.response.model = "gemini-4-hydrogen"
+    _recorded(cog).responses.stream_queue = [[_text_event(delta="hi dm"), completed_501]]
+    await _run_pipeline(cog=cog, message=dm_501)
+
+    assert _recorded(cog).responses.create_models == ["gemini-4-hydrogen"]
+    assert _recorded(cog).responses.create_reasonings == [{"effort": "low", "summary": "auto"}]
+    assert "(gemini-4-hydrogen)" in _recorded(cog).responses.create_instructions[0]
+    assert "Gemini Next" not in _recorded(cog).responses.create_instructions[0]
+    reply_501 = dm_501.replies[0].content or ""
+    assert "-# gemini-4-hydrogen · ⬆ 15 ⬇ 10" in reply_501
+    assert "Gemini Next" not in reply_501
+
+    # User 502 omits `display_name`: inherits global `"Gemini Next"` while still clamping effort to `low`.
+    dm_502 = FakeMessage(content="inherit mask", author=FakeAuthor(user_id=502))
+    dm_502.guild = None
+    _recorded(cog).responses.output_parsed = RouteClassification(decision="QA", effort="high")
+    completed_502 = _completed_event(input_tokens=15, output_tokens=10)
+    completed_502.response.model = "gemini-4-neon"
+    _recorded(cog).responses.stream_queue = [[_text_event(delta="hi mask"), completed_502]]
+    await _run_pipeline(cog=cog, message=dm_502)
+
+    assert _recorded(cog).responses.create_models[-1] == "gemini-4-neon"
+    assert _recorded(cog).responses.create_reasonings[-1] == {"effort": "low", "summary": "auto"}
+    assert "(Gemini Next)" in _recorded(cog).responses.create_instructions[-1]
+    assert "-# Gemini Next · ⬆ 15 ⬇ 10" in (dm_502.replies[0].content or "")
