@@ -7,6 +7,8 @@ from discordbot.utils.llm_transcript import (
     render_server_identity,
     defuse_separator_fences,
 )
+from discordbot.cogs.gen_reply.streaming import SLOW_REPLY_NOTICE
+from discordbot.cogs.gen_reply.feedback_views import FEEDBACK_POLICY_NOTE
 
 from tests.helpers.user_memory import USER_ID
 from tests.helpers.server_memory import GUILD_ID
@@ -55,6 +57,18 @@ def test_usage_footer_re_strips_memory_credit_and_policy_lines() -> None:
     # A footer with no trailing lines strips cleanly too.
     single = "\n\n-# model · ⬆ 1 ⬇ 2 · $0.00000000"
     assert USAGE_FOOTER_RE.sub("", f"{body}{single}") == body
+
+
+def test_usage_footer_re_strips_the_slow_reply_notice_with_the_footer() -> None:
+    """The peak-hour notice under the usage line never reaches history as reply text."""
+    body = "答案內容"
+    footer = (
+        "\n\n-# model · ⬆ 1 ⬇ 2 · $0.00000000"
+        f"\n{SLOW_REPLY_NOTICE}"
+        "\n-# 📖 讀了 Tester (tester) 的記憶"
+        f"\n{FEEDBACK_POLICY_NOTE}"
+    )
+    assert USAGE_FOOTER_RE.sub("", f"{body}{footer}") == body
 
 
 def test_usage_footer_re_preserves_media_failure_notice_above_notes_and_footer() -> None:

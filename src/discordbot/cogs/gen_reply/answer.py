@@ -1017,6 +1017,7 @@ class AnswerTurn(BaseModel):
             surface=self.surface,
             server_memory_enabled=server_memory_enabled,
             memory_writes_allowed=memory_writes_allowed,
+            repost_buried_preview=regen is None,
             memory_lookups=context.memory_credits,
             model_display_name=model_display_name,
             model_effort=resolved_slow_model.effort,

@@ -28,7 +28,11 @@ from discordbot.typings.models import (
 )
 from discordbot.utils.model_pricing import TokenPricing
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
-from discordbot.cogs.gen_reply.answer import count_media_parts, apply_anthropic_cache_control
+from discordbot.cogs.gen_reply.answer import (
+    RegenOptions,
+    count_media_parts,
+    apply_anthropic_cache_control,
+)
 from discordbot.services.memory.store import user_scope, server_scope
 from discordbot.cogs.gen_reply.context import ReplyContext, render_turn_context_block
 from discordbot.cogs.gen_reply.prompts import COOLDOWN_INSTRUCTION
@@ -175,6 +179,25 @@ async def test_answer_passes_inline_generators_for_configured_backends(
         if has_key
         else "generate-voice,generate-image,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown"
     )
+
+
+@pytest.mark.parametrize("is_regen", [False, True], ids=["first-reply", "regen"])
+@pytest.mark.usefixtures("no_memory_review")
+async def test_only_a_first_reply_may_repost_its_buried_preview(
+    monkeypatch: pytest.MonkeyPatch, is_regen: bool
+) -> None:
+    """A regeneration replaces a reply the user asked about, so it stays where it landed."""
+    cog = _cog()
+    built = _install_streamer(monkeypatch=monkeypatch)
+    message = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
+
+    await _answer(cog=cog, message=as_message(fake=message)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(),
+        regen=RegenOptions(regen_of_reply_message_id=100, regen_count=1) if is_regen else None,
+    )
+
+    assert built[0]["repost_buried_preview"] is not is_regen
 
 
 class _FakeInteractionsResource:

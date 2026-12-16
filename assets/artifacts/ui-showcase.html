@@ -1027,7 +1027,7 @@ body {
 
       <div id="s1-thinking" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>streaming.py · 第一個思考 delta 抵達後建立，每秒由 CadencePreviewEditor 更新</span><span class="badge-tag">stream_answer</span></div>
+          <div class="stage-label"><span>streaming.py · 第一個思考 delta 抵達後建立，每秒由 CadencePreviewEditor 更新 · 伺服器頻道裡若已被新訊息洗上去，正文開始時改在底部重發並刪除舊預覽</span><span class="badge-tag">stream_answer</span></div>
           <div class="dc-msg">
             <div class="dc-reply-ref"><span class="dc-mention">@Wei</span> 幫我比對這兩段程式碼的效能差異</div>
             <div class="dc-avatar">破</div>
@@ -1047,7 +1047,7 @@ body {
 
       <div id="s1-blind" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>[global.models.slow] display_name = "Gemini Next", show_effort = false · 頁尾遮蔽真實模型並隱藏強度</span><span class="badge-tag">masked label</span></div>
+          <div class="stage-label"><span>[global.models.slow] display_name = "Gemini Next", show_effort = false · 頁尾遮蔽真實模型並隱藏強度 · 回覆超過 120 秒加註尖峰說明</span><span class="badge-tag">masked label</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
@@ -1055,6 +1055,7 @@ body {
               <div class="dc-text">
                 <p>這題直接把設定放到 <span class="dc-code">./data/config.toml</span> 就好，容器重啟會直接吃到新設定，不用重 build image。</p>
                 <span class="dc-subtext">Gemini Next · ⬆ 2,810 ⬇ 144 · $0.0036</span>
+                <span class="dc-subtext">⏳ 這次回覆比較久，可能是上游 AI 模型尖峰時段負載較高</span>
                 <span class="dc-subtext">評分將用於架構改進，請依實際體驗選擇，惡意刷評將禁止使用</span>
               </div>
               <div class="dc-rows">
