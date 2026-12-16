@@ -793,7 +793,9 @@ class _UserUsageBucket(BaseModel):
     media_count: int = Field(
         default=0, description="Total generated media items (routes, inline media, research)."
     )
-    total_cost_usd: float = Field(default=0.0, description="Combined QA and research USD spend.")
+    total_cost_usd: float = Field(
+        default=0.0, description="Combined reply-turn and research USD spend."
+    )
     has_cost: bool = Field(default=False, description="Whether any row recorded USD cost.")
 
     @property

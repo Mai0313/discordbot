@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 import asyncio
@@ -15,6 +16,7 @@ from discordbot.typings.media import LoadedMedia, music_filename
 from discordbot.typings.models import ModelSettings, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.prompts import IMAGE_PROMPT
 from discordbot.cogs.gen_reply.generation import (
+    ImageGenerator,
     MusicGenerator,
     VideoGenerator,
     VoiceGenerator,
@@ -26,6 +28,9 @@ from tests.helpers.gen_reply import FakeGeminiClient
 from tests.helpers.reply_fakes import FakeClient, _stalled, _png_bytes
 
 if TYPE_CHECKING:
+    from pathlib import Path
+    from collections.abc import Mapping
+
     from openai.types.responses.response_input_param import ResponseInputParam
 
 
@@ -421,3 +426,149 @@ async def test_a_stalled_source_video_upload_fails_the_edit_within_its_bound(
             source_video=LoadedMedia(data=b"clip", mime_type="video/mp4")
         )
     assert isinstance(raised.value.__cause__, TimeoutError)
+
+
+def _write_price_table(path: Path, table: Mapping[str, object]) -> None:
+    """Writes a JSON price-table mirror synchronously outside async test bodies."""
+    path.write_text(data=json.dumps(obj=table), encoding="utf-8")
+
+
+async def test_image_generator_render_extracts_usage_and_per_image_fallback(
+    monkeypatch: pytest.MonkeyPatch, model_price_mirror_isolated: Path
+) -> None:
+    """`ImageGenerator.render` extracts token/modality usage, falls back to flat per-image, or None."""
+    monkeypatch.setattr("discordbot.utils.model_pricing._LOADED_TABLE", None)
+    table = {
+        "gemini/gemini-nano-banana-2.1": {
+            "input_cost_per_token": 1.5e-6,
+            "cache_read_input_token_cost": 1.5e-7,
+            "input_cost_per_image": 0.0011,
+            "output_cost_per_token": 7.5e-6,
+            "output_cost_per_image_token": 3e-5,
+            "output_cost_per_image": 0.0336,
+        }
+    }
+    _write_price_table(path=model_price_mirror_isolated, table=table)
+
+    client = FakeClient()
+    client.images.usage = SimpleNamespace(
+        input_tokens=300,
+        output_tokens=1220,
+        total_tokens=1520,
+        input_tokens_details=SimpleNamespace(text_tokens=200, image_tokens=100, cached_tokens=50),
+        output_tokens_details={"image_tokens": 1120, "text_tokens": 0, "reasoning_tokens": 100},
+    )
+    generator = ImageGenerator(
+        client=client, image_model=ModelSettings(name="gemini-nano-banana-2.1")
+    )
+
+    rendered = await generator.render(prompt="draw a cat", end_user_id="alice")
+    assert rendered.data == _png_bytes()
+    assert rendered.telemetry.input_tokens == 300
+    assert rendered.telemetry.output_tokens == 1220
+    assert rendered.telemetry.cached_tokens == 50
+    expected = 250 * 1.5e-6 + 50 * 1.5e-7 + 1120 * 3e-5 + 100 * 7.5e-6
+    assert rendered.telemetry.cost_usd == pytest.approx(expected)
+
+    # Absent usage falls back to flat per-image + per-input-image pricing with NULL token counts.
+    client.images.usage = None
+    edited = await generator.render(
+        prompt="make it blue", end_user_id="alice", image_bytes_list=[_png_bytes()]
+    )
+    assert edited.telemetry.input_tokens is None
+    assert edited.telemetry.output_tokens is None
+    assert edited.telemetry.cached_tokens is None
+    assert edited.telemetry.cost_usd == pytest.approx(0.0336 + 0.0011)
+
+    # Unpriced model leaves cost_usd as None while still capturing reported tokens.
+    client.images.usage = SimpleNamespace(input_tokens=10, output_tokens=20)
+    unpriced = ImageGenerator(client=client, image_model=ModelSettings(name="unlisted-image"))
+    rendered_unpriced = await unpriced.render(prompt="draw", end_user_id="alice")
+    assert rendered_unpriced.telemetry.input_tokens == 10
+    assert rendered_unpriced.telemetry.output_tokens == 20
+    assert rendered_unpriced.telemetry.cost_usd is None
+
+
+async def test_video_generator_render_extracts_interaction_usage_and_cost(
+    monkeypatch: pytest.MonkeyPatch, model_price_mirror_isolated: Path
+) -> None:
+    """`VideoGenerator.render` sums Interactions modality + thought tokens and prices them."""
+    monkeypatch.setattr("discordbot.utils.model_pricing._LOADED_TABLE", None)
+    table = {
+        "gemini/gemini-omni-1.2-flash": {
+            "input_cost_per_token": 1.5e-6,
+            "input_cost_per_video_token": 2.0e-6,
+            "cache_read_input_token_cost": 1.5e-7,
+            "output_cost_per_token": 9e-6,
+            "output_cost_per_reasoning_token": 9e-6,
+            "output_cost_per_video_token": 1.2e-5,
+        }
+    }
+    _write_price_table(path=model_price_mirror_isolated, table=table)
+
+    usage = SimpleNamespace(
+        total_input_tokens=900,
+        total_tool_use_tokens=100,
+        total_output_tokens=20000,
+        total_thought_tokens=500,
+        total_cached_tokens=200,
+        input_tokens_by_modality=[
+            SimpleNamespace(modality="text", tokens=200),
+            SimpleNamespace(modality="video", tokens=700),
+        ],
+        tool_use_tokens_by_modality=[SimpleNamespace(modality="text", tokens=100)],
+        output_tokens_by_modality=[
+            SimpleNamespace(modality="video", tokens=19800),
+            SimpleNamespace(modality="text", tokens=200),
+        ],
+    )
+
+    class _Interactions:
+        def __init__(self, current_usage: object | None) -> None:
+            self.current_usage = current_usage
+
+        async def create(self, **kwargs: object) -> SimpleNamespace:
+            del kwargs
+            return SimpleNamespace(
+                status="completed",
+                output_text=None,
+                output_video=SimpleNamespace(uri="https://files.test/v"),
+                usage=self.current_usage,
+            )
+
+    async def _download(file: object) -> bytes:
+        del file
+        return b"mp4-bytes"
+
+    interactions = _Interactions(current_usage=usage)
+    client = FakeGeminiClient(interactions=interactions, files=SimpleNamespace(download=_download))
+    generator = VideoGenerator(
+        client=client, video_model=ModelSettings(name="gemini-omni-1.2-flash")
+    )
+
+    rendered = await generator.render(prompt="a cat jumping", reference_image_sources=[])
+    assert rendered.data == b"mp4-bytes"
+    assert rendered.telemetry.input_tokens == 1000
+    assert rendered.telemetry.output_tokens == 20500
+    assert rendered.telemetry.cached_tokens == 200
+    # 1000 input: 200 cached + 700 video + 100 text; 20500 output: 19800 video + 500 thought + 200 text.
+    expected = (
+        100 * 1.5e-6 + 700 * 2.0e-6 + 200 * 1.5e-7 + 19800 * 1.2e-5 + 500 * 9e-6 + 200 * 9e-6
+    )
+    assert rendered.telemetry.cost_usd == pytest.approx(expected)
+
+    # Absent usage leaves tokens and cost_usd as None.
+    interactions.current_usage = None
+    rendered_empty = await generator.render(prompt="a cat jumping", reference_image_sources=[])
+    assert rendered_empty.telemetry.input_tokens is None
+    assert rendered_empty.telemetry.output_tokens is None
+    assert rendered_empty.telemetry.cached_tokens is None
+    assert rendered_empty.telemetry.cost_usd is None
+
+    # Unlisted model keeps extracted tokens and leaves cost_usd as None.
+    interactions.current_usage = usage
+    unpriced = VideoGenerator(client=client, video_model=ModelSettings(name="unlisted-video"))
+    rendered_unpriced = await unpriced.render(prompt="a cat jumping", reference_image_sources=[])
+    assert rendered_unpriced.telemetry.input_tokens == 1000
+    assert rendered_unpriced.telemetry.output_tokens == 20500
+    assert rendered_unpriced.telemetry.cost_usd is None

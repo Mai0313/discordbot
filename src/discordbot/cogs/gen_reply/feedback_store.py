@@ -324,7 +324,8 @@ class ReplyTurnTelemetry(BaseModel):
         default=None, description="Cache-creation input tokens reported by the model."
     )
     cost_usd: float | None = Field(
-        default=None, description="Estimated USD cost for this turn's answer call."
+        default=None,
+        description="Estimated USD cost for this turn's primary answer or media generation call.",
     )
     first_reasoning_seconds: float | None = Field(
         default=None, description="Seconds from answer dispatch to the first reasoning delta."

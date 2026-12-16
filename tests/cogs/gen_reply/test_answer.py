@@ -40,7 +40,11 @@ from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.services.memory.writer import MemoryWriterAI, RawMemoryDraft, MemoryObservation
 from discordbot.services.memory.prompts import PHASE1_EVALUATOR_PROMPT
 from discordbot.cogs.gen_reply.streaming import MEMORY_PENDING_NOTE, IncompleteAnswerError
-from discordbot.cogs.gen_reply.generation import ImageGenerator, VoiceGenerator
+from discordbot.cogs.gen_reply.generation import (
+    ImageGenerator,
+    VoiceGenerator,
+    MediaRenderTelemetry,
+)
 from discordbot.cogs.gen_reply.status_marks import YOUTUBE_EMOJI
 from discordbot.cogs.gen_reply.feedback_store import load_reply_turn
 from discordbot.services.memory.server_prompts import SERVER_PHASE1_EVALUATOR_PROMPT
@@ -903,6 +907,60 @@ async def test_media_persona_turn_persists_non_contaminating_telemetry() -> None
     assert img_row.cost_usd is None
     assert img_row.web_search_queries is None
     assert img_row.inline_images is None
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_media_persona_turn_records_passed_media_telemetry_without_persona_tokens() -> None:
+    """`stream_media_persona_reply` persists `media_telemetry` while never leaking persona usage."""
+    cog = _cog()
+    cog.config = _config_stub(gemini_api_key="test-key", feedback_enabled=True)
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="Here is your cat!"),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(
+                    model="gemini-4-hydrogen",
+                    usage=SimpleNamespace(
+                        input_tokens=999,
+                        output_tokens=88,
+                        output_tokens_details=None,
+                        input_tokens_details=None,
+                    ),
+                    output=[],
+                ),
+            ),
+        ]
+    ]
+    img_msg = FakeMessage(content="<@999> draw a cat", author=FakeAuthor(user_id=21))
+
+    async def _ctx() -> ReplyContext:
+        return ReplyContext()
+
+    await _answer(cog=cog, message=as_message(fake=img_msg)).stream_media_persona_reply(
+        reply=None,
+        context_task=asyncio.create_task(coro=_ctx()),
+        system_prompt="SYS",
+        focus_part=ResponseInputImageParam(
+            detail="auto", image_url="https://example.test/cat.png", type="input_image"
+        ),
+        media_noun="image",
+        media_model="gemini-nano-banana-2.1",
+        question="draw a cat",
+        answer_seconds=3.5,
+        media_telemetry=MediaRenderTelemetry(
+            input_tokens=None, output_tokens=None, cached_tokens=None, cost_usd=0.0336
+        ),
+    )
+    assert img_msg.replies
+    img_row = await load_reply_turn(reply_message_id=img_msg.replies[-1].id)
+    assert img_row is not None
+    assert img_row.route == "IMAGE"
+    assert img_row.model == "gemini-nano-banana-2.1"
+    assert img_row.input_tokens is None
+    assert img_row.output_tokens is None
+    assert img_row.cached_tokens is None
+    assert img_row.cost_usd == pytest.approx(0.0336)
 
 
 @pytest.mark.usefixtures("no_memory_review")

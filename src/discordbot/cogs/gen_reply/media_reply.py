@@ -36,6 +36,7 @@ from discordbot.typings.context_budgets import (
     MEDIA_REFINE_CONTEXT_MAX_CHARS,
 )
 from discordbot.cogs.gen_reply.files_api import upload_as_input_file
+from discordbot.cogs.gen_reply.generation import MediaRenderTelemetry
 from discordbot.cogs.gen_reply.references import replied_to_message
 from discordbot.cogs.gen_reply.turn_state import dispatched_model, set_turn_diagnostics
 from discordbot.cogs.gen_reply.speculation import discard_task
@@ -311,11 +312,12 @@ class MediaReplyRoutes(BaseModel):
             )
             # Failures past refinement belong to image_model.
             dispatched_model.set(toolkit.runtime_models.image_model.name)
-            image_bytes = await toolkit.image_generator.render(
+            rendered = await toolkit.image_generator.render(
                 prompt=refined_prompt,
                 end_user_id=message.author.name,
                 image_bytes_list=image_bytes_list or None,
             )
+            image_bytes = rendered.data
             delivery = await self._deliver(data=image_bytes, filename=INLINE_IMAGE_FILENAME)
             if not delivery.delivered:
                 await discard_task(task=context_task, label="prep", message_id=message.id)
@@ -327,6 +329,10 @@ class MediaReplyRoutes(BaseModel):
                 message_id=message.id,
                 model=toolkit.runtime_models.image_model.name,
                 elapsed_seconds=elapsed_seconds,
+                input_tokens=rendered.telemetry.input_tokens,
+                output_tokens=rendered.telemetry.output_tokens,
+                cached_tokens=rendered.telemetry.cached_tokens,
+                cost=rendered.telemetry.cost_usd,
             )
 
         # Inline base64 keeps the image persona reply provider-agnostic.
@@ -341,6 +347,7 @@ class MediaReplyRoutes(BaseModel):
             media_model=toolkit.runtime_models.image_model.name,
             question=user_prompt,
             answer_seconds=elapsed_seconds,
+            media_telemetry=rendered.telemetry,
         )
 
     async def handle_video(
@@ -379,7 +386,7 @@ class MediaReplyRoutes(BaseModel):
             if source_video is not None:
                 # task="edit" skips refinement (director sees images only) and drops reference
                 # images (omni takes one video input).
-                video_bytes = await toolkit.video_generator.render(
+                rendered = await toolkit.video_generator.render(
                     prompt=user_prompt, reference_image_sources=[], source_video=source_video
                 )
             else:
@@ -405,9 +412,10 @@ class MediaReplyRoutes(BaseModel):
                 )
                 dispatched_model.set(toolkit.runtime_models.video_model.name)
                 set_turn_diagnostics(backend="interactions")
-                video_bytes = await toolkit.video_generator.render(
+                rendered = await toolkit.video_generator.render(
                     prompt=refined_prompt, reference_image_sources=images
                 )
+            video_bytes = rendered.data
             delivery = await self._deliver(data=video_bytes, filename=INLINE_VIDEO_FILENAME)
             if not delivery.delivered:
                 await discard_task(task=context_task, label="prep", message_id=message.id)
@@ -420,6 +428,10 @@ class MediaReplyRoutes(BaseModel):
                 model=toolkit.runtime_models.video_model.name,
                 total_elapsed_seconds=elapsed_seconds,
                 bytes=len(video_bytes),
+                input_tokens=rendered.telemetry.input_tokens,
+                output_tokens=rendered.telemetry.output_tokens,
+                cached_tokens=rendered.telemetry.cached_tokens,
+                cost=rendered.telemetry.cost_usd,
             )
 
         await self._reply_about_video(
@@ -429,6 +441,7 @@ class MediaReplyRoutes(BaseModel):
             media_model=toolkit.runtime_models.video_model.name,
             question=user_prompt,
             answer_seconds=elapsed_seconds,
+            media_telemetry=rendered.telemetry,
         )
 
     async def _reply_about_video(  # noqa: PLR0913 -- video upload + persona reply inputs
@@ -439,6 +452,7 @@ class MediaReplyRoutes(BaseModel):
         media_model: str = "",
         question: str = "",
         answer_seconds: float | None = None,
+        media_telemetry: MediaRenderTelemetry | None = None,
     ) -> None:
         """Uploads `video_bytes` for a persona reply, draining `context_task` on upload failure."""
         video_part = await upload_as_input_file(
@@ -461,4 +475,5 @@ class MediaReplyRoutes(BaseModel):
             media_model=media_model,
             question=question,
             answer_seconds=answer_seconds,
+            media_telemetry=media_telemetry,
         )

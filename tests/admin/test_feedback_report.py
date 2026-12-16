@@ -858,3 +858,63 @@ def test_feedback_report_clamps_multistep_cached_tokens_to_100_percent(
     )
     assert "220.0%" not in show
     assert "cached 22,000 (100.0%)" in show
+
+
+def test_feedback_report_aggregates_image_and_video_spend(
+    tmp_path: Path, migrated_databases: dict[str, Path]
+) -> None:
+    """Spend reporting includes token-priced VIDEO, flat-priced IMAGE, and unpriced media turns."""
+    db_path = tmp_path / "media_spend_reply.db"
+    db_path.write_bytes(migrated_databases["reply"].read_bytes())
+    conn = sqlite3.connect(database=db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO reply_turn (
+                reply_message_id, source_message_id, guild_id, channel_id, author_id,
+                author_name, author_display_name, surface, route, model, effort, backend,
+                question, answer, answer_seconds, input_tokens, output_tokens, cached_tokens,
+                cost_usd, created_at
+            ) VALUES
+                (801, 8001, 1, 10, 500, 'alice', 'Alice', 'gateway', 'QA', 'gemini-4-neon',
+                 'low', 'responses', 'Q', 'A', 2.0, 1000, 100, 500, 0.0100,
+                 '2026-12-01T10:00:00+08:00'),
+                (802, 8002, 1, 10, 500, 'alice', 'Alice', 'gateway', 'IMAGE',
+                 'gemini-nano-banana-2.1', '', 'responses', 'Draw cat', 'Done', 4.0,
+                 NULL, NULL, NULL, 0.0336, '2026-12-01T10:05:00+08:00'),
+                (803, 8003, 1, 10, 600, 'bob', 'Bob', 'gateway', 'VIDEO',
+                 'gemini-omni-1.2-flash', '', 'interactions', 'Make video', 'Done', 15.0,
+                 500, 10200, 0, 0.1225, '2026-12-01T10:10:00+08:00'),
+                (804, 8004, 1, 10, 600, 'bob', 'Bob', 'gateway', 'IMAGE',
+                 'unlisted-image-model', '', 'responses', 'Draw bird', 'Done', 3.0,
+                 NULL, NULL, NULL, NULL, '2026-12-01T10:15:00+08:00')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    summary = _capture(argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db")])
+    # Overview totals QA ($0.0100) + IMAGE ($0.0336) + VIDEO ($0.1225) = $0.1661.
+    assert "$0.1661" in summary
+    image_line = next(line for line in summary.splitlines() if "gemini-nano-banana-2.1" in line)
+    assert "$0.0336" in image_line
+    video_line = next(line for line in summary.splitlines() if "gemini-omni-1.2-flash" in line)
+    assert "$0.1225" in video_line
+    assert "500 / 10.2k" in video_line
+    # Bob ($0.1225 VIDEO) ranks ahead of Alice ($0.0100 QA + $0.0336 IMAGE = $0.0436).
+    assert summary.index("Bob (@bob, 600)") < summary.index("Alice (@alice, 500)")
+    assert "$0.0436" in summary
+
+    # --show prints cost without fake token counts for flat-priced IMAGE turns.
+    show_flat = _capture(
+        argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db"), "--show", "802"]
+    )
+    assert "tokens / cost" in show_flat
+    assert "$0.0336" in show_flat
+    assert "in 0" not in show_flat
+
+    show_video = _capture(
+        argv=["--db", str(db_path), "--messages-db", str(tmp_path / "none.db"), "--show", "803"]
+    )
+    assert "in 500 / out 10,200 · $0.1225" in show_video
