@@ -22,7 +22,7 @@ from discordbot.utils.ai_ban import (
     record_user_restriction,
     persist_button_spam_cooldown,
 )
-from discordbot.typings.config import clear_bot_config_cache
+from discordbot.typings.config import CooldownConfig, clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings
 from discordbot.cogs.gen_reply.answer import AnswerTurn, RegenOptions
 from discordbot.cogs.gen_reply.context import ReplyContext
@@ -871,7 +871,7 @@ async def test_feedback_buttons_reject_cooled_down_user_ephemerally_without_db_w
         created_at=now,
     )
     cfg = LLMConfig.model_construct(
-        cooldown_enabled=True, cooldown_notice="下去冷靜\n-# 還剩 {remaining}"
+        cooldown=CooldownConfig(enabled=True, notice="下去冷靜\n-# 還剩 {remaining}")
     )
     view = ReplyFeedbackView(config=cfg)
 
@@ -943,7 +943,7 @@ async def test_feedback_button_denial_acks_interaction_before_recording(
     assert events == ["ack", "record"]
 
 
-async def test_feedback_button_spam_triggers_600s_cooldown_acks_before_write_and_exempts_owner(
+async def test_feedback_button_spam_triggers_cooldown_acks_before_write_and_exempts_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """7th click in 60s acks ephemerally before persisting cooldown with 0 vote write; owner is exempt."""
@@ -956,9 +956,11 @@ async def test_feedback_button_spam_triggers_600s_cooldown_acks_before_write_and
     bot = _cog().bot
     monkeypatch.setattr(bot, "owner_id", owner_id, raising=False)
     cfg = LLMConfig.model_construct(
-        cooldown_enabled=True,
-        cooldown_seconds=600,
-        cooldown_notice="冷靜冷靜\n\n-# 原因: {reason}\n-# 還剩 {remaining}",
+        cooldown=CooldownConfig(
+            enabled=True,
+            button_spam_seconds=900,
+            notice="冷靜冷靜\n\n-# 原因: {reason}\n-# 還剩 {remaining}",
+        )
     )
     view = ReplyFeedbackView(config=cfg, bot=bot)
     up_btn = _button_by_id(view=view, custom_id=FEEDBACK_UP_CUSTOM_ID)
@@ -998,7 +1000,7 @@ async def test_feedback_button_spam_triggers_600s_cooldown_acks_before_write_and
     assert seventh.response.deferred is False
     assert seventh.response.sent[0]["ephemeral"] is True
     assert BUTTON_SPAM_COOLDOWN_REASON in (seventh.response.sent[0]["content"] or "")
-    assert "10 分" in (seventh.response.sent[0]["content"] or "")
+    assert "15 分" in (seventh.response.sent[0]["content"] or "")
 
     active = await get_active_restriction(user_id=100)
     assert active is not None
@@ -1015,7 +1017,7 @@ async def test_feedback_button_spam_triggers_600s_cooldown_acks_before_write_and
     assert (denials[0].restriction, denials[0].surface, denials[0].remaining_seconds) == (
         "cooldown",
         "feedback_button",
-        600,
+        900,
     )
 
     # Owner can click 8 times in 60s and never triggers button-spam cooldown.

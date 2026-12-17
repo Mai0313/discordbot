@@ -17,6 +17,7 @@ from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.cogs.research import cog as research_cog
 from discordbot.cogs.research import database as rdb
+from discordbot.typings.config import CooldownConfig
 from discordbot.utils.timezone import database_now
 from discordbot.utils.model_pricing import ModelPriceEntry
 from discordbot.utils.sqlite_config import open_reply_session
@@ -1325,8 +1326,7 @@ async def test_deep_research_blocks_cooled_down_user_before_defer_with_anti_floo
 ) -> None:
     """`/deep_research` blocks cooled-down users before defer with public-then-ephemeral anti-flood."""
     cog = _research_cog(gemini_api_key="test-key")
-    cog.config.cooldown_enabled = True
-    cog.config.cooldown_notice = "冷靜冷靜\n-# 還剩 {remaining}"
+    cog.config.cooldown = CooldownConfig(enabled=True, notice="冷靜冷靜\n-# 還剩 {remaining}")
     now_utc = datetime.now(tz=UTC)
     await record_user_restriction(
         target_user_id=301,

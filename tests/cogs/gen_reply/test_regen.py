@@ -20,7 +20,7 @@ from discordbot.utils.ai_ban import (
     record_user_restriction,
     persist_button_spam_cooldown,
 )
-from discordbot.typings.config import clear_bot_config_cache
+from discordbot.typings.config import CooldownConfig, clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings, RouteClassification
 from discordbot.cogs.gen_reply.turn_state import current_answer_streamer
 from discordbot.cogs.gen_reply.feedback_store import (
@@ -535,7 +535,7 @@ async def test_regen_rejects_disabled_unknown_unsupported_and_unreachable_source
     """Validation guards reject disabled feedback, unknown/non-QA/non-gateway turns, and unreachable sources."""
     cog = _cog()
     # Exercises 7 sequential rejection branches as one user without tripping button-spam cooldown.
-    cog.config.cooldown_enabled = False
+    cog.config.cooldown = CooldownConfig(enabled=False)
 
     # Feedback disabled.
     cog.config.feedback_enabled = False
@@ -867,8 +867,7 @@ async def test_regen_rejects_cooled_down_user_ephemerally_without_db_lock_or_llm
 ) -> None:
     """`🔄` refuses cooled-down users ephemerally before loading regen chain or calling LLM."""
     cog = _cog()
-    cog.config.cooldown_enabled = True
-    cog.config.cooldown_notice = "冷靜一下\n-# 還剩 {remaining}"
+    cog.config.cooldown = CooldownConfig(enabled=True, notice="冷靜一下\n-# 還剩 {remaining}")
     now = datetime.now(tz=UTC)
     await record_user_restriction(
         target_user_id=100,
@@ -942,14 +941,16 @@ async def test_regen_denial_edits_ephemeral_notice_before_recording(
     assert events == ["edit", "record"]
 
 
-async def test_regen_button_spam_triggers_600s_cooldown_before_regen_and_exempts_owner(
+async def test_regen_button_spam_triggers_cooldown_before_regen_and_exempts_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """7th `🔄` click in 60s edits ephemerally before DB writes with zero regen; owner is exempt."""
     cog = _cog()
-    cog.config.cooldown_enabled = True
-    cog.config.cooldown_seconds = 600
-    cog.config.cooldown_notice = "冷靜\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+    cog.config.cooldown = CooldownConfig(
+        enabled=True,
+        button_spam_seconds=900,
+        notice="冷靜\n\n-# 原因: {reason}\n-# 還剩 {remaining}",
+    )
     owner_id = 777
     monkeypatch.setattr(cog.bot, "owner_id", owner_id, raising=False)
     now = 8000.0
@@ -992,7 +993,7 @@ async def test_regen_button_spam_triggers_600s_cooldown_before_regen_and_exempts
     # order-contract: ephemeral refusal edit must precede SQLite cooldown and audit writes.
     assert events == ["edit", "persist"]
     assert BUTTON_SPAM_COOLDOWN_REASON in seventh.edits[0]["content"]
-    assert "10 分" in seventh.edits[0]["content"]
+    assert "15 分" in seventh.edits[0]["content"]
     assert _recorded(cog).responses.create_models == []
 
     active = await get_active_restriction(user_id=100)
@@ -1003,6 +1004,8 @@ async def test_regen_button_spam_triggers_600s_cooldown_before_regen_and_exempts
         BUTTON_SPAM_COOLDOWN_REASON,
         3201,
     )
+    assert active.expires_at is not None
+    assert (active.expires_at - active.created_at).total_seconds() == 900
     async with open_session() as session:
         denials = list((await session.execute(select(AccessDenialRow))).scalars())
     assert len(denials) == 1

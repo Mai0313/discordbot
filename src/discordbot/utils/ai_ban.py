@@ -265,19 +265,13 @@ def format_remaining_cooldown(seconds: float) -> str:
     return f"{days} 天 {hours} 小時" if hours else f"{days} 天"
 
 
-def resolve_ai_cooldown_seconds(
-    prior_count: int, ladder: Sequence[int], window_hours: int, base_seconds: int
-) -> int:
+def resolve_ai_cooldown_seconds(prior_count: int, ladder: Sequence[int]) -> int:
     """Returns the duration of the next model-triggered AI cooldown.
 
     Args:
         prior_count (int): Unrevoked AI cooldowns the target already received within the window.
-        ladder (Sequence[int]): Durations by strike; the last entry caps every later strike.
-        window_hours (int): Rolling escalation window in hours.
-        base_seconds (int): Fixed duration used when `window_hours` is 0 or `ladder` is empty.
+        ladder (Sequence[int]): Non-empty durations by strike; the last entry caps every later strike.
     """
-    if window_hours <= 0 or not ladder:
-        return base_seconds
     return ladder[min(prior_count, len(ladder) - 1)]
 
 
@@ -794,7 +788,7 @@ async def check_ai_access_denial(
     """Returns the rendered refusal notice when `user_id` has an active ban or cooldown.
 
     Queries `user_restriction` in `reply.db` (always checking `kind="ban"`, and including
-    `kind="cooldown"` only while `cooldown_enabled` is true).
+    `kind="cooldown"` only while `cooldown.enabled` is true).
 
     Args:
         user_id (int): Discord user ID to check.
@@ -802,19 +796,17 @@ async def check_ai_access_denial(
         now (datetime | None): Optional comparison timestamp for deterministic tests.
     """
     if config is not None:
-        cooldown_enabled = config.cooldown_enabled
+        cooldown = config.cooldown
         banned_notice = config.banned_user_notice
         temp_banned_notice = config.temp_banned_user_notice
-        cooldown_notice = config.cooldown_notice
     else:
         reply = load_bot_config().global_config.reply
-        cooldown_enabled = reply.cooldown_enabled
+        cooldown = reply.cooldown
         banned_notice = reply.banned_user_notice
         temp_banned_notice = reply.temp_banned_user_notice
-        cooldown_notice = reply.cooldown_notice
 
     active = await get_active_restriction(
-        user_id=user_id, include_cooldown=cooldown_enabled, now=now
+        user_id=user_id, include_cooldown=cooldown.enabled, now=now
     )
     if active is None:
         return None
@@ -839,7 +831,7 @@ async def check_ai_access_denial(
     return AIAccessDenial(
         kind="cooldown",
         notice=render_restriction_notice(
-            template=cooldown_notice,
+            template=cooldown.notice,
             reason=active.reason,
             remaining_seconds=active.remaining_seconds,
         ),

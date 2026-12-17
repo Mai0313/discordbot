@@ -430,7 +430,7 @@ class ReplyTurnTelemetry(BaseModel):
     )
     inline_cooldown: bool | None = Field(
         default=None,
-        description="Whether `cooldown_enabled` was active and a `<cooldown>` marker was emitted.",
+        description="Whether `cooldown.enabled` was active and a `<cooldown>` marker was emitted.",
     )
 
 

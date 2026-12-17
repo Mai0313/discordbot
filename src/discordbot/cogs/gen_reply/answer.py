@@ -998,14 +998,14 @@ class AnswerTurn(BaseModel):
         server_memory_enabled = not is_scheduled and channel_is_public(
             guild=self.message.guild, channel=self.message.channel
         )
-        cooldown_offered = self.config.cooldown_enabled and not is_scheduled
+        cooldown_offered = self.config.cooldown.enabled and not is_scheduled
         schedules_offered = self.config.schedules_enabled and self.surface.kind == "gateway"
         # Keep `instructions` 100% deployment-static across DM, scheduled turns, threads,
         # private channels, and public guild channels for prefix caching; per-turn tool and tag
         # eligibility ride in `turn_context_block`.
         tags_section = inline_tags_section(
             gemini_key_configured=self.config.gemini_key_configured,
-            cooldown_enabled=self.config.cooldown_enabled,
+            cooldown_enabled=self.config.cooldown.enabled,
             schedules_enabled=self.config.schedules_enabled,
         )
         system_prompt = f"{system_prompt}\n{tags_section}"
@@ -1272,7 +1272,7 @@ class AnswerTurn(BaseModel):
     ) -> None:
         """Persists a `<cooldown>` marker after QA finalization if every guardrail passes."""
         cooldown = streamer.markers.cooldown
-        if not self.config.cooldown_enabled or cooldown is None:
+        if not self.config.cooldown.enabled or cooldown is None:
             return
         target_id = cooldown.target_user_id or self.message.author.id
         bot_user = self.toolkit.bot.user
@@ -1327,36 +1327,20 @@ class AnswerTurn(BaseModel):
                         remaining_seconds=existing.remaining_seconds,
                     )
                 return
-            config = self.config
-            ladder = config.cooldown_escalation_seconds
-            window_hours = config.cooldown_escalation_window_hours
-            ban_window_hours = config.cooldown_auto_ban_window_hours
-            escalation_active = window_hours > 0 and bool(ladder)
-            auto_ban_active = ban_window_hours > 0 and config.cooldown_auto_ban_strikes > 0
+            settings = self.config.cooldown
+            ladder = settings.durations_seconds
+            window_hours = settings.window_hours
             prior_count = (
                 await count_recent_ai_cooldowns(
                     user_id=target_id, window_hours=window_hours, now=now
                 )
-                if escalation_active
+                if window_hours > 0
                 else 0
             )
-            ban_strike_count = (
-                await count_recent_ai_cooldowns(
-                    user_id=target_id, window_hours=ban_window_hours, now=now
-                )
-                + 1
-                if auto_ban_active
-                else 0
-            )
-            auto_banned = auto_ban_active and ban_strike_count >= config.cooldown_auto_ban_strikes
             strike_count = prior_count + 1
-            duration_seconds = resolve_ai_cooldown_seconds(
-                prior_count=prior_count,
-                ladder=ladder,
-                window_hours=window_hours,
-                base_seconds=config.cooldown_seconds,
-            )
-            escalated = escalation_active and duration_seconds > ladder[0]
+            auto_banned = settings.auto_ban_after_ladder and strike_count > len(ladder)
+            duration_seconds = resolve_ai_cooldown_seconds(prior_count=prior_count, ladder=ladder)
+            escalated = duration_seconds > ladder[0]
             reply_message_id = streamer.last_reply.id if streamer.last_reply is not None else None
             await record_user_restriction(
                 target_user_id=target_id,
@@ -1384,8 +1368,8 @@ class AnswerTurn(BaseModel):
                 kind="ban" if auto_banned else "cooldown",
                 auto_banned=auto_banned,
                 cooldown_seconds=None if auto_banned else duration_seconds,
-                strike_count=ban_strike_count if auto_banned else strike_count,
-                window_hours=ban_window_hours if auto_banned else window_hours,
+                strike_count=strike_count,
+                window_hours=window_hours,
                 escalated=escalated,
                 reason=cooldown.reason,
             )
@@ -1400,9 +1384,7 @@ class AnswerTurn(BaseModel):
             )
             return
         if auto_banned:
-            note = format_auto_ban_note(
-                strike_count=ban_strike_count, window_hours=ban_window_hours
-            )
+            note = format_auto_ban_note(strike_count=strike_count, window_hours=window_hours)
         else:
             note = format_cooldown_note(
                 duration_seconds=duration_seconds,

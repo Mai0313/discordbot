@@ -15,6 +15,7 @@ from sqlalchemy import select
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.typings.colors import DISCORD_GREEN
+from discordbot.typings.config import CooldownConfig
 from discordbot.cogs.memory.cog import MemoryCogs, _catchup_boundary
 from discordbot.services.memory import pipeline, regeneration, consolidation
 from discordbot.cogs.memory.views import (
@@ -596,8 +597,7 @@ async def test_memory_regenerate_blocks_cooled_down_user_before_scheduling_with_
 ) -> None:
     """`/memory regenerate` blocks cooled-down users before scheduling with public-then-ephemeral anti-flood."""
     cog = make_memory_cog()
-    cog.config.cooldown_enabled = True
-    cog.config.cooldown_notice = "冷靜一下\n-# 還剩 {remaining}"
+    cog.config.cooldown = CooldownConfig(enabled=True, notice="冷靜一下\n-# 還剩 {remaining}")
     now_utc = datetime.now(tz=UTC)
     await record_user_restriction(
         target_user_id=USER_ID,

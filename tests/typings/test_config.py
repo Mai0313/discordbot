@@ -12,6 +12,7 @@ from discordbot.typings.config import (
     DEFAULT_CONFIG_PATH,
     BotConfig,
     LoggingConfig,
+    CooldownConfig,
     SlowModelsConfig,
     SlowUserOverrideConfig,
     load_bot_config,
@@ -455,42 +456,35 @@ def test_restriction_notices_strip_toml_multiline_outer_newlines_and_reject_blan
 def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
     bot_config_isolated: Path,
 ) -> None:
-    """`feedback_context_enabled` and cooldown settings load defaults, strip multiline notices, and validate."""
+    """`feedback_context_enabled` and `[global.reply.cooldown]` load defaults, strip multiline notices, and validate."""
     default_config = load_bot_config()
     reply = default_config.global_config.reply
     assert reply.feedback_context_enabled is True
-    assert reply.cooldown_enabled is True
-    assert reply.cooldown_seconds == 600
-    assert reply.cooldown_escalation_window_hours == 720
-    assert reply.cooldown_escalation_seconds == [600, 86400]
-    assert reply.cooldown_auto_ban_window_hours == 720
-    assert reply.cooldown_auto_ban_strikes == 3
-    assert (
-        reply.cooldown_notice
-        == "下去冷靜冷靜 冷靜時間還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+    assert reply.cooldown == CooldownConfig(
+        enabled=True,
+        button_spam_seconds=600,
+        window_hours=720,
+        durations_seconds=[600, 86400],
+        auto_ban_after_ladder=True,
+        notice="下去冷靜冷靜 冷靜時間還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}",
     )
 
     default_llm = LLMConfig()
     assert default_llm.feedback_context_enabled is True
-    assert default_llm.cooldown_enabled is True
-    assert default_llm.cooldown_seconds == 600
-    assert default_llm.cooldown_escalation_window_hours == 720
-    assert default_llm.cooldown_escalation_seconds == [600, 86400]
-    assert default_llm.cooldown_auto_ban_window_hours == 720
-    assert default_llm.cooldown_auto_ban_strikes == 3
-    assert default_llm.cooldown_notice == reply.cooldown_notice
+    assert default_llm.cooldown == reply.cooldown
 
     bot_config_isolated.write_text(
         data=(
             "[global.reply]\n"
             "feedback_context_enabled = false\n"
-            "cooldown_enabled = false\n"
-            "cooldown_seconds = 120\n"
-            "cooldown_escalation_window_hours = 0\n"
-            "cooldown_escalation_seconds = []\n"
-            "cooldown_auto_ban_window_hours = 0\n"
-            "cooldown_auto_ban_strikes = 3\n"
-            'cooldown_notice = """\n'
+            "\n"
+            "[global.reply.cooldown]\n"
+            "enabled = false\n"
+            "button_spam_seconds = 120\n"
+            "window_hours = 0\n"
+            "durations_seconds = [60]\n"
+            "auto_ban_after_ladder = false\n"
+            'notice = """\n'
             "先冷靜一下\n"
             "\n"
             "-# 還剩 {remaining}\n"
@@ -502,45 +496,46 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
 
     overridden = load_bot_config().global_config.reply
     assert overridden.feedback_context_enabled is False
-    assert overridden.cooldown_enabled is False
-    assert overridden.cooldown_seconds == 120
-    assert overridden.cooldown_escalation_window_hours == 0
-    assert overridden.cooldown_escalation_seconds == []
-    assert overridden.cooldown_auto_ban_window_hours == 0
-    assert overridden.cooldown_auto_ban_strikes == 3
-    assert overridden.cooldown_notice == "先冷靜一下\n\n-# 還剩 {remaining}"
+    assert overridden.cooldown == CooldownConfig(
+        enabled=False,
+        button_spam_seconds=120,
+        window_hours=0,
+        durations_seconds=[60],
+        auto_ban_after_ladder=False,
+        notice="先冷靜一下\n\n-# 還剩 {remaining}",
+    )
 
     llm_overridden = LLMConfig()
     assert llm_overridden.feedback_context_enabled is False
-    assert llm_overridden.cooldown_enabled is False
-    assert llm_overridden.cooldown_seconds == 120
-    assert llm_overridden.cooldown_escalation_window_hours == 0
-    assert llm_overridden.cooldown_escalation_seconds == []
-    assert llm_overridden.cooldown_auto_ban_window_hours == 0
-    assert llm_overridden.cooldown_auto_ban_strikes == 3
-    assert llm_overridden.cooldown_notice == "先冷靜一下\n\n-# 還剩 {remaining}"
+    assert llm_overridden.cooldown == overridden.cooldown
 
     for bad_kwargs in (
-        {"cooldown_seconds": 0},
-        {"cooldown_seconds": -10},
-        {"cooldown_seconds": True},
-        {"cooldown_seconds": False},
-        {"cooldown_escalation_window_hours": -1},
-        {"cooldown_escalation_window_hours": True},
-        {"cooldown_escalation_window_hours": 1.5},
-        {"cooldown_escalation_seconds": [600, 0]},
-        {"cooldown_escalation_seconds": [600, -1]},
-        {"cooldown_escalation_seconds": [True]},
-        {"cooldown_escalation_seconds": 600},
-        {"cooldown_auto_ban_window_hours": -1},
-        {"cooldown_auto_ban_window_hours": True},
-        {"cooldown_auto_ban_strikes": -1},
-        {"cooldown_auto_ban_strikes": False},
-        {"cooldown_notice": ""},
-        {"cooldown_notice": "  \n  "},
+        {"button_spam_seconds": 0},
+        {"button_spam_seconds": -10},
+        {"button_spam_seconds": True},
+        {"button_spam_seconds": False},
+        {"window_hours": -1},
+        {"window_hours": True},
+        {"window_hours": 1.5},
+        {"durations_seconds": []},
+        {"durations_seconds": [600, 0]},
+        {"durations_seconds": [600, -1]},
+        {"durations_seconds": [True]},
+        {"durations_seconds": 600},
+        {"notice": ""},
+        {"notice": "  \n  "},
+        {"cooldown_seconds": 600},
     ):
         with pytest.raises(ValidationError):
-            LLMConfig.model_validate(obj=bad_kwargs)
+            CooldownConfig.model_validate(obj=bad_kwargs)
+
+    # The flat `[global.reply]` keys this table replaced are rejected rather than silently ignored.
+    bot_config_isolated.write_text(
+        data="[global.reply]\ncooldown_seconds = 600\n", encoding="utf-8"
+    )
+    clear_bot_config_cache()
+    with pytest.raises(ValidationError):
+        load_bot_config()
 
 
 def test_slow_user_overrides_deep_merge_partial_inheritance_and_python_key_validation(
