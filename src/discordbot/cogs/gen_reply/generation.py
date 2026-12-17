@@ -52,13 +52,6 @@ if TYPE_CHECKING:
 
 TTS_VOICE = "Despina"
 
-# Sent as Lyria's system_instruction (in English per Lyria's prompt surface).
-MUSIC_STYLE_DIRECTIVE = (
-    "Compose in a Japanese anime / J-pop style with Japanese-language vocals by default; if the "
-    "description clearly asks for a different genre, style, or lyric language, or for an "
-    "instrumental, follow the description instead."
-)
-
 _MENTION_RE = re.compile(r"<(?:@[!&]?|#)(\d+)>")
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:\w+:\d+>")
 _TIMESTAMP_RE = re.compile(r"<t:-?\d+(?::[tTdDfFR])?>")
@@ -813,9 +806,7 @@ class MusicGenerator(BaseModel):
         try:
             async with asyncio.timeout(delay=MUSIC_RENDER_TIMEOUT_SECONDS):
                 responses = await self.client.aio.interactions.create(
-                    model=self.music_model.name,
-                    input=user_prompt,
-                    system_instruction=MUSIC_STYLE_DIRECTIVE,
+                    model=self.music_model.name, input=user_prompt
                 )
             audio = cast("_InteractionResult", responses).output_audio
             if audio is None or not audio.data:
