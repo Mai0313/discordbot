@@ -69,11 +69,19 @@ feedback_context_enabled = true
 cooldown_enabled = true
 # When false, omits inline schedule markers, context summaries, and background scheduled-task firing.
 schedules_enabled = true
-# Duration in seconds of a model-triggered temporary AI cooldown.
+# Duration in seconds of a button-spam cooldown, and of a model-triggered AI cooldown when escalation is disabled.
 cooldown_seconds = 600
+# Rolling window in hours over which prior model-triggered AI cooldowns count toward escalation (0 disables escalation).
+cooldown_escalation_window_hours = 720
+# Model-triggered AI cooldown seconds by strike within the window; the last entry caps later strikes (empty disables escalation).
+cooldown_escalation_seconds = [600, 86400]
+# Rolling window in hours over which prior model-triggered AI cooldowns count toward an automatic permanent ban (0 disables auto-ban).
+cooldown_auto_ban_window_hours = 720
+# The model-triggered AI cooldown strike within the auto-ban window that becomes a permanent ban instead (0 disables auto-ban).
+cooldown_auto_ban_strikes = 3
 # Notice shown to users under an active temporary AI cooldown (`{reason}` and `{remaining}` are substituted at send time).
 cooldown_notice = """
-下去冷靜冷靜 六百秒還沒到
+下去冷靜冷靜 冷靜時間還沒到
 
 -# 原因: {reason}
 -# 還剩 {remaining}

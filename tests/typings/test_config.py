@@ -461,15 +461,23 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
     assert reply.feedback_context_enabled is True
     assert reply.cooldown_enabled is True
     assert reply.cooldown_seconds == 600
+    assert reply.cooldown_escalation_window_hours == 720
+    assert reply.cooldown_escalation_seconds == [600, 86400]
+    assert reply.cooldown_auto_ban_window_hours == 720
+    assert reply.cooldown_auto_ban_strikes == 3
     assert (
         reply.cooldown_notice
-        == "下去冷靜冷靜 六百秒還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+        == "下去冷靜冷靜 冷靜時間還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
     )
 
     default_llm = LLMConfig()
     assert default_llm.feedback_context_enabled is True
     assert default_llm.cooldown_enabled is True
     assert default_llm.cooldown_seconds == 600
+    assert default_llm.cooldown_escalation_window_hours == 720
+    assert default_llm.cooldown_escalation_seconds == [600, 86400]
+    assert default_llm.cooldown_auto_ban_window_hours == 720
+    assert default_llm.cooldown_auto_ban_strikes == 3
     assert default_llm.cooldown_notice == reply.cooldown_notice
 
     bot_config_isolated.write_text(
@@ -478,6 +486,10 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
             "feedback_context_enabled = false\n"
             "cooldown_enabled = false\n"
             "cooldown_seconds = 120\n"
+            "cooldown_escalation_window_hours = 0\n"
+            "cooldown_escalation_seconds = []\n"
+            "cooldown_auto_ban_window_hours = 0\n"
+            "cooldown_auto_ban_strikes = 3\n"
             'cooldown_notice = """\n'
             "先冷靜一下\n"
             "\n"
@@ -492,12 +504,20 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
     assert overridden.feedback_context_enabled is False
     assert overridden.cooldown_enabled is False
     assert overridden.cooldown_seconds == 120
+    assert overridden.cooldown_escalation_window_hours == 0
+    assert overridden.cooldown_escalation_seconds == []
+    assert overridden.cooldown_auto_ban_window_hours == 0
+    assert overridden.cooldown_auto_ban_strikes == 3
     assert overridden.cooldown_notice == "先冷靜一下\n\n-# 還剩 {remaining}"
 
     llm_overridden = LLMConfig()
     assert llm_overridden.feedback_context_enabled is False
     assert llm_overridden.cooldown_enabled is False
     assert llm_overridden.cooldown_seconds == 120
+    assert llm_overridden.cooldown_escalation_window_hours == 0
+    assert llm_overridden.cooldown_escalation_seconds == []
+    assert llm_overridden.cooldown_auto_ban_window_hours == 0
+    assert llm_overridden.cooldown_auto_ban_strikes == 3
     assert llm_overridden.cooldown_notice == "先冷靜一下\n\n-# 還剩 {remaining}"
 
     for bad_kwargs in (
@@ -505,6 +525,17 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
         {"cooldown_seconds": -10},
         {"cooldown_seconds": True},
         {"cooldown_seconds": False},
+        {"cooldown_escalation_window_hours": -1},
+        {"cooldown_escalation_window_hours": True},
+        {"cooldown_escalation_window_hours": 1.5},
+        {"cooldown_escalation_seconds": [600, 0]},
+        {"cooldown_escalation_seconds": [600, -1]},
+        {"cooldown_escalation_seconds": [True]},
+        {"cooldown_escalation_seconds": 600},
+        {"cooldown_auto_ban_window_hours": -1},
+        {"cooldown_auto_ban_window_hours": True},
+        {"cooldown_auto_ban_strikes": -1},
+        {"cooldown_auto_ban_strikes": False},
         {"cooldown_notice": ""},
         {"cooldown_notice": "  \n  "},
     ):

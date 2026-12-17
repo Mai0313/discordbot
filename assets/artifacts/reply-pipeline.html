@@ -835,7 +835,7 @@ footer.end{
         <tr><td class="nowrap"><code>set-schedule</code></td><td>以 JSON 為發話者建立單次／間隔／日曆排程（台北時間，含獨立 <code>prompt</code>）或恢復已暫停排程（<code>resume_id</code>）；修改排程時可與 <code>remove-schedule</code> 同輪輸出</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>每人最多 3 個進行中排程（已暫停不計）、間隔至少 1 小時；僅限一般伺服器提及與私訊（排程觸發回合省略以防遞迴）；到期由背景排程器檢查封鎖與頻道權限後走完整 QA 路線送出（單次發送以保留提及通知，不開即時預覽編輯）</td></tr>
         <tr><td class="nowrap"><code>stop-schedule</code></td><td>暫停發話者自己的某個進行中排程（保留資料供檢視、恢復或刪除，不佔 3 個進行中額度）</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>僅能操作發話者本人擁有的排程，結果以 <code>-# ⏰</code> 頁尾回報</td></tr>
         <tr><td class="nowrap"><code>remove-schedule</code></td><td>永久刪除發話者自己的排程</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>僅能操作發話者本人擁有的排程；與 <code>set-schedule</code> 同輪修改時先驗證新排程再刪除舊筆，避免驗證失敗遺失原排程</td></tr>
-        <tr><td class="nowrap"><code>cooldown</code></td><td>對明顯浪費時間、跳針洗頻或亂刷回饋者套用 600 秒暫時 AI 冷卻（支援選填 <code>user_id</code> 屬性，標記內原因為公開顯示的繁體中文短因）</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>每則最多 1 筆；受 <code>cooldown_enabled</code> 與本輪參與者白名單把關，且豁免 bot 自己、擁有者、已封鎖或已在冷卻中的帳號</td></tr>
+        <tr><td class="nowrap"><code>cooldown</code></td><td>對明顯浪費時間、跳針洗頻或亂刷回饋者套用暫時 AI 冷卻，時長依 30 天內累犯次數自動加重（第 1 次 10 分、第 2 次 1 天）並以 🧊 小字附在回覆尾端，30 天內第 3 次改為永久封鎖並附 ⛔ 小字（支援選填 <code>user_id</code> 屬性，標記內原因為公開顯示的繁體中文短因）</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>每則最多 1 筆；受 <code>cooldown_enabled</code> 與本輪參與者白名單把關，且豁免 bot 自己、擁有者、已封鎖或已在冷卻中的帳號</td></tr>
       </tbody>
     </table></div>
 
@@ -1154,7 +1154,11 @@ footer.end{
         <tr><td class="m">feedback_context_enabled</td><td>關閉時不在尾端 <code>Current Turn Context</code> 注入參與者回饋歷史（預設開啟，需同時開啟 <code>feedback_enabled</code>）</td><td>否</td></tr>
         <tr><td class="m">cooldown_enabled</td><td>關閉時 QA 提示詞不提供 <code>&lt;cooldown&gt;</code> 標記、略過按鈕洗頻自動冷卻、所有入口的冷卻檢查與 <code>Current Turn Context</code> 中的冷卻狀態注入（標記本身仍會靜默剝除；封鎖狀態不受影響）</td><td>否</td></tr>
         <tr><td class="m">schedules_enabled</td><td>關閉時 QA 提示詞不提供排程標記（<code>set-schedule</code>／<code>stop-schedule</code>／<code>remove-schedule</code>）、略過 <code>Current Turn Context</code> 排程摘要注入與標記寫入（標記仍靜默剝除），並停止背景排程器觸發</td><td>否</td></tr>
-        <tr><td class="m">cooldown_seconds</td><td>模型觸發或按鈕洗頻觸發暫時 AI 冷卻的固定秒數（正整數，預設 <code>600</code>）</td><td>否</td></tr>
+        <tr><td class="m">cooldown_seconds</td><td>按鈕洗頻冷卻的固定秒數，也是關閉累犯加重時模型觸發冷卻的秒數（正整數，預設 <code>600</code>）</td><td>否</td></tr>
+        <tr><td class="m">cooldown_escalation_window_hours</td><td>計算模型觸發冷卻累犯次數的滾動視窗小時數（非負整數，預設 <code>720</code>，即 30 天；<code>0</code> 關閉累犯加重，改用 <code>cooldown_seconds</code>）</td><td>否</td></tr>
+        <tr><td class="m">cooldown_escalation_seconds</td><td>視窗內第 N 次模型觸發冷卻的秒數階梯，超過長度沿用最後一階（正整數清單，預設 <code>[600, 86400]</code>；空清單關閉累犯加重）。按鈕洗頻、已撤銷的冷卻與營運者解除封鎖前的冷卻都不計入</td><td>否</td></tr>
+        <tr><td class="m">cooldown_auto_ban_window_hours</td><td>計算自動永久封鎖累犯次數的滾動視窗小時數（非負整數，預設 <code>720</code>，即 30 天；<code>0</code> 關閉自動封鎖）</td><td>否</td></tr>
+        <tr><td class="m">cooldown_auto_ban_strikes</td><td>視窗內第幾次模型觸發冷卻改為寫入 <code>source=ai</code> 的永久封鎖並以 ⛔ 小字附在回覆尾端（非負整數，預設 <code>3</code>；<code>0</code> 關閉自動封鎖，之後的累犯一律停在階梯最後一階）</td><td>否</td></tr>
         <tr><td class="m">cooldown_notice</td><td>處於暫時 AI 冷卻中的帳號收到的提示模板（支援多行 TOML 字串，自動代入 <code>{reason}</code> 與 <code>{remaining}</code> 並省略空佔位行）。公開提醒共用每 <code>(channel_id, user_id)</code> 5 分鐘防洗版視窗，回饋與重抽按鈕一律僅本人可見</td><td>否</td></tr>
         <tr><td class="m">file_api_enabled</td><td>附件與連結貼文圖片改成 base64 內嵌（附件影音在模態閘擋下，連結貼文影片則直接跳過不下載也不上傳）。這是<strong>營運用</strong>的開關，擋的是機制不是功能</td><td>否</td></tr>
         <tr><td class="m">banned_user_notice</td><td>永久封鎖帳號觸發時收到的提示模板（支援多行 TOML 字串與 <code>{reason}</code> 佔位符，無原因時自動省略該行）。公開提醒受每 <code>(channel_id, user_id)</code> 5 分鐘防洗版冷卻節流，回饋與重抽按鈕一律僅本人可見</td><td>否</td></tr>

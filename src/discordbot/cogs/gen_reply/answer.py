@@ -25,7 +25,14 @@ from openai.types.responses.response_input_text_param import ResponseInputTextPa
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import is_bot_owner, get_active_restriction, record_user_restriction
+from discordbot.utils.ai_ban import (
+    is_bot_owner,
+    get_active_restriction,
+    record_user_restriction,
+    count_recent_ai_cooldowns,
+    format_remaining_cooldown,
+    resolve_ai_cooldown_seconds,
+)
 from discordbot.typings.memory import MemoryWriteSummary
 from discordbot.typings.models import (
     ModelSettings,
@@ -84,6 +91,8 @@ from discordbot.cogs.gen_reply.interactions import (
 from discordbot.cogs.gen_reply.status_marks import (
     YOUTUBE_EMOJI,
     MEMORY_WRITE_EMOJI,
+    AUTO_BAN_NOTE_EMOJI,
+    COOLDOWN_NOTE_EMOJI,
     MEMORY_FORGET_EMOJI,
 )
 from discordbot.cogs.gen_reply.feedback_store import (
@@ -304,6 +313,43 @@ def _forget_line(summary: MemoryWriteSummary) -> str:
     if summary.forget_outcome == "failed":
         return f"-# {MEMORY_FORGET_EMOJI} 這次沒有刪掉任何記憶"
     return ""
+
+
+def _window_label(window_hours: int) -> str:
+    """Returns `window_hours` as whole days when it divides evenly, else as hours."""
+    days, hours = divmod(window_hours, 24)
+    return f"{window_hours} 小時" if hours else f"{days} 天"
+
+
+def format_cooldown_note(
+    duration_seconds: int, strike_count: int, window_hours: int, escalated: bool
+) -> str:
+    """Returns the `🧊` footer line announcing an applied model-triggered AI cooldown.
+
+    Args:
+        duration_seconds (int): Applied cooldown duration.
+        strike_count (int): This cooldown's position among the target's AI cooldowns in the window.
+        window_hours (int): Rolling escalation window in hours.
+        escalated (bool): Whether the duration exceeds the first ladder step.
+    """
+    line = f"-# {COOLDOWN_NOTE_EMOJI} 已套用 AI 冷靜 {format_remaining_cooldown(seconds=duration_seconds)}"
+    if strike_count <= 1:
+        return line
+    suffix = "，累犯加重" if escalated else ""
+    return f"{line}（{_window_label(window_hours=window_hours)}內第 {strike_count} 次{suffix}）"
+
+
+def format_auto_ban_note(strike_count: int, window_hours: int) -> str:
+    """Returns the `⛔` footer line announcing a repeat-offense automatic permanent ban.
+
+    Args:
+        strike_count (int): This strike's position among the target's AI cooldowns in the window.
+        window_hours (int): Rolling auto-ban window in hours.
+    """
+    label = _window_label(window_hours=window_hours)
+    return (
+        f"-# {AUTO_BAN_NOTE_EMOJI} 已達累犯上限（{label}內第 {strike_count} 次），永久禁用 AI 功能"
+    )
 
 
 def render_memory_note(
@@ -1281,11 +1327,40 @@ class AnswerTurn(BaseModel):
                         remaining_seconds=existing.remaining_seconds,
                     )
                 return
-            expires_at = now + timedelta(seconds=self.config.cooldown_seconds)
+            config = self.config
+            ladder = config.cooldown_escalation_seconds
+            window_hours = config.cooldown_escalation_window_hours
+            ban_window_hours = config.cooldown_auto_ban_window_hours
+            escalation_active = window_hours > 0 and bool(ladder)
+            auto_ban_active = ban_window_hours > 0 and config.cooldown_auto_ban_strikes > 0
+            prior_count = (
+                await count_recent_ai_cooldowns(
+                    user_id=target_id, window_hours=window_hours, now=now
+                )
+                if escalation_active
+                else 0
+            )
+            ban_strike_count = (
+                await count_recent_ai_cooldowns(
+                    user_id=target_id, window_hours=ban_window_hours, now=now
+                )
+                + 1
+                if auto_ban_active
+                else 0
+            )
+            auto_banned = auto_ban_active and ban_strike_count >= config.cooldown_auto_ban_strikes
+            strike_count = prior_count + 1
+            duration_seconds = resolve_ai_cooldown_seconds(
+                prior_count=prior_count,
+                ladder=ladder,
+                window_hours=window_hours,
+                base_seconds=config.cooldown_seconds,
+            )
+            escalated = escalation_active and duration_seconds > ladder[0]
             reply_message_id = streamer.last_reply.id if streamer.last_reply is not None else None
             await record_user_restriction(
                 target_user_id=target_id,
-                kind="cooldown",
+                kind="ban" if auto_banned else "cooldown",
                 source="ai",
                 reason=cooldown.reason,
                 triggered_by_user_id=self.message.author.id,
@@ -1294,7 +1369,7 @@ class AnswerTurn(BaseModel):
                 source_message_id=self.message.id,
                 reply_message_id=reply_message_id,
                 model=model_name,
-                expires_at=expires_at,
+                expires_at=None if auto_banned else now + timedelta(seconds=duration_seconds),
                 created_at=now,
             )
             logfire.info(
@@ -1306,7 +1381,12 @@ class AnswerTurn(BaseModel):
                 message_id=self.message.id,
                 reply_message_id=reply_message_id,
                 model=model_name,
-                cooldown_seconds=self.config.cooldown_seconds,
+                kind="ban" if auto_banned else "cooldown",
+                auto_banned=auto_banned,
+                cooldown_seconds=None if auto_banned else duration_seconds,
+                strike_count=ban_strike_count if auto_banned else strike_count,
+                window_hours=ban_window_hours if auto_banned else window_hours,
+                escalated=escalated,
                 reason=cooldown.reason,
             )
         except Exception as exc:
@@ -1318,6 +1398,19 @@ class AnswerTurn(BaseModel):
                 error_type=type(exc).__name__,
                 _exc_info=exc,
             )
+            return
+        if auto_banned:
+            note = format_auto_ban_note(
+                strike_count=ban_strike_count, window_hours=ban_window_hours
+            )
+        else:
+            note = format_cooldown_note(
+                duration_seconds=duration_seconds,
+                strike_count=strike_count,
+                window_hours=window_hours,
+                escalated=escalated,
+            )
+        await streamer.set_cooldown_note(line=note)
 
     async def _sync_extra_reply_chunk_ids(self, streamer: ResponseStreamer) -> None:
         """Persists all chunk ids if hosted-link media appended a follow-up after `on_final_message`."""

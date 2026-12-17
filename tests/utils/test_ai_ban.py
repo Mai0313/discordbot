@@ -15,8 +15,10 @@ from discordbot.utils.ai_ban import (
     ACCESS_DENIAL_CONTENT_MAX_CHARS,
     BAN_PUBLIC_NOTICE_COOLDOWN_SECONDS,
     AccessDenialRow,
+    RestrictionKind,
     BanNoticeCooldown,
     ButtonSpamTracker,
+    RestrictionSource,
     UserRestrictionRow,
     is_bot_owner,
     record_access_denial,
@@ -26,8 +28,10 @@ from discordbot.utils.ai_ban import (
     list_user_restrictions,
     record_user_restriction,
     revoke_user_restrictions,
+    count_recent_ai_cooldowns,
     format_remaining_cooldown,
     render_restriction_notice,
+    resolve_ai_cooldown_seconds,
     persist_button_spam_cooldown,
     resolve_application_owner_id,
     load_active_restrictions_for_users,
@@ -252,6 +256,11 @@ def test_interaction_channel_id_prefers_channel_id_then_channel_then_zero() -> N
         (3600, "1 小時"),
         (3660, "1 小時 1 分"),
         (5400, "1 小時 30 分"),
+        (86399, "23 小時 59 分"),
+        (86400, "1 天"),
+        (90000, "1 天 1 小時"),
+        (93600, "1 天 2 小時"),
+        (172800, "2 天"),
     ],
 )
 def test_format_remaining_cooldown_and_safe_notice_rendering(
@@ -937,3 +946,88 @@ async def test_access_denial_and_button_spam_upsert_reply_user_global_profile() 
         "Slash Global",
         "https://cdn.test/913-global.png",
     )
+
+
+@pytest.mark.parametrize(
+    ("prior_count", "ladder", "window_hours", "expected"),
+    [
+        (0, [600, 600, 3600, 86400], 168, 600),
+        (1, [600, 600, 3600, 86400], 168, 600),
+        (2, [600, 600, 3600, 86400], 168, 3600),
+        (3, [600, 600, 3600, 86400], 168, 86400),
+        (9, [600, 600, 3600, 86400], 168, 86400),
+        (5, [600, 600, 3600], 0, 120),
+        (5, [], 72, 120),
+    ],
+)
+def test_resolve_ai_cooldown_seconds_walks_ladder_caps_and_falls_back(
+    prior_count: int, ladder: list[int], window_hours: int, expected: int
+) -> None:
+    """Strikes walk the ladder, cap at its last step, and fall back to the base when disabled."""
+    assert (
+        resolve_ai_cooldown_seconds(
+            prior_count=prior_count, ladder=ladder, window_hours=window_hours, base_seconds=120
+        )
+        == expected
+    )
+
+
+async def test_count_recent_ai_cooldowns_counts_only_unrevoked_ai_cooldowns_in_window() -> None:
+    """Only the target's unrevoked `ai` cooldowns created within the rolling window count."""
+    now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
+    window = timedelta(hours=72)
+
+    async def seed(
+        created_at: datetime,
+        target_user_id: int = 70,
+        kind: RestrictionKind = "cooldown",
+        source: RestrictionSource = "ai",
+    ) -> int:
+        return await record_user_restriction(
+            target_user_id=target_user_id,
+            kind=kind,
+            source=source,
+            expires_at=created_at + timedelta(seconds=600),
+            created_at=created_at,
+        )
+
+    await seed(created_at=now - window)  # exactly on the boundary: counted
+    await seed(created_at=now - timedelta(hours=1))  # counted
+    await seed(created_at=now - window - timedelta(seconds=1))  # just outside the window
+    await seed(created_at=now - timedelta(hours=2), source="button_spam")
+    await seed(created_at=now - timedelta(hours=2), source="operator")
+    await seed(created_at=now - timedelta(hours=2), kind="ban")
+    await seed(created_at=now - timedelta(hours=2), target_user_id=71)
+    revoked_at = now - timedelta(minutes=30)
+    await seed(created_at=now - timedelta(minutes=35))
+    assert await revoke_user_restrictions(user_id=70, kind="cooldown", now=revoked_at) == 1
+
+    assert await count_recent_ai_cooldowns(user_id=70, window_hours=72, now=now) == 2
+    assert await count_recent_ai_cooldowns(user_id=70, window_hours=24, now=now) == 1
+    assert await count_recent_ai_cooldowns(user_id=71, window_hours=72, now=now) == 1
+    assert await count_recent_ai_cooldowns(user_id=72, window_hours=72, now=now) == 0
+
+
+async def test_count_recent_ai_cooldowns_skips_cooldowns_before_latest_ban_revocation() -> None:
+    """An operator unban wipes the slate: cooldowns at or before the latest revoked ban are skipped."""
+    now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
+    for hours_ago in (100, 50, 10):
+        created = now - timedelta(hours=hours_ago)
+        await record_user_restriction(
+            target_user_id=80,
+            kind="cooldown",
+            source="ai",
+            expires_at=created + timedelta(seconds=600),
+            created_at=created,
+        )
+    assert await count_recent_ai_cooldowns(user_id=80, window_hours=720, now=now) == 3
+
+    await record_user_restriction(
+        target_user_id=80, kind="ban", source="ai", created_at=now - timedelta(hours=40)
+    )
+    # An active ban is no pardon yet.
+    assert await count_recent_ai_cooldowns(user_id=80, window_hours=720, now=now) == 3
+    assert (
+        await revoke_user_restrictions(user_id=80, kind="ban", now=now - timedelta(hours=20)) == 1
+    )
+    assert await count_recent_ai_cooldowns(user_id=80, window_hours=720, now=now) == 1

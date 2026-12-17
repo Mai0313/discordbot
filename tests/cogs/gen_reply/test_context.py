@@ -70,6 +70,8 @@ from tests.helpers.logfire_capture import capture_logs
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from discordbot.utils.ai_ban import RestrictionSource
+
 BOT_ID = 999
 # What every finished reply ends with on Discord, and what marks a bot post as a reply at all.
 FOOTER = "\n\n-# gemini-test (high) · ⬆ 1 ⬇ 2"
@@ -2256,3 +2258,42 @@ async def test_anchored_history_with_omitted_docs_stays_deterministic_across_spe
         for text, fields in logged
         if text == "gen_reply history render done"
     ] == [False, True]
+
+
+def test_format_active_restriction_lines_keeps_ai_ban_reason_in_its_own_guild() -> None:
+    """An AI auto-ban's reason shows only in the guild that earned it; operator bans stay global."""
+    created = datetime(2026, 5, 1, tzinfo=UTC)
+
+    def entry(
+        user_id: int, source: RestrictionSource, guild_id: int | None
+    ) -> ActiveRestrictionEntry:
+        return ActiveRestrictionEntry(
+            user_id=user_id,
+            display_name=f"user{user_id}",
+            username=f"user{user_id}",
+            restriction=ActiveRestriction(
+                id=user_id,
+                target_user_id=user_id,
+                kind="ban",
+                source=source,
+                reason=f"reason{user_id}",
+                guild_id=guild_id,
+                expires_at=None,
+                created_at=created,
+            ),
+        )
+
+    entries = [
+        entry(user_id=1, source="ai", guild_id=100),
+        entry(user_id=2, source="ai", guild_id=999),
+        entry(user_id=3, source="ai", guild_id=None),
+        entry(user_id=4, source="operator", guild_id=999),
+    ]
+    text = "\n".join(format_active_restriction_lines(entries=entries, guild_id=100))
+    assert "reason1" in text
+    assert "reason2" not in text
+    assert "reason3" not in text
+    assert "reason4" in text
+    dm_text = "\n".join(format_active_restriction_lines(entries=entries, guild_id=None))
+    assert "reason3" not in dm_text
+    assert "reason4" in dm_text
