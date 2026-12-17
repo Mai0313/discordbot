@@ -80,6 +80,10 @@ VOICE_TIMEOUT_SECONDS: Final[float] = 300.0
 # Bound on research-thread title generation; expiry falls back to the brief's first line.
 THREAD_TITLE_TIMEOUT_SECONDS: Final[float] = 15.0
 
+# Whole-call bound (including `openai` retries) on the triage route call; expiry falls back to
+# default QA with every allowed tool.
+TRIAGE_TIMEOUT_SECONDS: Final[float] = 15.0
+
 # Per-RPC bound on deep-research `interactions.create` / `interactions.get` handshakes and polls
 # (`google-genai` has no default); the research job itself remains unbounded.
 RESEARCH_RPC_TIMEOUT_SECONDS: Final[float] = 60.0

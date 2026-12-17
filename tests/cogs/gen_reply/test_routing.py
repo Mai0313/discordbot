@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx2
 from openai import APIError, APITimeoutError, BadRequestError
 import pytest
@@ -296,6 +298,49 @@ async def test_a_transient_route_failure_falls_back_but_a_refusal_still_raises(
         )
     with pytest.raises(BadRequestError):
         await classify()
+
+
+async def test_a_stalled_route_falls_back_to_plain_qa_once_its_deadline_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A triage call past its deadline costs the route, not the turn; one within it is kept."""
+    monkeypatch.setattr("discordbot.cogs.gen_reply.routing.TRIAGE_TIMEOUT_SECONDS", 0.05)
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+    cog = _cog()
+    responses = _recorded(cog).responses
+    responses.output_parsed = RouteClassification(decision="IMAGE", effort="low")
+    classifier = _classifier(cog=cog, message=as_message(fake=FakeMessage()))
+
+    async def classify() -> RouteClassification:
+        """One plain route call with an explicit fallback effort and tool set."""
+        return await classifier.classify(
+            reference_messages=_ROUTE_REFERENCE,
+            current_message=_ROUTE_CURRENT,
+            recall_candidates={},
+            server_memory_block=None,
+            fallback_effort="high",
+            available_tools=("web_search",),
+        )
+
+    assert await classify() == RouteClassification(decision="IMAGE", effort="low")
+    assert classifier.last_telemetry is not None
+    assert classifier.last_telemetry.fallback is False
+    assert warned == []
+
+    async def stall(**kwargs: object) -> object:
+        """Hangs far past the deadline the way a stalled backend does."""
+        del kwargs
+        await asyncio.sleep(10)
+        return None
+
+    monkeypatch.setattr(responses, "parse", stall)
+    assert await classify() == RouteClassification(
+        decision="QA", effort="high", select_tools=["web_search"]
+    )
+    assert classifier.last_telemetry is not None
+    assert classifier.last_telemetry.fallback is True
+    assert dispatched_model.get() is None
+    assert [fields["timeout_seconds"] for _, fields in warned] == [0.05]
 
 
 async def test_route_normalizes_and_logs_selected_tools_for_offered_subset(

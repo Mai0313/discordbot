@@ -5,6 +5,7 @@ Runs on the critical path from text-only message renders without attachment uplo
 
 import time
 from typing import Literal, cast
+import asyncio
 from collections.abc import Sequence
 
 from openai import APIError
@@ -19,6 +20,7 @@ from discordbot.typings.models import (
     RouteClassification,
     RecallRouteClassification,
 )
+from discordbot.typings.timeouts import TRIAGE_TIMEOUT_SECONDS
 from discordbot.utils.llm_errors import llm_status_code, is_retryable_llm_error
 from discordbot.cogs.gen_reply.recall import RecallCandidate, render_callable_users_block
 from discordbot.cogs.gen_reply.prompts import ROUTE_RECALL_SECTION, route_prompt
@@ -40,8 +42,8 @@ class TriageTelemetry(BaseModel):
     fallback: bool | None = Field(
         default=None,
         description=(
-            "True when triage fell back to default QA on empty, parse, or retryable API error, "
-            "False on normal triage."
+            "True when triage fell back to default QA on empty, parse, retryable API error, or "
+            "timeout, False on normal triage."
         ),
     )
     watch_video: bool = Field(
@@ -134,15 +136,16 @@ class RouteClassifier(BaseModel):
         triage_fallback = False
         try:
             with logfire.span("gen_reply route", message_id=self.message.id):
-                responses = await self.toolkit.openai_client.responses.parse(
-                    model=triage_model.name,
-                    instructions=instructions,
-                    input=cast("ResponseInputParam", message_list),
-                    text_format=text_format,
-                    reasoning=triage_model.reasoning,
-                    service_tier="auto",
-                    extra_headers={"x-litellm-end-user-id": self.message.author.name},
-                )
+                async with asyncio.timeout(delay=TRIAGE_TIMEOUT_SECONDS):
+                    responses = await self.toolkit.openai_client.responses.parse(
+                        model=triage_model.name,
+                        instructions=instructions,
+                        input=cast("ResponseInputParam", message_list),
+                        text_format=text_format,
+                        reasoning=triage_model.reasoning,
+                        service_tier="auto",
+                        extra_headers={"x-litellm-end-user-id": self.message.author.name},
+                    )
             route = responses.output_parsed
             if route is None:
                 # Refusals or empty outputs parse to None without raising.
@@ -168,6 +171,18 @@ class RouteClassifier(BaseModel):
                 "RouteClassification parse failed; defaulting to QA",
                 message_id=self.message.id,
                 model=triage_model.name,
+                _exc_info=exc,
+            )
+            route = RouteClassification(
+                decision="QA", effort=default_effort, select_tools=list(allowed_tools)
+            )
+        except TimeoutError as exc:
+            triage_fallback = True
+            logfire.warn(
+                "RouteClassification timed out; defaulting to QA",
+                message_id=self.message.id,
+                model=triage_model.name,
+                timeout_seconds=TRIAGE_TIMEOUT_SECONDS,
                 _exc_info=exc,
             )
             route = RouteClassification(
