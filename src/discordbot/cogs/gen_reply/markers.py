@@ -1,9 +1,9 @@
 """Inline reply markers for spoken segments, media generation, research, memory, schedules, and cooldowns.
 
 `<generate-voice>` strips only its tags and keeps inner text visible in the reply. Every other
-marker (`<generate-image>`, `<generate-music>`, `<generate-video>`, `<deep-research>`,
-`<write-memory>`, `<forget-memory>`, `<write-server-memory>`, `<set-schedule>`, `<stop-schedule>`,
-`<remove-schedule>`, and `<cooldown>`) is pulled in full from the visible reply. Tags are
+marker (`<voice-style>`, `<generate-image>`, `<generate-music>`, `<generate-video>`,
+`<deep-research>`, `<write-memory>`, `<forget-memory>`, `<write-server-memory>`, `<set-schedule>`,
+`<stop-schedule>`, `<remove-schedule>`, and `<cooldown>`) is pulled in full from the visible reply. Tags are
 hyphenated (or non-HTML) to avoid HTML, SVG, and SSML collisions.
 """
 
@@ -89,6 +89,7 @@ def _declare(name: str) -> _Marker:
 
 
 _VOICE = _declare(name="generate-voice")
+_VOICE_STYLE = _declare(name="voice-style")
 _IMAGE = _declare(name="generate-image")
 _MUSIC = _declare(name="generate-music")
 _VIDEO = _declare(name="generate-video")
@@ -112,6 +113,8 @@ MARKER_TAG_NAMES: Final[tuple[str, ...]] = (
 # Tag literals are the single source of truth shared by the prompt instructions and this parser.
 VOICE_OPEN = _VOICE.open
 VOICE_CLOSE = _VOICE.close
+VOICE_STYLE_OPEN = _VOICE_STYLE.open
+VOICE_STYLE_CLOSE = _VOICE_STYLE.close
 IMAGE_OPEN = _IMAGE.open
 IMAGE_CLOSE = _IMAGE.close
 MUSIC_OPEN = _MUSIC.open
@@ -228,6 +231,10 @@ class InlineMarkers(BaseModel):
     voice_requested: bool = Field(
         default=False, description="Whether the reply wrapped any segment in <generate-voice>."
     )
+    voice_style: str | None = Field(
+        default=None,
+        description="First <voice-style> delivery direction for the spoken clip, or None when absent.",
+    )
     image_prompts: list[str] = Field(
         default_factory=list,
         description=(
@@ -299,10 +306,11 @@ class InlineMarkers(BaseModel):
 def extract_inline_markers(text: str) -> InlineMarkers:
     """Returns `text` split into visible reply text and extracted inline marker payloads.
 
-    Pulled blocks (`<generate-image>`, `<generate-music>`, `<generate-video>`, `<deep-research>`,
-    `<cooldown>`, and the memory tags) are removed completely, including unclosed trailing opens.
-    Image prompts are capped at `MAX_INLINE_IMAGES`, memory notes at `MAX_MEMORY_NOTES` per kind,
-    and music, video, research, and cooldown keep only their first valid non-empty block.
+    Pulled blocks (`<voice-style>`, `<generate-image>`, `<generate-music>`, `<generate-video>`,
+    `<deep-research>`, `<cooldown>`, and the memory tags) are removed completely, including
+    unclosed trailing opens. Image prompts are capped at `MAX_INLINE_IMAGES`, memory notes at
+    `MAX_MEMORY_NOTES` per kind, and voice style, music, video, research, and cooldown keep only
+    their first valid non-empty block.
     `<generate-voice>` tags are stripped while leaving their inner text in place, and only
     complete voice blocks are concatenated into `voice_text`. Stray unpaired tags are scrubbed.
 
@@ -333,6 +341,7 @@ def extract_inline_markers(text: str) -> InlineMarkers:
         cleaned_text=cleaned,
         voice_text="\n".join(voice_segments),
         voice_requested=bool(voice_segments),
+        voice_style=next(iter(pulled[VOICE_STYLE_OPEN]), None),
         image_prompts=pulled[IMAGE_OPEN][:MAX_INLINE_IMAGES],
         image_requests=len(pulled[IMAGE_OPEN]),
         music_prompt=next(iter(pulled[MUSIC_OPEN]), None),

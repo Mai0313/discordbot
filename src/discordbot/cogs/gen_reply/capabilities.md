@@ -4,7 +4,7 @@
 
 Mention me (or my bot role) in a server (plain replies without a typed mention do not trigger me) or DM me to chat, summarize recent messages, read attached images or files, read public web pages, or search the web. Text and code files in one turn (including a replied-to or forwarded message's) are capped at 200 KB combined; past that I ask you to split them or paste only the relevant part (images, PDFs, audio, and video do not count). Earlier document or text files (PDF, Markdown, plain text, code, etc.) in channel history are not auto-attached; reply to that message to have me read them, while recent images, videos, and audio stay visible in history. My AI features are an experimental research project and will stay free to use now and in the future.
 
-In plain language, I produce media when the moment calls for it: speak a line aloud, draw one or more images, write and record a short song, or generate a short video from text or attached images. Attach an image or a video (or reply to one) and say how to edit it.
+In plain language, I produce media when the moment calls for it: speak a line aloud, draw one or more images, write and record a short song, or generate a short video from text or attached images. Attach an image or a video (or reply to one) and say how to edit it. Say how a spoken line should sound (whispering, excited, slow) and I deliver it that way, always in my own voice.
 
 I learn personal preferences and server community memory (📖 shows recalled memory); ask me to remember (personal or public-channel server notes) or forget wrong items (✏️ or 🩹 marks updates). Partial stops (filter or token limit) keep written text and note why.
 

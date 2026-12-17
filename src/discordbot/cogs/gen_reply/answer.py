@@ -57,6 +57,7 @@ from discordbot.cogs.gen_reply.markers import (
     VIDEO_OPEN,
     VOICE_OPEN,
     COOLDOWN_OPEN,
+    VOICE_STYLE_OPEN,
     SET_SCHEDULE_OPEN,
     WRITE_MEMORY_OPEN,
     DEEP_RESEARCH_OPEN,
@@ -935,6 +936,7 @@ class AnswerTurn(BaseModel):
             tag
             for tag, offered in (
                 (VOICE_OPEN, True),
+                (VOICE_STYLE_OPEN, True),
                 (IMAGE_OPEN, True),
                 (MUSIC_OPEN, music_enabled),
                 (VIDEO_OPEN, video_enabled),

@@ -604,6 +604,7 @@ def test_capabilities_doc_accounts_for_every_inline_marker() -> None:
     }
     assert declared == {
         "<generate-voice>",
+        "<voice-style>",
         "<generate-image>",
         "<generate-music>",
         "<generate-video>",

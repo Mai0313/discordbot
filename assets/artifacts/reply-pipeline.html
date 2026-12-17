@@ -825,6 +825,7 @@ footer.end{
       <thead><tr><th>標記</th><th>做什麼</th><th>內容留在畫面上？</th><th>走哪裡</th><th>限制</th></tr></thead>
       <tbody>
         <tr><td class="nowrap"><code>generate-voice</code></td><td>把包住的段落唸成語音</td><td><b>會留</b></td><td><span class="chip proxy">Proxy</span> TTS</td><td>多段會串成<strong>同一個</strong>音檔，所以模型只挑值得聽的句子標</td></tr>
+        <tr><td class="nowrap"><code>voice-style</code></td><td>指定這段語音怎麼講（語氣、情緒、速度）</td><td>整段刪掉</td><td><span class="chip proxy">Proxy</span> TTS</td><td>每則 1 個，只在使用者要求時才下；不描述年齡、性別，聲線固定</td></tr>
         <tr><td class="nowrap"><code>generate-image</code></td><td>生成圖片並附上</td><td>整段刪掉</td><td><span class="chip proxy">Proxy</span> 圖像模型</td><td>每則最多 9 張；使用者有傳圖時會變成編輯那些圖</td></tr>
         <tr><td class="nowrap"><code>generate-music</code></td><td>生成一段音樂</td><td>整段刪掉</td><td><span class="chip direct">直連</span> Lyria</td><td>每則 1 首，取第一個非空的</td></tr>
         <tr><td class="nowrap"><code>generate-video</code></td><td>生成一段短片</td><td>整段刪掉</td><td><span class="chip direct">直連</span> omni</td><td>每則 1 支；使用者傳的圖會當參考影格</td></tr>
