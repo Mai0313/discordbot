@@ -705,8 +705,8 @@ def format_active_restriction_lines(
 ) -> list[str]:
     """Formats sanitized active AI restriction lines for `Current Turn Context`.
 
-    Uses absolute `Asia/Taipei` ISO-8601 seconds timestamps, redacts cooldown reasons that
-    originated in another guild or DM, and omits internal audit metadata such as `comment` and
+    Uses absolute `Asia/Taipei` ISO-8601 seconds timestamps, redacts cooldown and AI auto-ban
+    reasons that originated in another guild or DM, and omits internal audit metadata such as `comment` and
     `model`.
 
     Args:
@@ -741,7 +741,10 @@ def format_active_restriction_lines(
                 status_text = (
                     f"temporarily banned from AI features ({source_label}, until {expires_taipei})"
                 )
-            include_reason = True
+            # Operator bans are global; an AI auto-ban's reason stays in the guild that earned it.
+            include_reason = restriction.source == "operator" or (
+                restriction.guild_id is not None and restriction.guild_id == guild_id
+            )
         else:
             if restriction.expires_at is not None:
                 expires_taipei = restriction.expires_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(

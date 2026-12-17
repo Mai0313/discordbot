@@ -16,7 +16,11 @@ from openai.types.responses.response_input_file_param import ResponseInputFilePa
 from openai.types.responses.response_input_text_param import ResponseInputTextParam
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
-from discordbot.utils.ai_ban import get_active_restriction, record_user_restriction
+from discordbot.utils.ai_ban import (
+    get_active_restriction,
+    list_user_restrictions,
+    record_user_restriction,
+)
 from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import (
     ModelSettings,
@@ -79,6 +83,8 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
     from openai.types.responses import ResponseStreamEvent
     from openai.types.responses.response_input_param import ResponseInputParam
+
+    from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
 
 
 def test_render_turn_context_block_carries_time_location_and_trailing_gap() -> None:
@@ -1095,6 +1101,151 @@ async def test_cooldown_marker_persists_on_qa_turn() -> None:
     assert active.reason == "repeated spam"
     assert active.reply_message_id == msg.replies[0].id
     assert await get_active_restriction(user_id=50) is None
+
+
+async def _seed_prior_ai_cooldowns(user_id: int, hours_ago: list[float]) -> None:
+    """Seeds expired model-triggered cooldowns for `user_id` created `hours_ago` before now."""
+    now = datetime.now(tz=UTC)
+    for hours in hours_ago:
+        created = now - timedelta(hours=hours)
+        await record_user_restriction(
+            target_user_id=user_id,
+            kind="cooldown",
+            source="ai",
+            reason="earlier",
+            expires_at=created + timedelta(seconds=600),
+            created_at=created,
+        )
+
+
+async def _run_cooldown_turn(cog: ReplyGeneratorCogs, user_id: int) -> str:
+    """Runs one QA turn whose answer cools down its own speaker and returns the reply text."""
+    msg = FakeMessage(content="<@999> 刷屏", author=FakeAuthor(user_id=user_id))
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="下去冷靜冷靜<cooldown>跳針</cooldown>"),
+            _completed_event(input_tokens=10, output_tokens=5),
+        ]
+    ]
+    await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+        system_prompt="SYS", context=ReplyContext(scoped_user_ids=frozenset({user_id}))
+    )
+    return msg.replies[0].content or ""
+
+
+@pytest.mark.usefixtures("no_memory_review")
+@pytest.mark.parametrize(
+    ("hours_ago", "expected_seconds", "expected_note"),
+    [
+        ([], 600, "-# 🧊 已套用 AI 冷靜 10 分\n"),
+        ([20.0], 600, "-# 🧊 已套用 AI 冷靜 10 分（7 天內第 2 次）\n"),
+        ([100.0, 20.0], 3600, "-# 🧊 已套用 AI 冷靜 1 小時（7 天內第 3 次，累犯加重）\n"),
+        ([150.0, 100.0, 20.0], 86400, "-# 🧊 已套用 AI 冷靜 1 天（7 天內第 4 次，累犯加重）\n"),
+        # Outside the 7-day window: counts as a first strike again.
+        ([169.0, 200.0], 600, "-# 🧊 已套用 AI 冷靜 10 分\n"),
+    ],
+    ids=["first", "second", "third_escalated", "fourth_capped", "outside_window"],
+)
+async def test_cooldown_marker_escalates_by_strikes_in_window_and_notes_it(
+    hours_ago: list[float], expected_seconds: int, expected_note: str
+) -> None:
+    """The ladder step follows prior AI cooldowns in the window, and the footer says so."""
+    cog = _cog()
+    cog.config = _config_stub(
+        cooldown_enabled=True,
+        cooldown_seconds=600,
+        cooldown_escalation_window_hours=168,
+        cooldown_escalation_seconds=[600, 600, 3600, 86400],
+        cooldown_auto_ban_window_hours=720,
+        cooldown_auto_ban_strikes=5,
+    )
+    await _seed_prior_ai_cooldowns(user_id=61, hours_ago=hours_ago)
+
+    content = await _run_cooldown_turn(cog=cog, user_id=61)
+
+    active = await get_active_restriction(user_id=61)
+    assert active is not None
+    assert active.kind == "cooldown"
+    assert active.expires_at is not None
+    assert (active.expires_at - active.created_at).total_seconds() == expected_seconds
+    assert expected_note in content
+    assert content.index("下去冷靜冷靜") < content.index("-# 🧊") < content.index("\n\n-# ")
+
+
+@pytest.mark.usefixtures("no_memory_review")
+@pytest.mark.parametrize(("window_hours", "ladder"), [(0, [600, 600, 3600, 86400]), (168, [])])
+async def test_cooldown_marker_uses_fixed_duration_when_escalation_disabled(
+    window_hours: int, ladder: list[int]
+) -> None:
+    """A zero window or an empty ladder applies `cooldown_seconds` as a first strike."""
+    cog = _cog()
+    cog.config = _config_stub(
+        cooldown_enabled=True,
+        cooldown_seconds=120,
+        cooldown_escalation_window_hours=window_hours,
+        cooldown_escalation_seconds=ladder,
+        cooldown_auto_ban_strikes=0,
+    )
+    await _seed_prior_ai_cooldowns(user_id=62, hours_ago=[1.0, 2.0, 3.0])
+
+    content = await _run_cooldown_turn(cog=cog, user_id=62)
+
+    active = await get_active_restriction(user_id=62)
+    assert active is not None
+    assert active.expires_at is not None
+    assert (active.expires_at - active.created_at).total_seconds() == 120
+    assert "-# 🧊 已套用 AI 冷靜 2 分\n" in content
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_cooldown_marker_auto_bans_on_fifth_strike_in_thirty_days() -> None:
+    """The fifth AI cooldown within 30 days becomes a permanent `ai` ban with a ⛔ footer."""
+    cog = _cog()
+    cog.config = _config_stub(
+        cooldown_enabled=True,
+        cooldown_escalation_window_hours=168,
+        cooldown_escalation_seconds=[600, 600, 3600, 86400],
+        cooldown_auto_ban_window_hours=720,
+        cooldown_auto_ban_strikes=5,
+    )
+    # Only one prior strike sits inside the 7-day window, but all four sit inside 30 days.
+    await _seed_prior_ai_cooldowns(user_id=63, hours_ago=[600.0, 400.0, 200.0, 20.0])
+
+    content = await _run_cooldown_turn(cog=cog, user_id=63)
+
+    active = await get_active_restriction(user_id=63)
+    assert active is not None
+    assert active.kind == "ban"
+    assert active.source == "ai"
+    assert active.expires_at is None
+    assert active.reason == "跳針"
+    assert "-# ⛔ 已達累犯上限（30 天內第 5 次），永久禁用 AI 功能\n" in content
+    assert "🧊" not in content
+    rows = await list_user_restrictions(include_inactive=True)
+    assert sum(1 for row in rows if row.target_user_id == 63 and row.kind == "cooldown") == 4
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_cooldown_marker_caps_at_last_step_when_auto_ban_disabled() -> None:
+    """With auto-ban off, strikes past the ladder stay on its last step."""
+    cog = _cog()
+    cog.config = _config_stub(
+        cooldown_enabled=True,
+        cooldown_escalation_window_hours=168,
+        cooldown_escalation_seconds=[600, 600, 3600, 86400],
+        cooldown_auto_ban_window_hours=720,
+        cooldown_auto_ban_strikes=0,
+    )
+    await _seed_prior_ai_cooldowns(user_id=64, hours_ago=[50.0, 40.0, 30.0, 20.0, 10.0])
+
+    content = await _run_cooldown_turn(cog=cog, user_id=64)
+
+    active = await get_active_restriction(user_id=64)
+    assert active is not None
+    assert active.kind == "cooldown"
+    assert active.expires_at is not None
+    assert (active.expires_at - active.created_at).total_seconds() == 86400
+    assert "（7 天內第 6 次，累犯加重）" in content
 
 
 @pytest.mark.usefixtures("no_memory_review")

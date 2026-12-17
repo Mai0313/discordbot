@@ -332,6 +332,8 @@ class ResponseStreamer(BaseModel):
     _memory_note: str = PrivateAttr(default="")
     # Active schedule status footnote on reply, replaced in place and stripped from returned text.
     _schedule_note: str = PrivateAttr(default="")
+    # Active AI cooldown/auto-ban footnote on reply, stripped from returned text like _schedule_note.
+    _cooldown_note: str = PrivateAttr(default="")
     # Active inline-media failure notice lines, stripped from returned text like _memory_note.
     _hint_line: str = PrivateAttr(default="")
     # True if reply was deleted mid-stream, suppressing inline-media attachment and notices.
@@ -745,14 +747,16 @@ class ResponseStreamer(BaseModel):
         hosted_block: str | None = None,
         hint_line: str | None = None,
         schedule_note: str | None = None,
+        cooldown_note: str | None = None,
         memory_note: str | None = None,
         include_added_lines: bool = True,
         include_footer: bool = True,
     ) -> str:
-        """Renders reply text from `_body_text`, hosted links, hint, schedule/memory notes, and footer."""
+        """Renders reply text from `_body_text`, hosted links, hint, schedule/cooldown/memory notes, and footer."""
         hosted = self._hosted_block if hosted_block is None else hosted_block
         hint = self._hint_line if hint_line is None else hint_line
         schedule = self._schedule_note if schedule_note is None else schedule_note
+        cooldown = self._cooldown_note if cooldown_note is None else cooldown_note
         memory = self._memory_note if memory_note is None else memory_note
         text = self._body_text
         if hosted:
@@ -762,6 +766,8 @@ class ResponseStreamer(BaseModel):
                 text = f"{text}\n{hint}"
             if schedule:
                 text = f"{text}\n{schedule}"
+            if cooldown:
+                text = f"{text}\n{cooldown}"
             if memory:
                 text = f"{text}\n{memory}"
         if include_footer:
@@ -769,7 +775,7 @@ class ResponseStreamer(BaseModel):
         return text
 
     def final_answer_text(self) -> str:
-        """Returns the finalized reply text with memory, schedule, and media failure notes stripped."""
+        """Returns the finalized reply text with memory, schedule, cooldown, and media notes stripped."""
         return self._render_reply_content(include_added_lines=False)
 
     def _wants_pending_memory_note(self, footer_chars: int) -> bool:
@@ -836,6 +842,27 @@ class ResponseStreamer(BaseModel):
         ):
             return
         self._schedule_note = line
+
+    async def set_cooldown_note(self, line: str) -> None:
+        """Writes the AI restriction status line on `reply` between the schedule and memory notes.
+
+        No-ops when `reply` is absent, `line` matches the current note, or adding it would exceed
+        `DISCORD_MESSAGE_LIMIT`.
+
+        Args:
+            line (str): Formatted subtext line, prefixed with `-# 🧊 ` (cooldown) or `-# ⛔ ` (auto-ban).
+        """
+        if self.reply is None or not self._usage_footer or line == self._cooldown_note:
+            return
+        updated = self._render_reply_content(cooldown_note=line)
+        if len(updated) > DISCORD_MESSAGE_LIMIT:
+            return
+        if await self._edit_reply_text(
+            reply=self.reply,
+            content=updated,
+            failure="Failed to write the cooldown note onto the reply",
+        ):
+            self._cooldown_note = line
 
     async def _edit_reply_text(self, reply: Message, content: str, failure: str) -> bool:
         """Edits `reply` to `content` best-effort, updating `stored_content` if it lands."""
@@ -940,6 +967,7 @@ class ResponseStreamer(BaseModel):
         self._usage_footer = ""
         self._memory_note = ""
         self._schedule_note = ""
+        self._cooldown_note = ""
         self._hint_line = ""
         self._answer_seconds = 0.0
 

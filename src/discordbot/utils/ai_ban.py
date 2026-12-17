@@ -14,12 +14,12 @@ from typing import Any, Final, Literal, cast
 from datetime import UTC, datetime, timedelta
 from contextlib import suppress
 from collections import deque
-from collections.abc import Collection
+from collections.abc import Sequence, Collection
 
 import logfire
 from nextcord import User, Object, Interaction, AllowedMentions
 from pydantic import Field, BaseModel, PrivateAttr
-from sqlalchemy import Case, Text, Index, Integer, DateTime, or_, and_, case, select
+from sqlalchemy import Case, Text, Index, Integer, DateTime, or_, and_, case, func, select
 from nextcord.ext import commands
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 
@@ -256,9 +256,62 @@ def format_remaining_cooldown(seconds: float) -> str:
     if total < 3600:
         minutes, secs = divmod(total, 60)
         return f"{minutes} 分 {secs} 秒" if secs else f"{minutes} 分"
-    hours, rem = divmod(total, 3600)
-    minutes = rem // 60
-    return f"{hours} 小時 {minutes} 分" if minutes else f"{hours} 小時"
+    if total < 86400:
+        hours, rem = divmod(total, 3600)
+        minutes = rem // 60
+        return f"{hours} 小時 {minutes} 分" if minutes else f"{hours} 小時"
+    days, rem = divmod(total, 86400)
+    hours = rem // 3600
+    return f"{days} 天 {hours} 小時" if hours else f"{days} 天"
+
+
+def resolve_ai_cooldown_seconds(
+    prior_count: int, ladder: Sequence[int], window_hours: int, base_seconds: int
+) -> int:
+    """Returns the duration of the next model-triggered AI cooldown.
+
+    Args:
+        prior_count (int): Unrevoked AI cooldowns the target already received within the window.
+        ladder (Sequence[int]): Durations by strike; the last entry caps every later strike.
+        window_hours (int): Rolling escalation window in hours.
+        base_seconds (int): Fixed duration used when `window_hours` is 0 or `ladder` is empty.
+    """
+    if window_hours <= 0 or not ladder:
+        return base_seconds
+    return ladder[min(prior_count, len(ladder) - 1)]
+
+
+async def count_recent_ai_cooldowns(user_id: int, window_hours: int, now: datetime) -> int:
+    """Counts unrevoked model-triggered cooldowns `user_id` received within the rolling window.
+
+    Cooldowns created at or before the user's latest ban revocation are skipped, so an operator
+    pardon wipes the slate.
+
+    Args:
+        user_id (int): Discord user ID targeted by the cooldowns.
+        window_hours (int): Rolling window in hours ending at `now`.
+        now (datetime): End of the window (normalized to UTC).
+    """
+    since = _as_utc(dt=now) - timedelta(hours=window_hours)
+    pardoned_at = (
+        select(func.max(UserRestrictionRow.revoked_at))
+        .where(
+            UserRestrictionRow.target_user_id == user_id,
+            UserRestrictionRow.kind == "ban",
+            UserRestrictionRow.revoked_at.is_not(None),
+        )
+        .scalar_subquery()
+    )
+    stmt = select(func.count()).where(
+        UserRestrictionRow.target_user_id == user_id,
+        UserRestrictionRow.kind == "cooldown",
+        UserRestrictionRow.source == "ai",
+        UserRestrictionRow.revoked_at.is_(None),
+        UserRestrictionRow.created_at >= since,
+        or_(pardoned_at.is_(None), UserRestrictionRow.created_at > pardoned_at),
+    )
+    async with open_reply_session() as session:
+        return int((await session.execute(statement=stmt)).scalar_one())
 
 
 def render_restriction_notice(

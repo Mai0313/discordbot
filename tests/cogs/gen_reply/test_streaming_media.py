@@ -1275,3 +1275,21 @@ async def test_failure_subtext_survives_memory_and_schedule_notes_and_footer_str
     assert content.index("-# ✏️ 記下了 喜歡黑貓") < content.index("\n\n-# ")
     assert USAGE_FOOTER_RE.sub("", content) == f"這是你要的圖\n-# {IMAGE_FAILURE_NOTICE}"
     assert IMAGE_FAILURE_NOTICE not in result
+
+
+async def test_cooldown_note_sits_between_schedule_and_memory_notes_and_is_stripped() -> None:
+    """The 🧊 cooldown line lands below the schedule note, above the memory note, never in the result."""
+    message = FakeMessage()
+    streamer = _streamer(
+        message=message, image_generator=cast("ImageGenerator", _FakeImageGenerator(image=None))
+    )
+
+    await _stream(streamer=streamer, responses=_stream_events_from(events=_image_marker_events()))
+    await streamer.set_memory_note(line="-# ✏️ 記下了 喜歡黑貓")
+    await streamer.set_cooldown_note(line="-# 🧊 已套用 AI 冷靜 10 分")
+    await streamer.set_schedule_note(line="-# ⏰ 已建立排程 #1")
+
+    content = message.replies[0].content or ""
+    assert content.index("-# ⏰ 已建立排程 #1") < content.index("-# 🧊 已套用 AI 冷靜 10 分")
+    assert content.index("-# 🧊 已套用 AI 冷靜 10 分") < content.index("-# ✏️ 記下了 喜歡黑貓")
+    assert "🧊" not in streamer.final_answer_text()

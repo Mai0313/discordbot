@@ -19,8 +19,12 @@ DEFAULT_TEMP_BANNED_USER_NOTICE: Final[str] = (
     "好了啦下去 你已被暫時禁用 AI 功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
 )
 DEFAULT_COOLDOWN_SECONDS: Final[int] = 600
+DEFAULT_COOLDOWN_ESCALATION_WINDOW_HOURS: Final[int] = 720
+DEFAULT_COOLDOWN_ESCALATION_SECONDS: Final[tuple[int, ...]] = (600, 86400)
+DEFAULT_COOLDOWN_AUTO_BAN_WINDOW_HOURS: Final[int] = 720
+DEFAULT_COOLDOWN_AUTO_BAN_STRIKES: Final[int] = 3
 DEFAULT_COOLDOWN_NOTICE: Final[str] = (
-    "下去冷靜冷靜 六百秒還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+    "下去冷靜冷靜 冷靜時間還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
 )
 
 _cached_bot_config: "BotConfig | None" = None
@@ -297,6 +301,20 @@ def validate_positive_int(value: object) -> int:
     return value
 
 
+def validate_non_negative_int(value: object) -> int:
+    """Rejects booleans, floats, strings, and negative integers."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("must be a non-negative integer")
+    return value
+
+
+def validate_positive_int_list(value: object) -> list[int]:
+    """Rejects non-lists and any item that is not a positive integer (booleans included)."""
+    if not isinstance(value, list | tuple):
+        raise ValueError("must be a list of positive integers")
+    return [validate_positive_int(value=item) for item in value]
+
+
 class ReplyGlobalConfig(BaseModel):
     """Operator-only AI reply switches loaded from `[global.reply]`."""
 
@@ -343,8 +361,47 @@ class ReplyGlobalConfig(BaseModel):
     cooldown_seconds: int = Field(
         default=DEFAULT_COOLDOWN_SECONDS,
         ge=1,
-        description="Fixed duration in seconds of a model-triggered temporary AI cooldown.",
+        description=(
+            "Duration in seconds of a button-spam cooldown, and of a model-triggered temporary AI "
+            "cooldown when escalation is disabled."
+        ),
         examples=[600],
+    )
+    cooldown_escalation_window_hours: int = Field(
+        default=DEFAULT_COOLDOWN_ESCALATION_WINDOW_HOURS,
+        ge=0,
+        description=(
+            "Rolling window in hours over which prior model-triggered AI cooldowns count toward "
+            "escalation; `0` disables escalation."
+        ),
+        examples=[720],
+    )
+    cooldown_escalation_seconds: list[int] = Field(
+        default_factory=lambda: list(DEFAULT_COOLDOWN_ESCALATION_SECONDS),
+        description=(
+            "Model-triggered AI cooldown durations in seconds by strike within the window (index "
+            "0 is the first strike, the last entry caps every later one); empty disables "
+            "escalation."
+        ),
+        examples=[[600, 86400]],
+    )
+    cooldown_auto_ban_window_hours: int = Field(
+        default=DEFAULT_COOLDOWN_AUTO_BAN_WINDOW_HOURS,
+        ge=0,
+        description=(
+            "Rolling window in hours over which prior model-triggered AI cooldowns count toward an "
+            "automatic permanent ban; `0` disables auto-ban."
+        ),
+        examples=[720],
+    )
+    cooldown_auto_ban_strikes: int = Field(
+        default=DEFAULT_COOLDOWN_AUTO_BAN_STRIKES,
+        ge=0,
+        description=(
+            "Model-triggered AI cooldown strike within the auto-ban window that becomes a permanent "
+            "ban instead; `0` disables auto-ban."
+        ),
+        examples=[3],
     )
     cooldown_notice: str = Field(
         default=DEFAULT_COOLDOWN_NOTICE,
@@ -374,6 +431,23 @@ class ReplyGlobalConfig(BaseModel):
     def _validate_cooldown_seconds(cls, value: object) -> int:
         """Rejects booleans and non-positive integers for `cooldown_seconds`."""
         return validate_positive_int(value=value)
+
+    @field_validator(
+        "cooldown_escalation_window_hours",
+        "cooldown_auto_ban_window_hours",
+        "cooldown_auto_ban_strikes",
+        mode="before",
+    )
+    @classmethod
+    def _validate_non_negative_cooldown_counts(cls, value: object) -> int:
+        """Rejects booleans and negative integers for escalation and auto-ban counts."""
+        return validate_non_negative_int(value=value)
+
+    @field_validator("cooldown_escalation_seconds", mode="before")
+    @classmethod
+    def _validate_cooldown_escalation_seconds(cls, value: object) -> list[int]:
+        """Rejects booleans and non-positive integers in `cooldown_escalation_seconds`."""
+        return validate_positive_int_list(value=value)
 
     @field_validator("banned_user_notice", "temp_banned_user_notice", "cooldown_notice")
     @classmethod
