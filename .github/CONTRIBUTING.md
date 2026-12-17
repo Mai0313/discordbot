@@ -194,6 +194,8 @@ docker compose pull bot && docker compose up -d bot
 
 The image's `org.opencontainers.image.revision` label names the commit it was built from, so `docker inspect` on the running container shows what is deployed.
 
+When a merge renames or removes a `config.toml` key, migrate `./data/config.toml` before `up -d`: the new image refuses a key it no longer knows, and the bot then restarts in a loop with the error only in `docker compose logs bot`.
+
 Startup upgrades `cleanup.db` from `cli.py` and each loaded cog's own databases (`economy`, `games`, `reply`, `settings`) from its `setup()` (with `migrations/env.py` loading only the active section's metadata lazily), while `log_msg` still only creates `messages.db`. When a merge adds a `messages.db` revision, the bot keeps running with message logging off until it is applied by hand. Stop the bot, back up the file (the backup reads through the WAL, so nothing committed is lost), and run the revision from the new image; batch mode rebuilds the table, so it needs free disk about the size of the file:
 
 ```bash
