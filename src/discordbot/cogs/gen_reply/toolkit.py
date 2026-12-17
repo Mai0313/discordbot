@@ -65,8 +65,8 @@ class ReplyToolkit(BaseModel):
     config: LLMConfig = Field(
         ...,
         description=(
-            "Runtime LLM config supplying the direct provider API keys (Google AI Studio, "
-            "Anthropic) and the Files API kill-switch."
+            "Runtime LLM config supplying the proxy endpoint and key for the TTS client, the "
+            "direct provider API keys (Google AI Studio, Anthropic) and the Files API kill-switch."
         ),
     )
     _memory_writer: MemoryWriterAI | None = PrivateAttr(default=None)
@@ -126,9 +126,13 @@ class ReplyToolkit(BaseModel):
     @cached_property
     def voice_generator(self) -> VoiceGenerator:
         """Returns the text-to-speech generator for spoken QA replies."""
-        return VoiceGenerator(
-            client=self.openai_client, model_name=self.runtime_models.tts_model.name
+        # The proxy serves Interactions at its root, so an OpenAI-style `/v1` suffix is dropped.
+        proxy_root = self.config.base_url.rstrip("/").removesuffix("/v1")
+        client = genai.Client(
+            api_key=self.config.api_key,
+            http_options=HttpOptions(base_url=proxy_root, api_version="v1beta"),
         )
+        return VoiceGenerator(client=client, model_name=self.runtime_models.tts_model.name)
 
     @cached_property
     def image_generator(self) -> ImageGenerator:

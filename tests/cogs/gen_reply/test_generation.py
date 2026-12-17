@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+import base64
 from typing import TYPE_CHECKING, Any, cast
 import asyncio
 
-import httpx2
-from openai import APITimeoutError
 import pytest
 from google.genai.types import FileState
 
@@ -119,87 +118,98 @@ async def test_video_generator_drops_clip_on_provider_error() -> None:
     assert await generator.generate(user_prompt="a wave at sunset") is None
 
 
-class _FakeSpeechResponse:
-    """Async binary-response stand-in exposing aread() like the OpenAI speech result."""
+class _FakeTtsInteractions:
+    """Records interactions.create calls and returns WAV audio or raises a preset error."""
 
-    def __init__(self, data: bytes) -> None:
-        """Stores the audio bytes to return from aread()."""
-        self._data = data
-
-    async def aread(self) -> bytes:
-        """Returns the preset audio bytes."""
-        return self._data
-
-
-class _FakeSpeech:
-    """Records audio.speech.create calls and returns or raises a preset result."""
-
-    def __init__(self, data: bytes = b"RIFFwav", error: Exception | None = None) -> None:
-        """Stores the bytes to return and an optional error to raise."""
-        self.data = data
+    def __init__(self, audio: bytes = b"RIFFwav", error: Exception | None = None) -> None:
+        """Stores the audio to return and an optional error to raise."""
+        self.audio = audio
         self.error = error
         self.calls: list[dict[str, Any]] = []
 
-    async def create(self, **kwargs: object) -> _FakeSpeechResponse:
-        """Records the call and returns the preset response or raises the preset error."""
+    async def create(self, **kwargs: object) -> SimpleNamespace:
+        """Records the call and returns the preset interaction or raises the preset error."""
         self.calls.append(kwargs)
         if self.error is not None:
             raise self.error
-        return _FakeSpeechResponse(self.data)
+        data = base64.b64encode(self.audio).decode()
+        return SimpleNamespace(output_audio=SimpleNamespace(data=data, mime_type="audio/wav"))
 
 
-def _fake_audio_client(speech: _FakeSpeech) -> SimpleNamespace:
-    """A minimal AsyncOpenAI stand-in exposing client.audio.speech.create."""
-    return SimpleNamespace(audio=SimpleNamespace(speech=speech))
+def _voice_generator(interactions: _FakeTtsInteractions) -> VoiceGenerator:
+    """Builds a `VoiceGenerator` over a fake Gemini client serving `interactions`."""
+    return VoiceGenerator(
+        client=FakeGeminiClient(interactions=interactions), model_name="tts-test"
+    )
 
 
-async def test_voice_generator_prepends_style_and_returns_bytes() -> None:
-    """A normal reply renders to bytes with the style directive prepended to the input."""
-    speech = _FakeSpeech(data=b"RIFFwav")
-    synth = VoiceGenerator(client=_fake_audio_client(speech=speech), model_name="tts-test")
+async def test_voice_generator_speaks_text_verbatim() -> None:
+    """Without a style the transcript is sent alone, so nothing but the reply is spoken."""
+    interactions = _FakeTtsInteractions()
 
-    clip = await synth.generate(text="閉嘴", end_user_id="tester")
+    clip = await _voice_generator(interactions=interactions).generate(
+        text=" 閉嘴 ", end_user_id="tester"
+    )
 
     assert clip.outcome == "ok"
     assert clip.audio == b"RIFFwav"
-    assert speech.calls[0]["input"].endswith("閉嘴")
-    assert speech.calls[0]["input"] != "閉嘴"
+    call = interactions.calls[0]
+    assert call["input"] == [{"type": "text", "text": "閉嘴"}]
     # The generator holds no model of its own; the name it is handed is the one dispatched.
-    assert speech.calls[0]["model"] == "tts-test"
-    # response_format is intentionally never sent (the proxy 500s on it).
-    assert "response_format" not in speech.calls[0]
+    assert call["model"] == "tts-test"
+    assert call["extra_headers"] == {"x-litellm-end-user-id": "tester"}
+
+
+async def test_voice_generator_sends_style_beside_the_transcript() -> None:
+    """A style rides as a speech annotation, never inside the spoken text."""
+    interactions = _FakeTtsInteractions()
+
+    await _voice_generator(interactions=interactions).generate(
+        text="晚安", end_user_id="tester", style="whispering, slow and sleepy"
+    )
+
+    content = interactions.calls[0]["input"][0]
+    assert content["text"] == "晚安"
+    assert content["annotations"] == [
+        {"type": "speech_metadata", "style": "whispering, slow and sleepy"}
+    ]
 
 
 async def test_voice_generator_swallows_provider_errors() -> None:
     """A provider error reports ERROR with no audio so the reply stays text-only."""
-    speech = _FakeSpeech(error=RuntimeError("boom"))
-    synth = VoiceGenerator(client=_fake_audio_client(speech=speech), model_name="tts-test")
+    interactions = _FakeTtsInteractions(error=RuntimeError("boom"))
 
-    clip = await synth.generate(text="嗆你", end_user_id="tester")
+    clip = await _voice_generator(interactions=interactions).generate(
+        text="嗆你", end_user_id="tester"
+    )
 
     assert clip.audio is None
     assert clip.outcome == "error"
 
 
-async def test_voice_generator_reports_timeout() -> None:
-    """A request timeout is reported as TIMEOUT so the caller can hint distinctly."""
-    speech = _FakeSpeech(error=APITimeoutError(request=httpx2.Request("POST", "http://proxy")))
-    synth = VoiceGenerator(client=_fake_audio_client(speech=speech), model_name="tts-test")
+async def test_voice_generator_reports_missing_audio_as_error() -> None:
+    """An interaction that comes back with empty audio reports ERROR rather than an empty clip."""
+    interactions = _FakeTtsInteractions(audio=b"")
 
-    clip = await synth.generate(text="嗆你", end_user_id="tester")
+    clip = await _voice_generator(interactions=interactions).generate(
+        text="嗆你", end_user_id="tester"
+    )
 
     assert clip.audio is None
-    assert clip.outcome == "timeout"
+    assert clip.outcome == "error"
 
 
 async def test_voice_generator_gives_up_at_its_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     """A synthesis call that outlasts the bound is given up on, whatever the SDK does inside it."""
-    speech = _FakeSpeech(data=b"RIFFwav")
-    monkeypatch.setattr(target=speech, name="create", value=_stalled(call=speech.create))
+    interactions = _FakeTtsInteractions()
+    monkeypatch.setattr(
+        target=interactions, name="create", value=_stalled(call=interactions.create)
+    )
     monkeypatch.setattr("discordbot.cogs.gen_reply.generation.VOICE_TIMEOUT_SECONDS", 0.01)
-    synth = VoiceGenerator(client=_fake_audio_client(speech=speech), model_name="tts-test")
 
-    clip = await synth.generate(text="嗆你", end_user_id="tester")
+    clip = await _voice_generator(interactions=interactions).generate(
+        text="嗆你", end_user_id="tester"
+    )
 
     assert clip.audio is None
     assert clip.outcome == "timeout"
@@ -207,14 +217,15 @@ async def test_voice_generator_gives_up_at_its_bound(monkeypatch: pytest.MonkeyP
 
 async def test_voice_generator_reports_blank_text_as_empty() -> None:
     """Text that is blank after stripping is reported as EMPTY without a provider call."""
-    speech = _FakeSpeech(data=b"RIFFwav")
-    synth = VoiceGenerator(client=_fake_audio_client(speech=speech), model_name="tts-test")
+    interactions = _FakeTtsInteractions()
 
-    clip = await synth.generate(text=" \n ", end_user_id="tester")
+    clip = await _voice_generator(interactions=interactions).generate(
+        text=" \n ", end_user_id="tester"
+    )
 
     assert clip.audio is None
     assert clip.outcome == "empty"
-    assert speech.calls == []
+    assert interactions.calls == []
 
 
 # ---- prompt director (PromptGenerator) ----

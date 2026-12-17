@@ -169,9 +169,14 @@ async def test_the_answer_is_told_where_its_turn_happens(guild_id: int | None) -
 async def test_answer_passes_inline_generators_for_configured_backends(
     monkeypatch: pytest.MonkeyPatch, has_key: bool
 ) -> None:
-    """Voice and image generators always ride QA; music and video require `gemini_api_key`."""
+    """Image always rides QA; voice requires the proxy key, music and video `gemini_api_key`."""
     cog = _cog()
-    cog.config = _config_stub(gemini_api_key="test-key" if has_key else "")
+    cog.config = _config_stub(
+        api_key="proxy-key" if has_key else "", gemini_api_key="test-key" if has_key else ""
+    )
+    cog.toolkit.__dict__["voice_generator"] = VoiceGenerator(
+        client=FakeGeminiClient(), model_name="tts-test"
+    )
     built = _install_streamer(monkeypatch=monkeypatch)
     logged = capture_logs(monkeypatch=monkeypatch, level="info")
 
@@ -180,7 +185,7 @@ async def test_answer_passes_inline_generators_for_configured_backends(
         system_prompt="SYS", context=ReplyContext(), allow_research=True
     )
 
-    assert isinstance(built[0]["voice_generator"], VoiceGenerator)
+    assert isinstance(built[0]["voice_generator"], VoiceGenerator) is has_key
     assert isinstance(built[0]["image_generator"], ImageGenerator)
     assert (built[0]["music_generator"] is not None) is has_key
     assert (built[0]["video_generator"] is not None) is has_key

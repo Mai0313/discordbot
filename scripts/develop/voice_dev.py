@@ -6,8 +6,9 @@ The clip is saved to ./data/speech.wav.
 import asyncio
 from pathlib import Path
 
-from openai import AsyncOpenAI
+from google import genai
 import logfire
+from google.genai.types import HttpOptions
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.models import RuntimeModelCatalog
@@ -26,7 +27,12 @@ def gen_speech(text: str) -> None:
         RuntimeError: Synthesis produced no clip; the message names why.
     """
     generator = VoiceGenerator(
-        client=AsyncOpenAI(base_url=config.base_url, api_key=config.api_key),
+        client=genai.Client(
+            api_key=config.api_key,
+            http_options=HttpOptions(
+                base_url=config.base_url.rstrip("/").removesuffix("/v1"), api_version="v1beta"
+            ),
+        ),
         model_name=RuntimeModelCatalog().tts_model.name,
     )
     clip = asyncio.run(main=generator.generate(text=text, end_user_id="voice_dev"))

@@ -986,7 +986,8 @@ class AnswerTurn(BaseModel):
             int | None: Discord message id of the final landed reply chunk, or None if not sent.
         """
         toolkit = self.toolkit
-        voice_generator = toolkit.voice_generator
+        # The TTS client refuses an empty key at construction, unlike the lazy proxy client.
+        voice_generator = toolkit.voice_generator if self.config.api_key else None
         image_generator = toolkit.image_generator
         music_generator = toolkit.music_generator if self.config.gemini_key_configured else None
         video_generator = toolkit.video_generator if self.config.gemini_key_configured else None

@@ -582,7 +582,7 @@ footer.end{
       <div class="node px">
         <span class="nlabel">主要路徑</span>
         <span class="ntitle">OpenAI SDK → LiteLLM Proxy</span>
-        <span class="nbody">分類、答案串流、圖片生成、TTS、提示詞導演、記憶寫入、研究討論串標題。全部都是 Responses API（或 <code>images</code> / <code>audio.speech</code> 端點）。每個請求都帶 <code>x-litellm-end-user-id</code>，所以成本可以歸到人頭上。</span>
+        <span class="nbody">分類、答案串流、圖片生成、TTS、提示詞導演、記憶寫入、研究討論串標題。全部都是 Responses API（或 <code>images</code> 端點）；TTS 例外，用 google-genai 打 proxy 的 Interactions 端點，因為只有那裡能把說話風格和逐字稿分開送。每個請求都帶 <code>x-litellm-end-user-id</code>，所以成本可以歸到人頭上。</span>
       </div>
       <div class="node dx">
         <span class="nlabel">例外清單</span>
@@ -1123,7 +1123,7 @@ footer.end{
         <tr><td><b>QA 答案（看 YouTube）</b></td><td class="mut">四道閘全過</td><td><span class="chip direct">直連</span></td><td class="m">google-genai · Interactions stream</td><td class="m">同上</td></tr>
         <tr><td><b>提示詞導演</b></td><td class="mut">IMAGE / VIDEO 生成前（編輯影片時跳過）</td><td><span class="chip proxy">Proxy</span></td><td class="m">OpenAI · Responses + 搜尋工具</td><td class="m">gemini-4-hydrogen · low</td></tr>
         <tr><td><b>圖片生成 / 編輯</b></td><td class="mut">IMAGE 路線、<code>generate-image</code> 標記</td><td><span class="chip proxy">Proxy</span></td><td class="m">OpenAI · images.generate / edit</td><td class="m">gemini-nano-banana-3</td></tr>
-        <tr><td><b>語音合成</b></td><td class="mut"><code>generate-voice</code> 標記</td><td><span class="chip proxy">Proxy</span></td><td class="m">OpenAI · audio.speech</td><td class="m">gemini-3.8-flash-tts</td></tr>
+        <tr><td><b>語音合成</b></td><td class="mut"><code>generate-voice</code> 標記</td><td><span class="chip proxy">Proxy</span></td><td class="m">google-genai · Interactions（經 proxy）</td><td class="m">gemini-3.8-flash-tts</td></tr>
         <tr><td><b>人格化回話</b></td><td class="mut">IMAGE / VIDEO 交付之後</td><td><span class="chip proxy">Proxy</span></td><td class="m">OpenAI · Responses stream</td><td class="m">gemini-4-hydrogen · low</td></tr>
         <tr><td><b>影片生成 / 編輯</b></td><td class="mut">VIDEO 路線、<code>generate-video</code> 標記</td><td><span class="chip direct">直連</span></td><td class="m">google-genai · Interactions</td><td class="m">gemini-omni-1.2-flash</td></tr>
         <tr><td><b>音樂生成</b></td><td class="mut"><code>generate-music</code> 標記</td><td><span class="chip direct">直連</span></td><td class="m">google-genai · Interactions</td><td class="m">lyria-3.5</td></tr>
