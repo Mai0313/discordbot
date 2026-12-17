@@ -322,7 +322,7 @@ class ReplyPipeline(BaseModel):
         )
 
     def _apply_route_overrides(self, route: "RouteClassification") -> "RouteClassification":
-        """Applies regeneration, scheduled-turn QA forcing, keyless VIDEO downgrade, and effort cap."""
+        """Applies regeneration, scheduled-turn QA forcing, keyless or bare-attachment media downgrades, and effort cap."""
         resolved = route
         if self.regen is not None:
             overrides: dict[str, object] = {"decision": "QA"}
@@ -335,6 +335,14 @@ class ReplyPipeline(BaseModel):
             # VIDEO renders direct to Google; without a Gemini key, downgrade to QA.
             logfire.info(
                 "gen_reply VIDEO route needs a Gemini key; answering as QA",
+                message_id=self.message.id,
+            )
+            resolved = route.model_copy(update={"decision": "QA"})
+        elif route.decision in ("IMAGE", "VIDEO") and not self.user_prompt.strip():
+            # A media route renders from the request text; a bare attachment carries none.
+            logfire.info(
+                "gen_reply media route has no instruction; answering as QA",
+                route=route.decision,
                 message_id=self.message.id,
             )
             resolved = route.model_copy(update={"decision": "QA"})

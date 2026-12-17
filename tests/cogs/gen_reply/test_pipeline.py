@@ -12,6 +12,7 @@ from collections import Counter
 import pytest
 from pydantic import Field, BaseModel
 
+from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.emojis import (
     DOUYIN_EMOJI,
     THREADS_EMOJI,
@@ -21,10 +22,12 @@ from discordbot.typings.emojis import (
     INSTAGRAM_EMOJI,
 )
 from discordbot.typings.models import SlowModelSettings, RouteClassification, RuntimeModelCatalog
+from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.cogs.gen_reply.answer import AnswerTurn
 from discordbot.cogs.gen_reply.context import ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.routing import RouteClassifier
-from discordbot.cogs.gen_reply.pipeline import UNROUTED_REPLY
+from discordbot.cogs.gen_reply.surface import TurnSurface
+from discordbot.cogs.gen_reply.pipeline import UNROUTED_REPLY, ReplyPipeline
 from discordbot.typings.context_budgets import HISTORY_ANCHOR_MESSAGE_LIMIT
 from discordbot.cogs.gen_reply.generation import ImageGenerator
 from discordbot.cogs.gen_reply.media_reply import MediaReplyRoutes
@@ -68,6 +71,7 @@ from tests.helpers.link_sources import SAMPLE_POST_URLS
 from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from collections.abc import Callable, Awaitable, AsyncIterator
 
     from openai.types.responses.response_input_param import EasyInputMessageParam
@@ -362,6 +366,47 @@ async def test_on_message_answers_a_keyless_video_route_as_qa(
 
     assert video_prompts == []
     assert len(streams) == 1
+
+
+@pytest.mark.parametrize("decision", ["IMAGE", "VIDEO"])
+@pytest.mark.parametrize(
+    ("user_prompt", "keeps_route"), [("", False), ("   ", False), ("make it blue", True)]
+)
+def test_media_route_without_an_instruction_is_answered_as_qa(
+    bot_config_isolated: Path,
+    decision: Literal["IMAGE", "VIDEO"],
+    user_prompt: str,
+    keeps_route: bool,
+) -> None:
+    """A media route on a bare attachment answers as QA under the asker's effort cap; text keeps it.
+
+    The media routes render from the request text, so with none they could only guess.
+    """
+    bot_config_isolated.write_text(
+        data='[global.models.slow.users.1]\nmax_effort = "low"\n', encoding="utf-8"
+    )
+    clear_bot_config_cache()
+    cog = _cog()
+    cog.config = _config_stub(gemini_api_key="test-key")
+    message = as_message(fake=FakeMessage(content="<@!999>", author=FakeAuthor(user_id=1)))
+    pipeline = ReplyPipeline(
+        config=cog.config,
+        media_delivery=cog.media_delivery,
+        usage_recorder=cog.usage_recorder,
+        toolkit=cog.toolkit,
+        surface=TurnSurface.for_message(message=message),
+        user_prompt=user_prompt,
+        reactions=ReactionStatusChain(message=message, bot_user=cog.bot.user, enabled=False),
+    )
+
+    resolved = pipeline._apply_route_overrides(
+        route=RouteClassification(decision=decision, effort="high")
+    )
+
+    if keeps_route:
+        assert (resolved.decision, resolved.effort) == (decision, "high")
+    else:
+        assert (resolved.decision, resolved.effort) == ("QA", "low")
 
 
 def _link_config(gemini_api_key: str) -> LLMConfig:

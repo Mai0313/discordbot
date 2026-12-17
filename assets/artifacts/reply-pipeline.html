@@ -711,8 +711,8 @@ footer.end{
         <tr>
           <td class="nowrap"><b>路線</b></td>
           <td class="m">QA / IMAGE / VIDEO</td>
-          <td>IMAGE 只在「圖本身就是交付物」時才選：明確要求生成一張新圖，或明確要求修改既有的圖。VIDEO 是明確要求做影片或動畫，或附上影片檔（或回覆一則附有影片檔的訊息）並明確要求修改那段片、要拿回改好的片。路由只看得到 <code>[attachment: file]</code>，所以這一條要靠使用者自己講出「影片」。其餘全部 QA，含分析圖片、看網頁、做懶人包、總結頻道對話。曖昧一律偏向 QA</td>
-          <td>永遠；沒有 <code>GEMINI_API_KEY</code> 時 VIDEO 改走 QA</td>
+          <td>IMAGE 只在「圖本身就是交付物」時才選：明確要求生成一張新圖，或明確要求修改既有的圖（修改指示必須真的寫在訊息文字裡，只丟一張圖或只打「?」「這個」不算）。VIDEO 是明確要求做影片或動畫，或附上影片檔（或回覆一則附有影片檔的訊息）並明確要求修改那段片、要拿回改好的片。路由只看得到 <code>[attachment: file]</code>，所以這一條要靠使用者自己講出「影片」。其餘全部 QA，含分析圖片、看網頁、做懶人包、總結頻道對話。曖昧一律偏向 QA</td>
+          <td>永遠；沒有 <code>GEMINI_API_KEY</code> 時 VIDEO 改走 QA；沒有任何文字指示的純附件，IMAGE 與 VIDEO 一律改走 QA</td>
         </tr>
         <tr>
           <td class="nowrap"><b>看影片</b></td>
