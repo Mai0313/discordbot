@@ -674,7 +674,7 @@ class ModelsConfig(BaseModel):
     )
     tts: str = Field(
         default="gemini-3.8-flash-tts",
-        description="Model string for spoken-reply synthesis (`audio.speech`).",
+        description="Model string for spoken-reply synthesis on the proxy's Interactions route.",
     )
     antigravity: str = Field(
         default="antigravity-preview-09-2026",

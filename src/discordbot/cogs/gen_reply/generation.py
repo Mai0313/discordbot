@@ -8,15 +8,18 @@ import asyncio
 from collections.abc import Mapping, Sequence
 
 from google import genai
-from openai import AsyncOpenAI, APITimeoutError
+from openai import AsyncOpenAI
 import logfire
 from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from google.genai.interactions import (
     TextContentParam,
     VideoConfigParam,
     ImageContentParam,
+    SpeechConfigParam,
     VideoContentParam,
     GenerationConfigParam,
+    SpeechAnnotationParam,
+    AudioResponseFormatParam,
     VideoResponseFormatParam,
 )
 from openai.types.responses.response_input_param import ResponseInputParam, EasyInputMessageParam
@@ -47,10 +50,7 @@ if TYPE_CHECKING:
     from google.genai.interactions import ImageContentMimeType
     from openai.types.responses.response_input_file_param import ResponseInputFileParam
 
-# Gemini TTS style prompting is documented in English and read as style rather than spoken aloud.
 TTS_VOICE = "Despina"
-TTS_STYLE_DIRECTIVE = "Using a natural 18-year-old woman's voice that fits the following text:"
-TTS_SPEED = 1.5
 
 # Sent as Lyria's system_instruction (in English per Lyria's prompt surface).
 MUSIC_STYLE_DIRECTIVE = (
@@ -447,24 +447,26 @@ class PromptGenerator(BaseModel):
 
 
 class VoiceGenerator(BaseModel):
-    """Best-effort text-to-speech renderer through the LiteLLM proxy.
+    """Best-effort text-to-speech renderer on the Interactions API through the LiteLLM proxy.
 
-    Prepends `TTS_STYLE_DIRECTIVE` to `input` and omits `response_format` (model defaults to WAV).
+    Gemini TTS speaks its `text` verbatim, so a delivery style rides beside it as a
+    `speech_metadata` annotation, which the proxy's `audio.speech` route cannot carry.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    client: SkipValidation[AsyncOpenAI] = Field(
-        ..., description="Shared LiteLLM-proxy client used for the audio.speech call."
+    client: SkipValidation[genai.Client] = Field(
+        ..., description="Gemini client pointed at the LiteLLM proxy for the Interactions call."
     )
     model_name: str = Field(..., description="TTS model string dispatched on the proxy.")
 
-    async def generate(self, text: str, end_user_id: str) -> VoiceClip:
+    async def generate(self, text: str, end_user_id: str, style: str | None = None) -> VoiceClip:
         """Returns a `VoiceClip` synthesized from `text`, capturing any timeout or error in `outcome`.
 
         Args:
             text (str): Spoken text to synthesize.
             end_user_id (str): Discord username sent as the LiteLLM end-user header.
+            style (str | None): Delivery direction for the whole clip, or None for the voice's own.
         """
         spoken = text.strip()
         if not spoken:
@@ -473,27 +475,34 @@ class VoiceGenerator(BaseModel):
                 end_user_id=end_user_id,
             )
             return VoiceClip(outcome="empty")
+        content = TextContentParam(type="text", text=spoken)
+        if style:
+            content["annotations"] = [SpeechAnnotationParam(type="speech_metadata", style=style)]
         try:
             async with asyncio.timeout(delay=VOICE_TIMEOUT_SECONDS):
-                # Proxy ignores `instructions` for this TTS model and 500s on `response_format`.
-                responses = await self.client.audio.speech.create(
-                    input=f"{TTS_STYLE_DIRECTIVE}\n\n{spoken}",
+                responses = await self.client.aio.interactions.create(
                     model=self.model_name,
-                    voice=TTS_VOICE,
-                    speed=TTS_SPEED,
+                    input=[content],
+                    response_format=AudioResponseFormatParam(type="audio", mime_type="audio/wav"),
+                    generation_config=GenerationConfigParam(
+                        speech_config=[SpeechConfigParam(voice=TTS_VOICE)]
+                    ),
                     extra_headers={"x-litellm-end-user-id": end_user_id},
                 )
-                audio = await responses.aread()
+            rendered = cast("_InteractionResult", responses).output_audio
+            if rendered is None or not rendered.data:
+                raise ValueError("TTS interaction returned no audio")
+            audio = base64.b64decode(rendered.data)
             logfire.debug(
                 "Voice synthesis succeeded",
                 model=self.model_name,
-                speed=TTS_SPEED,
                 end_user_id=end_user_id,
                 text_chars=len(spoken),
+                styled=bool(style),
                 audio_bytes=len(audio),
             )
             return VoiceClip(audio=audio, outcome="ok")
-        except (TimeoutError, APITimeoutError):
+        except TimeoutError:
             logfire.warn(
                 "Voice synthesis timed out; replying without audio",
                 model=self.model_name,
@@ -523,7 +532,7 @@ class _RenderedVideo(Protocol):
 
 
 class _RenderedAudio(Protocol):
-    """The attributes read off a completed Lyria interaction's `output_audio`."""
+    """The attributes read off a completed Lyria or TTS interaction's `output_audio`."""
 
     @property
     def data(self) -> str | None: ...

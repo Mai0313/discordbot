@@ -582,7 +582,7 @@ footer.end{
       <div class="node px">
         <span class="nlabel">主要路徑</span>
         <span class="ntitle">OpenAI SDK → LiteLLM Proxy</span>
-        <span class="nbody">分類、答案串流、圖片生成、TTS、提示詞導演、記憶寫入、研究討論串標題。全部都是 Responses API（或 <code>images</code> / <code>audio.speech</code> 端點）。每個請求都帶 <code>x-litellm-end-user-id</code>，所以成本可以歸到人頭上。</span>
+        <span class="nbody">分類、答案串流、圖片生成、TTS、提示詞導演、記憶寫入、研究討論串標題。全部都是 Responses API（或 <code>images</code> 端點）；TTS 例外，用 google-genai 打 proxy 的 Interactions 端點，因為只有那裡能把說話風格和逐字稿分開送。每個請求都帶 <code>x-litellm-end-user-id</code>，所以成本可以歸到人頭上。</span>
       </div>
       <div class="node dx">
         <span class="nlabel">例外清單</span>
@@ -825,6 +825,7 @@ footer.end{
       <thead><tr><th>標記</th><th>做什麼</th><th>內容留在畫面上？</th><th>走哪裡</th><th>限制</th></tr></thead>
       <tbody>
         <tr><td class="nowrap"><code>generate-voice</code></td><td>把包住的段落唸成語音</td><td><b>會留</b></td><td><span class="chip proxy">Proxy</span> TTS</td><td>多段會串成<strong>同一個</strong>音檔，所以模型只挑值得聽的句子標</td></tr>
+        <tr><td class="nowrap"><code>voice-style</code></td><td>指定這段語音怎麼講（語氣、情緒、速度）</td><td>整段刪掉</td><td><span class="chip proxy">Proxy</span> TTS</td><td>每則 1 個，只在使用者要求時才下；不描述年齡、性別，聲線固定</td></tr>
         <tr><td class="nowrap"><code>generate-image</code></td><td>生成圖片並附上</td><td>整段刪掉</td><td><span class="chip proxy">Proxy</span> 圖像模型</td><td>每則最多 9 張；使用者有傳圖時會變成編輯那些圖</td></tr>
         <tr><td class="nowrap"><code>generate-music</code></td><td>生成一段音樂</td><td>整段刪掉</td><td><span class="chip direct">直連</span> Lyria</td><td>每則 1 首，取第一個非空的</td></tr>
         <tr><td class="nowrap"><code>generate-video</code></td><td>生成一段短片</td><td>整段刪掉</td><td><span class="chip direct">直連</span> omni</td><td>每則 1 支；使用者傳的圖會當參考影格</td></tr>
@@ -1123,7 +1124,7 @@ footer.end{
         <tr><td><b>QA 答案（看 YouTube）</b></td><td class="mut">四道閘全過</td><td><span class="chip direct">直連</span></td><td class="m">google-genai · Interactions stream</td><td class="m">同上</td></tr>
         <tr><td><b>提示詞導演</b></td><td class="mut">IMAGE / VIDEO 生成前（編輯影片時跳過）</td><td><span class="chip proxy">Proxy</span></td><td class="m">OpenAI · Responses + 搜尋工具</td><td class="m">gemini-4-hydrogen · low</td></tr>
         <tr><td><b>圖片生成 / 編輯</b></td><td class="mut">IMAGE 路線、<code>generate-image</code> 標記</td><td><span class="chip proxy">Proxy</span></td><td class="m">OpenAI · images.generate / edit</td><td class="m">gemini-nano-banana-3</td></tr>
-        <tr><td><b>語音合成</b></td><td class="mut"><code>generate-voice</code> 標記</td><td><span class="chip proxy">Proxy</span></td><td class="m">OpenAI · audio.speech</td><td class="m">gemini-3.8-flash-tts</td></tr>
+        <tr><td><b>語音合成</b></td><td class="mut"><code>generate-voice</code> 標記</td><td><span class="chip proxy">Proxy</span></td><td class="m">google-genai · Interactions（經 proxy）</td><td class="m">gemini-3.8-flash-tts</td></tr>
         <tr><td><b>人格化回話</b></td><td class="mut">IMAGE / VIDEO 交付之後</td><td><span class="chip proxy">Proxy</span></td><td class="m">OpenAI · Responses stream</td><td class="m">gemini-4-hydrogen · low</td></tr>
         <tr><td><b>影片生成 / 編輯</b></td><td class="mut">VIDEO 路線、<code>generate-video</code> 標記</td><td><span class="chip direct">直連</span></td><td class="m">google-genai · Interactions</td><td class="m">gemini-omni-1.2-flash</td></tr>
         <tr><td><b>音樂生成</b></td><td class="mut"><code>generate-music</code> 標記</td><td><span class="chip direct">直連</span></td><td class="m">google-genai · Interactions</td><td class="m">lyria-3.5</td></tr>

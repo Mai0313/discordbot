@@ -154,7 +154,7 @@ async def test_the_answer_and_the_persona_reply_read_the_context_in_order(
         "tone",
         "reference",
         "linked post",
-        "turn context\nAvailable tools: web_search, url_fetch\nAvailable tags: <generate-voice>, <generate-image>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>",
+        "turn context\nAvailable tools: web_search, url_fetch\nAvailable tags: <generate-voice>, <voice-style>, <generate-image>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>",
         "current",
     ]
     assert [cast("EasyInputMessageParam", item)["content"] for item in persona_input[:-1]] == [

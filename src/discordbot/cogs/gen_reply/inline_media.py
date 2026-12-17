@@ -148,7 +148,9 @@ class InlineMediaAttacher(BaseModel):
             "Synthesizing voice reply", message_id=self.message.id, text_chars=len(self.voice_text)
         )
         clip = await self.voice_generator.generate(
-            text=self.voice_text, end_user_id=self.message.author.name
+            text=self.voice_text,
+            end_user_id=self.message.author.name,
+            style=self.markers.voice_style,
         )
         if clip.outcome == "empty":
             return None

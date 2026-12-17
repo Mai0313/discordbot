@@ -17,8 +17,10 @@ from discordbot.cogs.gen_reply.markers import (
     VOICE_CLOSE,
     COOLDOWN_OPEN,
     COOLDOWN_CLOSE,
+    VOICE_STYLE_OPEN,
     MAX_INLINE_IMAGES,
     SET_SCHEDULE_OPEN,
+    VOICE_STYLE_CLOSE,
     WRITE_MEMORY_OPEN,
     DEEP_RESEARCH_OPEN,
     FORGET_MEMORY_OPEN,
@@ -111,6 +113,7 @@ def inline_tags_section(
     lines = [
         f"* Inline tags: check `Available tags` in `Current Turn Context` and emit ONLY tags listed there on this turn. Every tag block except `{VOICE_OPEN}...{VOICE_CLOSE}` is removed from your visible reply before posting (`{VOICE_OPEN}` strips only the tags and keeps its inner text visible). Never mention, explain, or wrap any tag in backticks or code blocks. For media or brief tags, write concrete, self-contained prompts (executed directly with no rewriting); when confirming an async task in persona, never promise an instant result.",
         f"    * `{VOICE_OPEN}...{VOICE_CLOSE}`: optional spoken delivery, used sparingly. Multiple spans stitch in order into one voice clip while staying visible; unwrapped text stays text-only. Wrap when asked to say/read aloud, or for jokes, stories, songs, punch lines, or casual lines; leave code, links, lists, numbers, and reference text unwrapped.",
+        f"    * `{VOICE_STYLE_OPEN}...{VOICE_STYLE_CLOSE}`: optional, at most one per reply and only alongside `{VOICE_OPEN}`, when the user asked how the voice clip should sound (in this message or their tone note): a short English delivery direction for the whole clip covering emotion, tone, pace, or volume (e.g. `whispering, slow and sleepy`). Never describe age, gender, accent, or identity; without such a request, omit it so the clip keeps its natural delivery.",
         INLINE_IMAGE_INSTRUCTION,
     ]
     if gemini_key_configured:

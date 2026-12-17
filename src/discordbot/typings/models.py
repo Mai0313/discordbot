@@ -166,7 +166,7 @@ class RuntimeModelCatalog(BaseModel):
 
     @property
     def tts_model(self) -> ModelSettings:
-        """Returns model settings for spoken-reply synthesis (`audio.speech`; `effort` unused)."""
+        """Returns model settings for spoken-reply synthesis on the proxied Interactions API (`effort` unused)."""
         return ModelSettings(name=self._models().tts)
 
     @property

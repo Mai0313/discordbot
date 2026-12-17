@@ -132,10 +132,12 @@ class _FakeVoiceGenerator:
         self.audio = audio
         self.outcome = outcome
         self.calls: list[dict[str, str]] = []
+        self.styles: list[str | None] = []
 
-    async def generate(self, text: str, end_user_id: str) -> VoiceClip:
-        """Records the spoken-text request and returns the preset VoiceClip."""
+    async def generate(self, text: str, end_user_id: str, style: str | None = None) -> VoiceClip:
+        """Records the spoken-text request and its style, and returns the preset VoiceClip."""
         self.calls.append({"text": text, "end_user_id": end_user_id})
+        self.styles.append(style)
         return VoiceClip(audio=self.audio, outcome=self.outcome)
 
 
@@ -175,6 +177,25 @@ async def test_voice_marker_triggers_synthesis_and_strips_tag() -> None:
     assert message.replies[0].file.filename == VOICE_REPLY_FILENAME
     # The source message is marked with the voice app emoji while the clip is produced.
     assert message.added_reactions == [VOICE_EMOJI]
+    assert synthesizer.styles == [None]
+
+
+async def test_voice_style_reaches_synthesis_and_stays_hidden() -> None:
+    """A <voice-style> direction is handed to synthesis and never shown in the reply."""
+    message = FakeMessage()
+    synthesizer = _FakeVoiceGenerator()
+    events = _voice_marker_events()
+    events.insert(1, _text_event(delta="<voice-style>whispering</voice-style>"))
+
+    result = await _stream(
+        streamer=_streamer(message=message, voice_generator=cast("VoiceGenerator", synthesizer)),
+        responses=_stream_events_from(events=events),
+    )
+
+    assert synthesizer.styles == ["whispering"]
+    assert synthesizer.calls == [{"text": "嗆爆你", "end_user_id": message.author.name}]
+    assert "whispering" not in result
+    assert "voice-style" not in result
 
 
 async def test_voice_marker_absent_no_synthesis() -> None:

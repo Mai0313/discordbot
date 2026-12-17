@@ -32,6 +32,17 @@ def test_extract_inline_markers_multiple_voice_segments_concatenate() -> None:
     assert markers.cleaned_text == "第一中間第二"
 
 
+def test_extract_inline_markers_voice_style_is_pulled_and_never_spoken() -> None:
+    """A <voice-style> direction is hidden from the reply and kept out of the spoken text."""
+    markers = extract_inline_markers(
+        text="<voice-style>whispering</voice-style><generate-voice>晚安</generate-voice>"
+        "<voice-style>shouting</voice-style>"
+    )
+    assert markers.voice_style == "whispering"
+    assert markers.voice_text == "晚安"
+    assert markers.cleaned_text == "晚安"
+
+
 def test_extract_inline_markers_image_block_removed() -> None:
     """An <generate-image> block (tags AND content) is pulled from the visible reply."""
     markers = extract_inline_markers(

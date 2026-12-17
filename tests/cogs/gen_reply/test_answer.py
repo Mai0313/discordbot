@@ -169,9 +169,14 @@ async def test_the_answer_is_told_where_its_turn_happens(guild_id: int | None) -
 async def test_answer_passes_inline_generators_for_configured_backends(
     monkeypatch: pytest.MonkeyPatch, has_key: bool
 ) -> None:
-    """Voice and image generators always ride QA; music and video require `gemini_api_key`."""
+    """Image always rides QA; voice requires the proxy key, music and video `gemini_api_key`."""
     cog = _cog()
-    cog.config = _config_stub(gemini_api_key="test-key" if has_key else "")
+    cog.config = _config_stub(
+        api_key="proxy-key" if has_key else "", gemini_api_key="test-key" if has_key else ""
+    )
+    cog.toolkit.__dict__["voice_generator"] = VoiceGenerator(
+        client=FakeGeminiClient(), model_name="tts-test"
+    )
     built = _install_streamer(monkeypatch=monkeypatch)
     logged = capture_logs(monkeypatch=monkeypatch, level="info")
 
@@ -180,15 +185,15 @@ async def test_answer_passes_inline_generators_for_configured_backends(
         system_prompt="SYS", context=ReplyContext(), allow_research=True
     )
 
-    assert isinstance(built[0]["voice_generator"], VoiceGenerator)
+    assert isinstance(built[0]["voice_generator"], VoiceGenerator) is has_key
     assert isinstance(built[0]["image_generator"], ImageGenerator)
     assert (built[0]["music_generator"] is not None) is has_key
     assert (built[0]["video_generator"] is not None) is has_key
     dispatch = next(fields for text, fields in logged if text == "gen_reply answer dispatch")
     assert dispatch["markers"] == (
-        "generate-voice,generate-image,generate-music,generate-video,deep-research,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown"
+        "generate-voice,voice-style,generate-image,generate-music,generate-video,deep-research,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown"
         if has_key
-        else "generate-voice,generate-image,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown"
+        else "generate-voice,voice-style,generate-image,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown"
     )
 
 
@@ -1053,7 +1058,7 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
     assert len(unavail_parts) == 1
     assert len(none_parts) == 1
     assert (
-        "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
+        "Available tags: <generate-voice>, <voice-style>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
         in avail_parts[0]["text"]
     )
     assert "Active AI restrictions for relevant participants:" in avail_parts[0]["text"]
@@ -1062,7 +1067,7 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
         < avail_parts[0]["text"].index("Available tools:")
         < avail_parts[0]["text"].index("Available tags:")
     )
-    expected_without_research = "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
+    expected_without_research = "Available tags: <generate-voice>, <voice-style>, <generate-image>, <generate-music>, <generate-video>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
     assert expected_without_research in unavail_parts[0]["text"]
     assert "<deep-research>" not in unavail_parts[0]["text"]
     assert expected_without_research in none_parts[0]["text"]
@@ -1485,7 +1490,7 @@ async def test_answer_turn_omits_empty_tools_and_injects_available_tools_into_tu
             "list[dict[str, str]]",
             cast("EasyInputMessageParam", rec.create_inputs[idx][-2])["content"],
         )
-        expected_tags = "Available tags: <generate-voice>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
+        expected_tags = "Available tags: <generate-voice>, <voice-style>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
         assert f"{expected_line}\n{expected_tags}" in tc_parts[0]["text"]
 
 

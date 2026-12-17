@@ -57,6 +57,7 @@ from discordbot.cogs.gen_reply.markers import (
     VIDEO_OPEN,
     VOICE_OPEN,
     COOLDOWN_OPEN,
+    VOICE_STYLE_OPEN,
     SET_SCHEDULE_OPEN,
     WRITE_MEMORY_OPEN,
     DEEP_RESEARCH_OPEN,
@@ -935,6 +936,7 @@ class AnswerTurn(BaseModel):
             tag
             for tag, offered in (
                 (VOICE_OPEN, True),
+                (VOICE_STYLE_OPEN, True),
                 (IMAGE_OPEN, True),
                 (MUSIC_OPEN, music_enabled),
                 (VIDEO_OPEN, video_enabled),
@@ -986,7 +988,8 @@ class AnswerTurn(BaseModel):
             int | None: Discord message id of the final landed reply chunk, or None if not sent.
         """
         toolkit = self.toolkit
-        voice_generator = toolkit.voice_generator
+        # The TTS client refuses an empty key at construction, unlike the lazy proxy client.
+        voice_generator = toolkit.voice_generator if self.config.api_key else None
         image_generator = toolkit.image_generator
         music_generator = toolkit.music_generator if self.config.gemini_key_configured else None
         video_generator = toolkit.video_generator if self.config.gemini_key_configured else None
