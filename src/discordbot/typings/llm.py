@@ -4,18 +4,10 @@ from pydantic import Field, BaseModel, AliasChoices, field_validator, model_vali
 from pydantic_settings import BaseSettings
 
 from discordbot.typings.config import (
-    DEFAULT_COOLDOWN_NOTICE,
-    DEFAULT_COOLDOWN_SECONDS,
     DEFAULT_BANNED_USER_NOTICE,
     DEFAULT_TEMP_BANNED_USER_NOTICE,
-    DEFAULT_COOLDOWN_AUTO_BAN_STRIKES,
-    DEFAULT_COOLDOWN_ESCALATION_SECONDS,
-    DEFAULT_COOLDOWN_AUTO_BAN_WINDOW_HOURS,
-    DEFAULT_COOLDOWN_ESCALATION_WINDOW_HOURS,
+    CooldownConfig,
     load_bot_config,
-    validate_positive_int,
-    validate_non_negative_int,
-    validate_positive_int_list,
 )
 
 
@@ -113,14 +105,6 @@ class LLMConfig(BaseModel):
             "Turn Context`; when false the feedback context section is omitted."
         ),
     )
-    cooldown_enabled: bool = Field(
-        default=True,
-        description=(
-            "Whether QA replies offer the `<cooldown>` marker and AI entry points enforce active "
-            "temporary cooldowns; when false `<cooldown>` tags are still stripped silently without "
-            "persisting or enforcing cooldowns."
-        ),
-    )
     schedules_enabled: bool = Field(
         default=True,
         description=(
@@ -131,57 +115,9 @@ class LLMConfig(BaseModel):
             "remain stripped silently."
         ),
     )
-    cooldown_seconds: int = Field(
-        default=DEFAULT_COOLDOWN_SECONDS,
-        ge=1,
-        description=(
-            "Duration in seconds of a button-spam cooldown, and of a model-triggered temporary AI "
-            "cooldown when escalation is disabled."
-        ),
-        examples=[600],
-    )
-    cooldown_escalation_window_hours: int = Field(
-        default=DEFAULT_COOLDOWN_ESCALATION_WINDOW_HOURS,
-        ge=0,
-        description=(
-            "Rolling window in hours over which prior model-triggered AI cooldowns count toward "
-            "escalation; `0` disables escalation."
-        ),
-        examples=[720],
-    )
-    cooldown_escalation_seconds: list[int] = Field(
-        default_factory=lambda: list(DEFAULT_COOLDOWN_ESCALATION_SECONDS),
-        description=(
-            "Model-triggered AI cooldown durations in seconds by strike within the window (index "
-            "0 is the first strike, the last entry caps every later one); empty disables "
-            "escalation."
-        ),
-        examples=[[600, 86400]],
-    )
-    cooldown_auto_ban_window_hours: int = Field(
-        default=DEFAULT_COOLDOWN_AUTO_BAN_WINDOW_HOURS,
-        ge=0,
-        description=(
-            "Rolling window in hours over which prior model-triggered AI cooldowns count toward an "
-            "automatic permanent ban; `0` disables auto-ban."
-        ),
-        examples=[720],
-    )
-    cooldown_auto_ban_strikes: int = Field(
-        default=DEFAULT_COOLDOWN_AUTO_BAN_STRIKES,
-        ge=0,
-        description=(
-            "Model-triggered AI cooldown strike within the auto-ban window that becomes a permanent "
-            "ban instead; `0` disables auto-ban."
-        ),
-        examples=[3],
-    )
-    cooldown_notice: str = Field(
-        default=DEFAULT_COOLDOWN_NOTICE,
-        description=(
-            "Notice sent to users under an active temporary AI cooldown (`{reason}` and "
-            "`{remaining}` are substituted at send time)."
-        ),
+    cooldown: CooldownConfig = Field(
+        default_factory=CooldownConfig,
+        description="Temporary AI cooldown, strike ladder, and automatic ban settings.",
     )
     file_api_enabled: bool = Field(
         default=True,
@@ -207,30 +143,7 @@ class LLMConfig(BaseModel):
         ),
     )
 
-    @field_validator("cooldown_seconds", mode="before")
-    @classmethod
-    def _validate_cooldown_seconds(cls, value: object) -> int:
-        """Rejects booleans and non-positive integers for `cooldown_seconds`."""
-        return validate_positive_int(value=value)
-
-    @field_validator(
-        "cooldown_escalation_window_hours",
-        "cooldown_auto_ban_window_hours",
-        "cooldown_auto_ban_strikes",
-        mode="before",
-    )
-    @classmethod
-    def _validate_non_negative_cooldown_counts(cls, value: object) -> int:
-        """Rejects booleans and negative integers for escalation and auto-ban counts."""
-        return validate_non_negative_int(value=value)
-
-    @field_validator("cooldown_escalation_seconds", mode="before")
-    @classmethod
-    def _validate_cooldown_escalation_seconds(cls, value: object) -> list[int]:
-        """Rejects booleans and non-positive integers in `cooldown_escalation_seconds`."""
-        return validate_positive_int_list(value=value)
-
-    @field_validator("banned_user_notice", "temp_banned_user_notice", "cooldown_notice")
+    @field_validator("banned_user_notice", "temp_banned_user_notice")
     @classmethod
     def _validate_non_blank_notice(cls, value: str) -> str:
         """Strips surrounding whitespace and rejects blank notices."""
@@ -255,14 +168,8 @@ class LLMConfig(BaseModel):
             "xai_api_key": credentials.xai_api_key,
             "feedback_enabled": reply.feedback_enabled,
             "feedback_context_enabled": reply.feedback_context_enabled,
-            "cooldown_enabled": reply.cooldown_enabled,
             "schedules_enabled": reply.schedules_enabled,
-            "cooldown_seconds": reply.cooldown_seconds,
-            "cooldown_escalation_window_hours": reply.cooldown_escalation_window_hours,
-            "cooldown_escalation_seconds": reply.cooldown_escalation_seconds,
-            "cooldown_auto_ban_window_hours": reply.cooldown_auto_ban_window_hours,
-            "cooldown_auto_ban_strikes": reply.cooldown_auto_ban_strikes,
-            "cooldown_notice": reply.cooldown_notice,
+            "cooldown": reply.cooldown,
             "file_api_enabled": reply.file_api_enabled,
             "banned_user_notice": reply.banned_user_notice,
             "temp_banned_user_notice": reply.temp_banned_user_notice,

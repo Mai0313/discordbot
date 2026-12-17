@@ -18,6 +18,7 @@ from sqlalchemy import select
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.cogs.gen_reply import cog as gen_reply_cog
+from discordbot.typings.config import CooldownConfig
 from discordbot.typings.models import SlowModelSettings, RouteClassification, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
 from discordbot.utils.sqlite_config import open_reply_session
@@ -491,7 +492,7 @@ async def test_gateway_blocks_cooled_down_user_with_anti_flood_and_zero_llm_call
     cog = _cog()
     monkeypatch.setattr(ReplyPipeline, "run", _never)
     cog.config = LLMConfig.model_construct(
-        cooldown_enabled=True, cooldown_notice="下去冷靜\n-# 還剩 {remaining}"
+        cooldown=CooldownConfig(enabled=True, notice="下去冷靜\n-# 還剩 {remaining}")
     )
 
     user_id = 778

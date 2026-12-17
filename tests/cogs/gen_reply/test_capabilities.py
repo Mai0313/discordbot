@@ -6,6 +6,7 @@ from difflib import SequenceMatcher
 import pytest
 
 from discordbot.typings.llm import LLMConfig
+from discordbot.typings.config import CooldownConfig
 from discordbot.typings.models import RuntimeModelCatalog
 from discordbot.cogs.gen_reply.context import ReplyContext
 from discordbot.cogs.gen_reply.markers import (
@@ -76,7 +77,11 @@ def _added_words(before: str, after: str) -> list[str]:
     argnames=("switched_off", "promises", "says_instead"),
     argvalues=[
         ({"feedback_enabled": False}, ("feedback buttons", "regenerate the answer"), False),
-        ({"cooldown_enabled": False}, ("temporary AI cooldown", "cooldown notice"), False),
+        (
+            {"cooldown": CooldownConfig(enabled=False)},
+            ("temporary AI cooldown", "cooldown notice"),
+            False,
+        ),
         (
             {"schedules_enabled": False},
             ("recurring reminders and tasks", "minimum 1-hour interval"),
@@ -121,9 +126,9 @@ def test_capabilities_block_drops_each_promise_its_switch_turns_off(
 
 
 def test_capabilities_block_keeps_operator_only_ban_lift_when_cooldown_disabled() -> None:
-    """Turning off `cooldown_enabled` strips only the cooldown sentence, keeping ban-lift text."""
+    """Turning off `cooldown.enabled` strips only the cooldown sentence, keeping ban-lift text."""
     content = render_capabilities_block(
-        config=_ALL_ON.model_copy(update={"cooldown_enabled": False})
+        config=_ALL_ON.model_copy(update={"cooldown": CooldownConfig(enabled=False)})
     )["content"]
     assert isinstance(content, str)
     assert "; only the operator can lift a ban." in content

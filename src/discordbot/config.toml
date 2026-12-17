@@ -65,27 +65,8 @@ file_api_enabled = true
 feedback_enabled = true
 # When false, omits per-participant feedback history from Current Turn Context.
 feedback_context_enabled = true
-# When false, omits the <cooldown> marker instruction and skips active cooldown checks.
-cooldown_enabled = true
 # When false, omits inline schedule markers, context summaries, and background scheduled-task firing.
 schedules_enabled = true
-# Duration in seconds of a button-spam cooldown, and of a model-triggered AI cooldown when escalation is disabled.
-cooldown_seconds = 600
-# Rolling window in hours over which prior model-triggered AI cooldowns count toward escalation (0 disables escalation).
-cooldown_escalation_window_hours = 720
-# Model-triggered AI cooldown seconds by strike within the window; the last entry caps later strikes (empty disables escalation).
-cooldown_escalation_seconds = [600, 86400]
-# Rolling window in hours over which prior model-triggered AI cooldowns count toward an automatic permanent ban (0 disables auto-ban).
-cooldown_auto_ban_window_hours = 720
-# The model-triggered AI cooldown strike within the auto-ban window that becomes a permanent ban instead (0 disables auto-ban).
-cooldown_auto_ban_strikes = 3
-# Notice shown to users under an active temporary AI cooldown (`{reason}` and `{remaining}` are substituted at send time).
-cooldown_notice = """
-下去冷靜冷靜 冷靜時間還沒到
-
--# 原因: {reason}
--# 還剩 {remaining}
-"""
 # Notice shown to permanently banned users (`{reason}` line is omitted when absent).
 banned_user_notice = """
 好了啦下去 你已經被永久禁用 AI 功能
@@ -95,6 +76,25 @@ banned_user_notice = """
 # Notice shown to temporarily banned users (`{reason}` and `{remaining}` are substituted at send time).
 temp_banned_user_notice = """
 好了啦下去 你已被暫時禁用 AI 功能
+
+-# 原因: {reason}
+-# 還剩 {remaining}
+"""
+
+[global.reply.cooldown]
+# When false, omits the <cooldown> marker instruction and skips active cooldown checks.
+enabled = true
+# Fixed cooldown in seconds for spamming the feedback or regenerate buttons (never counts toward the AI strike ladder).
+button_spam_seconds = 600
+# Rolling window in hours over which model-triggered AI cooldowns count as strikes (720 = 30 days; 0 stops counting, so every AI cooldown takes durations_seconds[0] and none becomes a ban).
+window_hours = 720
+# Model-triggered AI cooldown seconds by strike within the window (non-empty; 1st, 2nd, ...).
+durations_seconds = [600, 86400]
+# Whether the strike past the ladder (strike len + 1) becomes a permanent AI ban; when false it repeats the last step.
+auto_ban_after_ladder = true
+# Notice shown to users under an active temporary AI cooldown (`{reason}` and `{remaining}` are substituted at send time).
+notice = """
+下去冷靜冷靜 冷靜時間還沒到
 
 -# 原因: {reason}
 -# 還剩 {remaining}

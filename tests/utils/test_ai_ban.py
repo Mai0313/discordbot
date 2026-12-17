@@ -37,7 +37,7 @@ from discordbot.utils.ai_ban import (
     load_active_restrictions_for_users,
     reject_restricted_slash_interaction,
 )
-from discordbot.typings.config import clear_bot_config_cache
+from discordbot.typings.config import CooldownConfig, clear_bot_config_cache
 from discordbot.utils.timezone import TAIWAN_TIMEZONE
 from discordbot.utils.reply_users import load_reply_users
 from discordbot.utils.sqlite_config import open_reply_session
@@ -612,10 +612,11 @@ async def test_check_ai_access_denial_renders_perm_temp_and_cooldown_notices_wit
     """`check_ai_access_denial` selects the right template, includes reason, and never leaks comment."""
     now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
     cfg = LLMConfig.model_construct(
-        cooldown_enabled=True,
+        cooldown=CooldownConfig(
+            enabled=True, notice="冷靜\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+        ),
         banned_user_notice="永久封鎖\n\n-# 原因: {reason}",
         temp_banned_user_notice="暫時封鎖\n\n-# 原因: {reason}\n-# 還剩 {remaining}",
-        cooldown_notice="冷靜\n\n-# 原因: {reason}\n-# 還剩 {remaining}",
     )
 
     # Cooldown with reason.
@@ -635,11 +636,11 @@ async def test_check_ai_access_denial_renders_perm_temp_and_cooldown_notices_wit
     assert cd_denial.remaining_seconds == 125
     assert "SECRET_MEMO_1" not in cd_denial.notice
 
-    # `cooldown_enabled=False` skips cooldowns.
-    off_cfg = LLMConfig.model_construct(cooldown_enabled=False)
+    # `cooldown.enabled=False` skips cooldowns.
+    off_cfg = LLMConfig.model_construct(cooldown=CooldownConfig(enabled=False))
     assert await check_ai_access_denial(user_id=601, config=off_cfg, now=now) is None
 
-    # Temp ban outranks cooldown and still enforces when `cooldown_enabled=False`.
+    # Temp ban outranks cooldown and still enforces when `cooldown.enabled=False`.
     await record_user_restriction(
         target_user_id=601,
         kind="ban",
@@ -949,25 +950,14 @@ async def test_access_denial_and_button_spam_upsert_reply_user_global_profile() 
 
 
 @pytest.mark.parametrize(
-    ("prior_count", "ladder", "window_hours", "expected"),
-    [
-        (0, [600, 600, 3600, 86400], 168, 600),
-        (1, [600, 600, 3600, 86400], 168, 600),
-        (2, [600, 600, 3600, 86400], 168, 3600),
-        (3, [600, 600, 3600, 86400], 168, 86400),
-        (9, [600, 600, 3600, 86400], 168, 86400),
-        (5, [600, 600, 3600], 0, 120),
-        (5, [], 72, 120),
-    ],
+    ("prior_count", "expected"), [(0, 600), (1, 600), (2, 3600), (3, 86400), (9, 86400)]
 )
-def test_resolve_ai_cooldown_seconds_walks_ladder_caps_and_falls_back(
-    prior_count: int, ladder: list[int], window_hours: int, expected: int
+def test_resolve_ai_cooldown_seconds_walks_ladder_and_caps_at_last_step(
+    prior_count: int, expected: int
 ) -> None:
-    """Strikes walk the ladder, cap at its last step, and fall back to the base when disabled."""
+    """Strikes walk the ladder and cap at its last step."""
     assert (
-        resolve_ai_cooldown_seconds(
-            prior_count=prior_count, ladder=ladder, window_hours=window_hours, base_seconds=120
-        )
+        resolve_ai_cooldown_seconds(prior_count=prior_count, ladder=[600, 600, 3600, 86400])
         == expected
     )
 

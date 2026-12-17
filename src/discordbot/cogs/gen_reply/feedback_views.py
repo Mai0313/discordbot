@@ -513,16 +513,12 @@ class ReplyFeedbackView(LoggedView):
         user = interaction.user
         if user is None:
             return False
-        if self._config is not None:
-            cooldown_enabled = self._config.cooldown_enabled
-            cooldown_seconds = self._config.cooldown_seconds
-            cooldown_notice = self._config.cooldown_notice
-        else:
-            reply = load_bot_config().global_config.reply
-            cooldown_enabled = reply.cooldown_enabled
-            cooldown_seconds = reply.cooldown_seconds
-            cooldown_notice = reply.cooldown_notice
-        if not cooldown_enabled:
+        settings = (
+            self._config.cooldown
+            if self._config is not None
+            else load_bot_config().global_config.reply.cooldown
+        )
+        if not settings.enabled:
             return False
         bot = self._bot or getattr(interaction, "client", None)
         if bot is not None and await is_bot_owner(bot=bot, user_id=user.id):
@@ -530,9 +526,9 @@ class ReplyFeedbackView(LoggedView):
         if not record_button_press(user_id=user.id):
             return False
         notice = render_restriction_notice(
-            template=cooldown_notice,
+            template=settings.notice,
             reason=BUTTON_SPAM_COOLDOWN_REASON,
-            remaining_seconds=cooldown_seconds,
+            remaining_seconds=settings.button_spam_seconds,
         )
         logfire.info(
             "gen_reply feedback button spam cooldown triggered",
@@ -542,7 +538,7 @@ class ReplyFeedbackView(LoggedView):
             channel_id=interaction.channel_id,
             guild_id=interaction.guild_id,
             vote=vote,
-            cooldown_seconds=cooldown_seconds,
+            cooldown_seconds=settings.button_spam_seconds,
         )
         await interaction.response.send_message(
             content=notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
@@ -552,7 +548,7 @@ class ReplyFeedbackView(LoggedView):
             surface="feedback_button",
             reply_message_id=reply_message_id,
             content=f"vote:{vote}",
-            cooldown_seconds=cooldown_seconds,
+            cooldown_seconds=settings.button_spam_seconds,
         )
         return True
 

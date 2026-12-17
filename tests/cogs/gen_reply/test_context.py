@@ -16,6 +16,7 @@ from discordbot.utils.ai_ban import (
     revoke_user_restrictions,
     load_active_restrictions_for_users,
 )
+from discordbot.typings.config import CooldownConfig
 from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.input import shorten_earlier_reply
 from discordbot.cogs.gen_reply.recall import UserMemory, RecallContext, RecallCandidate
@@ -1369,7 +1370,7 @@ async def test_context_build_restriction_candidates_ordering_cap_exclusions_and_
 ) -> None:
     """`build()` collects Tiers 1-4 in priority order, enforces caps/exclusions, and queries once."""
     cog = _cog(bot_user_id=BOT_ID)
-    cog.config = _config_stub(cooldown_enabled=True, feedback_enabled=False)
+    cog.config = _config_stub(cooldown=CooldownConfig(enabled=True), feedback_enabled=False)
     cog.toolkit.config = cog.config
     await _seed_tier_restrictions()
     msg, recall = _build_tiered_message()
@@ -1445,9 +1446,9 @@ async def test_context_build_restriction_candidates_ordering_cap_exclusions_and_
 async def test_context_build_restriction_gates_lazy_owner_dm_and_db_degradation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`build()` honors `cooldown_enabled`, lazy owner check, DM gate, and DB failure fallback."""
+    """`build()` honors `cooldown.enabled`, lazy owner check, DM gate, and DB failure fallback."""
     cog = _cog(bot_user_id=BOT_ID)
-    cog.config = _config_stub(cooldown_enabled=False, feedback_enabled=False)
+    cog.config = _config_stub(cooldown=CooldownConfig(enabled=False), feedback_enabled=False)
     cog.toolkit.config = cog.config
     await _seed_tier_restrictions()
     msg, recall = _build_tiered_message()
@@ -1461,7 +1462,7 @@ async def test_context_build_restriction_gates_lazy_owner_dm_and_db_degradation(
 
     monkeypatch.setattr("discordbot.cogs.gen_reply.context.is_bot_owner", _fake_is_owner)
 
-    # `cooldown_enabled=False` hides active cooldowns (502, 504, 506) while keeping active bans!
+    # `cooldown.enabled=False` hides active cooldowns (502, 504, 506) while keeping active bans!
     recall_picks: asyncio.Future[list[str]] = asyncio.get_running_loop().create_future()
     recall_picks.set_result(["<@!507>"])
     builder = _context_builder(cog=cog, message=as_message(fake=msg))
@@ -1531,7 +1532,7 @@ async def test_context_build_restriction_lookup_error_degrades_with_warn(
 ) -> None:
     """SQLite error during restriction lookup logs a `warn` with `_exc_info` and does not fail."""
     cog = _cog(bot_user_id=BOT_ID)
-    cog.config = _config_stub(cooldown_enabled=True, feedback_enabled=False)
+    cog.config = _config_stub(cooldown=CooldownConfig(enabled=True), feedback_enabled=False)
     cog.toolkit.config = cog.config
     msg, recall = _build_tiered_message()
 
@@ -1568,7 +1569,7 @@ async def test_context_build_restriction_lookup_error_degrades_with_warn(
 async def test_context_build_excludes_trimmed_history_and_expired_regen_restrictions() -> None:
     """Sub-cap build ignores trimmed-out `raw_history` users and evaluates at live UTC now."""
     cog = _cog(bot_user_id=BOT_ID)
-    cog.config = _config_stub(cooldown_enabled=True, feedback_enabled=False)
+    cog.config = _config_stub(cooldown=CooldownConfig(enabled=True), feedback_enabled=False)
     cog.toolkit.config = cog.config
 
     # Banned user 590 appears only in trimmed-out raw_history; user 601's cooldown was active at

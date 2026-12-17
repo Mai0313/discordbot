@@ -21,6 +21,7 @@ from discordbot.utils.ai_ban import (
     list_user_restrictions,
     record_user_restriction,
 )
+from discordbot.typings.config import CooldownConfig
 from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import (
     ModelSettings,
@@ -1078,7 +1079,7 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
 async def test_cooldown_marker_persists_on_qa_turn() -> None:
     """`<cooldown>` applies for speaker or whitelisted user on streaming QA turns."""
     cog = _cog()
-    cog.config = _config_stub(cooldown_enabled=True, cooldown_seconds=600)
+    cog.config = _config_stub(cooldown=CooldownConfig(enabled=True))
     msg = FakeMessage(content="<@999> 刷屏", author=FakeAuthor(user_id=50))
     raw_text = '下去冷靜冷靜，送你六百秒大禮包<cooldown user_id="60">repeated spam</cooldown>'
     _recorded(cog).responses.stream_queue = [
@@ -1152,12 +1153,7 @@ async def test_cooldown_marker_escalates_by_strikes_in_window_and_notes_it(
     """The ladder step follows prior AI cooldowns in the window, and the footer says so."""
     cog = _cog()
     cog.config = _config_stub(
-        cooldown_enabled=True,
-        cooldown_seconds=600,
-        cooldown_escalation_window_hours=168,
-        cooldown_escalation_seconds=[600, 600, 3600, 86400],
-        cooldown_auto_ban_window_hours=720,
-        cooldown_auto_ban_strikes=5,
+        cooldown=CooldownConfig(window_hours=168, durations_seconds=[600, 600, 3600, 86400])
     )
     await _seed_prior_ai_cooldowns(user_id=61, hours_ago=hours_ago)
 
@@ -1173,18 +1169,13 @@ async def test_cooldown_marker_escalates_by_strikes_in_window_and_notes_it(
 
 
 @pytest.mark.usefixtures("no_memory_review")
-@pytest.mark.parametrize(("window_hours", "ladder"), [(0, [600, 600, 3600, 86400]), (168, [])])
-async def test_cooldown_marker_uses_fixed_duration_when_escalation_disabled(
-    window_hours: int, ladder: list[int]
-) -> None:
-    """A zero window or an empty ladder applies `cooldown_seconds` as a first strike."""
+async def test_cooldown_marker_takes_first_step_and_never_bans_when_window_is_zero() -> None:
+    """A zero window stops counting strikes, so every AI cooldown takes the first ladder step."""
     cog = _cog()
     cog.config = _config_stub(
-        cooldown_enabled=True,
-        cooldown_seconds=120,
-        cooldown_escalation_window_hours=window_hours,
-        cooldown_escalation_seconds=ladder,
-        cooldown_auto_ban_strikes=0,
+        cooldown=CooldownConfig(
+            window_hours=0, durations_seconds=[120], auto_ban_after_ladder=True
+        )
     )
     await _seed_prior_ai_cooldowns(user_id=62, hours_ago=[1.0, 2.0, 3.0])
 
@@ -1198,18 +1189,14 @@ async def test_cooldown_marker_uses_fixed_duration_when_escalation_disabled(
 
 
 @pytest.mark.usefixtures("no_memory_review")
-async def test_cooldown_marker_auto_bans_on_fifth_strike_in_thirty_days() -> None:
-    """The fifth AI cooldown within 30 days becomes a permanent `ai` ban with a ⛔ footer."""
+async def test_cooldown_marker_auto_bans_on_strike_past_the_ladder() -> None:
+    """The strike after the last ladder step becomes a permanent `ai` ban with a ⛔ footer."""
     cog = _cog()
     cog.config = _config_stub(
-        cooldown_enabled=True,
-        cooldown_escalation_window_hours=168,
-        cooldown_escalation_seconds=[600, 600, 3600, 86400],
-        cooldown_auto_ban_window_hours=720,
-        cooldown_auto_ban_strikes=5,
+        cooldown=CooldownConfig(window_hours=720, durations_seconds=[600, 600, 3600, 86400])
     )
-    # Only one prior strike sits inside the 7-day window, but all four sit inside 30 days.
-    await _seed_prior_ai_cooldowns(user_id=63, hours_ago=[600.0, 400.0, 200.0, 20.0])
+    # A prior strike older than the window does not count toward the ladder.
+    await _seed_prior_ai_cooldowns(user_id=63, hours_ago=[800.0, 600.0, 400.0, 200.0, 20.0])
 
     content = await _run_cooldown_turn(cog=cog, user_id=63)
 
@@ -1222,7 +1209,7 @@ async def test_cooldown_marker_auto_bans_on_fifth_strike_in_thirty_days() -> Non
     assert "-# ⛔ 已達累犯上限（30 天內第 5 次），永久禁用 AI 功能\n" in content
     assert "🧊" not in content
     rows = await list_user_restrictions(include_inactive=True)
-    assert sum(1 for row in rows if row.target_user_id == 63 and row.kind == "cooldown") == 4
+    assert sum(1 for row in rows if row.target_user_id == 63 and row.kind == "cooldown") == 5
 
 
 @pytest.mark.usefixtures("no_memory_review")
@@ -1230,11 +1217,11 @@ async def test_cooldown_marker_caps_at_last_step_when_auto_ban_disabled() -> Non
     """With auto-ban off, strikes past the ladder stay on its last step."""
     cog = _cog()
     cog.config = _config_stub(
-        cooldown_enabled=True,
-        cooldown_escalation_window_hours=168,
-        cooldown_escalation_seconds=[600, 600, 3600, 86400],
-        cooldown_auto_ban_window_hours=720,
-        cooldown_auto_ban_strikes=0,
+        cooldown=CooldownConfig(
+            window_hours=168,
+            durations_seconds=[600, 600, 3600, 86400],
+            auto_ban_after_ladder=False,
+        )
     )
     await _seed_prior_ai_cooldowns(user_id=64, hours_ago=[50.0, 40.0, 30.0, 20.0, 10.0])
 
@@ -1282,7 +1269,7 @@ async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_a
         created_at=now,
     )
 
-    cog.config = _config_stub(cooldown_enabled=True, cooldown_seconds=600)
+    cog.config = _config_stub(cooldown=CooldownConfig(enabled=True))
 
     cases = [
         # (target_in_tag, scoped_ids, expected_unchanged_user_id)
@@ -1317,8 +1304,8 @@ async def test_cooldown_marker_guardrails_reject_out_of_scope_bot_owner_banned_a
         else:
             assert await get_active_restriction(user_id=checked_id) is None
 
-    # Kill-switch `cooldown_enabled=False` omits prompt instruction AND ignores emitted tag.
-    cog.config = _config_stub(cooldown_enabled=False)
+    # Kill-switch `cooldown.enabled=False` omits prompt instruction AND ignores emitted tag.
+    cog.config = _config_stub(cooldown=CooldownConfig(enabled=False))
     msg_off = FakeMessage(content="<@999> test", author=FakeAuthor(user_id=55))
     _recorded(cog).responses.stream_queue = [
         [
@@ -1627,7 +1614,7 @@ async def test_qa_pipeline_persists_debug_telemetry_including_markers_and_domain
 ) -> None:
     """QA turns record triage metrics, pre-answer timing, cited domains, and inline side effects."""
     cog = _cog()
-    cog.config = _config_stub(feedback_enabled=True, cooldown_enabled=True)
+    cog.config = _config_stub(feedback_enabled=True, cooldown=CooldownConfig(enabled=True))
     cog.toolkit.config = cog.config
     monkeypatch.setattr(
         RuntimeModelCatalog,
@@ -1725,7 +1712,7 @@ async def test_qa_private_channel_and_triage_fallback_telemetry(
 ) -> None:
     """Private channels exclude server memory writes, disabled cooldown stays False, and fallback sets True."""
     cog = _cog()
-    cog.config = _config_stub(feedback_enabled=True, cooldown_enabled=False)
+    cog.config = _config_stub(feedback_enabled=True, cooldown=CooldownConfig(enabled=False))
     cog.toolkit.config = cog.config
     monkeypatch.setattr(
         RuntimeModelCatalog,

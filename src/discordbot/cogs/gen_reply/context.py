@@ -1516,7 +1516,7 @@ class ReplyContextBuilder(BaseModel):
         if self.bot_user_id is not None:
             lookup_ids.discard(self.bot_user_id)
 
-        include_cooldown = bool(restriction_candidates) and self.toolkit.config.cooldown_enabled
+        include_cooldown = bool(restriction_candidates) and self.toolkit.config.cooldown.enabled
         try:
             active_by_user = await load_active_restrictions_for_users(
                 user_ids=lookup_ids, include_cooldown=include_cooldown
