@@ -12,17 +12,19 @@ import contextlib
 import httpx2
 from openai import APIError
 import pytest
-from nextcord import Embed, Thread, ClientException
 from sqlalchemy import select
+from nextcord.components import Container
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.cogs.gen_reply import cog as gen_reply_cog
+from discordbot.typings.colors import DISCORD_RED
 from discordbot.typings.config import CooldownConfig
 from discordbot.typings.models import SlowModelSettings, RouteClassification, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
 from discordbot.utils.sqlite_config import open_reply_session
-from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, utf16_length, embed_spacer_url
+from discordbot.cogs.gen_reply.v2_ui import SYSTEM_WARN_COLOR
+from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, utf16_length
 from discordbot.cogs.gen_reply.answer import RegenOptions
 from discordbot.cogs.gen_reply.context import ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.routing import RouteClassifier
@@ -30,6 +32,7 @@ from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
 from discordbot.typings.context_budgets import MAX_CURRENT_TURN_TEXT_FILE_BYTES
 from discordbot.cogs.gen_reply.streaming import AnswerStreamError
+from discordbot.utils.discord_components import extract_component_text
 from discordbot.cogs.gen_reply.turn_state import (
     dispatched_model,
     turn_diagnostics,
@@ -120,16 +123,24 @@ async def test_gen_reply_on_message_early_returns_and_errors(
     monkeypatch.setattr(ReplyContextBuilder, "build", _build_stub(context=ReplyContext()))
     failed = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=1))
     await cog.on_message(message=as_message(fake=failed))
-    notice = failed.replies[0].embed
-    assert notice is not None
-    assert notice.footer.text == "RuntimeError"
+    reply = failed.replies[0]
+    assert reply.embed is None
+    assert reply.flags is not None
+    assert reply.flags.is_components_v2
+    assert isinstance(reply.components[0], Container)
+    assert reply.components[0].accent_color is not None
+    assert reply.components[0].accent_color == DISCORD_RED
+    assert "RuntimeError" in extract_component_text(components=reply.components)
 
-    # Source deleted before the error embed lands: it falls back to an unparented send.
+    # Source deleted before the V2 error card lands: it falls back to an unparented send.
     deleted = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=1))
     deleted.reply_error = make_invalid_form_body()
     await cog.on_message(message=as_message(fake=deleted))
     assert deleted.replies == []
-    assert deleted.channel.sent[0].embed is not None
+    assert deleted.channel.sent[0].embed is None
+    assert deleted.channel.sent[0].flags is not None
+    assert deleted.channel.sent[0].flags.is_components_v2
+    assert "RuntimeError" in extract_component_text(components=deleted.channel.sent[0].components)
 
 
 @pytest.mark.usefixtures("no_memory_review", "memory_isolated_dir")
@@ -149,10 +160,12 @@ async def test_image_turn_fails_cleanly_when_prompt_refine_raises() -> None:
     await cog.on_message(message=as_message(fake=message))
 
     assert len(message.replies) == 1
-    notice = message.replies[0].embed
-    assert notice is not None
-    assert notice.footer.text == "RuntimeError"
-    assert message.replies[0].file is None
+    reply = message.replies[0]
+    assert reply.embed is None
+    assert reply.flags is not None
+    assert reply.flags.is_components_v2
+    assert "RuntimeError" in extract_component_text(components=reply.components)
+    assert reply.file is None
     assert message.added_reactions[-1] == FAILED_EMOJI
     assert _recorded(cog).images.generate_calls == 0
     assert dispatched_model.get() is None
@@ -178,9 +191,11 @@ async def test_a_turn_without_a_proxy_key_still_reports_its_failure() -> None:
 
     await cog.on_message(message=as_message(fake=message))
 
-    notice = message.replies[0].embed
-    assert notice is not None
-    assert notice.footer.text == "OpenAIError"
+    reply = message.replies[0]
+    assert reply.embed is None
+    assert reply.flags is not None
+    assert reply.flags.is_components_v2
+    assert "OpenAIError" in extract_component_text(components=reply.components)
     assert message.added_reactions == [FAILED_EMOJI]
 
 
@@ -380,10 +395,20 @@ async def test_on_message_blocks_banned_user_with_anti_flood_and_zero_llm_calls(
     assert unmentioned.replies == []
     assert infos == []
 
-    # First mention replies publicly with notice, adds no reactions, and never builds toolkit.
+    # First mention replies publicly with V2 ban card, adds no reactions, and never builds toolkit.
     first = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=777))
     await cog.on_message(message=as_message(fake=first))
-    assert [reply.content for reply in first.replies] == ["banned line 1\nbanned line 2"]
+    assert len(first.replies) == 1
+    assert first.replies[0].content is None
+    assert first.replies[0].embed is None
+    assert first.replies[0].flags is not None
+    assert first.replies[0].flags.is_components_v2
+    assert isinstance(first.replies[0].components[0], Container)
+    assert first.replies[0].components[0].accent_color is not None
+    assert first.replies[0].components[0].accent_color == DISCORD_RED
+    assert "banned line 1\nbanned line 2" in extract_component_text(
+        components=first.replies[0].components
+    )
     assert first.added_reactions == []
     assert "toolkit" not in cog.__dict__
     assert any(
@@ -402,17 +427,23 @@ async def test_on_message_blocks_banned_user_with_anti_flood_and_zero_llm_calls(
         for msg, fields in infos
     )
 
-    # A different channel still receives its own public notice.
+    # A different channel still receives its own public V2 ban notice.
     other_channel = FakeMessage(content="<@999> other", author=FakeAuthor(user_id=777))
     other_channel.channel.id = 888
     await cog.on_message(message=as_message(fake=other_channel))
-    assert [reply.content for reply in other_channel.replies] == ["banned line 1\nbanned line 2"]
+    assert len(other_channel.replies) == 1
+    assert "banned line 1\nbanned line 2" in extract_component_text(
+        components=other_channel.replies[0].components
+    )
 
-    # After 300 seconds, the original channel receives the public notice again.
+    # After 300 seconds, the original channel receives the public V2 ban notice again.
     now = 1300.0
     later = FakeMessage(content="<@999> again", author=FakeAuthor(user_id=777))
     await cog.on_message(message=as_message(fake=later))
-    assert [reply.content for reply in later.replies] == ["banned line 1\nbanned line 2"]
+    assert len(later.replies) == 1
+    assert "banned line 1\nbanned line 2" in extract_component_text(
+        components=later.replies[0].components
+    )
     assert "toolkit" not in cog.__dict__
 
     async with open_reply_session() as session:
@@ -513,13 +544,20 @@ async def test_gateway_blocks_cooled_down_user_with_anti_flood_and_zero_llm_call
         created_at=now_utc,
     )
 
-    # First gateway mention gets public cooldown notice with remaining duration and zero mentions.
+    # First gateway mention gets public V2 cooldown card with remaining duration and zero mentions.
     msg1 = FakeMessage(content="<@999> ping1", author=FakeAuthor(user_id=user_id))
     msg1.channel.id = channel_id
     await cog.on_message(message=as_message(fake=msg1))
     assert len(msg1.replies) == 1
-    assert "下去冷靜" in (msg1.replies[0].content or "")
-    assert "還剩" in (msg1.replies[0].content or "")
+    assert msg1.replies[0].content is None
+    assert msg1.replies[0].flags is not None
+    assert msg1.replies[0].flags.is_components_v2
+    assert isinstance(msg1.replies[0].components[0], Container)
+    assert msg1.replies[0].components[0].accent_color is not None
+    assert msg1.replies[0].components[0].accent_color == SYSTEM_WARN_COLOR
+    msg1_text = extract_component_text(components=msg1.replies[0].components)
+    assert "下去冷靜" in msg1_text
+    assert "還剩" in msg1_text
 
     # Second gateway mention inside 5-min window stays silent.
     now_mono = 6020.0
@@ -534,7 +572,7 @@ async def test_gateway_blocks_cooled_down_user_with_anti_flood_and_zero_llm_call
     msg3.channel.id = channel_id
     await cog.on_message(message=as_message(fake=msg3))
     assert len(msg3.replies) == 1
-    assert "下去冷靜" in (msg3.replies[0].content or "")
+    assert "下去冷靜" in extract_component_text(components=msg3.replies[0].components)
 
 
 async def test_run_turn_records_pre_route_failure_on_gateway() -> None:
@@ -711,8 +749,11 @@ async def test_failure_telemetry_db_error_does_not_block_user_failure_notice(
     await cog.on_message(message=as_message(fake=message))
 
     assert len(message.replies) == 1
-    assert message.replies[0].embed is not None
-    assert message.replies[0].embed.footer.text == "RuntimeError"
+    reply = message.replies[0]
+    assert reply.embed is None
+    assert reply.flags is not None
+    assert reply.flags.is_components_v2
+    assert "RuntimeError" in extract_component_text(components=reply.components)
     assert any(
         msg == "Failed to record reply_failure telemetry"
         and fields.get("error_type") == "RuntimeError"
@@ -754,40 +795,68 @@ async def test_run_turn_records_post_route_pre_dispatch_failure_with_model_none(
     assert row.had_content is False
 
 
-async def test_deliver_failure_notice_retries_without_spacer_on_forbidden(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When the spacer-attached error embed gets 403, retries a plain embed without attachment://."""
+async def test_deliver_failure_notice_sends_v2_error_card() -> None:
+    """Delivers a red Components V2 error card containing friendly text and error type."""
     cog = _cog()
-    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
     message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=20))
     surface = TurnSurface.for_message(message=as_message(fake=message))
-    error_embed = Embed(title="Something went wrong", description="```\nboom\n```")
-    error_embed.set_footer(text="RuntimeError")
+
+    await cog._deliver_failure_notice(
+        surface=surface, friendly_error="boom", error_type="RuntimeError"
+    )
+
+    assert len(message.replies) == 1
+    delivered = message.replies[0]
+    assert delivered.embed is None
+    assert delivered.content is None
+    assert delivered.flags is not None
+    assert delivered.flags.is_components_v2
+    assert isinstance(delivered.components[0], Container)
+    assert delivered.components[0].accent_color is not None
+    assert delivered.components[0].accent_color == DISCORD_RED
+    text = extract_component_text(components=delivered.components)
+    assert "暫時無法產生回覆" in text
+    assert "boom" in text
+    assert "RuntimeError" in text
+
+
+async def test_deliver_failure_notice_falls_back_to_plain_text_when_v2_card_forbidden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falls back from V2 error card to plain text when Discord refuses the V2 message with 403."""
+    cog = _cog()
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+    message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=21))
+    surface = TurnSurface.for_message(message=as_message(fake=message))
 
     original_reply = message.reply
-    seen_spacer_flags: list[tuple[bool, str | None]] = []
+    attempt_shapes: list[tuple[bool, bool]] = []
 
-    async def _refuse_files(**kwargs: object) -> object:
-        embed = cast("Embed | None", kwargs.get("embed"))
-        has_files = bool(kwargs.get("files"))
-        image_url = embed.image.url if embed and embed.image else None
-        seen_spacer_flags.append((has_files, image_url))
-        if has_files:
+    async def _refuse_v2(**kwargs: object) -> object:
+        flags = kwargs.get("flags")
+        is_v2 = bool(getattr(flags, "is_components_v2", False))
+        has_content = bool(kwargs.get("content"))
+        attempt_shapes.append((is_v2, has_content))
+        if is_v2:
             raise make_forbidden()
         return await original_reply(**cast("dict[str, Any]", kwargs))
 
-    monkeypatch.setattr(message, "reply", _refuse_files)
+    monkeypatch.setattr(message, "reply", _refuse_v2)
 
-    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
+    await cog._deliver_failure_notice(
+        surface=surface, friendly_error="provider down", error_type="APIError"
+    )
 
-    # order-contract: `_deliver_failure_notice` tries spacer embed first, then plain embed on 403.
-    assert seen_spacer_flags == [(True, embed_spacer_url()), (False, None)]
+    # order-contract: fallback ladder is strictly V2 card -> plain text.
+    assert attempt_shapes == [(True, False), (False, True)]
     assert len(message.replies) == 1
     delivered = message.replies[0]
-    assert delivered.embed is error_embed
-    assert delivered.files is None
-    assert not (delivered.embed.image and delivered.embed.image.url)
+    assert delivered.embed is None
+    assert delivered.content is not None
+    assert "暫時無法產生回覆" in delivered.content
+    assert "provider down" in delivered.content
+    assert "APIError" in delivered.content
+    assert utf16_length(value=delivered.content) <= DISCORD_MESSAGE_LIMIT
     assert len(warned) == 1
     _, fields = warned[0]
     assert fields["message_id"] == message.id
@@ -795,84 +864,30 @@ async def test_deliver_failure_notice_retries_without_spacer_on_forbidden(
     assert "_exc_info" not in fields
 
 
-async def test_deliver_failure_notice_falls_back_to_plain_text_when_embed_also_forbidden(
+async def test_deliver_failure_notice_clips_long_plain_text_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Falls back from spacer embed -> plain embed -> plain text when Discord refuses embeds."""
-    cog = _cog()
-    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
-    message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=21))
-    surface = TurnSurface.for_message(message=as_message(fake=message))
-    error_embed = Embed(title="Something went wrong", description="```\nprovider down\n```")
-    error_embed.set_footer(text="APIError")
-
-    original_reply = message.reply
-    attempt_shapes: list[tuple[bool, bool, bool]] = []
-
-    async def _refuse_embeds(**kwargs: object) -> object:
-        has_files = bool(kwargs.get("files"))
-        has_embed = kwargs.get("embed") is not None
-        has_content = bool(kwargs.get("content"))
-        attempt_shapes.append((has_files, has_embed, has_content))
-        if has_embed:
-            raise make_forbidden()
-        return await original_reply(**cast("dict[str, Any]", kwargs))
-
-    monkeypatch.setattr(message, "reply", _refuse_embeds)
-
-    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
-
-    # order-contract: fallback ladder is strictly spacer embed -> plain embed -> plain text.
-    assert attempt_shapes == [(True, True, False), (False, True, False), (False, False, True)]
-    assert len(message.replies) == 1
-    delivered = message.replies[0]
-    assert delivered.embed is None
-    assert delivered.files is None
-    assert delivered.content is not None
-    assert "Something went wrong" in delivered.content
-    assert "provider down" in delivered.content
-    assert "APIError" in delivered.content
-    assert utf16_length(value=delivered.content) <= DISCORD_MESSAGE_LIMIT
-    assert len(warned) == 2
-    assert all("_exc_info" not in fields for _, fields in warned)
-
-
-async def test_deliver_failure_notice_skips_duplicate_embed_and_clips_long_plain_text(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When attach_files is already known false, 403 goes straight to clipped plain text."""
+    """When V2 card gets 403 and the error text is huge, plain text fallback clips within 2000."""
     cog = _cog()
     message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=22))
-    assert message.guild is not None
-    monkeypatch.setattr(message.guild, "me", SimpleNamespace(id=999), raising=False)
-    monkeypatch.setattr(
-        message.channel, "permissions_for", lambda _member: SimpleNamespace(attach_files=False)
-    )
     surface = TurnSurface.for_message(message=as_message(fake=message))
-    error_embed = Embed(
-        title="Something went wrong", description="A" * (DISCORD_MESSAGE_LIMIT + 500)
-    )
-    error_embed.set_footer(text="RuntimeError")
 
     original_reply = message.reply
-    attempt_shapes: list[tuple[bool, bool, bool]] = []
 
-    async def _refuse_embed(**kwargs: object) -> object:
-        attempt_shapes.append((
-            bool(kwargs.get("files")),
-            kwargs.get("embed") is not None,
-            bool(kwargs.get("content")),
-        ))
-        if kwargs.get("embed") is not None:
+    async def _refuse_v2(**kwargs: object) -> object:
+        flags = kwargs.get("flags")
+        if bool(getattr(flags, "is_components_v2", False)):
             raise make_forbidden()
         return await original_reply(**cast("dict[str, Any]", kwargs))
 
-    monkeypatch.setattr(message, "reply", _refuse_embed)
+    monkeypatch.setattr(message, "reply", _refuse_v2)
 
-    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
+    await cog._deliver_failure_notice(
+        surface=surface,
+        friendly_error="A" * (DISCORD_MESSAGE_LIMIT + 500),
+        error_type="RuntimeError",
+    )
 
-    # order-contract: initial send already had no spacer, so 403 moves directly to plain text.
-    assert attempt_shapes == [(False, True, False), (False, False, True)]
     assert len(message.replies) == 1
     delivered_text = message.replies[0].content or ""
     assert utf16_length(value=delivered_text) <= DISCORD_MESSAGE_LIMIT
@@ -882,46 +897,22 @@ async def test_deliver_failure_notice_skips_duplicate_embed_and_clips_long_plain
 async def test_deliver_failure_notice_swallows_forbidden_even_on_plain_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When even plain text gets 403, logs warn without traceback and returns cleanly."""
+    """When both V2 card and plain text get 403, logs warn without traceback and returns cleanly."""
     cog = _cog()
     warned = capture_logs(monkeypatch=monkeypatch, level="warn")
     message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=23))
     message.reply_error = make_forbidden()
     surface = TurnSurface.for_message(message=as_message(fake=message))
-    error_embed = Embed(title="Something went wrong", description="boom")
 
-    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
+    await cog._deliver_failure_notice(
+        surface=surface, friendly_error="boom", error_type="RuntimeError"
+    )
 
     assert message.replies == []
-    assert len(warned) == 3
+    assert len(warned) == 2
     assert all(
         fields["message_id"] == message.id and "_exc_info" not in fields for _, fields in warned
     )
-
-
-async def test_deliver_failure_notice_survives_uncached_thread_client_exception(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Uncached-parent `Thread` raising `ClientException` during spacer build still delivers."""
-    cog = _cog()
-    message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=24))
-    assert message.guild is not None
-    bot_member = SimpleNamespace(id=999)
-    monkeypatch.setattr(message.guild, "me", bot_member, raising=False)
-    thread = Thread.__new__(Thread)
-    monkeypatch.setattr(thread, "id", 555, raising=False)
-    monkeypatch.setattr(thread, "guild", message.guild, raising=False)
-    monkeypatch.setattr(thread, "parent_id", 444, raising=False)
-    with pytest.raises(ClientException, match="Parent channel not found"):
-        thread.permissions_for(cast("Any", bot_member))
-    message.channel = cast("Any", thread)
-    surface = TurnSurface.for_message(message=as_message(fake=message))
-    error_embed = Embed(title="Something went wrong", description="boom")
-
-    await cog._deliver_failure_notice(surface=surface, error_embed=error_embed)
-
-    assert len(message.replies) == 1
-    assert message.replies[0].embed is error_embed
 
 
 async def test_on_message_triggers_on_bot_managed_role_and_strips_prompt(

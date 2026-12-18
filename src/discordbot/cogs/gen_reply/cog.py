@@ -12,16 +12,7 @@ from functools import cached_property
 
 from openai import AsyncOpenAI
 import logfire
-from nextcord import (
-    File,
-    Embed,
-    Message,
-    NotFound,
-    Forbidden,
-    HTTPException,
-    AllowedMentions,
-    ClientException,
-)
+from nextcord import Message, NotFound, Forbidden, HTTPException, AllowedMentions
 from nextcord.ext import tasks, commands
 
 from discordbot.typings.llm import LLMConfig
@@ -31,7 +22,6 @@ from discordbot.utils.ai_ban import (
     check_ai_access_denial,
     allow_public_ban_notice,
 )
-from discordbot.typings.colors import DISCORD_RED
 from discordbot.utils.ai_quota import check_ai_quota_denial, allow_public_quota_notice
 from discordbot.utils.mentions import is_addressed_to_bot
 from discordbot.utils.timezone import database_now
@@ -43,11 +33,12 @@ from discordbot.utils.asyncio_locks import spawn_tracked
 from discordbot.utils.model_pricing import MODEL_INFO_REFRESH_MINUTES, refresh_model_info
 from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.cogs.gen_reply.regen import ReplyRegenerator
-from discordbot.utils.discord_embeds import (
-    DISCORD_MESSAGE_LIMIT,
-    embed_spacer_url,
-    clip_to_utf16_limit,
-    embed_spacer_payload,
+from discordbot.cogs.gen_reply.v2_ui import (
+    V2StaticView,
+    v2_message_flags,
+    build_failure_notice_container,
+    render_failure_notice_plain_text,
+    build_restriction_notice_container,
 )
 from discordbot.utils.discord_errors import is_reply_target_gone, report_discord_failure
 from discordbot.utils.media_delivery import MediaDeliveryPlanner, build_media_delivery_planner
@@ -98,20 +89,6 @@ def _message_log_fields(surface: TurnSurface) -> _MessageLogFields:
         "guild_id": surface.guild_id,
         "guild_name": guild.name if guild else None,
     }
-
-
-def _failure_embed_as_text(embed: Embed) -> str:
-    """Formats `embed`'s title, description, and footer as clipped plain text for 403 fallback."""
-    parts: list[str] = []
-    if embed.title:
-        parts.append(f"**{embed.title}**")
-    if embed.description:
-        parts.append(embed.description)
-    if embed.footer and embed.footer.text:
-        parts.append(f"-# {embed.footer.text}")
-    return clip_to_utf16_limit(
-        text="\n".join(parts) or "Something went wrong", limit=DISCORD_MESSAGE_LIMIT, notice="…"
-    )
 
 
 class ReplyGeneratorCogs(commands.Cog):
@@ -243,72 +220,47 @@ class ReplyGeneratorCogs(commands.Cog):
                 _exc_info=exc,
             )
 
-    async def _deliver_failure_notice(self, surface: TurnSurface, error_embed: Embed) -> None:
-        """Delivers `error_embed` onto the in-progress answer message or as a fresh surface reply.
+    async def _deliver_failure_notice(
+        self, surface: TurnSurface, friendly_error: str, error_type: str
+    ) -> None:
+        """Delivers a Components V2 failure card onto the streamed reply or as a fresh reply.
 
-        Falls back from spacer-attached embed to a plain embed (without `attachment://...` spacer)
-        and finally to plain text when Discord refuses a send with `Forbidden`.
+        Falls back to clipped plain text when Discord refuses the V2 card with `Forbidden`.
         """
         streamer = current_answer_streamer.get()
-        if streamer is not None and await streamer.land_failure(embed=error_embed):
+        if streamer is not None and await streamer.land_failure(
+            friendly_error=friendly_error, error_type=error_type
+        ):
             return
         message = surface.message
         unparented_log = "Source message deleted before failure notice; sending unparented"
-        used_spacer = False
-
-        def _spacer_files() -> list[File] | None:
-            nonlocal used_spacer
-            try:
-                files = embed_spacer_payload(
-                    embeds=[error_embed], is_edit=False, target=message
-                ).get("files")
-            except ClientException:
-                files = embed_spacer_payload(embeds=[error_embed], is_edit=False, target=None).get(
-                    "files"
-                )
-            used_spacer = bool(files)
-            return files
-
-        try:
-            await surface.send_or_unparented(
-                embed=error_embed, files=_spacer_files, unparented_log=unparented_log
-            )
-            return
-        except Forbidden as exc:
-            if used_spacer:
-                report_discord_failure(
-                    error=exc,
-                    forbidden_message=(
-                        "Failure notice embed with spacer refused; retrying without spacer"
-                    ),
-                    other_message="Failed to send failure notice embed with spacer",
-                    message_id=message.id,
-                    channel_id=message.channel.id,
-                    guild_id=surface.guild_id,
-                )
-                if error_embed.image and error_embed.image.url == embed_spacer_url():
-                    error_embed.set_image(url=None)
-                try:
-                    await surface.send_or_unparented(
-                        embed=error_embed, unparented_log=unparented_log
-                    )
-                    return
-                except Forbidden as embed_exc:
-                    embed_error = embed_exc
-            else:
-                embed_error = exc
-
-        report_discord_failure(
-            error=embed_error,
-            forbidden_message="Failure notice embed refused; retrying as plain text",
-            other_message="Failed to send failure notice embed",
-            message_id=message.id,
-            channel_id=message.channel.id,
-            guild_id=surface.guild_id,
+        container = build_failure_notice_container(
+            friendly_error=friendly_error, error_type=error_type
         )
         try:
             await surface.send_or_unparented(
-                content=_failure_embed_as_text(embed=error_embed), unparented_log=unparented_log
+                view=V2StaticView(components=[container]),
+                flags=v2_message_flags(),
+                allowed_mentions=AllowedMentions.none(),
+                unparented_log=unparented_log,
+            )
+            return
+        except Forbidden as exc:
+            report_discord_failure(
+                error=exc,
+                forbidden_message="Failure notice V2 card refused; retrying as plain text",
+                other_message="Failed to send failure notice V2 card",
+                message_id=message.id,
+                channel_id=message.channel.id,
+                guild_id=surface.guild_id,
+            )
+        try:
+            await surface.send_or_unparented(
+                content=render_failure_notice_plain_text(
+                    friendly_error=friendly_error, error_type=error_type
+                ),
+                allowed_mentions=AllowedMentions.none(),
+                unparented_log=unparented_log,
             )
         except Forbidden as text_exc:
             report_discord_failure(
@@ -397,13 +349,11 @@ class ReplyGeneratorCogs(commands.Cog):
             )
             try:
                 reactions.advance(emoji=FAILED_EMOJI)
-                error_embed = Embed(
-                    title="Something went wrong",
-                    description=f"```\n{extract_friendly_error(exc=e)}\n```",
-                    color=DISCORD_RED,
+                await self._deliver_failure_notice(
+                    surface=surface,
+                    friendly_error=extract_friendly_error(exc=e),
+                    error_type=type(e).__name__,
                 )
-                error_embed.set_footer(text=type(e).__name__)
-                await self._deliver_failure_notice(surface=surface, error_embed=error_embed)
             except Exception as report_error:
                 # Broad on purpose: this is the last-resort user notice; nothing above it can
                 # recover, and it must not displace the original failure.
@@ -646,8 +596,13 @@ class ReplyGeneratorCogs(commands.Cog):
             notice_sent: AccessDenialNotice = "suppressed"
             if should_post:
                 try:
+                    restriction_card = build_restriction_notice_container(
+                        restriction=denial.kind, notice=denial.notice
+                    )
                     await message.reply(
-                        content=denial.notice, allowed_mentions=AllowedMentions.none()
+                        view=V2StaticView(components=[restriction_card]),
+                        flags=v2_message_flags(),
+                        allowed_mentions=AllowedMentions.none(),
                     )
                     notice_sent = "public"
                 except HTTPException as exc:

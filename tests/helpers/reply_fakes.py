@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
     import pytest
-    from nextcord import File, Embed, Message, Attachment
+    from nextcord import File, Embed, Message, Attachment, MessageFlags
     from nextcord.components import Component
     from openai.types.responses import ResponseStreamEvent
     from openai.types.responses.response_input_param import ResponseInputParam
@@ -125,6 +125,7 @@ class FakeChannel:
         files: list[File] | None = None,
         allowed_mentions: object | None = None,
         view: object | None = None,
+        flags: MessageFlags | None = None,
     ) -> FakeReply:
         """Records an unparented channel send (the deleted-source fallback target)."""
         sent = FakeReply()
@@ -133,6 +134,8 @@ class FakeChannel:
         sent.file = file
         sent.files = files
         sent.view = view
+        sent.flags = flags
+        sent.sync_components_from_view(view=view)
         sent.allowed_mentions_seen.append(allowed_mentions)
         self.sent.append(sent)
         return sent
@@ -158,8 +161,11 @@ class FakeReply:
         self.files: list[File] | None = None
         self.embed: Embed | None = None
         self.view: object | None = None
+        self.flags: MessageFlags | None = None
+        self.components: list[Component] = []
         self.replies: list[FakeReply] = []
         self.edits: list[str] = []
+        self.component_edits: list[list[Component]] = []
         self.deleted = False
         # When set, delete() raises this instead of recording (simulates a refused delete).
         self.delete_error: Exception | None = None
@@ -170,6 +176,12 @@ class FakeReply:
         # Records the allowed_mentions arg of each edit/reply so tests can prove a media edit /
         # follow-up keeps AllowedMentions.none() (dropping it would re-ping the author).
         self.allowed_mentions_seen: list[object | None] = []
+
+    def sync_components_from_view(self, view: object | None) -> None:
+        """Mirrors V2 components held on a `V2StaticView` onto `self.components`."""
+        v2_items = getattr(view, "v2_components", None)
+        if v2_items is not None:
+            self.components = list(v2_items)
 
     async def delete(self) -> None:
         """Records that this reply was deleted (e.g. the orphaned persona-base cleanup)."""
@@ -199,6 +211,9 @@ class FakeReply:
             self.embed = embed
         if view is not None:
             self.view = view
+            self.sync_components_from_view(view=view)
+            if self.components:
+                self.component_edits.append(list(self.components))
         if file is not None:
             self.file = file
         if files is not None:
@@ -208,7 +223,11 @@ class FakeReply:
                 self.file = files[0]
 
     async def reply(
-        self, content: str, allowed_mentions: object | None = None, view: object | None = None
+        self,
+        content: str | None = None,
+        allowed_mentions: object | None = None,
+        view: object | None = None,
+        flags: MessageFlags | None = None,
     ) -> FakeReply:
         """Creates and records a follow-up reply in the chain."""
         if self.reply_error is not None:
@@ -217,6 +236,8 @@ class FakeReply:
         child = FakeReply()
         child.content = content
         child.view = view
+        child.flags = flags
+        child.sync_components_from_view(view=view)
         self.replies.append(child)
         return child
 
@@ -278,6 +299,7 @@ class FakeMessage:
         files: list[File] | None = None,
         allowed_mentions: object | None = None,
         view: object | None = None,
+        flags: MessageFlags | None = None,
     ) -> FakeReply:
         """Creates and records a fake reply with the requested content."""
         del allowed_mentions
@@ -289,6 +311,8 @@ class FakeMessage:
         reply.files = files
         reply.embed = embed
         reply.view = view
+        reply.flags = flags
+        reply.sync_components_from_view(view=view)
         self.replies.append(reply)
         return reply
 

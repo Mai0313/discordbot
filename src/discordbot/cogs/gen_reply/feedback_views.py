@@ -1,17 +1,24 @@
-"""Persistent thumbs-up / thumbs-down feedback buttons and ephemeral downvote reason picker.
+"""Persistent thumbs-up / thumbs-down feedback buttons and single-step Modern Label downvote modal.
 
 `ReplyFeedbackView` is registered once on the bot at startup with fixed `custom_id`s so buttons on
-replies keep working across restarts. All SQLite writes run only after the interaction has been
-acknowledged.
+plain-text and Components V2 replies keep working across restarts. All SQLite writes run only after
+the interaction has been acknowledged.
 """
 
-from typing import ClassVar
+from typing import ClassVar, cast
 import contextlib
 from collections.abc import Callable, Awaitable
 
 import logfire
-from nextcord import ButtonStyle, Interaction, HTTPException, TextInputStyle, AllowedMentions
-from nextcord.ui import View, Button, TextInput, button
+from nextcord import (
+    ButtonStyle,
+    Interaction,
+    SelectOption,
+    HTTPException,
+    TextInputStyle,
+    AllowedMentions,
+)
+from nextcord.ui import View, Button, TextInput, StringSelect, button
 from nextcord.ext import commands
 
 from discordbot.typings.llm import LLMConfig
@@ -26,13 +33,16 @@ from discordbot.utils.ai_ban import (
     persist_button_spam_cooldown,
 )
 from discordbot.typings.config import load_bot_config
-from discordbot.utils.logged_ui import LoggedView, LoggedModal
+from discordbot.utils.logged_ui import LoggedView, ModernModal
 from discordbot.utils.reply_users import extract_reply_user_identity
+from discordbot.cogs.gen_reply.v2_ui import (
+    send_v2_ephemeral_notice,
+    build_restriction_notice_container,
+)
 from discordbot.cogs.gen_reply.feedback_store import (
     FeedbackVote,
     DownvoteReasonTag,
     clear_feedback_vote,
-    set_feedback_reason,
     toggle_feedback_vote,
     load_feedback_vote_context,
     record_downvote_with_reason,
@@ -41,10 +51,12 @@ from discordbot.cogs.gen_reply.feedback_store import (
 FEEDBACK_UP_CUSTOM_ID = "gen_reply:feedback:up"
 FEEDBACK_DOWN_CUSTOM_ID = "gen_reply:feedback:down"
 FEEDBACK_REGEN_CUSTOM_ID = "gen_reply:feedback:regen"
+DOWNVOTE_REASON_TAG_CUSTOM_ID = "gen_reply:downvote:reason_tag"
+DOWNVOTE_REASON_TEXT_CUSTOM_ID = "gen_reply:downvote:reason_text"
 type RegenHandler = Callable[[Interaction[commands.Bot]], Awaitable[None]]
 # Matches Discord's 15-minute ephemeral interaction token window.
 FEEDBACK_REASON_VIEW_TIMEOUT_SECONDS = 900.0
-# Minimum non-whitespace characters required when submitting a mandatory downvote reason modal.
+# Minimum non-whitespace characters required when submitting a bystander downvote modal.
 MANDATORY_DOWNVOTE_REASON_MIN_CHARS = 4
 # Shared subtext notice appended to public feedback-enabled footers and ephemeral vote notices.
 FEEDBACK_POLICY_NOTE = "-# 評分將用於架構改進，請依實際體驗選擇，惡意刷評將禁止使用"
@@ -57,51 +69,6 @@ DOWNVOTE_REASONS: tuple[tuple[DownvoteReasonTag, str], ...] = (
     ("other", "其他"),
 )
 REASON_LABELS: dict[DownvoteReasonTag, str] = dict(DOWNVOTE_REASONS)
-
-
-class DownvoteReasonModal(LoggedModal):
-    """Single-field modal opened only when the user explicitly clicks `其他`."""
-
-    def __init__(self, parent_view: "DownvoteReasonView") -> None:
-        """Initializes the modal pre-populated with any previously submitted text."""
-        super().__init__(title="補充倒讚原因")
-        self.parent_view = parent_view
-        self.reason_input: TextInput[View] = TextInput(
-            label="哪裡覺得不好?",
-            style=TextInputStyle.paragraph,
-            placeholder="例如：忘記前面的記憶、程式碼有錯、沒有看我附的圖...",
-            default_value=parent_view.selected_text or None,
-            required=True,
-            max_length=300,
-        )
-        self.add_item(item=self.reason_input)
-
-    async def callback(self, interaction: Interaction[commands.Bot]) -> None:
-        """Acknowledges the submit, persists the free-text reason, and updates the ephemeral notice."""
-        await self.parent_view.save_reason(
-            interaction=interaction,
-            reason_tag="other",
-            reason_text=(self.reason_input.value or "").strip(),
-        )
-
-
-class _ReasonButton(Button["DownvoteReasonView"]):
-    """One quick-pick button inside `DownvoteReasonView`."""
-
-    def __init__(self, reason_tag: DownvoteReasonTag, label: str) -> None:
-        """Initializes the button for `reason_tag` in the single action row."""
-        super().__init__(label=label, style=ButtonStyle.secondary, row=0)
-        self.reason_tag: DownvoteReasonTag = reason_tag
-
-    async def callback(self, interaction: Interaction[commands.Bot]) -> None:
-        """Opens the modal for `other`, or saves and highlights a preset tag in place."""
-        view = self.view
-        if view is None or interaction.user is None:
-            return
-        if self.reason_tag == "other":
-            await interaction.response.send_modal(modal=DownvoteReasonModal(parent_view=view))
-            return
-        await view.save_reason(interaction=interaction, reason_tag=self.reason_tag)
 
 
 class _CancelVoteButton(Button[View]):
@@ -184,26 +151,67 @@ class DownvoteConfirmView(LoggedView):
         )
 
 
-class MandatoryDownvoteModal(LoggedModal):
-    """Free-text downvote modal opened before writing to `reply.db` for non-asker downvotes."""
+class DownvoteModal(ModernModal):
+    """Single-step Modern Label downvote modal combining reason selection and optional/mandatory details.
 
-    def __init__(self, reply_message_id: int, config: LLMConfig | None = None) -> None:
-        """Initializes the modal with neutral copy matching the optional downvote reason form."""
-        super().__init__(title="補充倒讚原因")
+    All `StringSelect` options explicitly set `default=False` with `required=True` so users must
+    actively pick a reason category instead of blindly clicking Submit. Details are optional for
+    the original asker and require `>= MANDATORY_DOWNVOTE_REASON_MIN_CHARS` non-whitespace
+    characters for bystanders.
+    """
+
+    def __init__(
+        self, reply_message_id: int, is_asker: bool = True, config: LLMConfig | None = None
+    ) -> None:
+        """Initializes the single-step downvote modal for `reply_message_id`.
+
+        Args:
+            reply_message_id (int): Discord message id of the reply being downvoted.
+            is_asker (bool): True when the voter authored the original prompt (details optional);
+                False for bystanders (details mandatory, `>= 4` chars).
+            config (LLMConfig | None): Optional runtime LLM config supplying restriction templates.
+        """
+        super().__init__(title="回饋這則回覆 (👎)")
         self.reply_message_id = reply_message_id
+        self.is_asker = is_asker
         self._config = config
+        self.reason_select: StringSelect[View] = StringSelect(
+            custom_id=DOWNVOTE_REASON_TAG_CUSTOM_ID,
+            placeholder="請選擇主要問題分類...",
+            min_values=1,
+            max_values=1,
+            options=[
+                SelectOption(label=label, value=tag, default=False)
+                for tag, label in DOWNVOTE_REASONS
+            ],
+        )
+        self.add_label(
+            label="主要問題分類",
+            component=self.reason_select,
+            description="選擇最符合這則回覆的狀況",
+            required=True,
+        )
         self.reason_input: TextInput[View] = TextInput(
-            label="哪裡覺得不好?",
+            label="補充說明",
+            custom_id=DOWNVOTE_REASON_TEXT_CUSTOM_ID,
             style=TextInputStyle.paragraph,
             placeholder="例如：忘記前面的記憶、程式碼有錯、沒有看我附的圖...",
-            required=True,
-            min_length=MANDATORY_DOWNVOTE_REASON_MIN_CHARS,
+            required=not is_asker,
+            min_length=MANDATORY_DOWNVOTE_REASON_MIN_CHARS if not is_asker else None,
             max_length=300,
         )
-        self.add_item(item=self.reason_input)
+        self.add_label(
+            label="補充說明",
+            component=self.reason_input,
+            description=(
+                "選填，方便快速定位問題"
+                if is_asker
+                else f"請至少填寫 {MANDATORY_DOWNVOTE_REASON_MIN_CHARS} 個字的具體原因"
+            ),
+        )
 
     async def callback(self, interaction: Interaction[commands.Bot]) -> None:
-        """Validates the submitted reason, persists the downvote, and replies ephemerally."""
+        """Validates access, category, and optional/mandatory details, then persists the downvote."""
         if interaction.user is None:
             return
         user_identity = extract_reply_user_identity(user=interaction.user)
@@ -220,8 +228,11 @@ class MandatoryDownvoteModal(LoggedModal):
                 guild_id=interaction.guild_id,
                 vote="down",
             )
-            await interaction.response.send_message(
-                content=denial.notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+            await send_v2_ephemeral_notice(
+                interaction=interaction,
+                container=build_restriction_notice_container(
+                    restriction=denial.kind, notice=denial.notice
+                ),
             )
             await record_access_denial(
                 restriction=denial.kind,
@@ -239,8 +250,17 @@ class MandatoryDownvoteModal(LoggedModal):
                 remaining_seconds=denial.remaining_seconds,
             )
             return
+        raw_tag = self.reason_select.values[0] if self.reason_select.values else None
+        if raw_tag not in REASON_LABELS:
+            await interaction.response.send_message(
+                content="請先選擇一個主要問題分類",
+                ephemeral=True,
+                allowed_mentions=AllowedMentions.none(),
+            )
+            return
+        reason_tag = cast("DownvoteReasonTag", raw_tag)
         cleaned = (self.reason_input.value or "").strip()
-        if len(cleaned) < MANDATORY_DOWNVOTE_REASON_MIN_CHARS:
+        if not self.is_asker and len(cleaned) < MANDATORY_DOWNVOTE_REASON_MIN_CHARS:
             await interaction.response.send_message(
                 content="請至少填寫 4 個字的具體原因",
                 ephemeral=True,
@@ -256,7 +276,8 @@ class MandatoryDownvoteModal(LoggedModal):
                 user_display_name=interaction.user.display_name,
                 user_global_name=user_identity.global_name,
                 user_avatar_url=user_identity.avatar_url,
-                reason_text=cleaned,
+                reason_tag=reason_tag,
+                reason_text=cleaned or None,
             )
             if result is None:
                 await interaction.edit_original_message(content="這則回覆已超過可評分範圍")
@@ -281,12 +302,15 @@ class MandatoryDownvoteModal(LoggedModal):
                 effort=result.effort,
                 route=result.route,
                 user_id=interaction.user.id,
-                reason_tag="other",
+                reason_tag=reason_tag,
                 reason_chars=len(cleaned),
                 is_asker=result.is_asker,
             )
+            prefix = "已改為 👎" if result.action == "change" else "已記錄 👎"
+            label = REASON_LABELS[reason_tag]
+            detail = f"{label}：{cleaned}" if cleaned else label
             await interaction.edit_original_message(
-                content=f"已記錄 👎（原因：{cleaned}）\n{FEEDBACK_POLICY_NOTE}",
+                content=f"{prefix}（{detail}）\n{FEEDBACK_POLICY_NOTE}",
                 view=DownvoteConfirmView(reply_message_id=self.reply_message_id),
             )
         except Exception as exc:
@@ -301,104 +325,6 @@ class MandatoryDownvoteModal(LoggedModal):
             )
             with contextlib.suppress(HTTPException):
                 await interaction.edit_original_message(content="記錄評分時發生錯誤，請稍後再試")
-
-
-class DownvoteReasonView(LoggedView):
-    """Ephemeral 5-button reason picker plus `取消評分` row attached after a thumbs-down vote."""
-
-    interaction_failure_log: ClassVar[str] = "Downvote reason button failed"
-
-    def __init__(self, reply_message_id: int, changed: bool = False) -> None:
-        """Initializes the reason picker on row 0 and `取消評分` button on row 1.
-
-        Args:
-            reply_message_id (int): Discord message id the user downvoted.
-            changed (bool): Whether this press switched an earlier thumbs-up to thumbs-down.
-        """
-        super().__init__(timeout=FEEDBACK_REASON_VIEW_TIMEOUT_SECONDS)
-        self.reply_message_id = reply_message_id
-        self.changed = changed
-        self.selected_tag: DownvoteReasonTag | None = None
-        self.selected_text: str | None = None
-        self._reason_buttons: list[_ReasonButton] = []
-        for reason_tag, label in DOWNVOTE_REASONS:
-            btn = _ReasonButton(reason_tag=reason_tag, label=label)
-            self._reason_buttons.append(btn)
-            self.add_item(item=btn)
-        self.add_item(
-            item=_CancelVoteButton(reply_message_id=reply_message_id, expected_vote="down", row=1)
-        )
-
-    def apply_selection(
-        self, reason_tag: DownvoteReasonTag | None, reason_text: str | None
-    ) -> None:
-        """Updates internal selection state and highlights the active button."""
-        self.selected_tag = reason_tag
-        self.selected_text = reason_text
-        for btn in self._reason_buttons:
-            btn.style = (
-                ButtonStyle.primary if btn.reason_tag == reason_tag else ButtonStyle.secondary
-            )
-
-    def status_text(self) -> str:
-        """Returns the ephemeral message text reflecting the current downvote and reason."""
-        prefix = "已改為 👎" if self.changed else "已記錄 👎"
-        if self.selected_tag is None:
-            headline = f"{prefix}，想順手點個原因嗎?（選填）"
-        elif self.selected_tag == "other" and self.selected_text:
-            headline = f"{prefix}（其他：{self.selected_text}）"
-        else:
-            headline = f"{prefix}（{REASON_LABELS[self.selected_tag]}）"
-        return f"{headline}\n{FEEDBACK_POLICY_NOTE}"
-
-    async def save_reason(
-        self,
-        interaction: Interaction[commands.Bot],
-        reason_tag: DownvoteReasonTag,
-        reason_text: str | None = None,
-    ) -> None:
-        """Defers `interaction`, persists `reason_tag`/`reason_text`, and updates the ephemeral notice."""
-        if interaction.user is None:
-            return
-        await interaction.response.defer()
-        try:
-            result = await set_feedback_reason(
-                reply_message_id=self.reply_message_id,
-                user_id=interaction.user.id,
-                reason_tag=reason_tag,
-                reason_text=reason_text,
-            )
-            if not result.updated:
-                await interaction.edit_original_message(
-                    content="你已變更或取消這則評分", view=None
-                )
-                return
-            self.apply_selection(reason_tag=result.reason_tag, reason_text=result.reason_text)
-            logfire.info(
-                "gen_reply feedback reason",
-                reply_message_id=self.reply_message_id,
-                source_message_id=result.source_message_id,
-                model=result.model,
-                effort=result.effort,
-                route=result.route,
-                user_id=interaction.user.id,
-                reason_tag=result.reason_tag,
-                reason_chars=len(result.reason_text or ""),
-                is_asker=result.is_asker,
-            )
-            await interaction.edit_original_message(content=self.status_text(), view=self)
-        except Exception as exc:
-            # Broad on purpose: deferred reason interactions must surface a notice instead of stalling.
-            logfire.error(
-                "Failed to save downvote reason",
-                reply_message_id=self.reply_message_id,
-                user_id=interaction.user.id,
-                reason_tag=reason_tag,
-                error_type=type(exc).__name__,
-                _exc_info=exc,
-            )
-            with contextlib.suppress(HTTPException):
-                await interaction.edit_original_message(content="記錄原因時發生錯誤，請稍後再試")
 
 
 class ReplyFeedbackView(LoggedView):
@@ -435,10 +361,10 @@ class ReplyFeedbackView(LoggedView):
                 if isinstance(child, Button) and child.custom_id == FEEDBACK_REGEN_CUSTOM_ID:
                     self.remove_item(item=child)
 
-    async def _handle_bystander_downvote_clear(
+    async def _clear_existing_downvote(
         self, interaction: Interaction[commands.Bot], reply_message_id: int
     ) -> None:
-        """Defers ephemerally and clears a bystander's existing downvote."""
+        """Defers ephemerally and clears a voter's existing downvote."""
         if interaction.user is None:
             return
         await interaction.response.defer(ephemeral=True, with_message=True)
@@ -477,13 +403,13 @@ class ReplyFeedbackView(LoggedView):
             with contextlib.suppress(HTTPException):
                 await interaction.edit_original_message(content="記錄評分時發生錯誤，請稍後再試")
 
-    async def _maybe_handle_bystander_downvote(
+    async def _handle_downvote(
         self, interaction: Interaction[commands.Bot], reply_message_id: int
-    ) -> bool:
-        """Handles missing-turn or non-asker `👎` clicks before defer, returning True when handled."""
+    ) -> None:
+        """Handles `👎` clicks: clears an existing downvote or opens `DownvoteModal` directly."""
         if interaction.user is None:
-            return True
-        # Read-only WAL lookup before ack so new bystander downvotes can open a modal directly.
+            return
+        # Read-only WAL lookup before ack so new/switched downvotes can open a modal directly.
         lookup = await load_feedback_vote_context(
             reply_message_id=reply_message_id, user_id=interaction.user.id
         )
@@ -493,18 +419,19 @@ class ReplyFeedbackView(LoggedView):
                 ephemeral=True,
                 allowed_mentions=AllowedMentions.none(),
             )
-            return True
-        if interaction.user.id == lookup.author_id:
-            return False
+            return
         if lookup.existing_vote == "down":
-            await self._handle_bystander_downvote_clear(
+            await self._clear_existing_downvote(
                 interaction=interaction, reply_message_id=reply_message_id
             )
-            return True
+            return
         await interaction.response.send_modal(
-            modal=MandatoryDownvoteModal(reply_message_id=reply_message_id, config=self._config)
+            modal=DownvoteModal(
+                reply_message_id=reply_message_id,
+                is_asker=interaction.user.id == lookup.author_id,
+                config=self._config,
+            )
         )
-        return True
 
     async def _maybe_trigger_button_spam_cooldown(
         self, interaction: Interaction[commands.Bot], reply_message_id: int, vote: FeedbackVote
@@ -540,8 +467,9 @@ class ReplyFeedbackView(LoggedView):
             vote=vote,
             cooldown_seconds=settings.button_spam_seconds,
         )
-        await interaction.response.send_message(
-            content=notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+        await send_v2_ephemeral_notice(
+            interaction=interaction,
+            container=build_restriction_notice_container(restriction="cooldown", notice=notice),
         )
         await persist_button_spam_cooldown(
             interaction=interaction,
@@ -555,7 +483,7 @@ class ReplyFeedbackView(LoggedView):
     async def _handle_vote(
         self, interaction: Interaction[commands.Bot], vote: FeedbackVote
     ) -> None:
-        """Checks bans/cooldowns, routes bystander downvotes to the modal, or toggles in `reply.db`."""
+        """Checks bans/cooldowns, routes downvotes to `DownvoteModal`, or toggles upvotes in `reply.db`."""
         if interaction.message is None or interaction.user is None:
             return
         reply_message_id = interaction.message.id
@@ -575,8 +503,11 @@ class ReplyFeedbackView(LoggedView):
                 guild_id=interaction.guild_id,
                 vote=vote,
             )
-            await interaction.response.send_message(
-                content=denial.notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+            await send_v2_ephemeral_notice(
+                interaction=interaction,
+                container=build_restriction_notice_container(
+                    restriction=denial.kind, notice=denial.notice
+                ),
             )
             await record_access_denial(
                 restriction=denial.kind,
@@ -596,12 +527,10 @@ class ReplyFeedbackView(LoggedView):
             return
         if await self._maybe_trigger_button_spam_cooldown(
             interaction=interaction, reply_message_id=reply_message_id, vote=vote
-        ) or (
-            vote == "down"
-            and await self._maybe_handle_bystander_downvote(
-                interaction=interaction, reply_message_id=reply_message_id
-            )
         ):
+            return
+        if vote == "down":
+            await self._handle_downvote(interaction=interaction, reply_message_id=reply_message_id)
             return
         # `with_message=True` creates a new ephemeral reply instead of editing the public answer.
         await interaction.response.defer(ephemeral=True, with_message=True)
@@ -613,7 +542,7 @@ class ReplyFeedbackView(LoggedView):
                 user_display_name=interaction.user.display_name,
                 user_global_name=user_identity.global_name,
                 user_avatar_url=user_identity.avatar_url,
-                vote=vote,
+                vote="up",
             )
             if result is None:
                 await interaction.edit_original_message(content="這則回覆已超過可評分範圍")
@@ -626,25 +555,17 @@ class ReplyFeedbackView(LoggedView):
                 effort=result.effort,
                 route=result.route,
                 user_id=interaction.user.id,
-                vote=vote,
+                vote="up",
                 action=result.action,
                 is_asker=result.is_asker,
             )
             if result.action == "clear":
                 await interaction.edit_original_message(content="已取消評分")
                 return
-            if vote == "up":
-                headline = "已改為 👍" if result.action == "change" else "已記錄 👍"
-                await interaction.edit_original_message(
-                    content=f"{headline}\n{FEEDBACK_POLICY_NOTE}",
-                    view=UpvoteConfirmView(reply_message_id=reply_message_id),
-                )
-                return
-            reason_view = DownvoteReasonView(
-                reply_message_id=reply_message_id, changed=result.action == "change"
-            )
+            headline = "已改為 👍" if result.action == "change" else "已記錄 👍"
             await interaction.edit_original_message(
-                content=reason_view.status_text(), view=reason_view
+                content=f"{headline}\n{FEEDBACK_POLICY_NOTE}",
+                view=UpvoteConfirmView(reply_message_id=reply_message_id),
             )
         except Exception as exc:
             # Broad on purpose: deferred button callbacks must finish with a notice on failure.
@@ -652,7 +573,7 @@ class ReplyFeedbackView(LoggedView):
                 "Failed to record reply feedback",
                 reply_message_id=reply_message_id,
                 user_id=interaction.user.id,
-                vote=vote,
+                vote="up",
                 error_type=type(exc).__name__,
                 _exc_info=exc,
             )

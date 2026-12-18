@@ -39,6 +39,10 @@ from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.llm_errors import extract_friendly_error
 from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.asyncio_locks import KeyedLockManager
+from discordbot.cogs.gen_reply.v2_ui import (
+    send_v2_ephemeral_followup,
+    build_restriction_notice_container,
+)
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.cogs.gen_reply.answer import RegenOptions, max_regens_for
 from discordbot.cogs.gen_reply.surface import TurnSurface
@@ -172,7 +176,12 @@ class ReplyRegenerator(BaseModel):
                     channel_id=interaction.channel_id,
                     guild_id=interaction.guild_id,
                 )
-                await interaction.edit_original_message(content=denial.notice)
+                await send_v2_ephemeral_followup(
+                    interaction=interaction,
+                    container=build_restriction_notice_container(
+                        restriction=denial.kind, notice=denial.notice
+                    ),
+                )
                 user_identity = extract_reply_user_identity(user=interaction.user)
                 await record_access_denial(
                     restriction=denial.kind,
@@ -209,7 +218,12 @@ class ReplyRegenerator(BaseModel):
                     guild_id=interaction.guild_id,
                     cooldown_seconds=self.config.cooldown.button_spam_seconds,
                 )
-                await interaction.edit_original_message(content=notice)
+                await send_v2_ephemeral_followup(
+                    interaction=interaction,
+                    container=build_restriction_notice_container(
+                        restriction="cooldown", notice=notice
+                    ),
+                )
                 await persist_button_spam_cooldown(
                     interaction=interaction,
                     surface="regen_button",
