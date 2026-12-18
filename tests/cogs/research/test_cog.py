@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx2
 import pytest
-from nextcord import Embed, Thread, Permissions, AllowedMentions, PartialMessageable
+from nextcord import Thread, Permissions, MessageFlags, AllowedMentions, PartialMessageable
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
@@ -17,12 +17,17 @@ from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.cogs.research import cog as research_cog
 from discordbot.cogs.research import database as rdb
+from discordbot.typings.colors import DISCORD_RED, NEUTRAL_BLUE, DISCORD_GREEN
 from discordbot.typings.config import CooldownConfig
 from discordbot.utils.timezone import database_now
 from discordbot.utils.model_pricing import ModelPriceEntry
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.utils.llm_transcript import render_usage_footer
-from discordbot.cogs.research.streaming import RESEARCHING_PREFIX
+from discordbot.cogs.research.streaming import (
+    RESEARCHING_PREFIX,
+    V2_RESEARCHING_HEADING,
+    build_progress_container,
+)
 
 from tests.helpers.casting import (
     as_bot,
@@ -37,9 +42,12 @@ from tests.helpers.casting import (
 from tests.helpers.research import (
     _OWNER_ID,
     _THREAD_ID,
+    _v2_text,
     _RunThread,
     _FakeStream,
     _fake_client,
+    _v2_container,
+    _FakeV2Message,
     _created_event,
     _completed_event,
     _terminal_interaction,
@@ -558,8 +566,9 @@ async def test_a_refused_thread_write_is_reported_without_a_traceback(
     warns = capture_logs(monkeypatch=monkeypatch, level="warn")
     thread = _RunThread(error=make_forbidden(message="Missing Permissions"), status_posts=False)
 
-    sent = await _research_cog()._safe_send(
-        thread=cast("Thread", thread), content="-# Researching..."
+    sent = await _research_cog()._safe_send_v2(
+        thread=cast("Thread", thread),
+        container=build_progress_container(label=research_cog.RESEARCH_LABEL),
     )
 
     assert sent is None
@@ -586,6 +595,7 @@ class _ThreadBot:
             return None
         channel = MagicMock(spec=Thread)
         channel.id = self.thread.id
+        channel.name = self.thread.name
         channel.guild = self.thread.guild
         channel.send = self.thread.send
         channel.history = self.thread.history
@@ -664,12 +674,31 @@ async def _assert_owner_released(cog: research_cog.ResearchCogs, phase: str) -> 
 
 def _assert_pings_only_the_owner(write: dict[str, object]) -> None:
     """The write mentions its owner, and its mention policy lets nobody else be pinged."""
-    assert f"<@{_OWNER_ID}>" in str(write["content"])
+    text = _v2_text(write=write) if "view" in write else str(write["content"])
+    assert f"<@{_OWNER_ID}>" in text
     mentions = cast("AllowedMentions", write["allowed_mentions"])
     assert mentions.everyone is False
     assert mentions.roles is False
     assert isinstance(mentions.users, list)
     assert [user.id for user in mentions.users] == [_OWNER_ID]
+
+
+def _assert_v2_progress_card(write: dict[str, object]) -> None:
+    """The write is a blue V2 progress card with no legacy `content` or `embed`."""
+    assert "content" not in write
+    assert "embed" not in write
+    assert cast("MessageFlags", write["flags"]).is_components_v2 is True
+    assert _v2_container(write=write).accent_color == NEUTRAL_BLUE
+    assert _v2_text(write=write).startswith(f"{V2_RESEARCHING_HEADING} · ")
+
+
+def _assert_v2_failure_card(write: dict[str, object]) -> None:
+    """The write is a red V2 failure card with no legacy `content` or `embed`."""
+    assert "content" not in write
+    assert "embed" not in write
+    assert cast("MessageFlags", write["flags"]).is_components_v2 is True
+    assert _v2_container(write=write).accent_color == DISCORD_RED
+    assert _v2_text(write=write).startswith("### ❌ 深度研究失敗 · ")
 
 
 @pytest.mark.parametrize(
@@ -715,10 +744,10 @@ async def test_a_run_whose_delivery_raises_still_ends_failed_and_frees_the_owner
         await _launch_run(cog=cog, thread=thread)
 
     await _assert_owner_released(cog=cog, phase="failed")
-    assert thread.writes[0]["content"] == research_cog.RESEARCHING_STATUS
-    assert thread.writes[2]["content"] == research_cog.RESEARCH_FAILED_STATUS
+    _assert_v2_progress_card(write=thread.writes[0])
+    _assert_v2_failure_card(write=thread.writes[1])
     _assert_pings_only_the_owner(write=thread.writes[1])
-    assert "embed" in thread.writes[1]
+    assert thread.sent_messages[0].deleted is True
 
 
 def _lock_reply_db(
@@ -748,11 +777,11 @@ async def test_a_delivered_report_stays_delivered_when_its_phase_write_fails(
     else:
         await _launch_run(cog=cog, thread=thread)
 
-    # The status line became the report, and nothing followed it.
-    assert [str(write["content"]).split("\n")[0] for write in thread.writes] == [
-        research_cog.RESEARCHING_STATUS,
-        "# Report",
-    ]
+    # Opening V2 progress card was dismissed; plain-text report body + V2 green completion card landed.
+    _assert_v2_progress_card(write=thread.writes[0])
+    assert thread.sent_messages[0].deleted is True
+    assert str(thread.writes[1]["content"]).startswith("# Report")
+    assert _v2_container(write=thread.writes[2]).accent_color == DISCORD_GREEN
     assert [fields.get("phase") for _, fields in errors] == ["done"]
     assert errors[0][1].get("_exc_info") is not None
     assert cog._active_threads == set()
@@ -774,8 +803,8 @@ async def test_a_failed_run_whose_phase_write_fails_still_tells_its_owner_and_fr
         # A resumed row whose interaction id was never stored has nothing to re-attach to.
         cog = _running_cog(monkeypatch=monkeypatch, client=SimpleNamespace(), thread=thread)
         await _resume_run(cog=cog, stored_id=False)
-        assert thread.writes[0]["content"] == research_cog.RESEARCH_FAILED_STATUS
-        _assert_pings_only_the_owner(write=thread.writes[1])
+        _assert_v2_failure_card(write=thread.writes[0])
+        _assert_pings_only_the_owner(write=thread.writes[0])
     else:
         client = (
             _failing_client(error=settles)
@@ -784,10 +813,10 @@ async def test_a_failed_run_whose_phase_write_fails_still_tells_its_owner_and_fr
         )
         cog = _running_cog(monkeypatch=monkeypatch, client=client)
         await _launch_run(cog=cog, thread=thread)
-        assert thread.writes[0]["content"] == research_cog.RESEARCHING_STATUS
-        assert thread.writes[2]["content"] == research_cog.RESEARCH_FAILED_STATUS
+        _assert_v2_progress_card(write=thread.writes[0])
+        _assert_v2_failure_card(write=thread.writes[1])
         _assert_pings_only_the_owner(write=thread.writes[1])
-        assert "embed" in thread.writes[1]
+        assert thread.sent_messages[0].deleted is True
 
     assert [fields.get("phase") for _, fields in errors] == expected_phases
     assert cog._active_threads == set()
@@ -883,45 +912,48 @@ async def test_a_resume_that_cannot_reattach_ends_its_own_status_as_failed(
 
     # The same failure a fresh run reports at `error`: the report it was waiting for is lost.
     assert [fields["error_type"] for _, fields in errors] == ["RuntimeError"]
-    assert [write["content"] for write in thread.writes[:2]] == [
-        research_cog.RESEARCHING_STATUS,
-        research_cog.RESEARCH_FAILED_STATUS,
-    ]
-    _assert_pings_only_the_owner(write=thread.writes[2])
-    assert thread.sends == 2, "the failed line is the resume's own status edited, not a new post"
+    _assert_v2_progress_card(write=thread.writes[0])
+    _assert_v2_failure_card(write=thread.writes[1])
+    _assert_pings_only_the_owner(write=thread.writes[1])
+    assert thread.sent_messages[0].deleted is True
+    assert thread.sends == 2, "the resume opens one progress card and one failure card"
 
 
+@pytest.mark.parametrize("prior_kind", ["legacy", "v2"], ids=["legacy_text", "v2_card"])
 @pytest.mark.parametrize(
-    ("settles", "stored_id", "ends_as"),
-    [
-        ("completed", True, "# Report\nbody"),
-        (RuntimeError("interaction expired"), True, research_cog.RESEARCH_FAILED_STATUS),
-        ("completed", False, research_cog.RESEARCH_FAILED_STATUS),
-    ],
+    ("settles", "stored_id"),
+    [("completed", True), (RuntimeError("interaction expired"), True), ("completed", False)],
     ids=["delivers", "resume_fails", "no_stored_id"],
 )
 async def test_a_resume_ends_the_status_line_posted_before_the_restart(
-    monkeypatch: pytest.MonkeyPatch, settles: str | Exception, stored_id: bool, ends_as: str
+    monkeypatch: pytest.MonkeyPatch, prior_kind: str, settles: str | Exception, stored_id: bool
 ) -> None:
-    """The resume takes the pre-restart line over, so nothing is left claiming to research."""
+    """Restart resume detects and cleanly dismisses both legacy plain-text and V2 status cards."""
     if isinstance(settles, Exception):
 
         async def _expired(**_kwargs: object) -> None:
             raise settles
 
         monkeypatch.setattr(target=research_cog, name="resume_research_stream", value=_expired)
-    before_restart = FakeDiscordMessage(
-        author=_ThreadBot.user, content=f"{RESEARCHING_PREFIX} (Antigravity, 12m30s)\n-# Weighing"
-    )
+    if prior_kind == "legacy":
+        before_restart = FakeDiscordMessage(
+            author=_ThreadBot.user,
+            content=f"{RESEARCHING_PREFIX} (Antigravity, 12m30s)\n-# Weighing",
+        )
+    else:
+        before_restart = _FakeV2Message(
+            author=_ThreadBot.user,
+            components=[
+                build_progress_container(label=research_cog.RESEARCH_LABEL, elapsed_seconds=750)
+            ],
+        )
     # Neither a member's copy of the line nor a bot line of another kind is the status.
     thread = _RunThread(
         earlier=[
             FakeDiscordMessage(
                 author=FakeUser(user_id=_OWNER_ID), content=f"{RESEARCHING_PREFIX} ?"
             ),
-            FakeDiscordMessage(
-                author=_ThreadBot.user, content=research_cog.RESEARCH_FAILED_STATUS
-            ),
+            FakeDiscordMessage(author=_ThreadBot.user, content="-# Research failed (Antigravity)"),
             before_restart,
         ]
     )
@@ -931,8 +963,12 @@ async def test_a_resume_ends_the_status_line_posted_before_the_restart(
 
     await _resume_run(cog=cog, stored_id=stored_id)
 
-    assert str(before_restart.edits[-1]["content"]).startswith(ends_as)
-    assert not any(str(write["content"]).startswith(RESEARCHING_PREFIX) for write in thread.writes)
+    assert before_restart.deleted is True
+    # No duplicate progress card was posted because the pre-restart status was found and reused.
+    assert not any(
+        "view" in write and _v2_text(write=write).startswith(V2_RESEARCHING_HEADING)
+        for write in thread.writes
+    )
 
 
 @pytest.mark.parametrize("refused", [True, False], ids=["missing_access", "failing"])
@@ -955,7 +991,7 @@ async def test_a_resume_whose_history_read_fails_runs_on_a_status_line_of_its_ow
     await _resume_run(cog=cog)
 
     await _assert_owner_released(cog=cog, phase="done")
-    assert thread.writes[0]["content"] == research_cog.RESEARCHING_STATUS
+    _assert_v2_progress_card(write=thread.writes[0])
     assert [fields for _, fields in warns] == [
         {"thread_id": _THREAD_ID, "code": 0, "error_type": "Forbidden"}
         if refused
@@ -1032,13 +1068,13 @@ async def test_a_resume_with_a_transient_thread_fetch_error_streams_and_refetche
     assert attempts == 2
     await _assert_owner_released(cog=cog, phase="done")
     if recovers:
-        assert any("# Report" in str(write["content"]) for write in thread.writes)
+        assert any("# Report" in str(write.get("content", "")) for write in thread.writes)
     else:
         assert thread.writes == []
 
 
 @pytest.mark.parametrize(
-    ("settles", "reason", "footer"),
+    ("settles", "reason", "error_type"),
     [
         (RuntimeError("quota"), "quota", "RuntimeError"),
         ("cancelled", research_cog._failure_text(status="cancelled"), None),
@@ -1046,7 +1082,7 @@ async def test_a_resume_with_a_transient_thread_fetch_error_streams_and_refetche
     ids=["create_fails", "cancelled"],
 )
 async def test_a_failed_run_tells_only_its_owner_why(
-    monkeypatch: pytest.MonkeyPatch, settles: str | Exception, reason: str, footer: str | None
+    monkeypatch: pytest.MonkeyPatch, settles: str | Exception, reason: str, error_type: str | None
 ) -> None:
     client = (
         _failing_client(error=settles)
@@ -1057,14 +1093,17 @@ async def test_a_failed_run_tells_only_its_owner_why(
 
     await _launch_run(cog=_running_cog(monkeypatch=monkeypatch, client=client), thread=thread)
 
-    assert thread.writes[0]["content"] == research_cog.RESEARCHING_STATUS
-    assert thread.writes[2]["content"] == research_cog.RESEARCH_FAILED_STATUS
+    _assert_v2_progress_card(write=thread.writes[0])
+    assert thread.sent_messages[0].deleted is True
     notice = thread.writes[1]
+    _assert_v2_failure_card(write=notice)
     _assert_pings_only_the_owner(write=notice)
-    embed = cast("Embed", notice["embed"])
-    assert embed.description is not None
-    assert reason in embed.description
-    assert embed.footer.text == footer
+    card_text = _v2_text(write=notice)
+    assert reason in card_text
+    if error_type is not None:
+        assert f"錯誤類型: `{error_type}`" in card_text
+    else:
+        assert "錯誤類型" not in card_text
 
 
 async def test_a_delivered_report_pings_only_its_owner_over_the_runs_own_usage(
@@ -1075,17 +1114,17 @@ async def test_a_delivered_report_pings_only_its_owner_over_the_runs_own_usage(
 
     await _launch_run(cog=cog, thread=thread)
 
-    # The counts the interaction reported, and no cost: the table has no entry for the agent.
-    report = thread.writes[-1]
+    # Report body lands as plain text; usage footer + owner ping ride the V2 completion card.
+    assert str(thread.writes[-2]["content"]).startswith("# Report\nbody")
+    completion_card = thread.writes[-1]
     agent_name = cog.runtime_models.antigravity_model.name
     footer, _ = render_usage_footer(
         model_name=agent_name, label=agent_name, input_tokens=1234, output_tokens=567
     )
-    content = str(report["content"])
-    assert content.startswith("# Report\nbody")
-    assert content.endswith(f"\n\n{footer}")
-    assert "$" not in content
-    _assert_pings_only_the_owner(write=report)
+    card_text = _v2_text(write=completion_card)
+    assert card_text.endswith(f"\n\n{footer}")
+    assert "$" not in card_text
+    _assert_pings_only_the_owner(write=completion_card)
 
 
 async def test_a_resumed_report_pings_only_its_owner_over_the_runs_own_usage(
@@ -1108,15 +1147,15 @@ async def test_a_resumed_report_pings_only_its_owner_over_the_runs_own_usage(
     await _resume_run(cog=cog, agent=agent_name)
 
     await _assert_owner_released(cog=cog, phase="done")
-    report = thread.writes[-1]
+    assert str(thread.writes[-2]["content"]).startswith("# Report\nbody")
+    completion_card = thread.writes[-1]
     footer, _ = render_usage_footer(
         model_name=agent_name, label=agent_name, input_tokens=1234, output_tokens=567
     )
-    content = str(report["content"])
-    assert content.startswith("# Report\nbody")
-    assert content.endswith(f"\n\n{footer}")
-    assert "$" not in content
-    _assert_pings_only_the_owner(write=report)
+    card_text = _v2_text(write=completion_card)
+    assert card_text.endswith(f"\n\n{footer}")
+    assert "$" not in card_text
+    _assert_pings_only_the_owner(write=completion_card)
 
 
 # What each write of a failing run logs when Discord refuses it, and when it fails otherwise.
@@ -1126,28 +1165,32 @@ _FAILED_RUN_WRITE_LOGS = {
         "research thread refused the failure notice",
         "failed to post research failure notice",
     ),
+    "status delete": (
+        "research thread refused status cleanup",
+        "failed to delete research status message",
+    ),
     "status edit": (
         "research thread refused the status edit",
         "failed to edit research status message",
-    ),
-    "terminal status": (
-        "research thread refused the terminal status",
-        "failed to post terminal research status",
     ),
 }
 
 
 @pytest.mark.parametrize("refused", [True, False], ids=["refused", "failing"])
 @pytest.mark.parametrize(
-    ("status_posts", "writes"),
+    ("status_posts", "refused_writes", "failing_writes"),
     [
-        (True, ("notice", "status edit", "terminal status")),
-        (False, ("status", "notice", "terminal status")),
+        (True, ("notice", "status delete"), ("notice", "status delete", "status edit")),
+        (False, ("status", "notice"), ("status", "notice")),
     ],
     ids=["status_posted", "status_lost"],
 )
 async def test_a_failed_run_on_a_broken_thread_logs_each_write_and_still_ends(
-    monkeypatch: pytest.MonkeyPatch, refused: bool, status_posts: bool, writes: tuple[str, ...]
+    monkeypatch: pytest.MonkeyPatch,
+    refused: bool,
+    status_posts: bool,
+    refused_writes: tuple[str, ...],
+    failing_writes: tuple[str, ...],
 ) -> None:
     """A refusal is the server's setting and logs the id alone; any other failure keeps its trace."""
     error = make_forbidden(message="Missing Access") if refused else make_server_error()
@@ -1158,6 +1201,7 @@ async def test_a_failed_run_on_a_broken_thread_logs_each_write_and_still_ends(
 
     await _launch_run(cog=cog, thread=_RunThread(error=error, status_posts=status_posts))
 
+    writes = refused_writes if refused else failing_writes
     trace = (
         {"code": 0, "error_type": "Forbidden"}
         if refused
@@ -1179,10 +1223,11 @@ async def test_a_refused_report_logs_each_write_without_a_traceback_and_still_en
 
     await _launch_run(cog=cog, thread=_RunThread(error=make_forbidden(message="Missing Access")))
 
-    where = {"thread_id": _THREAD_ID, "chunk_index": 0, "code": 0, "error_type": "Forbidden"}
+    trace = {"code": 0, "error_type": "Forbidden"}
     assert [(level, fields) for level, _, fields in records] == [
-        ("warn", where),
-        ("warn", {**where, "is_last": True, "has_files": True}),
+        ("warn", {"thread_id": _THREAD_ID, "chunk_index": 0, **trace}),
+        ("warn", {"thread_id": _THREAD_ID, "is_last": True, "has_files": True, **trace}),
+        ("warn", {"thread_id": _THREAD_ID, **trace}),
     ]
     await _assert_owner_released(cog=cog, phase="done")
 
@@ -1196,12 +1241,13 @@ async def test_a_failing_report_logs_each_write_with_its_traceback_and_still_end
 
     await _launch_run(cog=cog, thread=_RunThread(error=error))
 
-    where = {"thread_id": _THREAD_ID, "chunk_index": 0}
     trace = {"code": 0, "error_type": "HTTPException", "_exc_info": error}
-    # The last message carries the file, ping and footer, so losing it is an error.
+    # The completion card carries the files, ping and footer, so losing it is an error.
     assert [(level, fields) for level, _, fields in records] == [
-        ("warn", {**where, **trace}),
-        ("error", {**where, "is_last": True, "has_files": True, **trace}),
+        ("warn", {"thread_id": _THREAD_ID, "chunk_index": 0, **trace}),
+        ("error", {"thread_id": _THREAD_ID, "is_last": True, "has_files": True, **trace}),
+        ("warn", {"thread_id": _THREAD_ID, **trace}),
+        ("warn", {"thread_id": _THREAD_ID, **trace}),
     ]
     await _assert_owner_released(cog=cog, phase="done")
 

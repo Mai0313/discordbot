@@ -1,28 +1,47 @@
-"""Delivers a finished research report into its Discord thread.
+"""Delivers a finished research report and failure status cards into a Discord thread.
 
-Posts the report both as section-chunked inline messages and as a `research.md` attachment (plus
-`research.png` when present) on the final chunk alongside the owner ping and usage footer. Edits
-the opening status message into the first chunk; every send is best-effort.
+Posts the report body as section-chunked plain-text messages (so long reports never hit Discord's
+4,000-character Components V2 cap), then sends a Components V2 completion `Container` carrying
+the summary, embedded `research.png` (`MediaGallery`), embedded `research.md` (`FileDisplay`),
+requester mention, and usage footer. Dismisses the temporary progress status message afterward.
 """
 
 from typing import TYPE_CHECKING
+from collections.abc import Sequence
 
 import logfire
-from nextcord import File, Object, Message, AllowedMentions
+from nextcord import File, Object, Message, MessageFlags, AllowedMentions
+from nextcord.utils import escape_mentions
+from nextcord.components import (
+    Component,
+    Container,
+    Separator,
+    FileDisplay,
+    TextDisplay,
+    MediaGallery,
+    UnfurledMedia,
+    MediaGalleryItem,
+    SeparatorSpacingSize,
+)
 
+from discordbot.typings.colors import DISCORD_RED, DISCORD_GREEN
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
-from discordbot.utils.discord_errors import DiscordLogLevel, report_discord_failure
+from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.media_delivery import (
     MEDIA_ENVELOPE_MARGIN,
     MediaItem,
     MediaDeliveryPlanner,
     upload_limit_for,
 )
+from discordbot.cogs.research.streaming import StaticV2View, dismiss_status_message
 
 if TYPE_CHECKING:
     from nextcord import Thread
 
     from discordbot.cogs.research.agent import ResearchResult
+
+_FAILURE_REASON_MAX_CHARS = 3500
+_TITLE_MAX_CHARS = 90
 
 
 def owner_allowed_mentions(owner_id: int) -> AllowedMentions:
@@ -102,27 +121,102 @@ def split_report_by_sections(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> l
     return chunks
 
 
-async def deliver_report(  # noqa: PLR0913 -- the report body plus its completion-message inputs
+def build_completion_container(
+    title: str | None,
+    owner_id: int,
+    footer: str,
+    attached_filenames: Sequence[str] = (),
+    hosted_urls: Sequence[str] = (),
+) -> Container:
+    """Builds the Components V2 green completion summary `Container` for a finished report.
+
+    Only embeds `MediaGallery` / `FileDisplay` items whose filenames are present in
+    `attached_filenames`, matching the files actually uploaded alongside the message. Keeps a blank
+    line directly before `footer` so `USAGE_FOOTER_RE` strips only the usage line on re-ingestion.
+
+    Args:
+        title (str | None): Short topic or thread title shown in the card heading, if available.
+        owner_id (int): Discord user ID of the requester to ping.
+        footer (str): Usage footer subtext line (`-# <agent> · ⬆ ... ⬇ ...`).
+        attached_filenames (Sequence[str]): Filenames attached natively on this completion post.
+        hosted_urls (Sequence[str]): Fallback hosted URLs for oversized report artifacts, if any.
+    """
+    clean_title = escape_mentions((title or "").strip())[:_TITLE_MAX_CHARS]
+    heading = f"### 🔬 深度研究完成 · {clean_title}" if clean_title else "### 🔬 深度研究完成"
+    has_png = "research.png" in attached_filenames
+    has_md = "research.md" in attached_filenames
+    notice = (
+        "完整報告章節已分段發布於上方討論串，完整 Markdown 報告與引用來源請見下方檔案。"
+        if has_md
+        else "完整報告章節已分段發布於上方討論串。"
+    )
+    items: list[Component] = [TextDisplay(content=f"{heading}\n{notice}")]
+    if has_png:
+        items.append(
+            MediaGallery(
+                items=[MediaGalleryItem(media=UnfurledMedia(url="attachment://research.png"))]
+            )
+        )
+    if has_md:
+        items.append(FileDisplay(file=UnfurledMedia(url="attachment://research.md")))
+    items.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+    hosted_lines = ("\n" + "\n".join(hosted_urls)) if hosted_urls else ""
+    items.append(TextDisplay(content=f"<@{owner_id}> 報告已整理完畢{hosted_lines}\n\n{footer}"))
+    return Container(accent_color=DISCORD_GREEN, components=items)
+
+
+def build_failure_container(
+    label: str, reason: str, owner_id: int, error_type: str | None = None
+) -> Container:
+    """Builds the Components V2 red failure status `Container` pinging `owner_id`.
+
+    Args:
+        label (str): Agent label shown in the heading (e.g. `"Antigravity"`).
+        reason (str): User-facing failure explanation (mentions are escaped).
+        owner_id (int): Discord user ID of the requester to ping.
+        error_type (str | None): Optional exception class name shown in the footer subtext.
+    """
+    safe_reason = escape_mentions((reason or "未知錯誤").strip() or "未知錯誤")[
+        :_FAILURE_REASON_MAX_CHARS
+    ]
+    header = f"### ❌ 深度研究失敗 · {label}\n{safe_reason}"
+    footer_line = (
+        f"-# 錯誤類型: `{error_type}` · <@{owner_id}>" if error_type else f"-# <@{owner_id}>"
+    )
+    return Container(
+        accent_color=DISCORD_RED,
+        components=[
+            TextDisplay(content=header),
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+            TextDisplay(content=footer_line),
+        ],
+    )
+
+
+async def deliver_report(  # noqa: PLR0913 -- the report body plus its completion-card inputs
     thread: "Thread",
     status: Message | None,
     owner_id: int,
     result: "ResearchResult",
     footer: str,
     media_delivery: MediaDeliveryPlanner,
+    label: str = "Antigravity",
 ) -> None:
-    """Delivers the completed research report into `thread`.
+    """Delivers the completed research report and its V2 completion card into `thread`.
 
-    Edits `status` into the first chunk and sends remaining chunks as new messages, attaching
-    `research.md` (and `research.png` when present), the owner ping, and `footer` on the final
-    message. Oversized files are hosted via `media_delivery` or omitted with a warning.
+    Posts the report body as section-chunked plain-text messages, then sends a Components V2
+    completion `Container` carrying `research.png` (`MediaGallery`), `research.md` (`FileDisplay`),
+    the requester mention, and `footer`. Oversized files are hosted via `media_delivery` or omitted
+    with a warning. Dismisses `status` afterward.
 
     Args:
         thread (Thread): Destination research thread.
-        status (Message | None): Opening status message to edit into the first chunk, if any.
+        status (Message | None): Opening progress status message to dismiss after delivery.
         owner_id (int): Discord user ID of the requester to ping on completion.
         result (ResearchResult): Completed research result containing markdown and optional chart.
-        footer (str): Usage footer appended to the final message.
+        footer (str): Usage footer appended to the completion card.
         media_delivery (MediaDeliveryPlanner): Planner for attaching or hosting report files.
+        label (str): Agent label used if dismissing `status` falls back to an edit.
     """
     report = result.report_text.strip() or "(the research returned no report text)"
     chunks = split_report_by_sections(text=report) or ["(empty report)"]
@@ -133,13 +227,16 @@ async def deliver_report(  # noqa: PLR0913 -- the report body plus its completio
     if result.image_bytes is not None:
         items.append(MediaItem(source=result.image_bytes, filename="research.png"))
     files: list[File] = []
+    attached_filenames: list[str] = []
     hosted_urls: list[str] = []
     for item in items:
         item_plan = await media_delivery.plan(
             items=[item], upload_limit=remaining_limit, envelope_margin=MEDIA_ENVELOPE_MARGIN
         )
         remaining_limit = max(remaining_limit - sum(native.size for native in item_plan.native), 0)
-        files.extend(native.to_file() for native in item_plan.native)
+        for native in item_plan.native:
+            files.append(native.to_file())
+            attached_filenames.append(native.filename)
         hosted_urls.extend(item_plan.hosted_urls)
         if item_plan.dropped_items:
             logfire.warn(
@@ -147,80 +244,57 @@ async def deliver_report(  # noqa: PLR0913 -- the report body plus its completio
                 thread_id=thread.id,
                 filename=item.filename,
             )
-    # Place ping and hosted URLs before the blank-line-delimited footer so USAGE_FOOTER_RE strips
-    # the footer; overflow into a trailing message if needed.
-    hosted_lines = ("\n" + "\n".join(hosted_urls)) if hosted_urls else ""
-    suffix = f"\n\n<@{owner_id}>{hosted_lines}\n\n{footer}"
-    if len(chunks[-1]) + len(suffix) <= DISCORD_MESSAGE_LIMIT:
-        chunks[-1] = f"{chunks[-1]}{suffix}"
-    else:
-        chunks.append(suffix.lstrip("\n"))
-    allowed_mentions = owner_allowed_mentions(owner_id=owner_id)
-    last = len(chunks) - 1
+
+    body_mentions = AllowedMentions.none()
     for index, chunk in enumerate(chunks):
-        is_last = index == last
-        await _place(
-            status=status if index == 0 else None,
-            thread=thread,
-            content=chunk,
-            files=files if is_last else [],
-            allowed_mentions=allowed_mentions,
-            chunk_index=index,
-            is_last=is_last,
-        )
-
-
-async def _place(  # noqa: PLR0913 -- target message plus its optional files / mention policy
-    status: Message | None,
-    thread: "Thread",
-    content: str,
-    files: list[File],
-    allowed_mentions: AllowedMentions,
-    chunk_index: int,
-    is_last: bool,
-) -> None:
-    """Edits the opening status message (when given) or sends a new message, with optional files."""
-    if status is not None:
         try:
-            if files:
-                await status.edit(content=content, files=files, allowed_mentions=allowed_mentions)
-            else:
-                await status.edit(content=content, allowed_mentions=allowed_mentions)
-            return
+            await thread.send(content=chunk, allowed_mentions=body_mentions)
         except Exception as exc:
-            # Broad: any Discord failure here is recoverable by the fallback send below.
+            # Broad: best-effort chunk post must not abort the completion card or phase release.
             report_discord_failure(
                 error=exc,
-                not_found_message="failed to edit research status into report",
+                not_found_message="failed to post research report message",
                 not_found_level="warn",
                 not_found_exc_info=True,
-                forbidden_message="research thread refused the report edit",
-                other_message="failed to edit research status into report",
+                forbidden_message="research thread refused a report message",
+                other_message="failed to post research report message",
+                other_level="warn",
                 thread_id=thread.id,
-                chunk_index=chunk_index,
+                chunk_index=index,
             )
-        # Rewind each File after a failed edit: Message.edit reads fp without rewinding.
-        for file in files:
-            file.reset(seek=True)
+
+    raw_title = getattr(thread, "name", None)
+    container = build_completion_container(
+        title=raw_title if isinstance(raw_title, str) else None,
+        owner_id=owner_id,
+        footer=footer,
+        attached_filenames=attached_filenames,
+        hosted_urls=hosted_urls,
+    )
+    allowed_mentions = owner_allowed_mentions(owner_id=owner_id)
+    flags = MessageFlags(is_components_v2=True)
+    view = StaticV2View(components=[container])
     try:
         if files:
-            await thread.send(content=content, files=files, allowed_mentions=allowed_mentions)
+            await thread.send(
+                view=view, flags=flags, files=files, allowed_mentions=allowed_mentions
+            )
         else:
-            await thread.send(content=content, allowed_mentions=allowed_mentions)
+            await thread.send(view=view, flags=flags, allowed_mentions=allowed_mentions)
     except Exception as exc:
-        # Broad: best-effort final send must not abort phase bookkeeping; losing the last chunk
-        # drops the attachments and ping.
-        other_level: DiscordLogLevel = "error" if is_last else "warn"
+        # Broad: best-effort final send must not abort phase bookkeeping; losing the completion
+        # card drops the attachments, ping, and footer.
         report_discord_failure(
             error=exc,
-            not_found_message="failed to post research report message",
-            not_found_level=other_level,
+            not_found_message="failed to post research completion card",
+            not_found_level="error",
             not_found_exc_info=True,
-            forbidden_message="research thread refused a report message",
-            other_message="failed to post research report message",
-            other_level=other_level,
+            forbidden_message="research thread refused the completion card",
+            other_message="failed to post research completion card",
+            other_level="error",
             thread_id=thread.id,
-            chunk_index=chunk_index,
-            is_last=is_last,
+            is_last=True,
             has_files=bool(files),
         )
+
+    await dismiss_status_message(status=status, thread=thread, label=label, failed=False)

@@ -1,13 +1,18 @@
 """Doubles for the deep-research tests: scripted Interactions streams and a logging thread."""
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
+
+from nextcord import MessageFlags
+from nextcord.components import Component, Container, TextDisplay
+
+from discordbot.cogs.research.streaming import StaticV2View
 
 from tests.helpers.gen_reply import FakeGeminiClient
 from tests.helpers.discord_mocks import FakeDiscordMessage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import Sequence, AsyncIterator
 
     from google.genai.interactions import InteractionSSEEvent
 
@@ -101,25 +106,74 @@ def _terminal_interaction(
     )
 
 
+def _v2_container(write: dict[str, object]) -> Container:
+    """Extracts the single V2 `Container` from a recorded `send`/`edit` payload."""
+    view = write["view"]
+    assert isinstance(view, StaticV2View)
+    assert len(view.v2_components) == 1
+    container = view.v2_components[0]
+    assert isinstance(container, Container)
+    return container
+
+
+def _v2_text(write: dict[str, object]) -> str:
+    """Returns all `TextDisplay` contents from a recorded V2 `send`/`edit` payload, joined."""
+    container = _v2_container(write=write)
+    return "\n\n".join(
+        child.content for child in container.components if isinstance(child, TextDisplay)
+    )
+
+
+class _FakeV2Message(FakeDiscordMessage):
+    """Fake Discord message carrying Components V2 flags and resolved components."""
+
+    def __init__(
+        self, components: "Sequence[Component]", author: object | None = None, content: str = ""
+    ) -> None:
+        """Initializes a V2 message stub with `IS_COMPONENTS_V2` and `components`."""
+        super().__init__(author=cast("Any", author), content=content)
+        self.flags = MessageFlags(is_components_v2=True)
+        self.components: list[Component] = list(components)
+
+
 # The `_Anchor` author owns every run below, and each run lands in this thread.
 _OWNER_ID = 300
 _THREAD_ID = 50
 
 
 class _RunStatus:
-    """A run's opening status message, whose edits land in its thread's write log."""
+    """A run's opening status message, whose edits and deletion land on its thread."""
 
     id = 2
 
-    def __init__(self, thread: "_RunThread") -> None:
+    def __init__(
+        self,
+        thread: "_RunThread",
+        flags: MessageFlags | None = None,
+        components: "Sequence[Component]" = (),
+    ) -> None:
         """Binds the status to the thread whose write log and failure it shares."""
         self.thread = thread
+        self.flags = flags if flags is not None else MessageFlags()
+        self.components: list[Component] = list(components)
+        self.deleted = False
+        self.edits: list[dict[str, object]] = []
 
     async def edit(self, **kwargs: object) -> None:
         """Records the edit, or fails it the way its thread fails every later write."""
         if self.thread.error is not None:
             raise self.thread.error
+        view = kwargs.get("view")
+        if isinstance(view, StaticV2View):
+            self.components = list(view.v2_components)
+        self.edits.append(kwargs)
         self.thread.writes.append(kwargs)
+
+    async def delete(self) -> None:
+        """Records message deletion, or fails it the way its thread fails every later write."""
+        if self.thread.error is not None:
+            raise self.thread.error
+        self.deleted = True
 
 
 class _RunThread:
@@ -136,10 +190,13 @@ class _RunThread:
         error: Exception | None = None,
         status_posts: bool = True,
         earlier: list[FakeDiscordMessage] | None = None,
+        name: str = "research",
     ) -> None:
         """Initializes the write log, the guild upload limit, how writes fail, and the history."""
+        self.name = name
         self.guild = SimpleNamespace(filesize_limit=10 * 1024 * 1024)
         self.writes: list[dict[str, object]] = []
+        self.sent_messages: list[_RunStatus] = []
         self.error = error
         self.status_posts = status_posts
         self.sends = 0
@@ -158,7 +215,13 @@ class _RunThread:
         if self.error is not None and not (self.sends == 1 and self.status_posts):
             raise self.error
         self.writes.append(kwargs)
-        return _RunStatus(thread=self)
+        raw_flags = kwargs.get("flags")
+        flags = raw_flags if isinstance(raw_flags, MessageFlags) else MessageFlags()
+        view = kwargs.get("view")
+        components = view.v2_components if isinstance(view, StaticV2View) else ()
+        posted = _RunStatus(thread=self, flags=flags, components=components)
+        self.sent_messages.append(posted)
+        return posted
 
     async def delete(self) -> None:
         """Records the thread's deletion, or fails it the way every later write fails."""
