@@ -763,12 +763,13 @@ class VideoGenerator(BaseModel):
         """Uploads `source_video` within `FILES_READY_TIMEOUT_SECONDS`, returning its URI."""
         try:
             async with asyncio.timeout(delay=FILES_READY_TIMEOUT_SECONDS):
-                return await upload_until_active(
+                uploaded = await upload_until_active(
                     client=self.client,
                     source=source_video.data,
                     mime_type=source_video.mime_type,
                     display_name="source.mp4",
                 )
+            return uploaded.uri
         except TimeoutError as exc:
             raise RuntimeError("Source video did not become ACTIVE before the deadline") from exc
 

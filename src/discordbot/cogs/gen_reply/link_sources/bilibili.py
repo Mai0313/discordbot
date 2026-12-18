@@ -7,6 +7,7 @@ releases. Videos over `MAX_BILIBILI_INGEST_DURATION_SECONDS` and live streams sk
 """
 
 import asyncio
+from pathlib import Path
 
 from google import genai
 import logfire
@@ -18,7 +19,7 @@ from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.utils.asyncio_locks import LoopLocalSemaphore
 from discordbot.utils.llm_transcript import marker_block
 from discordbot.typings.context_budgets import MAX_BILIBILI_DESCRIPTION_CHARS
-from discordbot.cogs.gen_reply.files_api import FILES_API_MAX_BYTES, upload_as_input_file
+from discordbot.cogs.gen_reply.files_api import FILES_API_MAX_BYTES, upload_reusable_input_file
 from discordbot.services.platforms.ytdlp import (
     VideoMetadata,
     VideoDownloader,
@@ -98,29 +99,39 @@ def _render_video_text(metadata: VideoMetadata, url: str) -> str:
 
 
 async def _fetch_and_upload(url: str, gemini_client: genai.Client) -> list[ResponseInputFileParam]:
-    """Downloads the clip into a scratch dir and uploads it; returns `[]` past the size cap."""
+    """Downloads the clip into a scratch dir and uploads it; returns `[]` past the size cap.
+
+    A clip uploaded for the same link earlier is reused without downloading it again.
+    """
     with scratch_directory(prefix="bilibili-ai-") as download_dir:
-        downloader = VideoDownloader(output_folder=download_dir)
-        # Release semaphore before upload so Google round-trips do not block other downloads.
-        async with bilibili_fetch_semaphore.get():
-            download = await download_with_stop_signal(
-                downloader=downloader, url=url, quality=AI_INGEST_QUALITY
-            )
-        clip = download.filenames[0]
-        size_bytes = clip.stat().st_size
-        if size_bytes > FILES_API_MAX_BYTES:
-            logfire.warn(
-                "Bilibili clip exceeds the Files API ceiling; answering from the text",
-                url=url,
-                size_bytes=size_bytes,
-                max_bytes=FILES_API_MAX_BYTES,
-            )
-            return []
-        part = await upload_as_input_file(
+
+        async def fetch_clip() -> Path | None:
+            """Downloads the clip, or returns None past the Files API ceiling."""
+            downloader = VideoDownloader(output_folder=download_dir)
+            # Release semaphore before upload so Google round-trips do not block other downloads.
+            async with bilibili_fetch_semaphore.get():
+                download = await download_with_stop_signal(
+                    downloader=downloader, url=url, quality=AI_INGEST_QUALITY
+                )
+            clip = download.filenames[0]
+            size_bytes = clip.stat().st_size
+            if size_bytes > FILES_API_MAX_BYTES:
+                logfire.warn(
+                    "Bilibili clip exceeds the Files API ceiling; answering from the text",
+                    url=url,
+                    size_bytes=size_bytes,
+                    max_bytes=FILES_API_MAX_BYTES,
+                )
+                return None
+            return clip
+
+        # Keyed on the link as posted, which is what gets downloaded: the same video shared
+        # under other tracking parameters is fetched again rather than risk a wrong match.
+        part = await upload_reusable_input_file(
             client=gemini_client,
-            source=clip,
+            media_key=f"bilibili:{url}",
+            fetch=fetch_clip,
             mime_type="video/mp4",
-            filename=clip.name,
             timeout_seconds=LINK_MEDIA_TIMEOUT_SECONDS,
         )
         return [part] if part is not None else []

@@ -8,6 +8,7 @@ import pytest
 from openai.types.responses import EasyInputMessageParam
 
 from discordbot.typings.context_budgets import MAX_BILIBILI_DESCRIPTION_CHARS
+from discordbot.cogs.gen_reply.files_api import upload_reusable_input_file
 from discordbot.services.platforms.ytdlp import VideoMetadata, DownloadResult, VideoDownloader
 from discordbot.cogs.gen_reply.speculation import run_until_deadline
 from discordbot.cogs.gen_reply.link_sources import bilibili as bilibili_builder
@@ -20,7 +21,8 @@ from discordbot.cogs.gen_reply.link_sources.bilibili import (
     build_bilibili_context_messages,
 )
 
-from tests.helpers.casting import make_stub_gemini_client
+from tests.helpers.casting import as_client, make_stub_gemini_client
+from tests.helpers.gen_reply import FakeGeminiFiles, FakeGeminiClient, forget_reusable_uploads
 from tests.helpers.link_sources import (
     FakeUploads,
     FirstUploadHeld,
@@ -90,7 +92,7 @@ def _stub_bilibili(  # noqa: PLR0913 -- one canned outcome per stage the builder
     monkeypatch.setattr(target=VideoDownloader, name="parse_metadata", value=fake_parse_metadata)
     monkeypatch.setattr(target=VideoDownloader, name="download", value=fake_download)
     resolved_uploads = uploads or FakeUploads()
-    monkeypatch.setattr(bilibili_builder, "upload_as_input_file", resolved_uploads)
+    monkeypatch.setattr(bilibili_builder, "upload_reusable_input_file", resolved_uploads)
     return resolved_uploads, recorded
 
 
@@ -130,6 +132,46 @@ async def test_the_clip_is_uploaded_and_referenced_by_files_uri(
     assert filename.endswith(".mp4")
     # The ingest preset, not the expansion-grade one: the model samples frames anyway.
     assert recorded["downloads"] == [bilibili_builder.AI_INGEST_QUALITY]
+
+
+async def test_a_clip_asked_about_again_is_not_downloaded_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second ask about the same link reuses the first upload instead of downloading again."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    _, recorded = _stub_bilibili(monkeypatch)
+    monkeypatch.setattr(bilibili_builder, "upload_reusable_input_file", upload_reusable_input_file)
+    files = FakeGeminiFiles()
+
+    for _ in range(2):
+        blocks = await build_bilibili_context_messages(
+            url=_URL,
+            video_client=as_client(fake=FakeGeminiClient(files=files)),
+            deadline=link_build_deadline(),
+        )
+        media = [part for part in block_parts(blocks=blocks) if part["type"] == "input_file"]
+        assert [part["file_id"] for part in media] == ["https://files.test/BV1jpK86hEc8.mp4"]
+
+    assert len(recorded["downloads"]) == 1
+    assert len(files.upload_calls) == 1
+
+
+async def test_another_link_is_never_answered_with_the_first_links_clip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reuse is per link: a different video link gets its own download."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    _, recorded = _stub_bilibili(monkeypatch)
+    monkeypatch.setattr(bilibili_builder, "upload_reusable_input_file", upload_reusable_input_file)
+
+    for url in (_URL, "https://www.bilibili.com/video/BV1xx411c7mD"):
+        await build_bilibili_context_messages(
+            url=url,
+            video_client=as_client(fake=FakeGeminiClient(files=FakeGeminiFiles())),
+            deadline=link_build_deadline(),
+        )
+
+    assert len(recorded["downloads"]) == 2
 
 
 async def test_metadata_failure_never_claims_the_video_is_deleted(
@@ -392,7 +434,7 @@ async def test_a_raising_upload_degrades_to_the_text(monkeypatch: pytest.MonkeyP
     """An upload that raises (the realistic SDK failure) must not claim the clip was watched."""
 
     class _RaisingUploads(FakeUploads):
-        async def __call__(self, *args: object, **kwargs: object) -> dict[str, str] | None:
+        async def upload(self, *args: object, **kwargs: object) -> dict[str, str] | None:
             """Raises the way a genai SDK failure would."""
             del args, kwargs
             raise RuntimeError("upload exploded")
@@ -474,7 +516,7 @@ async def test_the_fetch_bound_is_released_before_the_upload(
     monkeypatch.setattr(bilibili_builder, "BILIBILI_FETCH_CONCURRENCY", 1)
     _stub_bilibili(monkeypatch)
     uploads = FirstUploadHeld()
-    monkeypatch.setattr(bilibili_builder, "upload_as_input_file", uploads)
+    monkeypatch.setattr(bilibili_builder, "upload_reusable_input_file", uploads)
     slow = asyncio.create_task(_build())
     try:
         await asyncio.wait_for(uploads.started.wait(), timeout=5.0)

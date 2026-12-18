@@ -9,13 +9,13 @@ elapses are cached per source and re-polled on later turns instead of re-uploade
 
 import time
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from collections.abc import Callable
 
 from google import genai
 import logfire
 from pydantic import Field, BaseModel, PrivateAttr
-from google.genai.types import File, FileState
+from google.genai.types import FileState
 from openai.types.responses.response_input_file_param import ResponseInputFileParam
 
 from discordbot.utils.lru import BoundedLRU
@@ -25,7 +25,7 @@ from discordbot.typings.timeouts import (
     ATTACHMENT_UPLOAD_TIMEOUT_SECONDS,
     ATTACHMENT_ACTIVATION_TIMEOUT_SECONDS,
 )
-from discordbot.cogs.gen_reply.files_api import upload_file, poll_while_processing
+from discordbot.cogs.gen_reply.files_api import expiry_of, upload_file, poll_while_processing
 from discordbot.cogs.gen_reply.attachment.base import (
     UploadKind,
     FileBytesLoader,
@@ -63,11 +63,6 @@ class PendingUploadRepoll(BaseModel):
     uploaded: UploadedFile | None = Field(
         default=None, description="The adopted file, or None while it is still processing."
     )
-
-
-def _expiry_of(uploaded: File) -> datetime:
-    """Returns `uploaded.expiration_time`, or 47 hours from now when omitted."""
-    return uploaded.expiration_time or (datetime.now(tz=UTC) + timedelta(hours=47))
 
 
 class GeminiFileUploader(FileUploadRenderer):
@@ -255,7 +250,7 @@ class GeminiFileUploader(FileUploadRenderer):
                 logfire.warn("pending upload has no uri; dropping", filename=filename)
                 return None
             return PendingUpload(
-                name=file_name, uri=uploaded.uri, expires_at=_expiry_of(uploaded=uploaded)
+                name=file_name, uri=uploaded.uri, expires_at=expiry_of(uploaded=uploaded)
             )
         if uploaded.state != FileState.ACTIVE:
             logfire.warn(
@@ -266,7 +261,7 @@ class GeminiFileUploader(FileUploadRenderer):
         if file_uri is None:
             logfire.warn("active upload has no uri; dropping", filename=filename)
             return None
-        expires_at = _expiry_of(uploaded=uploaded)
+        expires_at = expiry_of(uploaded=uploaded)
         logfire.debug(
             "gemini upload done",
             filename=filename,

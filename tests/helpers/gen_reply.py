@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 import pytest
 from google.genai.types import File, FileState
 
+from discordbot.utils.lru import BoundedLRU
 from discordbot.cogs.gen_reply.files_api import poll_while_processing
 
 # Every module that runs the Files API activation poll, each through its own name for it.
@@ -31,14 +32,18 @@ class FakeGeminiFiles:
     """
 
     def __init__(
-        self, processing_rounds: int = 0, final_state: FileState = FileState.ACTIVE
+        self,
+        processing_rounds: int = 0,
+        final_state: FileState = FileState.ACTIVE,
+        expiration_time: datetime = datetime(2099, 1, 1, tzinfo=UTC),
     ) -> None:
-        """Initializes the upload records and the processing-to-final schedule."""
+        """Initializes the upload records, the processing-to-final schedule and the file expiry."""
         self.upload_calls: list[tuple[str, str]] = []
         self.uploaded_sources: list[object] = []
         self.get_calls = 0
         self.processing_rounds = processing_rounds
         self.final_state = final_state
+        self.expiration_time = expiration_time
         self._remaining = 0
 
     def _file(self, name: str, state: FileState) -> SimpleNamespace:
@@ -48,7 +53,7 @@ class FakeGeminiFiles:
             uri=f"https://files.test/{name}",
             state=state,
             error=None,
-            expiration_time=datetime(2099, 1, 1, tzinfo=UTC),
+            expiration_time=self.expiration_time,
         )
 
     async def upload(self, file: object, config: dict[str, str]) -> SimpleNamespace:
@@ -83,6 +88,15 @@ class FakeGeminiClient:
     def __init__(self, files: object | None = None, interactions: object | None = None) -> None:
         """Wires the resources under `aio.files` and `aio.interactions`."""
         self.aio = SimpleNamespace(files=files or FakeGeminiFiles(), interactions=interactions)
+
+
+def forget_reusable_uploads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gives the test an empty store of reusable linked-media uploads.
+
+    The store is process-wide, so without this an upload another test left behind on the same
+    worker answers this test's first ask.
+    """
+    monkeypatch.setattr("discordbot.cogs.gen_reply.files_api._reusable_input_files", BoundedLRU())
 
 
 def skip_files_api_poll_waits(monkeypatch: pytest.MonkeyPatch) -> None:

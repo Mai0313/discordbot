@@ -4,15 +4,25 @@ import io
 from types import SimpleNamespace
 import asyncio
 from pathlib import Path
+from datetime import UTC, datetime, timedelta
 
 from google import genai
 import pytest
 from google.genai.types import FileState
 
-from discordbot.cogs.gen_reply.files_api import INPUT_FILE_UPLOAD_CONCURRENCY, upload_as_input_file
+from discordbot.cogs.gen_reply.files_api import (
+    INPUT_FILE_UPLOAD_CONCURRENCY,
+    upload_as_input_file,
+    upload_reusable_input_file,
+)
 
 from tests.helpers.casting import as_client
-from tests.helpers.gen_reply import FakeGeminiFiles, FakeGeminiClient, skip_files_api_poll_waits
+from tests.helpers.gen_reply import (
+    FakeGeminiFiles,
+    FakeGeminiClient,
+    forget_reusable_uploads,
+    skip_files_api_poll_waits,
+)
 
 
 def _client(files: FakeGeminiFiles) -> genai.Client:
@@ -184,3 +194,139 @@ async def test_the_kill_switch_skips_the_upload_entirely() -> None:
     uri = await _uploaded_uri(files=files, file_api_enabled=False)
     assert uri is None
     assert files.upload_calls == []
+
+
+class _ClipFetcher:
+    """Writes a stand-in clip on each fetch and counts the fetches, the download a reuse skips."""
+
+    def __init__(self, directory: Path, skip: bool = False) -> None:
+        """Initializes the fetch count, where clips land, and whether a fetch skips its clip."""
+        self.directory = directory
+        self.skip = skip
+        self.fetches = 0
+        self.release = asyncio.Event()
+        self.release.set()
+
+    async def __call__(self) -> Path | None:
+        """Waits until released, then writes the clip, or skips it."""
+        self.fetches += 1
+        await self.release.wait()
+        if self.skip:
+            return None
+        path = self.directory / "clip.mp4"
+        path.write_bytes(b"clip")
+        return path
+
+
+async def _reusable_uri(files: FakeGeminiFiles, fetch: _ClipFetcher) -> str | None:
+    """Asks for the one clip these tests share and returns the uri its part references, or None."""
+    part = await upload_reusable_input_file(
+        client=_client(files=files),
+        media_key="douyin:777",
+        fetch=fetch,
+        mime_type="video/mp4",
+        timeout_seconds=5.0,
+    )
+    return None if part is None else part.get("file_id")
+
+
+async def test_a_clip_asked_about_again_is_neither_fetched_nor_uploaded_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The second ask reuses the first upload, so the source site and Google see one transfer."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    files = FakeGeminiFiles()
+    fetch = _ClipFetcher(directory=tmp_path)
+
+    first = await _reusable_uri(files=files, fetch=fetch)
+    second = await _reusable_uri(files=files, fetch=fetch)
+
+    assert first == second == "https://files.test/clip.mp4"
+    assert fetch.fetches == 1
+    assert len(files.upload_calls) == 1
+
+
+async def test_an_upload_close_to_its_expiry_is_fetched_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A uri that lapses mid-answer fails the whole reply, so a nearly expired upload is redone."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    files = FakeGeminiFiles(expiration_time=datetime.now(tz=UTC) + timedelta(hours=1))
+    fetch = _ClipFetcher(directory=tmp_path)
+
+    await _reusable_uri(files=files, fetch=fetch)
+    await _reusable_uri(files=files, fetch=fetch)
+
+    assert fetch.fetches == 2
+    assert len(files.upload_calls) == 2
+
+
+async def test_a_failed_upload_is_tried_again_on_the_next_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A failure is not remembered: the next ask gets the clip rather than the failure."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    fetch = _ClipFetcher(directory=tmp_path)
+
+    failed = await _reusable_uri(files=FakeGeminiFiles(final_state=FileState.FAILED), fetch=fetch)
+    retried = await _reusable_uri(files=FakeGeminiFiles(), fetch=fetch)
+
+    assert failed is None
+    assert retried == "https://files.test/clip.mp4"
+    assert fetch.fetches == 2
+
+
+async def test_a_skipped_clip_is_fetched_again_on_the_next_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A fetch that hands back nothing (a clip over the ceiling) uploads and keeps nothing."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    files = FakeGeminiFiles()
+    fetch = _ClipFetcher(directory=tmp_path, skip=True)
+
+    assert await _reusable_uri(files=files, fetch=fetch) is None
+    assert await _reusable_uri(files=files, fetch=fetch) is None
+
+    assert fetch.fetches == 2
+    assert files.upload_calls == []
+
+
+async def test_two_concurrent_asks_for_one_clip_fetch_it_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A link passed around a channel is asked about at once; the later ask waits for the first."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    files = FakeGeminiFiles()
+    fetch = _ClipFetcher(directory=tmp_path)
+    fetch.release.clear()
+
+    asks = [asyncio.create_task(_reusable_uri(files=files, fetch=fetch)) for _ in range(2)]
+    await asyncio.sleep(0)
+    fetch.release.set()
+    uris = await asyncio.wait_for(asyncio.gather(*asks), timeout=5.0)
+
+    assert uris == ["https://files.test/clip.mp4"] * 2
+    assert fetch.fetches == 1
+    assert len(files.upload_calls) == 1
+
+
+async def test_relabelling_a_reused_part_leaves_the_kept_one_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A caller renames the part it gets (Threads does), which must not rename the next ask's."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    files = FakeGeminiFiles()
+    fetch = _ClipFetcher(directory=tmp_path)
+
+    # Three asks: the first relabels the part it uploaded, the second the part it reused.
+    for _ in range(3):
+        part = await upload_reusable_input_file(
+            client=_client(files=files),
+            media_key="douyin:777",
+            fetch=fetch,
+            mime_type="video/mp4",
+            timeout_seconds=5.0,
+        )
+        assert part is not None
+        assert part["filename"] == "clip.mp4"
+        part["filename"] = "renamed.mp4"
