@@ -117,7 +117,7 @@ class LLMConfig(BaseModel):
     )
     cooldown: CooldownConfig = Field(
         default_factory=CooldownConfig,
-        description="Temporary AI cooldown, strike ladder, and automatic ban settings.",
+        description="AI cooldown, strike ladder, and automatic bot-ban settings.",
     )
     file_api_enabled: bool = Field(
         default=True,
@@ -131,15 +131,15 @@ class LLMConfig(BaseModel):
     banned_user_notice: str = Field(
         default=DEFAULT_BANNED_USER_NOTICE,
         description=(
-            "Notice sent to permanently banned users when AI entry points or feedback buttons "
-            "refuse them."
+            "Notice sent to permanently banned users when bot commands, UI controls, or AI entry "
+            "points refuse them."
         ),
     )
     temp_banned_user_notice: str = Field(
         default=DEFAULT_TEMP_BANNED_USER_NOTICE,
         description=(
-            "Notice sent to temporarily banned users when AI entry points or feedback buttons "
-            "refuse them."
+            "Notice sent to temporarily banned users when bot commands, UI controls, or AI entry "
+            "points refuse them."
         ),
     )
 

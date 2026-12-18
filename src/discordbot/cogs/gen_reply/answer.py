@@ -348,9 +348,7 @@ def format_auto_ban_note(strike_count: int, window_hours: int) -> str:
         window_hours (int): Rolling auto-ban window in hours.
     """
     label = _window_label(window_hours=window_hours)
-    return (
-        f"-# {AUTO_BAN_NOTE_EMOJI} 已達累犯上限（{label}內第 {strike_count} 次），永久禁用 AI 功能"
-    )
+    return f"-# {AUTO_BAN_NOTE_EMOJI} 已達累犯上限（{label}內第 {strike_count} 次），永久禁止使用機器人功能"
 
 
 def render_memory_note(

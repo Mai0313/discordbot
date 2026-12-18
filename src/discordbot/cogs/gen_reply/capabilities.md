@@ -12,7 +12,7 @@ In server mentions or DMs, ask me in plain language to set one-time or recurring
 
 Replies include 👍 and 👎 feedback buttons (👎 takes an optional private reason). Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to regenerate the answer in place.
 
-Operator-banned accounts get a refusal notice instead of AI replies or feedback; only the operator can lift a ban. Spam, disruption, or button abuse can trigger a temporary AI cooldown with a cooldown notice; repeat offenses get longer cooldowns, and persistent repeat offenders are banned automatically.
+Banned accounts are blocked from all bot features (commands, buttons, link expansion, economy rewards, reactions, and AI); only the operator can lift a ban. Spam, disruption, or button abuse can trigger an AI-only cooldown (timed or permanent) with a cooldown notice while non-AI features remain available; repeat AI cooldown offenses escalate and persistent repeat offenders are banned from the bot automatically.
 
 Slow replies or temporary high-demand errors come from upstream AI model congestion during global peak hours (typically Taiwan afternoon through late night, especially 20:00 to 01:00 Asia/Taipei, as Europe and North America start their workday), not an invalid API key, billing or quota issue, or operator hardware problem; Taiwan morning through midday is usually fastest.
 

@@ -15,6 +15,7 @@ from nextcord.ext import commands
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from discordbot.cogs.log_msg import cog as log_msg
+from discordbot.utils.ai_ban import record_user_restriction
 
 from tests.helpers.casting import as_bot
 from tests.helpers.discord_mocks import FakeUser
@@ -224,3 +225,25 @@ def test_dm_message_logger_falls_back_to_channel_id_when_bot_dm_partner_is_unkno
 
     assert logger.channel_id_or_author_id == "555"
     assert logger.channel_name_or_author_name == "DM_555"
+
+
+async def test_log_msg_still_logs_messages_from_banned_users() -> None:
+    """Passive `messages.db` logging continues normally for bot-banned users."""
+    await record_user_restriction(
+        target_user_id=7401, kind="ban", source="operator", reason="全站封鎖", expires_at=None
+    )
+    banned_user = FakeUser(user_id=7401, name="banned_user", display_name="Banned")
+    bot_user = FakeUser(user_id=999, name="bot", display_name="Bot", bot=True)
+    dm_channel = MagicMock(spec=DMChannel)
+    dm_channel.id = 556
+    dm_channel.recipient = banned_user
+
+    cog = log_msg.LogMessageCog(bot=as_bot(fake=SimpleNamespace(user=bot_user)))
+    msg = _dm_message(
+        channel=dm_channel, author=banned_user, message_id=74010, content="still here"
+    )
+    await cog.on_message(message=msg)
+    await asyncio.gather(*cog._tasks)
+
+    rows = await _query(sql='SELECT discord_message_id, author_id, content FROM "messages"')
+    assert rows == [("74010", "7401", "still here")]

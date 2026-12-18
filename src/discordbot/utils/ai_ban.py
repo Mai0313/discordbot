@@ -1,9 +1,9 @@
-"""Unified AI ban/cooldown persistence, refusal notices, button-spam tracking, and access-denial audit log.
+"""Unified bot-wide ban and AI-cooldown persistence, refusal notices, button-spam tracking, and access-denial audit log.
 
-Owns the `user_restriction` and `access_denial` tables in `data/database/reply.db` so every cog
-enforcing AI access restrictions can read active bans/cooldowns and record blocked attempts without
-importing across peer cogs. Omits `from __future__ import annotations` so SQLAlchemy resolves
-`Mapped[datetime]` at class-build time without ruff's `TC` rules hiding `datetime` under
+Owns the `user_restriction` and `access_denial` tables in `data/database/reply.db` so every root
+gate and cog enforcing restrictions can read active bans/cooldowns and record blocked attempts
+without importing across peer cogs. Omits `from __future__ import annotations` so SQLAlchemy
+resolves `Mapped[datetime]` at class-build time without ruff's `TC` rules hiding `datetime` under
 `TYPE_CHECKING`.
 """
 
@@ -14,13 +14,21 @@ from typing import Any, Final, Literal, cast
 from datetime import UTC, datetime, timedelta
 from contextlib import suppress
 from collections import deque
-from collections.abc import Sequence, Collection
+from collections.abc import Mapping, Sequence, Collection
 
 import logfire
-from nextcord import User, Object, Interaction, AllowedMentions
+from nextcord import (
+    User,
+    Object,
+    Interaction,
+    HTTPException,
+    AllowedMentions,
+    ApplicationCommandOptionType,
+)
 from pydantic import Field, BaseModel, PrivateAttr
 from sqlalchemy import Case, Text, Index, Integer, DateTime, or_, and_, case, func, select
 from nextcord.ext import commands
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 
 from discordbot.utils.lru import BoundedLRU
@@ -29,6 +37,7 @@ from discordbot.typings.config import load_bot_config
 from discordbot.utils.timezone import database_now as _database_now
 from discordbot.utils.reply_users import extract_reply_user_identity, upsert_reply_user_in_session
 from discordbot.utils.sqlite_config import open_reply_session
+from discordbot.utils.discord_errors import report_discord_failure
 
 BAN_PUBLIC_NOTICE_COOLDOWN_SECONDS: Final[float] = 300.0
 BAN_NOTICE_CACHE_MAX_ENTRIES: Final[int] = 4096
@@ -51,6 +60,10 @@ AccessDenialSurface = Literal[
     "memory_catchup",
     "feedback_button",
     "regen_button",
+    "slash_command",
+    "ui_component",
+    "modal_submit",
+    "link_expand",
 ]
 AccessDenialNotice = Literal["public", "ephemeral", "suppressed"]
 
@@ -65,7 +78,7 @@ class Base(DeclarativeBase):
 
 
 class UserRestrictionRow(Base):
-    """One permanent ban, temporary ban, or temporary AI cooldown persisted in `reply.db`."""
+    """One bot-wide ban (permanent or temporary) or AI cooldown (permanent or temporary) in `reply.db`."""
 
     __tablename__ = "user_restriction"
 
@@ -94,7 +107,7 @@ class UserRestrictionRow(Base):
 
 
 class AccessDenialRow(Base):
-    """Audit row for one blocked ban/cooldown attempt across any AI entry point."""
+    """Audit row for one blocked ban or cooldown attempt across any bot or AI entry point."""
 
     __tablename__ = "access_denial"
 
@@ -155,7 +168,7 @@ class ActiveRestriction(BaseModel):
         default=None, description="Answer model name that emitted `<cooldown>`, if any."
     )
     expires_at: datetime | None = Field(
-        default=None, description="UTC expiry timestamp, or None for a permanent ban."
+        default=None, description="UTC expiry timestamp, or None for a permanent restriction."
     )
     revoked_at: datetime | None = Field(
         default=None, description="UTC timestamp when manually revoked, or None."
@@ -179,13 +192,14 @@ class AIAccessDenial(BaseModel):
     """Result of checking whether a user is blocked by an active ban or cooldown."""
 
     kind: AccessRestriction = Field(
-        ..., description="Whether the refusal came from a ban or a temporary cooldown."
+        ..., description="Whether the refusal came from a bot-wide ban or an AI cooldown."
     )
     notice: str = Field(..., description="Rendered user-facing refusal notice.")
     remaining_seconds: int | None = Field(
         default=None,
         description=(
-            "Whole seconds remaining for a temporary ban or cooldown, or None for a permanent ban."
+            "Whole seconds remaining for a temporary ban or cooldown, or None for a permanent "
+            "restriction."
         ),
     )
 
@@ -364,13 +378,13 @@ async def record_user_restriction(  # noqa: PLR0913 -- maps directly to user_res
     model: str | None = None,
     expires_at: datetime | None = None,
     created_at: datetime | None = None,
-    replace_active_ban: bool = False,
+    replace_active: bool = False,
 ) -> int:
     """Persists one `user_restriction` row in UTC and returns its autoincrement ID.
 
-    When `kind == "ban"` and `replace_active_ban` is True, any prior active `ban` rows for
-    `target_user_id` are marked `revoked_at = created_utc` inside the same transaction so audit
-    history stays intact without overlapping active bans.
+    When `replace_active` is True, any prior active rows of the same `kind` for `target_user_id`
+    are marked `revoked_at = created_utc` inside the same transaction so audit history stays
+    intact without overlapping active restrictions of that kind.
 
     Args:
         target_user_id (int): Discord user ID placed under restriction.
@@ -386,7 +400,7 @@ async def record_user_restriction(  # noqa: PLR0913 -- maps directly to user_res
         model (str | None): Answer model name that emitted `<cooldown>`, if any.
         expires_at (datetime | None): Expiry timestamp (normalized to UTC), or None for permanent.
         created_at (datetime | None): Creation timestamp (normalized to UTC); defaults to UTC now.
-        replace_active_ban (bool): Whether to revoke prior active `ban` rows for this user first.
+        replace_active (bool): Whether to revoke prior active rows of the same `kind` first.
     """
     created_utc = _as_utc(dt=created_at if created_at is not None else datetime.now(tz=UTC))
     expires_utc = _as_utc(dt=expires_at) if expires_at is not None else None
@@ -407,12 +421,12 @@ async def record_user_restriction(  # noqa: PLR0913 -- maps directly to user_res
         created_at=created_utc,
     )
     async with open_reply_session() as session, session.begin():
-        if kind == "ban" and replace_active_ban:
+        if replace_active:
             prior_rows = (
                 await session.execute(
                     statement=select(UserRestrictionRow).where(
                         UserRestrictionRow.target_user_id == target_user_id,
-                        UserRestrictionRow.kind == "ban",
+                        UserRestrictionRow.kind == kind,
                         UserRestrictionRow.revoked_at.is_(None),
                         or_(
                             UserRestrictionRow.expires_at.is_(None),
@@ -458,16 +472,22 @@ async def revoke_user_restrictions(
 
 
 async def list_user_restrictions(
-    include_inactive: bool = False, now: datetime | None = None
+    include_inactive: bool = False,
+    kind: RestrictionKind | None = None,
+    now: datetime | None = None,
 ) -> list[ActiveRestriction]:
     """Lists active (or all) `user_restriction` rows ordered newest first.
 
     Args:
         include_inactive (bool): When True, includes expired and revoked history rows.
+        kind (RestrictionKind | None): Optional kind filter (`"ban"` or `"cooldown"`); None lists
+            both.
         now (datetime | None): Comparison timestamp (normalized to UTC); defaults to UTC now.
     """
     current_utc = _as_utc(dt=now if now is not None else datetime.now(tz=UTC))
     stmt = select(UserRestrictionRow)
+    if kind is not None:
+        stmt = stmt.where(UserRestrictionRow.kind == kind)
     if not include_inactive:
         stmt = stmt.where(
             UserRestrictionRow.revoked_at.is_(None),
@@ -486,11 +506,12 @@ async def list_user_restrictions(
 
 
 def _active_restriction_priority() -> Case[int]:
-    """SQL priority expression: permanent ban (0) > timed ban (1) > cooldown (2)."""
+    """SQL priority: permanent ban (0) > timed ban (1) > permanent cooldown (2) > timed cooldown (3)."""
     return case(
         (and_(UserRestrictionRow.kind == "ban", UserRestrictionRow.expires_at.is_(None)), 0),
         (UserRestrictionRow.kind == "ban", 1),
-        else_=2,
+        (and_(UserRestrictionRow.kind == "cooldown", UserRestrictionRow.expires_at.is_(None)), 2),
+        else_=3,
     )
 
 
@@ -499,8 +520,8 @@ async def get_active_restriction(
 ) -> ActiveRestriction | None:
     """Returns `user_id`'s highest-priority active restriction at `now`, or None.
 
-    Priority order: permanent `"ban"` (`expires_at IS NULL`) > latest timed `"ban"` > latest
-    `"cooldown"`.
+    Priority order: permanent `"ban"` > latest timed `"ban"` > permanent `"cooldown"` > latest
+    timed `"cooldown"`.
 
     Args:
         user_id (int): Discord user ID to look up.
@@ -544,8 +565,8 @@ async def load_active_restrictions_for_users(
     """Returns each user's highest-priority active restriction for `user_ids` at `now`.
 
     Uses one SQLite query backed by `ix_user_restriction_target_active`. Priority per user
-    matches `get_active_restriction`: permanent `"ban"` > latest timed `"ban"` > latest
-    `"cooldown"`.
+    matches `get_active_restriction`: permanent `"ban"` > latest timed `"ban"` > permanent
+    `"cooldown"` > latest timed `"cooldown"`.
 
     Args:
         user_ids (Collection[int]): Discord user IDs to look up.
@@ -837,6 +858,167 @@ async def check_ai_access_denial(
         ),
         remaining_seconds=active.remaining_seconds,
     )
+
+
+async def check_bot_ban_denial(user_id: int, now: datetime | None = None) -> AIAccessDenial | None:
+    """Returns the rendered ban notice when `user_id` has an active bot-wide ban, or None.
+
+    Ignores `cooldown` rows (which gate AI features only) and degrades to None when `reply.db` has
+    not been migrated yet (for example in a bot running without `reply.db`-owning cogs).
+
+    Args:
+        user_id (int): Discord user ID to check.
+        now (datetime | None): Optional comparison timestamp for deterministic tests.
+    """
+    try:
+        active = await get_active_restriction(user_id=user_id, include_cooldown=False, now=now)
+    except OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            logfire.debug(
+                "user_restriction table absent; skipping bot-wide ban check", user_id=user_id
+            )
+            return None
+        logfire.warn(
+            "bot-wide ban check failed on SQLite OperationalError",
+            user_id=user_id,
+            error_type=type(exc).__name__,
+            _exc_info=exc,
+        )
+        return None
+    if active is None:
+        return None
+    reply = load_bot_config().global_config.reply
+    if active.expires_at is None:
+        return AIAccessDenial(
+            kind="ban",
+            notice=render_restriction_notice(
+                template=reply.banned_user_notice, reason=active.reason, remaining_seconds=None
+            ),
+            remaining_seconds=None,
+        )
+    return AIAccessDenial(
+        kind="ban",
+        notice=render_restriction_notice(
+            template=reply.temp_banned_user_notice,
+            reason=active.reason,
+            remaining_seconds=active.remaining_seconds,
+        ),
+        remaining_seconds=active.remaining_seconds,
+    )
+
+
+def extract_command_path(data: object) -> str:
+    """Returns the full invoked slash-command path (such as `"memory server show"`) from `data`.
+
+    Args:
+        data (object): Raw `interaction.data` mapping from Discord, or None.
+    """
+    if not isinstance(data, Mapping):
+        return ""
+    name = data.get("name")
+    if not isinstance(name, str) or not name:
+        return ""
+    subcommand_types = (
+        ApplicationCommandOptionType.sub_command.value,
+        ApplicationCommandOptionType.sub_command_group.value,
+    )
+    parts = [name]
+    options = data.get("options")
+    while isinstance(options, Sequence) and not isinstance(options, str | bytes):
+        nested = next(
+            (
+                option
+                for option in options
+                if isinstance(option, Mapping) and option.get("type") in subcommand_types
+            ),
+            None,
+        )
+        if nested is None:
+            break
+        nested_name = nested.get("name")
+        if not isinstance(nested_name, str) or not nested_name:
+            break
+        parts.append(nested_name)
+        options = nested.get("options")
+    return " ".join(parts)
+
+
+async def reject_banned_interaction(
+    interaction: Interaction[Any],
+    surface: AccessDenialSurface,
+    log_event: str,
+    source_message_id: int | None = None,
+    content: str | None = None,
+) -> bool:
+    """Blocks a bot-banned user's interaction ephemerally, returning True when blocked.
+
+    Ignores `cooldown` rows so AI-only cooldowns never block unrelated commands, buttons, or
+    modals. Records the blocked attempt in `access_denial` after sending the notice.
+
+    Args:
+        interaction (Interaction[Any]): Incoming slash, component, or modal interaction.
+        surface (AccessDenialSurface): Surface label stored in `access_denial`.
+        log_event (str): Structured `logfire.info` event name identifying the blocked surface.
+        source_message_id (int | None): Discord message ID or interaction ID recorded for audit.
+        content (str | None): Command path, view/component label, or modal name to audit.
+    """
+    user = interaction.user
+    if user is None:
+        return False
+    denial = await check_bot_ban_denial(user_id=user.id)
+    if denial is None:
+        return False
+    channel_id = interaction_channel_id(interaction=interaction)
+    logfire.info(
+        log_event,
+        restriction=denial.kind,
+        remaining_seconds=denial.remaining_seconds,
+        user_id=user.id,
+        user_name=user.name,
+        display_name=user.display_name,
+        channel_id=channel_id,
+        guild_id=interaction.guild_id,
+        content=content,
+    )
+    notice_sent: AccessDenialNotice = "ephemeral"
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                content=denial.notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+            )
+        else:
+            await interaction.followup.send(
+                content=denial.notice, ephemeral=True, allowed_mentions=AllowedMentions.none()
+            )
+    except HTTPException as exc:
+        notice_sent = "suppressed"
+        report_discord_failure(
+            error=exc,
+            not_found_message="ban rejection interaction expired before notice could be sent",
+            forbidden_message="missing permission to send ephemeral ban notice",
+            other_message="failed to send ephemeral ban notice",
+            surface=surface,
+            user_id=user.id,
+            channel_id=channel_id,
+            guild_id=interaction.guild_id,
+        )
+    user_identity = extract_reply_user_identity(user=user)
+    await record_access_denial(
+        restriction=denial.kind,
+        surface=surface,
+        user_id=user.id,
+        user_name=user.name,
+        user_display_name=user.display_name,
+        user_global_name=user_identity.global_name,
+        user_avatar_url=user_identity.avatar_url,
+        guild_id=interaction.guild_id,
+        channel_id=channel_id,
+        source_message_id=source_message_id if source_message_id is not None else interaction.id,
+        content=content,
+        notice_sent=notice_sent,
+        remaining_seconds=denial.remaining_seconds,
+    )
+    return True
 
 
 def interaction_channel_id(interaction: Interaction[Any]) -> int:

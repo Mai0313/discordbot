@@ -1,12 +1,15 @@
-"""Operator CLI for managing AI bans and temporary cooldowns in `data/database/reply.db`.
+"""Operator CLI for managing bot-wide bans and AI cooldowns in `data/database/reply.db`.
 
 Usage::
 
     uv run manage-ban add 123456789012345678 --reason "惡意刷評" --comment "2026-12-02 evidence"
     uv run manage-ban add 123456789012345678 --reason "暫時封鎖測試" --days 7
+    uv run manage-ban add 123456789012345678 --kind cooldown --reason "濫用 AI" --hours 12
+    uv run manage-ban add 123456789012345678 --kind cooldown --reason "永久停用 AI"
     uv run manage-ban revoke 123456789012345678
     uv run manage-ban revoke 123456789012345678 --kind cooldown
     uv run manage-ban list
+    uv run manage-ban list --kind cooldown
     uv run manage-ban list --all
 """
 
@@ -57,14 +60,20 @@ def _non_blank_str(value: str) -> str:
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parses `manage-ban` subcommands and options."""
     parser = argparse.ArgumentParser(
-        description="Manage permanent bans, temporary bans, and AI cooldowns in reply.db."
+        description="Manage bot-wide bans and AI-only cooldowns in reply.db."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     add_parser = subparsers.add_parser(
-        name="add", help="Add a permanent or temporary operator ban for a Discord user."
+        name="add", help="Add a permanent or temporary bot ban or AI cooldown for a Discord user."
     )
-    add_parser.add_argument("user_id", type=_positive_int, help="Discord user ID to ban.")
+    add_parser.add_argument("user_id", type=_positive_int, help="Discord user ID to restrict.")
+    add_parser.add_argument(
+        "--kind",
+        choices=("ban", "cooldown"),
+        default="ban",
+        help="Restriction kind: `ban` (bot-wide) or `cooldown` (AI features only; default: ban).",
+    )
     add_parser.add_argument(
         "--reason",
         type=_non_blank_str,
@@ -78,13 +87,19 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     duration_group = add_parser.add_mutually_exclusive_group()
     duration_group.add_argument(
-        "--days", type=_positive_int, default=None, help="Temporary ban duration in days."
+        "--days", type=_positive_int, default=None, help="Temporary restriction duration in days."
     )
     duration_group.add_argument(
-        "--hours", type=_positive_int, default=None, help="Temporary ban duration in hours."
+        "--hours",
+        type=_positive_int,
+        default=None,
+        help="Temporary restriction duration in hours.",
     )
     duration_group.add_argument(
-        "--seconds", type=_positive_int, default=None, help="Temporary ban duration in seconds."
+        "--seconds",
+        type=_positive_int,
+        default=None,
+        help="Temporary restriction duration in seconds.",
     )
 
     revoke_parser = subparsers.add_parser(
@@ -100,6 +115,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     list_parser = subparsers.add_parser(
         name="list", help="List active (or all historical) user restrictions."
+    )
+    list_parser.add_argument(
+        "--kind",
+        choices=("ban", "cooldown", "all"),
+        default="all",
+        help="Filter listed restrictions by kind (default: all).",
     )
     list_parser.add_argument(
         "--all",
@@ -129,14 +150,20 @@ def _compute_expires_at(args: argparse.Namespace, now: datetime) -> datetime | N
     return None
 
 
-def _print_added(
-    row_id: int, user_id: int, reason: str, comment: str | None, expires_at: datetime | None
+def _print_added(  # noqa: PLR0913 -- prints every field of one newly recorded restriction
+    row_id: int,
+    user_id: int,
+    kind: RestrictionKind,
+    reason: str,
+    comment: str | None,
+    expires_at: datetime | None,
 ) -> None:
-    """Prints a clean operator summary after recording a ban."""
-    scope = "Permanent ban" if expires_at is None else "Temporary ban"
+    """Prints a clean operator summary after recording a ban or cooldown."""
+    scope = f"Permanent {kind}" if expires_at is None else f"Temporary {kind}"
     console.print(f"[bold]{scope} recorded[/bold]")
     console.print(f"id: {row_id}")
     console.print(f"user_id: {user_id}")
+    console.print(f"kind: {kind}")
     console.print(f"expires_at: {_format_timestamp(dt=expires_at, none_label='permanent')}")
     console.print(Text(text=f"reason: {reason}"))
     if comment is not None:
@@ -169,12 +196,16 @@ def _print_list(
     restrictions: list[ActiveRestriction],
     profiles: Mapping[int, ReplyUserProfile],
     include_all: bool,
+    kind: Literal["ban", "cooldown", "all"] = "all",
 ) -> None:
     """Renders restrictions as a Rich table, or prints an empty-state message."""
+    kind_suffix = "" if kind == "all" else f" ({kind})"
     if not restrictions:
-        console.print("No restrictions found." if include_all else "No active restrictions.")
+        base_empty = "No restrictions found" if include_all else "No active restrictions"
+        console.print(f"{base_empty}{kind_suffix}.")
         return
-    table = Table(title="All User Restrictions" if include_all else "Active User Restrictions")
+    base_title = "All User Restrictions" if include_all else "Active User Restrictions"
+    table = Table(title=f"{base_title}{kind_suffix}")
     table.add_column("id", justify="right", no_wrap=True)
     table.add_column("user_id", justify="right", no_wrap=True)
     table.add_column("user")
@@ -209,17 +240,18 @@ async def _async_main(args: argparse.Namespace) -> None:
         cleaned_comment = args.comment.strip() or None if args.comment is not None else None
         row_id = await record_user_restriction(
             target_user_id=args.user_id,
-            kind="ban",
+            kind=args.kind,
             source="operator",
             reason=args.reason,
             comment=cleaned_comment,
             expires_at=expires_at,
             created_at=now,
-            replace_active_ban=True,
+            replace_active=True,
         )
         _print_added(
             row_id=row_id,
             user_id=args.user_id,
+            kind=args.kind,
             reason=args.reason,
             comment=cleaned_comment,
             expires_at=expires_at,
@@ -232,13 +264,16 @@ async def _async_main(args: argparse.Namespace) -> None:
         _print_revoked(user_id=args.user_id, kind=args.kind, count=count)
         return
 
-    restrictions = await list_user_restrictions(include_inactive=args.include_all)
+    list_kind: RestrictionKind | None = None if args.kind == "all" else args.kind
+    restrictions = await list_user_restrictions(include_inactive=args.include_all, kind=list_kind)
     profiles = await load_reply_users(user_ids={item.target_user_id for item in restrictions})
-    _print_list(restrictions=restrictions, profiles=profiles, include_all=args.include_all)
+    _print_list(
+        restrictions=restrictions, profiles=profiles, include_all=args.include_all, kind=args.kind
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Runs the operator AI restriction management CLI.
+    """Runs the operator restriction management CLI.
 
     Args:
         argv (Sequence[str] | None): Optional argument sequence to parse instead of `sys.argv`.

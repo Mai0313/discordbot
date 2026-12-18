@@ -69,13 +69,13 @@ feedback_context_enabled = true
 schedules_enabled = true
 # Notice shown to permanently banned users (`{reason}` line is omitted when absent).
 banned_user_notice = """
-好了啦下去 你已經被永久禁用 AI 功能
+好了啦下去 你已經被永久禁止使用機器人功能
 
 -# 原因: {reason}
 """
 # Notice shown to temporarily banned users (`{reason}` and `{remaining}` are substituted at send time).
 temp_banned_user_notice = """
-好了啦下去 你已被暫時禁用 AI 功能
+好了啦下去 你已被暫時禁止使用機器人功能
 
 -# 原因: {reason}
 -# 還剩 {remaining}
@@ -90,9 +90,9 @@ button_spam_seconds = 600
 window_hours = 720
 # Model-triggered AI cooldown seconds by strike within the window (non-empty; 1st, 2nd, ...).
 durations_seconds = [600, 86400]
-# Whether the strike past the ladder (strike len + 1) becomes a permanent AI ban; when false it repeats the last step.
+# Whether the strike past the ladder (strike len + 1) becomes a permanent bot ban; when false it repeats the last step.
 auto_ban_after_ladder = true
-# Notice shown to users under an active temporary AI cooldown (`{reason}` and `{remaining}` are substituted at send time).
+# Notice shown to users under an active AI cooldown (`{reason}` and `{remaining}` are substituted when present).
 notice = """
 下去冷靜冷靜 冷靜時間還沒到
 

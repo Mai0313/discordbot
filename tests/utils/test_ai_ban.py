@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import (
@@ -21,6 +22,8 @@ from discordbot.utils.ai_ban import (
     RestrictionSource,
     UserRestrictionRow,
     is_bot_owner,
+    check_bot_ban_denial,
+    extract_command_path,
     record_access_denial,
     check_ai_access_denial,
     get_active_restriction,
@@ -30,6 +33,7 @@ from discordbot.utils.ai_ban import (
     revoke_user_restrictions,
     count_recent_ai_cooldowns,
     format_remaining_cooldown,
+    reject_banned_interaction,
     render_restriction_notice,
     resolve_ai_cooldown_seconds,
     persist_button_spam_cooldown,
@@ -394,7 +398,7 @@ async def test_restriction_priority_replace_revoke_list_and_active_ban_ids() -> 
     assert set(batch_after_temp_ban) == {600}
     assert batch_after_temp_ban[600].id == temp_ban_id
 
-    # Permanent ban with `replace_active_ban=True` revokes prior active ban and preserves history.
+    # Permanent ban with `replace_active=True` revokes prior active ban and preserves history.
     perm_ban_id = await record_user_restriction(
         target_user_id=600,
         kind="ban",
@@ -403,7 +407,7 @@ async def test_restriction_priority_replace_revoke_list_and_active_ban_ids() -> 
         comment="escalated",
         expires_at=None,
         created_at=now + timedelta(seconds=5),
-        replace_active_ban=True,
+        replace_active=True,
     )
     active = await get_active_restriction(user_id=600, now=now + timedelta(seconds=10))
     assert active is not None
@@ -414,7 +418,7 @@ async def test_restriction_priority_replace_revoke_list_and_active_ban_ids() -> 
         None,
     )
 
-    # Without `replace_active_ban`, permanent ban still outranks a newer timed ban.
+    # Without `replace_active`, permanent ban still outranks a newer timed ban.
     await record_user_restriction(
         target_user_id=600,
         kind="ban",
@@ -422,7 +426,7 @@ async def test_restriction_priority_replace_revoke_list_and_active_ban_ids() -> 
         reason="額外暫時封鎖",
         expires_at=now + timedelta(days=3),
         created_at=now + timedelta(seconds=12),
-        replace_active_ban=False,
+        replace_active=False,
     )
     active = await get_active_restriction(user_id=600, now=now + timedelta(seconds=15))
     assert active is not None
@@ -667,7 +671,7 @@ async def test_check_ai_access_denial_renders_perm_temp_and_cooldown_notices_wit
         comment="SECRET_MEMO_3",
         expires_at=None,
         created_at=now + timedelta(seconds=1),
-        replace_active_ban=True,
+        replace_active=True,
     )
     perm_denial = await check_ai_access_denial(
         user_id=601, config=cfg, now=now + timedelta(seconds=2)
@@ -1021,3 +1025,168 @@ async def test_count_recent_ai_cooldowns_skips_cooldowns_before_latest_ban_revoc
         await revoke_user_restrictions(user_id=80, kind="ban", now=now - timedelta(hours=20)) == 1
     )
     assert await count_recent_ai_cooldowns(user_id=80, window_hours=720, now=now) == 1
+
+
+async def test_permanent_cooldown_priority_formatting_replace_and_kind_filter() -> None:
+    """Permanent cooldown outranks timed cooldown, drops `{remaining}`, and replaces only cooldowns."""
+    now = datetime(2026, 12, 18, 6, 0, tzinfo=UTC)
+    cfg = LLMConfig(
+        cooldown=CooldownConfig(
+            enabled=True, notice="下去冷靜\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+        )
+    )
+
+    await record_user_restriction(
+        target_user_id=910,
+        kind="cooldown",
+        source="operator",
+        reason="暫時冷卻",
+        expires_at=now + timedelta(hours=3),
+        created_at=now,
+    )
+    perm_cd_id = await record_user_restriction(
+        target_user_id=910,
+        kind="cooldown",
+        source="operator",
+        reason="永久停用 AI",
+        expires_at=None,
+        created_at=now + timedelta(seconds=1),
+        replace_active=False,
+    )
+    # Permanent cooldown must outrank timed cooldown even when both rows are active.
+    active = await get_active_restriction(user_id=910, now=now + timedelta(seconds=2))
+    assert active is not None
+    assert (active.id, active.kind, active.expires_at, active.remaining_seconds) == (
+        perm_cd_id,
+        "cooldown",
+        None,
+        None,
+    )
+    denial = await check_ai_access_denial(user_id=910, config=cfg, now=now + timedelta(seconds=2))
+    assert denial is not None
+    assert denial.kind == "cooldown"
+    assert denial.remaining_seconds is None
+    assert denial.notice == "下去冷靜\n\n-# 原因: 永久停用 AI"
+    assert "還剩" not in denial.notice
+
+    # Bot-wide ban check must ignore both timed and permanent cooldowns.
+    assert await check_bot_ban_denial(user_id=910, now=now + timedelta(seconds=2)) is None
+
+    # Adding a ban + replacing active cooldown keeps the ban untouched while revoking prior cooldowns.
+    ban_id = await record_user_restriction(
+        target_user_id=910,
+        kind="ban",
+        source="operator",
+        reason="全站封鎖",
+        expires_at=None,
+        created_at=now + timedelta(seconds=3),
+    )
+    replaced_cd_id = await record_user_restriction(
+        target_user_id=910,
+        kind="cooldown",
+        source="operator",
+        reason="改為兩小時冷卻",
+        expires_at=now + timedelta(hours=2),
+        created_at=now + timedelta(seconds=4),
+        replace_active=True,
+    )
+    active_bans = await list_user_restrictions(kind="ban", now=now + timedelta(seconds=5))
+    active_cooldowns = await list_user_restrictions(
+        kind="cooldown", now=now + timedelta(seconds=5)
+    )
+    assert [row.id for row in active_bans] == [ban_id]
+    assert [row.id for row in active_cooldowns] == [replaced_cd_id]
+
+
+async def test_check_bot_ban_denial_degrades_when_user_restriction_table_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`check_bot_ban_denial` returns None cleanly when `reply.db` lacks `user_restriction`."""
+    warnings = capture_logs(monkeypatch=monkeypatch, level="warn")
+
+    async def _no_such_table(**_kwargs: object) -> object:
+        raise OperationalError(
+            statement="SELECT", params={}, orig=Exception("no such table: user_restriction")
+        )
+
+    monkeypatch.setattr("discordbot.utils.ai_ban.get_active_restriction", _no_such_table)
+    assert await check_bot_ban_denial(user_id=911) is None
+    assert warnings == []
+
+    async def _locked(**_kwargs: object) -> object:
+        raise OperationalError(statement="SELECT", params={}, orig=Exception("database is locked"))
+
+    monkeypatch.setattr("discordbot.utils.ai_ban.get_active_restriction", _locked)
+    assert await check_bot_ban_denial(user_id=911) is None
+    assert len(warnings) == 1
+
+
+def test_extract_command_path_walks_subcommand_groups_and_handles_missing_data() -> None:
+    """`extract_command_path` resolves nested subcommand groups and tolerates non-mapping data."""
+    assert extract_command_path(data=None) == ""
+    assert extract_command_path(data={}) == ""
+    assert extract_command_path(data={"name": "ping"}) == "ping"
+    assert (
+        extract_command_path(
+            data={
+                "name": "memory",
+                "options": [
+                    {
+                        "name": "server",
+                        "type": 2,
+                        "options": [{"name": "show", "type": 1, "options": []}],
+                    }
+                ],
+            }
+        )
+        == "memory server show"
+    )
+
+
+async def test_reject_banned_interaction_ignores_cooldown_and_blocks_ban_ephemerally() -> None:
+    """`reject_banned_interaction` lets cooldown pass, blocks ban ephemerally, and audits it."""
+    await record_user_restriction(
+        target_user_id=920, kind="cooldown", source="operator", reason="只停 AI", expires_at=None
+    )
+    cooldown_interaction = FakeInteraction(
+        user=FakeUser(user_id=920, name="cooled", display_name="Cooled")
+    )
+    assert (
+        await reject_banned_interaction(
+            interaction=as_interaction(fake=cooldown_interaction),
+            surface="slash_command",
+            log_event="slash command blocked banned user",
+            content="balance",
+        )
+        is False
+    )
+    assert cooldown_interaction.response.sent == []
+
+    await record_user_restriction(
+        target_user_id=921, kind="ban", source="operator", reason="惡意鬧場", expires_at=None
+    )
+    banned_interaction = FakeInteraction(
+        user=FakeUser(user_id=921, name="banned", display_name="Banned"), interaction_id=7777
+    )
+    assert (
+        await reject_banned_interaction(
+            interaction=as_interaction(fake=banned_interaction),
+            surface="slash_command",
+            log_event="slash command blocked banned user",
+            content="balance",
+        )
+        is True
+    )
+    assert len(banned_interaction.response.sent) == 1
+    assert banned_interaction.response.sent[0]["ephemeral"] is True
+    assert "惡意鬧場" in str(banned_interaction.response.sent[0]["content"])
+
+    async with open_reply_session() as session:
+        rows = list((await session.execute(select(AccessDenialRow))).scalars())
+    assert len(rows) == 1
+    assert (rows[0].restriction, rows[0].surface, rows[0].notice_sent, rows[0].content) == (
+        "ban",
+        "slash_command",
+        "ephemeral",
+        "balance",
+    )

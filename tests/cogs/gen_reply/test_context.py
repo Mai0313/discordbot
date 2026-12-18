@@ -1019,7 +1019,7 @@ def test_render_turn_context_block_appends_restriction_lines_or_omits_when_empty
         ],
         restriction_lines=[
             "Active AI restrictions for relevant participants:",
-            "- Bob (bob) [id: 400]: permanently banned from AI features (by operator, since 2026-12-02T14:30:00+08:00)",
+            "- Bob (bob) [id: 400]: permanently banned from the bot (by operator, since 2026-12-02T14:30:00+08:00)",
         ],
     )
     rendered = _text(block=with_restrictions)
@@ -1174,18 +1174,35 @@ def test_format_active_restriction_lines_timestamps_sanitization_and_privacy() -
                 remaining_seconds=60,
             ),
         ),
+        ActiveRestrictionEntry(
+            user_id=405,
+            display_name="PermCool",
+            username="permcool",
+            restriction=ActiveRestriction(
+                id=6,
+                target_user_id=405,
+                kind="cooldown",
+                source="operator",
+                reason="永久停用 AI",
+                comment="SECRET_COOLDOWN_MEMO",
+                guild_id=None,
+                expires_at=None,
+                created_at=created,
+                remaining_seconds=None,
+            ),
+        ),
     ]
 
     lines = format_active_restriction_lines(entries=entries, guild_id=100)
     assert lines[0] == "Active AI restrictions for relevant participants:"
-    assert len(lines) == 6
+    assert len(lines) == 7
     assert (
         lines[1]
-        == "- Bob (bob_handle) [id: 400]: permanently banned from AI features (by operator, since 2026-12-02T14:30:00+08:00); reason: 惡意刷評洗頻"
+        == "- Bob (bob_handle) [id: 400]: permanently banned from the bot (by operator, since 2026-12-02T14:30:00+08:00); reason: 惡意刷評洗頻"
     )
     assert (
         lines[2]
-        == "- TempBanned (temp_user) [id: 401]: temporarily banned from AI features (by operator, until 2026-12-07T03:15:00+08:00)"
+        == "- TempBanned (temp_user) [id: 401]: temporarily banned from the bot (by operator, until 2026-12-07T03:15:00+08:00)"
     )
     # Same-guild cooldown includes sanitized reason and sanitized display name on one line.
     assert "\n" not in lines[3]
@@ -1213,12 +1230,17 @@ def test_format_active_restriction_lines_timestamps_sanitization_and_privacy() -
         lines[5]
         == "- user-404 [id: 404]: on temporary AI cooldown (by AI, until 2026-12-07T03:15:00+08:00)"
     )
+    assert (
+        lines[6]
+        == "- PermCool (permcool) [id: 405]: on permanent AI cooldown (by operator, since 2026-12-02T14:30:00+08:00); reason: 永久停用 AI"
+    )
 
     joined = "\n".join(lines)
     for forbidden in (
         "SECRET_OPERATOR_MEMO",
         "SECRET_TEMP_MEMO",
         "SECRET_AI_MEMO",
+        "SECRET_COOLDOWN_MEMO",
         "secret-model-alpha",
         "secret-model-beta",
         "OTHER_GUILD_SECRET_REASON",

@@ -9,6 +9,7 @@ from nextcord.ui import View, Modal
 
 # Namespace import: the package object itself is the input, for its `__path__`.
 import discordbot
+from discordbot.utils.logged_ui import LoggedView
 
 from tests.helpers.source_tree import PACKAGE, python_modules
 
@@ -132,4 +133,31 @@ def test_no_view_timeout_leaves_a_failure_to_asyncios_stderr_print() -> None:
     assert not offenders, (
         "views whose on_timeout failure reaches only stderr, subclass "
         f"utils/logged_ui.py's LoggedView instead: {offenders}"
+    )
+
+
+def test_every_view_and_modal_enforces_the_bot_wide_ban_gate() -> None:
+    """Every `View` and `Modal` subclass must carry `LoggedView`/`LoggedModal`'s ban wrapper."""
+    _import_every_module()
+    view_offenders = sorted(
+        f"{cls.__module__}.{cls.__qualname__}"
+        for cls in _subclasses(base=View)
+        if cls.__module__.startswith("discordbot.")
+        and cls.interaction_check is not LoggedView.interaction_check
+        and cls.interaction_check.__code__.co_qualname
+        != "_ban_checked_interaction_check.<locals>.checked"
+    )
+    modal_offenders = sorted(
+        f"{cls.__module__}.{cls.__qualname__}"
+        for cls in _subclasses(base=Modal)
+        if cls.__module__.startswith("discordbot.")
+        and cls.callback is not Modal.callback
+        and cls.callback.__code__.co_qualname != "_ban_checked_modal_callback.<locals>.checked"
+    )
+
+    assert not view_offenders, (
+        f"views bypassing LoggedView's bot-wide ban interaction_check: {view_offenders}"
+    )
+    assert not modal_offenders, (
+        f"modals bypassing LoggedModal's bot-wide ban callback wrapper: {modal_offenders}"
     )

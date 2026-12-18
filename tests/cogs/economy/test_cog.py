@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from discordbot.cogs.economy import cog as economy
 from discordbot.cogs.economy import views
+from discordbot.utils.ai_ban import record_user_restriction
 from discordbot.typings.economy import (
     VIP_PURCHASE_COST,
     LOAN_PROPOSAL_TIMEOUT_SECONDS,
@@ -1046,6 +1047,40 @@ async def test_economy_message_reward_rollback_does_not_clobber_a_newer_cooldown
     release_first.set()
     await first_task
     assert cog._message_reward_at[1] == 2_000.0
+
+
+async def test_economy_message_reward_skips_banned_users_and_pays_cooldown_users(
+    message_rewards: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bot-banned users earn nothing and leave no cooldown slot; AI cooldown still earns coins."""
+    recorded_participation: list[tuple[int, int]] = []
+
+    async def fake_record_guild_participant(guild_id: int, user_id: int) -> None:
+        recorded_participation.append((guild_id, user_id))
+
+    monkeypatch.setattr(economy, "record_guild_participant", fake_record_guild_participant)
+    await record_user_restriction(
+        target_user_id=7201, kind="ban", source="operator", reason="全站封鎖", expires_at=None
+    )
+    await record_user_restriction(
+        target_user_id=7202, kind="cooldown", source="operator", reason="只停 AI", expires_at=None
+    )
+
+    cog = EconomyCogs(bot=_bot())
+    guild = FakeGuild(members=[], cached=False)
+    await cog.on_message(
+        message=as_message(fake=SimpleNamespace(author=FakeUser(user_id=7201), guild=guild))
+    )
+    assert message_rewards == []
+    assert recorded_participation == []
+    assert 7201 not in cog._message_reward_at
+
+    await cog.on_message(
+        message=as_message(fake=SimpleNamespace(author=FakeUser(user_id=7202), guild=guild))
+    )
+    assert len(message_rewards) == 1
+    assert message_rewards[0]["user_id"] == 7202
+    assert recorded_participation == [(100, 7202)]
 
 
 async def test_economy_on_ready_runs_stale_loan_sweep_once(

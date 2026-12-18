@@ -732,14 +732,14 @@ def format_active_restriction_lines(
                     timespec="seconds"
                 )
                 status_text = (
-                    f"permanently banned from AI features ({source_label}, since {created_taipei})"
+                    f"permanently banned from the bot ({source_label}, since {created_taipei})"
                 )
             else:
                 expires_taipei = restriction.expires_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(
                     timespec="seconds"
                 )
                 status_text = (
-                    f"temporarily banned from AI features ({source_label}, until {expires_taipei})"
+                    f"temporarily banned from the bot ({source_label}, until {expires_taipei})"
                 )
             # Operator bans are global; an AI auto-ban's reason stays in the guild that earned it.
             include_reason = restriction.source == "operator" or (
@@ -755,8 +755,8 @@ def format_active_restriction_lines(
                 created_taipei = restriction.created_at.astimezone(tz=TAIWAN_TIMEZONE).isoformat(
                     timespec="seconds"
                 )
-                status_text = f"on temporary AI cooldown ({source_label}, since {created_taipei})"
-            include_reason = (
+                status_text = f"on permanent AI cooldown ({source_label}, since {created_taipei})"
+            include_reason = restriction.source == "operator" or (
                 restriction.guild_id is not None
                 and guild_id is not None
                 and restriction.guild_id == guild_id

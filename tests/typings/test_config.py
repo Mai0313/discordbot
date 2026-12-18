@@ -72,11 +72,11 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     assert config.global_config.reply.feedback_enabled is True
     assert (
         config.global_config.reply.banned_user_notice
-        == "好了啦下去 你已經被永久禁用 AI 功能\n\n-# 原因: {reason}"
+        == "好了啦下去 你已經被永久禁止使用機器人功能\n\n-# 原因: {reason}"
     )
     assert (
         config.global_config.reply.temp_banned_user_notice
-        == "好了啦下去 你已被暫時禁用 AI 功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+        == "好了啦下去 你已被暫時禁止使用機器人功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
     )
     assert config.global_config.models.image == "gemini-nano-banana-3"
     assert config.global_config.models.video == "gemini-omni-1.2-flash"
@@ -418,12 +418,12 @@ def test_restriction_notices_strip_toml_multiline_outer_newlines_and_reject_blan
         data=(
             "[global.reply]\n"
             'banned_user_notice = """\n'
-            "好了啦下去 你已經被永久禁用 AI 功能\n"
+            "好了啦下去 你已經被永久禁止使用機器人功能\n"
             "\n"
             "-# 原因: {reason}\n"
             '"""\n'
             'temp_banned_user_notice = """\n'
-            "好了啦下去 你已被暫時禁用 AI 功能\n"
+            "好了啦下去 你已被暫時禁止使用機器人功能\n"
             "\n"
             "-# 原因: {reason}\n"
             "-# 還剩 {remaining}\n"
@@ -436,11 +436,11 @@ def test_restriction_notices_strip_toml_multiline_outer_newlines_and_reject_blan
     config = load_bot_config()
     assert (
         config.global_config.reply.banned_user_notice
-        == "好了啦下去 你已經被永久禁用 AI 功能\n\n-# 原因: {reason}"
+        == "好了啦下去 你已經被永久禁止使用機器人功能\n\n-# 原因: {reason}"
     )
     assert (
         config.global_config.reply.temp_banned_user_notice
-        == "好了啦下去 你已被暫時禁用 AI 功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+        == "好了啦下去 你已被暫時禁止使用機器人功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
     )
 
     llm_config = LLMConfig()
