@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import re
+from typing import Any, cast
 import asyncio
 
 import pytest
 
 from discordbot.typings.games import GameParticipant
+from discordbot.utils.logged_ui import LABEL_COMPONENT_TYPE
 from discordbot.utils.number_text import compact_amount
-from discordbot.utils.discord_embeds import utf16_length, embed_text_length
+from discordbot.utils.discord_embeds import utf16_length
 from discordbot.cogs.games.dragon_gate import (
     ANTE,
     GAME_ID,
@@ -25,6 +27,13 @@ from discordbot.cogs.games.dragon_gate import (
     DragonGatePairChoiceRequiredError,
     DragonGatePairChoiceUnavailableError,
 )
+from discordbot.cogs.games.interactions import (
+    DISCORD_V2_MAX_COMPONENTS,
+    DISCORD_V2_TEXT_TOTAL_LIMIT,
+    StaticContainerView,
+    count_v2_components,
+    container_text_utf16_length,
+)
 from discordbot.cogs.games.dragon_gate_views import (
     DRAGON_GATE_VISIBLE_PLAYER_LINES,
     DRAGON_GATE_VISIBLE_HISTORY_LINES,
@@ -32,10 +41,12 @@ from discordbot.cogs.games.dragon_gate_views import (
     DragonGateBetModal,
     DragonGateLobbyView,
     _direction_label,
-    build_dragon_gate_final_embed,
-    build_dragon_gate_lobby_embed,
-    build_dragon_gate_history_embed,
-    build_dragon_gate_in_progress_embed,
+    _parse_bet_amount,
+    build_bet_preset_options,
+    build_dragon_gate_history_text,
+    build_dragon_gate_final_container,
+    build_dragon_gate_lobby_container,
+    build_dragon_gate_in_progress_container,
 )
 from discordbot.services.economy.presentation import amount_code, currency_text
 
@@ -44,9 +55,9 @@ from tests.helpers.games import (
     joins_as,
     lobby_button,
     component_ids,
+    container_text,
     everyone_stays,
     attached_button,
-    attached_select,
 )
 from tests.helpers.casting import as_message, as_interaction, make_forbidden
 from tests.helpers.economy import get_jackpot_pool
@@ -60,27 +71,28 @@ from tests.helpers.discord_mocks import FakeUser, FakeInteraction, FakeDiscordMe
 from tests.helpers.message_cleanup import record_scheduled_deletes
 
 
-def test_dragon_gate_embeds_show_lobby_progress_and_final_state() -> None:
-    """Each embed carries what a player reads off it: who sits, whose turn, how the table ended."""
+def test_dragon_gate_containers_show_lobby_progress_and_final_state() -> None:
+    """Each V2 container carries what a player reads: who sits, whose turn, how the table ended."""
     owner = dragon_gate_seat(user_id=1, display_name="Alice")
     bob = dragon_gate_seat(user_id=2, display_name="Bob")
-    lobby = build_dragon_gate_lobby_embed(
+    lobby = build_dragon_gate_lobby_container(
         owner=owner, participants=[owner, bob], jackpot=100_000, status="ready"
     )
-    seated = "\n".join(field.value or "" for field in lobby.fields)
-    assert "Alice" in seated
-    assert "Bob" in seated
-    assert amount_code(amount=100_000, compact=True) in [field.value for field in lobby.fields]
-    assert lobby.description == "ready"
+    lobby_text = container_text(container=lobby)
+    assert "Alice" in lobby_text
+    assert "Bob" in lobby_text
+    assert amount_code(amount=100_000, compact=True) in lobby_text
+    assert "ready" in lobby_text
 
     round_state = DragonGateRound.from_participants(
         rng=RiggedRandom(choices=("3", "♠", "9", "♥", "7", "♣")), participants=[owner]
     )
-    progress = build_dragon_gate_in_progress_embed(round_state=round_state, jackpot=110_000)
-    assert isinstance(progress.description, str)
-    assert compact_amount(amount=110_000) in progress.description
+    progress = build_dragon_gate_in_progress_container(round_state=round_state, jackpot=110_000)
+    progress_text = container_text(container=progress)
+    assert compact_amount(amount=110_000) in progress_text
+    assert "──  ?  ──" in progress_text
     # Before any result, only the turn line names a player.
-    assert "Alice" in progress.description
+    assert "Alice" in progress_text
 
     result = round_state.resolve_bet(user_id=1, amount=10_000, jackpot=110_000)
     assert result.outcome == "gate_win"
@@ -93,14 +105,12 @@ def test_dragon_gate_embeds_show_lobby_progress_and_final_state() -> None:
             withdrawn=False,
         )
     ]
-    final = build_dragon_gate_final_embed(
+    final = build_dragon_gate_final_container(
         round_state=round_state, results=results, jackpot=109_900, reason="彩金池清空"
     )
-    # A lone player's title is their own signed net, and the description says why it ended.
-    assert isinstance(final.title, str)
-    assert amount_code(amount=10_000, signed=True, compact=True) in final.title
-    assert isinstance(final.description, str)
-    assert "彩金池清空" in final.description
+    final_text = container_text(container=final)
+    assert amount_code(amount=10_000, signed=True, compact=True) in final_text
+    assert "彩金池清空" in final_text
 
 
 async def test_dragon_gate_controls_hide_unavailable_actions() -> None:
@@ -118,7 +128,7 @@ async def test_dragon_gate_controls_hide_unavailable_actions() -> None:
     )
     normal_view.sync_controls()
     assert component_ids(view=normal_view) == {"dg:bet", "dg:leave"}
-    assert attached_select(view=normal_view, custom_id="dg:bet").disabled is False
+    assert attached_button(view=normal_view, custom_id="dg:bet").disabled is False
 
     pair_round = DragonGateRound.from_participants(
         rng=RiggedRandom(choices=("7", "♠", "7", "♥", "8", "♣")), participants=[owner]
@@ -135,7 +145,7 @@ async def test_dragon_gate_controls_hide_unavailable_actions() -> None:
     pair_round.choose_pair_direction(user_id=1, direction="higher")
     pair_view.sync_controls()
     assert component_ids(view=pair_view) == {"dg:bet", "dg:leave"}
-    assert attached_select(view=pair_view, custom_id="dg:bet").disabled is False
+    assert attached_button(view=pair_view, custom_id="dg:bet").disabled is False
 
 
 @pytest.mark.parametrize(
@@ -160,11 +170,10 @@ async def test_an_ace_or_king_pair_table_goes_straight_to_the_bet(
     view.sync_controls()
 
     assert component_ids(view=view) == {"dg:bet", "dg:leave"}
-    description = build_dragon_gate_in_progress_embed(
-        round_state=round_state, jackpot=100_000
-    ).description
-    assert isinstance(description, str)
-    assert _direction_label(direction=direction) in description
+    text = container_text(
+        container=build_dragon_gate_in_progress_container(round_state=round_state, jackpot=100_000)
+    )
+    assert _direction_label(direction=direction) in text
 
 
 async def test_a_lobby_in_a_channel_the_bot_was_shut_out_of_still_opens_and_plays_its_table(
@@ -207,11 +216,12 @@ async def test_a_lobby_in_a_channel_the_bot_was_shut_out_of_still_opens_and_play
         2: -ANTE,
     }
 
-    await table._handle_bet_choice(
-        choice="min",
+    await table.submit_custom_bet(
         interaction=as_interaction(
             fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
         ),
+        raw_amount=None,
+        preset_value=str(MIN_BET),
     )
     assert len(settlements) == 3
     assert len(message.edits) == 3
@@ -237,7 +247,9 @@ async def test_a_lobby_in_a_channel_the_bot_was_shut_out_of_still_opens_and_play
             fake=FakeInteraction(user=FakeUser(user_id=2), message=message, custom_id="dg:leave")
         )
     )
-    assert message.edits[-1]["view"] is None, "the last leave settled the table"
+    assert isinstance(message.edits[-1]["view"], StaticContainerView), (
+        "the last leave settled the table"
+    )
     assert table.is_finished(), "the settled table stopped taking presses"
 
 
@@ -371,13 +383,13 @@ async def test_a_press_on_a_round_with_no_turn_left_is_refused() -> None:
     assert press.followup.sent == [{"content": view._current_turn_notice(), "ephemeral": True}]
 
 
-@pytest.mark.parametrize(argnames="control", argvalues=["custom", "min", "higher", "leave"])
+@pytest.mark.parametrize(argnames="control", argvalues=["custom", "preset", "higher", "leave"])
 async def test_an_action_that_reaches_a_settled_table_is_told_it_is_over(
     monkeypatch: pytest.MonkeyPatch, control: str
 ) -> None:
     """An action landing after the table settled hears what a press on it does.
 
-    The custom bet form never passes the table's check, and a press that passed it before the
+    The bet modal never passes the table's check, and a press that passed it before the
     table settled can reach the table only after; neither may end in silence.
     """
     alice = await funded_dragon_gate_seat(user_id=1, display_name="Alice")
@@ -400,8 +412,10 @@ async def test_an_action_that_reaches_a_settled_table_is_told_it_is_over(
 
     if control == "custom":
         await view.submit_custom_bet(interaction=interaction, raw_amount="20000")
-    elif control == "min":
-        await view._handle_bet_choice(choice="min", interaction=interaction)
+    elif control == "preset":
+        await view.submit_custom_bet(
+            interaction=interaction, raw_amount=None, preset_value=str(MIN_BET)
+        )
     elif control == "higher":
         await view._choose_direction(interaction=interaction, direction="higher")
     else:
@@ -414,8 +428,157 @@ async def test_an_action_that_reaches_a_settled_table_is_told_it_is_over(
     assert settlements == []
 
 
+async def test_dragon_gate_bet_button_opens_modern_label_modal() -> None:
+    """Clicking the bet button opens a ModernModal with Label-wrapped presets and custom input."""
+    owner = dragon_gate_seat(user_id=1, display_name="Alice")
+    round_state = DragonGateRound.from_participants(
+        rng=RiggedRandom(choices=("3", "♠", "9", "♥")), participants=[owner]
+    )
+    view = DragonGateView(
+        round_state=round_state,
+        owner=owner,
+        jackpot_snapshot=100_000,
+        final_balances={1: 1_000_000},
+    )
+    press = FakeInteraction(user=FakeUser(user_id=1), message=FakeDiscordMessage())
+    await attached_button(view=view, custom_id="dg:bet").callback(as_interaction(fake=press))
+
+    assert press.response.modal_opened is True
+    modal = press.response.opened_modal
+    assert isinstance(modal, DragonGateBetModal)
+    payload = modal.to_components()
+    assert len(payload) == 2
+    assert all(item["type"] == LABEL_COMPONENT_TYPE for item in payload)
+    assert payload[0]["component"]["type"] == 3
+    assert "disabled" not in payload[0]["component"]
+    assert payload[0]["component"]["required"] is False
+    assert payload[1]["component"]["type"] == 4
+    assert "label" not in payload[1]["component"]
+    assert [option.value for option in modal.preset.options] == [
+        str(MIN_BET),
+        "25000",
+        "50000",
+        "100000",
+        "custom",
+    ]
+
+
+def test_bet_preset_options_filter_by_bounds_and_deduplicate() -> None:
+    """Quick-chip presets drop out-of-range pool fractions and never repeat values."""
+    equal_bounds = build_bet_preset_options(minimum=20, maximum=20, jackpot=100_000)
+    assert [option.value for option in equal_bounds] == ["20", "custom"]
+
+    capped_wallet = build_bet_preset_options(minimum=20, maximum=30_000, jackpot=100_000)
+    assert [option.value for option in capped_wallet] == ["20", "25000", "30000", "custom"]
+    assert "最大可下注" in capped_wallet[2].label
+
+
+@pytest.mark.parametrize(
+    argnames=("raw", "expected"),
+    argvalues=[
+        ("15,000", 15_000),
+        ("15k", 15_000),
+        ("1.5K", 1_500),
+        ("2.5m", 2_500_000),
+        ("0k", None),
+        ("-10k", None),
+        ("1.2345k", None),
+        ("abc", None),
+        ("", None),
+    ],
+)
+def test_parse_bet_amount_supports_commas_and_k_m_units(raw: str, expected: int | None) -> None:
+    """Custom bet parsing accepts commas and k/m multipliers while rejecting invalid amounts."""
+    assert _parse_bet_amount(raw=raw) == expected
+
+
+async def test_dragon_gate_bet_modal_dispatch_resolves_custom_over_preset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Modal submit resolves custom text over preset, falls back to preset, and rejects empty."""
+    owner = await funded_dragon_gate_seat(user_id=1, display_name="Alice")
+    pool = await get_jackpot_pool(game_id=GAME_ID)
+    round_state = DragonGateRound.from_participants(
+        rng=RiggedRandom(choices=("3", "♠", "9", "♥", "7", "♣", "3", "♦", "9", "♣", "7", "♦")),
+        participants=[owner],
+    )
+    settlements = record_jackpot_settlements(monkeypatch=monkeypatch)
+    message = FakeDiscordMessage()
+    view = DragonGateView(
+        round_state=round_state, owner=owner, jackpot_snapshot=pool, final_balances={1: 1_000_000}
+    )
+    view.message = as_message(fake=message)
+
+    # Custom input ("0.1k") overrides selected preset ("250").
+    modal_override = DragonGateBetModal(view=view, minimum=MIN_BET, maximum=pool, jackpot=pool)
+    override_submit = FakeInteraction(user=FakeUser(user_id=1), message=message)
+    override_submit.data = cast(
+        "Any",
+        {
+            "custom_id": modal_override.custom_id,
+            "components": [
+                {
+                    "type": LABEL_COMPONENT_TYPE,
+                    "component": {"custom_id": "dg:modal_preset", "values": ["250"]},
+                },
+                {
+                    "type": LABEL_COMPONENT_TYPE,
+                    "component": {"custom_id": "dg:modal_amount", "value": "0.1k"},
+                },
+            ],
+        },
+    )
+    await modal_override._scheduled_task(interaction=as_interaction(fake=override_submit))
+    assert settlements[-1].player_delta == 100
+
+    # Blank custom input falls back to selected preset ("250").
+    modal_preset = DragonGateBetModal(view=view, minimum=MIN_BET, maximum=pool, jackpot=pool)
+    preset_submit = FakeInteraction(user=FakeUser(user_id=1), message=message)
+    preset_submit.data = cast(
+        "Any",
+        {
+            "custom_id": modal_preset.custom_id,
+            "components": [
+                {
+                    "type": LABEL_COMPONENT_TYPE,
+                    "component": {"custom_id": "dg:modal_preset", "values": ["250"]},
+                },
+                {
+                    "type": LABEL_COMPONENT_TYPE,
+                    "component": {"custom_id": "dg:modal_amount", "value": ""},
+                },
+            ],
+        },
+    )
+    await modal_preset._scheduled_task(interaction=as_interaction(fake=preset_submit))
+    assert settlements[-1].player_delta == 250
+
+    # Selecting "custom" with blank text sends an ephemeral validation notice.
+    modal_empty = DragonGateBetModal(view=view, minimum=MIN_BET, maximum=pool, jackpot=pool)
+    empty_submit = FakeInteraction(user=FakeUser(user_id=1), message=message)
+    empty_submit.data = cast(
+        "Any",
+        {
+            "custom_id": modal_empty.custom_id,
+            "components": [
+                {
+                    "type": LABEL_COMPONENT_TYPE,
+                    "component": {"custom_id": "dg:modal_preset", "values": ["custom"]},
+                },
+                {
+                    "type": LABEL_COMPONENT_TYPE,
+                    "component": {"custom_id": "dg:modal_amount", "value": "   "},
+                },
+            ],
+        },
+    )
+    await modal_empty._scheduled_task(interaction=as_interaction(fake=empty_submit))
+    assert [sent["ephemeral"] for sent in empty_submit.followup.sent] == [True]
+    assert len(settlements) == 2
+
+
 async def test_dragon_gate_custom_bet_modal_allows_formatted_maximum() -> None:
-    """Custom bet input length matches the comma-stripping parser."""
+    """Custom bet input length fits formatted maximums and compact unit inputs."""
     owner = dragon_gate_seat(user_id=1, display_name="Alice")
     round_state = DragonGateRound.from_participants(
         rng=RiggedRandom(choices=("3", "♠", "9", "♥")), participants=[owner]
@@ -428,7 +591,8 @@ async def test_dragon_gate_custom_bet_modal_allows_formatted_maximum() -> None:
     )
     modal = DragonGateBetModal(view=view, minimum=10_000, maximum=1_000_000)
 
-    assert modal.amount.max_length == len("1,000,000")
+    assert modal.amount.max_length is not None
+    assert modal.amount.max_length >= len("1,000,000")
     assert isinstance(modal.amount.placeholder, str)
     assert modal.amount.placeholder
 
@@ -467,7 +631,9 @@ async def test_a_dragon_gate_table_left_to_time_out_in_a_shut_out_channel_closes
     assert isinstance(table, DragonGateView)
     if last != "start":
         press = FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        await table._handle_bet_choice(choice="min", interaction=as_interaction(fake=press))
+        await table.submit_custom_bet(
+            interaction=as_interaction(fake=press), raw_amount=None, preset_value=str(MIN_BET)
+        )
     # Bob's gate is the filler's pair of twos, so he calls it before he may bet.
     if last == "direction":
         press = FakeInteraction(user=FakeUser(user_id=2), message=message, custom_id="dg:higher")
@@ -484,11 +650,13 @@ async def test_a_dragon_gate_table_left_to_time_out_in_a_shut_out_channel_closes
 
     await table.on_timeout()
 
-    assert (press.edits[-1]["view"] is None) is not expired, "the settled table landed via it"
+    assert isinstance(press.edits[-1]["view"], StaticContainerView) is not expired, (
+        "the settled table landed via it"
+    )
     assert scheduled.interactions == [press], "the delete rides the same press"
 
 
-def test_dragon_gate_history_embed_uses_account_name_for_code_block() -> None:
+def test_dragon_gate_history_text_uses_account_name_for_code_block() -> None:
     """History code blocks use stable account names instead of long display names."""
     participant = GameParticipant(
         user_id=1,
@@ -503,30 +671,15 @@ def test_dragon_gate_history_embed_uses_account_name_for_code_block() -> None:
     )
     result = round_state.resolve_bet(user_id=1, amount=10_000, jackpot=100_000)
 
-    embed = build_dragon_gate_history_embed(history=[result], round_state=round_state)
+    history_text = build_dragon_gate_history_text(history=[result], round_state=round_state)
 
-    assert embed is not None
-    assert isinstance(embed.description, str)
-    assert "alice" in embed.description
-    assert "Alice With A Very Long Server Nickname" not in embed.description
+    assert history_text is not None
+    assert "alice" in history_text
+    assert "Alice With A Very Long Server Nickname" not in history_text
 
 
-def test_dragon_gate_history_embed_stays_inside_discord_at_its_worst() -> None:
-    """A long round must not grow the history past what Discord will render.
-
-    Past the limit the table stops updating while the round carries on, and silently, since what
-    fails is the edit rather than anything a player does.
-
-    Both limits, because the one that binds first is not the obvious one: a description gets
-    4096, but `_finalize_locked` sends this embed beside the final one and Discord counts 6000
-    across a message's embeds, which the history is by far the larger half of.
-
-    Every input is at its widest rather than at whatever a convenient deal produced — the gate
-    that renders longest, names at Discord's 32-character maximum, every seat withdrawn so each
-    scoreboard row carries its suffix, and amounts at the widest the compact formatter emits.
-    A worst case assembled from whatever is to hand reads several lines' worth narrower, which is
-    headroom that is not there.
-    """
+def test_dragon_gate_containers_stay_inside_discord_v2_limits_at_their_worst() -> None:
+    """A long round must not grow the V2 container past Discord's 4,000-char or 40-component cap."""
     longest_name = "w" * 32
     participants = [
         dragon_gate_seat(user_id=index, display_name=longest_name, balance=10**15)
@@ -547,7 +700,6 @@ def test_dragon_gate_history_embed_stays_inside_discord_at_its_worst() -> None:
         outcome="pair_pillar_hit",
         delta=-(10**15),
     )
-    # Distinct turn numbers of the same width, so which turns survive the cap can be read back.
     history = [
         widest_turn.model_copy(update={"turn_number": 90_000 + index})
         for index in range(DRAGON_GATE_VISIBLE_HISTORY_LINES * 3)
@@ -563,32 +715,34 @@ def test_dragon_gate_history_embed_stays_inside_discord_at_its_worst() -> None:
         for participant in participants
     ]
 
-    embed = build_dragon_gate_history_embed(history=history, round_state=round_state)
-    final_embed = build_dragon_gate_final_embed(
-        round_state=round_state, results=results, jackpot=10**15, reason="round over"
+    history_text = build_dragon_gate_history_text(history=history, round_state=round_state)
+    in_progress = build_dragon_gate_in_progress_container(
+        round_state=round_state, jackpot=10**15, history=history
+    )
+    final_container = build_dragon_gate_final_container(
+        round_state=round_state,
+        results=results,
+        jackpot=10**15,
+        reason="round over",
+        history=history,
     )
 
-    assert embed is not None
-    assert isinstance(embed.description, str)
-    description_length = utf16_length(value=embed.description)
-    assert description_length <= 4096, (
-        f"the history embed renders {description_length} UTF-16 units at its worst, past "
-        f"Discord's 4096 per description; lower DRAGON_GATE_VISIBLE_HISTORY_LINES"
-    )
-    settled_message = embed_text_length(embed=final_embed) + embed_text_length(embed=embed)
-    assert settled_message <= 6000, (
-        f"the settled table renders {settled_message} characters across its two embeds, past "
-        f"Discord's 6000 per message; lower DRAGON_GATE_VISIBLE_HISTORY_LINES"
-    )
+    assert history_text is not None
+    assert utf16_length(value=history_text) <= DISCORD_V2_TEXT_TOTAL_LIMIT
+    assert container_text_utf16_length(container=in_progress) <= DISCORD_V2_TEXT_TOTAL_LIMIT
+    assert container_text_utf16_length(container=final_container) <= DISCORD_V2_TEXT_TOTAL_LIMIT
+    assert count_v2_components(components=[in_progress.to_dict()]) <= DISCORD_V2_MAX_COMPONENTS
+    assert count_v2_components(components=[final_container.to_dict()]) <= DISCORD_V2_MAX_COMPONENTS
     # Dropped turns are counted rather than vanishing, and the newest are the ones kept.
-    hidden = len(history) - DRAGON_GATE_VISIBLE_HISTORY_LINES
-    assert re.search(pattern=rf"(?<!\d){hidden}(?!\d)", string=embed.description)
-    shown = [turn.turn_number for turn in history if str(turn.turn_number) in embed.description]
+    shown = [turn.turn_number for turn in history if str(turn.turn_number) in history_text]
+    hidden = len(history) - len(shown)
+    assert hidden > 0
+    assert re.search(pattern=rf"(?<!\d){hidden}(?!\d)", string=history_text)
     assert shown == [turn.turn_number for turn in history[hidden:]]
 
 
-def test_dragon_gate_history_and_final_embeds_stay_within_utf16_limits_with_emoji_names() -> None:
-    """Emoji nicknames double UTF-16 length; history and final embeds trim cleanly within limits."""
+def test_dragon_gate_containers_stay_within_utf16_limits_with_emoji_names() -> None:
+    """Emoji nicknames double UTF-16 length; V2 containers trim cleanly within 4,000 units."""
     emoji_name = "🐉" * 32
     participants = [
         dragon_gate_seat(user_id=index, display_name=emoji_name, balance=10**15)
@@ -623,31 +777,33 @@ def test_dragon_gate_history_and_final_embeds_stay_within_utf16_limits_with_emoj
         for participant in participants
     ]
 
-    final_embed = build_dragon_gate_final_embed(
-        round_state=round_state, results=results, jackpot=10**15, reason="round over"
+    final_container = build_dragon_gate_final_container(
+        round_state=round_state,
+        results=results,
+        jackpot=10**15,
+        reason="round over",
+        history=history,
     )
-    history_budget = 6_000 - embed_text_length(embed=final_embed)
-    history_embed = build_dragon_gate_history_embed(
-        history=history, round_state=round_state, max_utf16=min(4_096, history_budget)
+    in_progress = build_dragon_gate_in_progress_container(
+        round_state=round_state, jackpot=10**15, history=history
     )
 
-    assert embed_text_length(embed=final_embed) <= 4_096
-    assert history_embed is not None
-    assert embed_text_length(embed=history_embed) <= 4_096
-    assert embed_text_length(embed=final_embed) + embed_text_length(embed=history_embed) <= 6_000
-    assert str(history_embed.description).count("```") % 2 == 0
+    assert container_text_utf16_length(container=final_container) <= DISCORD_V2_TEXT_TOTAL_LIMIT
+    assert container_text_utf16_length(container=in_progress) <= DISCORD_V2_TEXT_TOTAL_LIMIT
+    assert container_text(container=final_container).count("```") % 2 == 0
+    assert container_text(container=in_progress).count("```") % 2 == 0
 
 
-def test_dragon_gate_in_progress_embed_warns_when_active_balance_is_below_min_bet() -> None:
+def test_dragon_gate_in_progress_container_warns_when_active_balance_is_below_min_bet() -> None:
     """When a seated player's wallet sits below the minimum bet, the table tells them to leave."""
     owner = dragon_gate_seat(user_id=1, display_name="Alice", balance=15)
     round_state = DragonGateRound.from_participants(
         rng=RiggedRandom(choices=("3", "♠", "9", "♥")), participants=[owner]
     )
-    embed = build_dragon_gate_in_progress_embed(
+    container = build_dragon_gate_in_progress_container(
         round_state=round_state, jackpot=500, insufficient_balance=True
     )
-    assert "不足最低下注" in str(embed.description)
+    assert "不足最低下注" in container_text(container=container)
 
 
 async def test_dragon_gate_keeps_newest_press_before_bet_write_so_timeout_rides_it(
@@ -682,9 +838,11 @@ async def test_dragon_gate_keeps_newest_press_before_bet_write_so_timeout_rides_
     monkeypatch.setattr("discordbot.cogs.games.dragon_gate_views.get_balance", abort_balance_read)
     bet_press = FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
     with pytest.raises(asyncio.CancelledError):
-        await table._handle_bet_choice(choice="min", interaction=as_interaction(fake=bet_press))
+        await table.submit_custom_bet(
+            interaction=as_interaction(fake=bet_press), raw_amount=None, preset_value=str(MIN_BET)
+        )
 
     assert seen_press_at_read == [bet_press]
     await table.on_timeout()
-    assert bet_press.edits[-1]["view"] is None
+    assert isinstance(bet_press.edits[-1]["view"], StaticContainerView)
     assert (scheduled.messages, scheduled.interactions) == ([message], [bet_press])

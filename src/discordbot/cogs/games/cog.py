@@ -6,8 +6,9 @@ from collections.abc import Callable
 
 import logfire
 import nextcord
-from nextcord import User, Embed, Guild, Locale, Member, ClientUser, Interaction, SlashOption
+from nextcord import User, Guild, Locale, Member, ClientUser, Interaction, SlashOption
 from nextcord.ext import commands
+from nextcord.components import Container, TextDisplay
 
 from discordbot.typings.games import (
     GameParticipant,
@@ -26,17 +27,17 @@ from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.utils.amount_parsing import parse_decimal_amount
 from discordbot.cogs.games.bot_player import kelly_bet, count_adjusted_edge
 from discordbot.cogs.games.dragon_gate import ANTE, GAME_ID
-from discordbot.cogs.games.history_text import build_blackjack_history_embed
+from discordbot.cogs.games.history_text import build_blackjack_history_container
+from discordbot.cogs.games.interactions import (
+    send_v2_private_followup,
+    send_v2_expiring_followup,
+    send_v2_ephemeral_response,
+    send_tracked_v2_view_followup,
+)
 from discordbot.cogs.games.presentation import ERROR_COLOR
 from discordbot.services.economy.database import get_balance, get_balances, get_jackpot_snapshot
 from discordbot.cogs.games.blackjack_views import BlackjackLobbyView
-from discordbot.utils.interaction_responses import (
-    send_ephemeral_notice,
-    send_private_followup,
-    send_expiring_followup,
-    send_ephemeral_response,
-    send_tracked_view_followup,
-)
+from discordbot.utils.interaction_responses import send_ephemeral_notice
 from discordbot.cogs.games.dragon_gate_views import DragonGateLobbyView
 from discordbot.services.economy.presentation import CURRENCY_NAME, bold_currency
 
@@ -119,22 +120,22 @@ class GamesCogs(commands.Cog):
         interaction: Interaction[commands.Bot],
         wager: int,
         mode: WagerMode,
-        insufficient_embed_builder: Callable[[int], Embed],
+        insufficient_container_builder: Callable[[int], Container],
     ) -> GameParticipant | None:
         """Validates a lobby Join press and returns the participant, or sends a private refusal."""
         if interaction.user is None:
             return None
         if seated_elsewhere(user_id=interaction.user.id):
-            await send_private_followup(
-                interaction=interaction, embed=self._seated_elsewhere_embed()
+            await send_v2_private_followup(
+                interaction=interaction, container=self._seated_elsewhere_container()
             )
             return None
         result = await self._participant_from_user(
             user=interaction.user, wager=wager, mode=mode, guild=interaction.guild
         )
         if result.participant is None:
-            await send_private_followup(
-                interaction=interaction, embed=insufficient_embed_builder(result.balance)
+            await send_v2_private_followup(
+                interaction=interaction, container=insufficient_container_builder(result.balance)
             )
         return result.participant
 
@@ -159,45 +160,56 @@ class GamesCogs(commands.Cog):
         return RefreshParticipantsResult(participants=refreshed, dropped_names=dropped)
 
     @staticmethod
-    def _balance_embed(balance: int, requirement_line: str) -> Embed:
-        """Builds an insufficient-balance embed around one game-specific requirement line."""
-        return Embed(
-            title="餘額不足",
-            description=(
-                f"### {bold_currency(amount=balance, compact=True)}\n"
-                f"{requirement_line}\n"
-                f"-# 跟機器人聊天可以累積{CURRENCY_NAME}"
-            ),
-            color=ERROR_COLOR,
+    def _balance_container(balance: int, requirement_line: str) -> Container:
+        """Builds an insufficient-balance V2 container around one game-specific requirement line."""
+        return Container(
+            accent_color=ERROR_COLOR,
+            components=[
+                TextDisplay(
+                    content=(
+                        "### 餘額不足\n"
+                        f"### {bold_currency(amount=balance, compact=True)}\n"
+                        f"{requirement_line}\n"
+                        f"-# 跟機器人聊天可以累積{CURRENCY_NAME}"
+                    )
+                )
+            ],
         )
 
-    def _insufficient_balance_embed(self, balance: int) -> Embed:
-        """Builds the shared insufficient-balance embed for clamp-mode tables."""
-        return self._balance_embed(
+    def _insufficient_balance_container(self, balance: int) -> Container:
+        """Builds the shared insufficient-balance V2 container for clamp-mode tables."""
+        return self._balance_container(
             balance=balance, requirement_line=f"沒有可下注的{CURRENCY_NAME}"
         )
 
     @staticmethod
-    def _seated_elsewhere_embed() -> Embed:
-        """Builds the refusal for a player another started round already seats."""
-        return Embed(
-            title="你正在另一桌",
-            description="21 點和射龍門一次只能坐一桌, 這局打完再來",
-            color=ERROR_COLOR,
+    def _seated_elsewhere_container() -> Container:
+        """Builds the V2 refusal container for a player another started round already seats."""
+        return Container(
+            accent_color=ERROR_COLOR,
+            components=[
+                TextDisplay(content="### 你正在另一桌\n21 點和射龍門一次只能坐一桌, 這局打完再來")
+            ],
         )
 
     @staticmethod
-    def _invalid_bet_embed() -> Embed:
-        """Builds the validation embed for malformed bet input."""
-        return Embed(
-            title="下注格式錯誤",
-            description="請輸入非負整數，可以加逗號，例如 `1,000`；輸入 `0` 會 all in。",
-            color=ERROR_COLOR,
+    def _invalid_bet_container() -> Container:
+        """Builds the V2 validation container for malformed bet input."""
+        return Container(
+            accent_color=ERROR_COLOR,
+            components=[
+                TextDisplay(
+                    content=(
+                        "### 下注格式錯誤\n"
+                        "請輸入非負整數，可以加逗號，例如 `1,000`；輸入 `0` 會 all in。"
+                    )
+                )
+            ],
         )
 
-    def _dragon_gate_insufficient_balance_embed(self, balance: int) -> Embed:
-        """Builds the insufficient-balance embed for 射龍門 ante checks."""
-        return self._balance_embed(
+    def _dragon_gate_insufficient_balance_container(self, balance: int) -> Container:
+        """Builds the insufficient-balance V2 container for 射龍門 ante checks."""
+        return self._balance_container(
             balance=balance,
             requirement_line=(
                 f"射龍門入場費固定 {bold_currency(amount=ANTE, compact=True)} 進彩金池"
@@ -206,12 +218,9 @@ class GamesCogs(commands.Cog):
 
     @staticmethod
     async def _open_lobby(interaction: Interaction[commands.Bot], view: BaseGameLobbyView) -> None:
-        """Posts a lobby as the interaction's public followup and tracks it for cleanup."""
-        await send_tracked_view_followup(
-            interaction=interaction,
-            embed=view.lobby_embed(),
-            view=view,
-            user_name=view.owner.account_name,
+        """Posts a V2 lobby as the interaction's public followup and tracks it for cleanup."""
+        await send_tracked_v2_view_followup(
+            interaction=interaction, view=view, user_name=view.owner.account_name
         )
 
     @nextcord.slash_command(
@@ -264,12 +273,14 @@ class GamesCogs(commands.Cog):
             return
         wager = parse_decimal_amount(raw=bet)
         if wager is None:
-            await send_ephemeral_response(interaction=interaction, embed=self._invalid_bet_embed())
+            await send_v2_ephemeral_response(
+                interaction=interaction, container=self._invalid_bet_container()
+            )
             return
 
         if seated_elsewhere(user_id=interaction.user.id):
-            await send_ephemeral_response(
-                interaction=interaction, embed=self._seated_elsewhere_embed()
+            await send_v2_ephemeral_response(
+                interaction=interaction, container=self._seated_elsewhere_container()
             )
             return
 
@@ -281,9 +292,9 @@ class GamesCogs(commands.Cog):
         )
         owner = participant_result.participant
         if owner is None:
-            await send_expiring_followup(
+            await send_v2_expiring_followup(
                 interaction=interaction,
-                embed=self._insufficient_balance_embed(balance=participant_result.balance),
+                container=self._insufficient_balance_container(balance=participant_result.balance),
             )
             return
 
@@ -303,7 +314,7 @@ class GamesCogs(commands.Cog):
                 self._prepare_participant,
                 wager=table_bet,
                 mode="clamp",
-                insufficient_embed_builder=self._insufficient_balance_embed,
+                insufficient_container_builder=self._insufficient_balance_container,
             ),
             refresh_participants=partial(self._refresh_participants, mode="clamp"),
             bot_user_id=bot_participant.user_id if bot_participant is not None else None,
@@ -331,8 +342,8 @@ class GamesCogs(commands.Cog):
         if interaction.user is None:
             return
         if seated_elsewhere(user_id=interaction.user.id):
-            await send_ephemeral_response(
-                interaction=interaction, embed=self._seated_elsewhere_embed()
+            await send_v2_ephemeral_response(
+                interaction=interaction, container=self._seated_elsewhere_container()
             )
             return
         await interaction.response.defer()
@@ -342,9 +353,9 @@ class GamesCogs(commands.Cog):
         )
         owner = participant_result.participant
         if owner is None:
-            await send_expiring_followup(
+            await send_v2_expiring_followup(
                 interaction=interaction,
-                embed=self._dragon_gate_insufficient_balance_embed(
+                container=self._dragon_gate_insufficient_balance_container(
                     balance=participant_result.balance
                 ),
             )
@@ -358,7 +369,7 @@ class GamesCogs(commands.Cog):
                 self._prepare_participant,
                 wager=ANTE,
                 mode="exact",
-                insufficient_embed_builder=self._dragon_gate_insufficient_balance_embed,
+                insufficient_container_builder=self._dragon_gate_insufficient_balance_container,
             ),
             refresh_participants=partial(self._refresh_participants, mode="exact"),
             initial_jackpot=initial_jackpot.balance,
@@ -421,8 +432,8 @@ class GamesCogs(commands.Cog):
         target = member or interaction.user
         target_name = target.display_name or target.name
         records = await fetch_recent_blackjack_rounds(user_id=target.id, limit=count)
-        embed = build_blackjack_history_embed(player_name=target_name, records=records)
-        await send_expiring_followup(interaction=interaction, embed=embed)
+        container = build_blackjack_history_container(player_name=target_name, records=records)
+        await send_v2_expiring_followup(interaction=interaction, container=container)
 
 
 def setup(bot: commands.Bot) -> None:

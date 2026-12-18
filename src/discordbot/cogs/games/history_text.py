@@ -1,24 +1,20 @@
 """Markdown text formatter for the `/games blackjack_history` query.
 
 Renders a player's recent Blackjack rounds as a space-padded monospace
-code-block table inside an embed description, using a short ASCII outcome tag
-plus signed P&L per row.
+code-block table inside a Components V2 `Container`, using a short ASCII
+outcome tag plus signed P&L per row.
 """
 
-from typing import Final
 from collections.abc import Sequence
 
-from nextcord import Embed
 from pydantic import Field, BaseModel, ConfigDict
+from nextcord.components import Container, Separator, TextDisplay, SeparatorSpacingSize
 
 from discordbot.typings.games import SettleOutcome, BlackjackHistoryRecord, BlackjackHistoryPayload
 from discordbot.utils.number_text import grouped_amount
-from discordbot.utils.discord_embeds import DISCORD_EMBED_DESCRIPTION_LIMIT
+from discordbot.utils.discord_embeds import utf16_length
+from discordbot.cogs.games.interactions import DISCORD_V2_TEXT_TOTAL_LIMIT
 from discordbot.cogs.games.presentation import PUSH_COLOR, delta_color
-
-# What the table's code block may take of the description, leaving room for the summary line
-# above it and the truncation note below it.
-_DESCRIPTION_BUDGET: Final[int] = DISCORD_EMBED_DESCRIPTION_LIMIT - 296
 
 
 class _HistorySummary(BaseModel):
@@ -119,36 +115,60 @@ def _render_block(rows: Sequence[_Row]) -> str:
     return f"```\n{body}\n```"
 
 
-def build_blackjack_history_embed(
+def build_blackjack_history_container(
     player_name: str, records: Sequence[BlackjackHistoryRecord]
-) -> Embed:
-    """Returns the public embed for a player's recent Blackjack rounds.
+) -> Container:
+    """Returns the public Components V2 `Container` for a player's recent Blackjack rounds.
 
-    The summary line counts every record passed in, while the table below it
-    drops the oldest rows until the block fits `_DESCRIPTION_BUDGET` and states
-    how many it dropped, so the two can legitimately disagree on round count.
+    The summary line counts every record passed in, while the table below it drops the oldest rows
+    until the total `TextDisplay` length fits `DISCORD_V2_TEXT_TOTAL_LIMIT` and states how many it
+    dropped, so the two can legitimately disagree on round count.
 
     Args:
         player_name (str): Display name of the inspected player.
         records (Sequence[BlackjackHistoryRecord]): Recent round records, newest first.
     """
-    title = f"🃏 {player_name} 的二十一點紀錄"
+    title = f"### 🃏 {player_name} 的二十一點紀錄"
     if not records:
-        return Embed(title=title, description="還沒有任何二十一點對局紀錄。", color=PUSH_COLOR)
+        return Container(
+            accent_color=PUSH_COLOR,
+            components=[
+                TextDisplay(content=title),
+                Separator(divider=True, spacing=SeparatorSpacingSize.small),
+                TextDisplay(content="還沒有任何二十一點對局紀錄。"),
+            ],
+        )
     summary = _summarize(records=records)
-    rows = _build_rows(records=records)
-    omitted = 0
-    while len(rows) > 1 and len(_render_block(rows=rows)) > _DESCRIPTION_BUDGET:
-        rows = rows[:-1]
-        omitted += 1
     summary_line = (
         f"近 {summary.rounds} 場 · "
         f"{summary.wins} 勝 {summary.losses} 敗 {summary.pushes} 和 · "
         f"淨損益 {grouped_amount(amount=summary.net_delta, signed=True)}"
     )
-    parts = [summary_line, _render_block(rows=rows)]
-    if omitted:
-        parts.append(f"-# 還有 {omitted} 場較舊紀錄未顯示")
-    return Embed(
-        title=title, description="\n".join(parts), color=delta_color(delta=summary.net_delta)
+    header_text = f"{title}\n{summary_line}"
+    header_len = utf16_length(value=header_text)
+
+    rows = _build_rows(records=records)
+    omitted = 0
+
+    def _table_body(current_rows: Sequence[_Row], omitted_count: int) -> str:
+        parts = [_render_block(rows=current_rows)]
+        if omitted_count:
+            parts.append(f"-# 還有 {omitted_count} 場較舊紀錄未顯示")
+        return "\n".join(parts)
+
+    body_text = _table_body(current_rows=rows, omitted_count=omitted)
+    while (
+        len(rows) > 1 and header_len + utf16_length(value=body_text) > DISCORD_V2_TEXT_TOTAL_LIMIT
+    ):
+        rows = rows[:-1]
+        omitted += 1
+        body_text = _table_body(current_rows=rows, omitted_count=omitted)
+
+    return Container(
+        accent_color=delta_color(delta=summary.net_delta),
+        components=[
+            TextDisplay(content=header_text),
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+            TextDisplay(content=body_text),
+        ],
     )

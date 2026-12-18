@@ -18,6 +18,7 @@ from discordbot.typings.games import (
 from discordbot.cogs.games.shoe import BlackjackShoeStore
 from discordbot.typings.economy import RoundSettlementResult
 from discordbot.cogs.games.blackjack import Card, BlackjackRound
+from discordbot.cogs.games.interactions import StaticContainerView
 from discordbot.cogs.games.presentation import PUSH_COLOR, player_result_title, settlement_metadata
 from discordbot.services.economy.database import (
     get_balance,
@@ -26,7 +27,7 @@ from discordbot.services.economy.database import (
 )
 from discordbot.cogs.games.blackjack_views import (
     BlackjackView,
-    build_final_embeds,
+    build_final_container,
     _format_dealer_decision_path,
     _format_settlement_insurance_line,
 )
@@ -37,7 +38,9 @@ from tests.helpers.games import (
     blackjack_view,
     attached_button,
     blackjack_round,
+    container_texts,
     settle_only_seat,
+    payload_container,
 )
 from tests.helpers.casting import (
     as_message,
@@ -140,7 +143,8 @@ async def test_blackjack_view_finalizes_once_when_called_concurrently(
     assert "embeds" not in message.edits[0]
     await view.wait_for_background_tasks()
     assert len(message.edits) == 2
-    assert message.edits[1]["view"] is None
+    assert isinstance(message.edits[1]["view"], StaticContainerView)
+    assert message.edits[1]["view"].is_finished()
     assert scheduled_cleanups.messages == [message]
 
 
@@ -169,7 +173,8 @@ async def test_blackjack_view_timeout_auto_stands_and_settles(
     assert "embeds" not in message.edits[0]
     await view.wait_for_background_tasks()
     assert len(message.edits) == 2
-    assert message.edits[1]["view"] is None
+    assert isinstance(message.edits[1]["view"], StaticContainerView)
+    assert message.edits[1]["view"].is_finished()
     assert scheduled_cleanups.messages == [message]
 
 
@@ -218,12 +223,14 @@ async def test_a_seat_whose_settlement_fails_leaves_the_rest_of_the_table_to_set
     await view.wait_for_background_tasks()
 
     assert [await get_balance(user_id=user_id) for user_id in (1, 2, 3)] == [1_100, 1_000, 1_100]
-    _, alice, bob, carol = message.edits[-1]["embeds"]
-    assert alice.footer.text == carol.footer.text != bob.footer.text
+    _, alice, bob, carol = container_texts(container=payload_container(payload=message.edits[-1]))
+    assert "結算失敗" in bob
+    assert "結算失敗" not in alice
+    assert "結算失敗" not in carol
     # Bob's seat would read exactly this had his write landed: same bet, same hand, same wallet.
     paid = settlement_metadata(delta=100, new_balance=1_100, is_allin=False)
-    assert paid in cast("str", alice.description)
-    assert paid not in cast("str", bob.description)
+    assert paid in alice
+    assert paid not in bob
     assert scheduled_cleanups.messages == [message]
     assert {result.participant.user_id for result in recorded} == {1, 3}
     assert [(fields["user_id"], fields["error_type"]) for _, fields in errors] == [
@@ -289,8 +296,7 @@ async def test_blackjack_view_dealer_plays_h17_rule(scheduled_cleanups: Schedule
     ledger = await get_casino_ledger()
     assert ledger.balance == 50
     assert "embeds" not in message.edits[0]
-    final_embeds = message.edits[1]["embeds"]
-    description = cast("str", final_embeds[0].description)
+    dealer_text = container_texts(container=payload_container(payload=message.edits[1]))[0]
     dealer_path = _format_dealer_decision_path(
         steps=[
             BlackjackDealerStep(
@@ -299,7 +305,7 @@ async def test_blackjack_view_dealer_plays_h17_rule(scheduled_cleanups: Schedule
             BlackjackDealerStep(total_before=18, action="stand"),
         ]
     )
-    assert dealer_path in description
+    assert dealer_path in dealer_text
     await view.wait_for_background_tasks()
     assert scheduled_cleanups.messages == [message]
 
@@ -404,7 +410,8 @@ async def test_blackjack_view_locks_actions_while_finalizing(
     assert "embeds" not in message.edits[0]
     await view.wait_for_background_tasks()
     assert len(message.edits) == 2
-    assert message.edits[1]["view"] is None
+    assert isinstance(message.edits[1]["view"], StaticContainerView)
+    assert message.edits[1]["view"].is_finished()
     assert scheduled_cleanups.messages == [message]
 
 
@@ -484,7 +491,7 @@ async def test_a_timeout_waits_for_the_action_in_flight(
         card(rank="5", suit="♣"),
     ]
     assert await get_balance(user_id=1) == 50
-    assert message.edits[-1]["view"] is None
+    assert isinstance(message.edits[-1]["view"], StaticContainerView)
     assert scheduled_cleanups.messages == [message]
 
 
@@ -521,15 +528,15 @@ def _five_card_round(last_card: str, dealer_cards: list[Card]) -> BlackjackRound
     return round_state
 
 
-async def test_blackjack_final_embed_shows_five_card_bonus_metadata() -> None:
-    """Final Blackjack embeds display five-card outcome and bonus metadata."""
+async def test_blackjack_final_container_shows_five_card_bonus_metadata() -> None:
+    """Final Blackjack containers display five-card outcome and bonus metadata."""
     await seed_balance(user_id=1, name="alice", amount=100_000)
     round_state = _five_card_round(
         last_card="7", dealer_cards=[card(rank="10", suit="♣"), card(rank="9", suit="♦")]
     )
     settlement = await settle_only_seat(round_state=round_state)
 
-    embeds = build_final_embeds(
+    container = build_final_container(
         round_state=round_state,
         results=[
             BlackjackPlayerResult(
@@ -538,17 +545,17 @@ async def test_blackjack_final_embed_shows_five_card_bonus_metadata() -> None:
         ],
     )
 
-    description = cast("str", embeds[1].description)
+    seat_text = container_texts(container=container)[1]
     assert settlement.five_card_bonus > 0
     assert (
         player_result_title(outcome="five_card_twenty_one", player_total=21, dealer_total=19)
-        in description
+        in seat_text
     )
-    assert _seat_metadata(settlement=settlement) in description
+    assert _seat_metadata(settlement=settlement) in seat_text
 
 
-async def test_blackjack_final_embed_shows_five_card_win_without_bonus_metadata() -> None:
-    """Final Blackjack embeds display non-21 five-card wins without bonus metadata."""
+async def test_blackjack_final_container_shows_five_card_win_without_bonus_metadata() -> None:
+    """Final Blackjack containers display non-21 five-card wins without bonus metadata."""
     await seed_balance(user_id=1, name="alice", amount=100_000)
     round_state = _five_card_round(
         last_card="6",
@@ -560,7 +567,7 @@ async def test_blackjack_final_embed_shows_five_card_win_without_bonus_metadata(
     )
     settlement = await settle_only_seat(round_state=round_state)
 
-    embeds = build_final_embeds(
+    container = build_final_container(
         round_state=round_state,
         results=[
             BlackjackPlayerResult(
@@ -569,13 +576,12 @@ async def test_blackjack_final_embed_shows_five_card_win_without_bonus_metadata(
         ],
     )
 
-    description = cast("str", embeds[1].description)
+    seat_text = container_texts(container=container)[1]
     assert settlement.five_card_bonus == 0
     assert (
-        player_result_title(outcome="five_card_win", player_total=20, dealer_total=21)
-        in description
+        player_result_title(outcome="five_card_win", player_total=20, dealer_total=21) in seat_text
     )
-    assert _seat_metadata(settlement=settlement) in description
+    assert _seat_metadata(settlement=settlement) in seat_text
 
 
 async def test_a_lost_hand_beside_winning_insurance_nets_a_push() -> None:
@@ -596,20 +602,18 @@ async def test_a_lost_hand_beside_winning_insurance_nets_a_push() -> None:
     round_state.peeked_blackjack = True
 
     settlement = await settle_only_seat(round_state=round_state)
-    embeds = build_final_embeds(
+    container = build_final_container(
         round_state=round_state,
         results=[BlackjackPlayerResult(participant=player.participant, settlement=settlement)],
     )
 
-    seat_embed = embeds[1]
-    description = cast("str", seat_embed.description)
+    seat_text = container_texts(container=container)[1]
     insurance_line = _format_settlement_insurance_line(settlement=settlement)
-    assert seat_embed.colour is not None
-    assert seat_embed.colour.value == PUSH_COLOR
-    assert settlement_metadata(delta=0, new_balance=300, is_allin=False) in description
-    assert player_result_title(outcome="lose", player_total=17, dealer_total=21) in description
+    assert container.accent_color == PUSH_COLOR
+    assert settlement_metadata(delta=0, new_balance=300, is_allin=False) in seat_text
+    assert player_result_title(outcome="lose", player_total=17, dealer_total=21) in seat_text
     assert insurance_line is not None
-    assert insurance_line in description
+    assert insurance_line in seat_text
 
 
 async def test_blackjack_round_settlement_batches_vip_lookups_once(

@@ -26,11 +26,18 @@ from discordbot.cogs.games.blackjack import (
     InsuranceClosedError,
     InsuranceBetTooSmallError,
 )
+from discordbot.cogs.games.interactions import (
+    DISCORD_V2_MAX_COMPONENTS,
+    DISCORD_V2_TEXT_TOTAL_LIMIT,
+    StaticContainerView,
+    count_v2_components,
+    container_text_utf16_length,
+)
 from discordbot.services.economy.database import get_balance
 from discordbot.cogs.games.blackjack_views import (
     BlackjackView,
-    build_in_progress_embeds,
     _insurance_refusal_notice,
+    build_in_progress_container,
 )
 
 from tests.helpers.games import (
@@ -42,6 +49,8 @@ from tests.helpers.games import (
     blackjack_view,
     attached_button,
     blackjack_round,
+    container_texts,
+    payload_container,
     scripted_blackjack_lobby,
 )
 from tests.helpers.casting import (
@@ -154,35 +163,33 @@ async def test_sync_buttons_drops_insurance_controls_outside_insurance() -> None
     assert "bj:insure_no" not in ids
 
 
-async def test_build_in_progress_embeds_force_show_hole_reveals_dealer_total() -> None:
+async def test_build_in_progress_container_force_show_hole_reveals_dealer_total() -> None:
     """`force_show_hole=True` flips the dealer hole card face-up for peek reveal."""
     round_state = blackjack_round(
         hands=[[card(rank="10"), card(rank="7", suit="♥")]],
         dealer=[card(rank="A", suit="♣"), card(rank="K", suit="♦")],
     )
 
-    embeds = build_in_progress_embeds(round_state=round_state, force_show_hole=True)
-    dealer_embed = embeds[0]
+    container = build_in_progress_container(round_state=round_state, force_show_hole=True)
+    dealer_text = container_texts(container=container)[0]
 
-    assert isinstance(dealer_embed.description, str)
-    assert str(card(rank="A", suit="♣")) in dealer_embed.description
-    assert str(card(rank="K", suit="♦")) in dealer_embed.description
-    assert "🂠" not in dealer_embed.description
+    assert str(card(rank="A", suit="♣")) in dealer_text
+    assert str(card(rank="K", suit="♦")) in dealer_text
+    assert "🂠" not in dealer_text
 
 
 def test_blackjack_in_progress_dealer_seat_hides_hole_card() -> None:
-    """The dealer seat embed shows one hidden card marker plus the visible up-card."""
+    """The dealer block shows one hidden card marker plus the visible up-card."""
     round_state = blackjack_round(
         hands=[[card(rank="10"), card(rank="7", suit="♥")]],
         dealer=[card(rank="8", suit="♣"), card(rank="K", suit="♦")],
     )
 
-    embeds = build_in_progress_embeds(round_state=round_state)
-    dealer_embed = embeds[0]
+    container = build_in_progress_container(round_state=round_state)
+    dealer_text = container_texts(container=container)[0]
 
-    assert isinstance(dealer_embed.description, str)
-    assert str(card(rank="K", suit="♦")) in dealer_embed.description
-    assert str(card(rank="8", suit="♣")) not in dealer_embed.description
+    assert str(card(rank="K", suit="♦")) in dealer_text
+    assert str(card(rank="8", suit="♣")) not in dealer_text
 
 
 def test_blackjack_in_progress_dealer_seat_single_card_is_visible() -> None:
@@ -191,12 +198,53 @@ def test_blackjack_in_progress_dealer_seat_single_card_is_visible() -> None:
         hands=[[card(rank="10"), card(rank="7", suit="♥")]], dealer=[card(rank="8", suit="♣")]
     )
 
-    embeds = build_in_progress_embeds(round_state=round_state)
-    dealer_embed = embeds[0]
+    container = build_in_progress_container(round_state=round_state)
+    dealer_text = container_texts(container=container)[0]
 
-    assert isinstance(dealer_embed.description, str)
-    assert str(card(rank="8", suit="♣")) in dealer_embed.description
-    assert "🂠" not in dealer_embed.description
+    assert str(card(rank="8", suit="♣")) in dealer_text
+    assert "🂠" not in dealer_text
+
+
+async def test_blackjack_worst_case_six_players_with_splits_stays_under_v2_limits() -> None:
+    """A full 6-player table with avatars, split hands, and 5 buttons stays within Discord caps."""
+    seats = [
+        GameParticipant(
+            user_id=index,
+            account_name=f"player{index}",
+            display_name=f"Player {index}",
+            bet=1_000,
+            balance_at_start=50_000,
+            is_allin=False,
+            avatar_url=f"https://example.test/avatar-{index}.png",
+        )
+        for index in range(1, 7)
+    ]
+    round_state = blackjack_round(
+        hands=[[card(rank="8"), card(rank="8", suit="♥")] for _ in range(6)],
+        dealer=[card(rank="5", suit="♣"), card(rank="6", suit="♦")],
+        seats=seats,
+    )
+    for player in round_state.players[1:]:
+        player.hands = [
+            blackjack_hand(
+                cards=[card(rank="8"), card(rank="3", suit="♣")], is_split_hand=True, finished=True
+            ),
+            blackjack_hand(
+                cards=[card(rank="8", suit="♥"), card(rank="4", suit="♦")], is_split_hand=True
+            ),
+        ]
+    view = blackjack_view(round_state=round_state)
+    view.sync_buttons()
+    assert len(view.children) == 5
+
+    serialized = view.to_components()
+    total_components = count_v2_components(components=serialized)
+    assert total_components <= 34
+    assert total_components <= DISCORD_V2_MAX_COMPONENTS
+    assert (
+        container_text_utf16_length(container=view.build_container())
+        <= DISCORD_V2_TEXT_TOTAL_LIMIT
+    )
 
 
 async def test_interaction_check_sends_ephemeral_notice_when_settled() -> None:
@@ -391,7 +439,9 @@ async def test_a_bot_call_closing_insurance_without_a_natural_keeps_the_hole_fac
     )
 
     assert round_state.phase == "player_actions"
-    dealer_seats = [cast("str", edit["embeds"][0].description) for edit in message.edits]
+    dealer_seats = [
+        container_texts(container=payload_container(payload=edit))[0] for edit in message.edits
+    ]
     assert dealer_seats, "the bot's call re-renders the table"
     hole, up_card = str(card(rank="9", suit="♦")), str(card(rank="A", suit="♣"))
     assert all(
@@ -724,9 +774,7 @@ async def test_a_blackjack_start_whose_table_never_lands_keeps_the_channel_shoe(
     assert store.shoes.get(7) == before
 
 
-@pytest.mark.parametrize(
-    argnames="failing_step", argvalues=["build_in_progress_embeds", "table_edit_kwargs"]
-)
+@pytest.mark.parametrize(argnames="failing_step", argvalues=["table_edit_kwargs"])
 async def test_a_blackjack_start_that_raises_before_its_table_is_up_reopens_and_keeps_the_shoe(
     monkeypatch: pytest.MonkeyPatch, failing_step: str
 ) -> None:
@@ -822,7 +870,9 @@ async def test_a_blackjack_lobby_in_a_channel_the_bot_was_shut_out_of_still_deal
     await table.wait_for_background_tasks()
 
     assert {"view": table} in message.edits, "the controls went dead before the dealer played"
-    assert message.edits[-1]["view"] is None, "the settled table replaced the live one"
+    assert isinstance(message.edits[-1]["view"], StaticContainerView), (
+        "the settled table replaced the live one"
+    )
     assert scheduled.interactions == [stand]
 
 
@@ -853,7 +903,9 @@ async def test_a_blackjack_table_left_to_time_out_in_a_shut_out_channel_closes_t
     await table.on_timeout()
     await table.wait_for_background_tasks()
 
-    assert (press.edits[-1]["view"] is None) is not expired, "the settled table landed via it"
+    assert isinstance(press.edits[-1]["view"], StaticContainerView) is not expired, (
+        "the settled table landed via it"
+    )
     assert (scheduled.messages, scheduled.interactions) == ([message], [press]), (
         "the delete rides the same press"
     )
@@ -882,7 +934,10 @@ async def test_a_blackjack_table_kept_open_by_a_refused_press_closes_through_it(
     await table.on_timeout()
     await table.wait_for_background_tasks()
 
-    assert [edit["view"] for edit in refused.edits[-1:]] == [None], "the result landed through it"
+    assert len(refused.edits) >= 1
+    assert isinstance(refused.edits[-1]["view"], StaticContainerView), (
+        "the result landed through it"
+    )
     assert (scheduled.messages, scheduled.interactions) == ([message], [refused])
     assert [
         (sent["ephemeral"], "Alice" in str(sent["content"])) for sent in refused.followup.sent
@@ -903,11 +958,14 @@ async def test_a_blackjack_natural_at_the_deal_settles_inside_the_start_press(
 
     # The controls going dead, the peek's two frames, and the settled table.
     assert len(message.edits) == 4
-    hidden, revealed = (cast("str", edit["embeds"][0].description) for edit in message.edits[1:3])
+    hidden, revealed = (
+        container_texts(container=payload_container(payload=edit))[0]
+        for edit in message.edits[1:3]
+    )
     hole = str(card(rank="A"))
     assert hole not in hidden, "the peek shows the hole card face down first"
     assert hole in revealed
-    assert message.edits[-1]["view"] is None
+    assert isinstance(message.edits[-1]["view"], StaticContainerView)
 
 
 async def test_a_blackjack_round_in_a_server_the_bot_is_not_in_is_recorded_under_that_server(
@@ -954,7 +1012,7 @@ async def test_a_blackjack_natural_under_an_ace_settles_inside_the_insurance_pre
 
     # The table, the controls going dead, the peek's two frames, and the settled table.
     assert len(message.edits) == 5
-    assert message.edits[-1]["view"] is None
+    assert isinstance(message.edits[-1]["view"], StaticContainerView)
 
 
 async def test_an_ace_up_peek_without_a_natural_keeps_the_hole_face_down(
@@ -976,7 +1034,9 @@ async def test_an_ace_up_peek_without_a_natural_keeps_the_hole_face_down(
         as_interaction(fake=_alice_press(message=message))
     )
 
-    dealer_seats = [cast("str", edit["embeds"][0].description) for edit in message.edits]
+    dealer_seats = [
+        container_texts(container=payload_container(payload=edit))[0] for edit in message.edits
+    ]
     assert all(str(card(rank="6")) not in dealer_seat for dealer_seat in dealer_seats), (
         "the hole stays face down"
     )
@@ -1016,7 +1076,9 @@ async def test_the_bot_plays_its_seat_through_the_press_that_handed_it_the_turn(
 
     bot_hand = table.round_state.players[1].hands[0]
     assert len(bot_hand.cards) == 4, "the bot drew twice on the press that handed it the turn"
-    assert message.edits[-1]["view"] is None, "the bot played its hand out and the table settled"
+    assert isinstance(message.edits[-1]["view"], StaticContainerView), (
+        "the bot played its hand out and the table settled"
+    )
 
 
 async def test_blackjack_interaction_check_does_not_mutate_round_state() -> None:
@@ -1134,7 +1196,7 @@ async def test_blackjack_in_progress_edit_failure_is_logged_without_stranding_bo
     await table.wait_for_background_tasks()
 
     assert table.round_state.finished is True
-    assert message.edits[-1]["view"] is None
+    assert isinstance(message.edits[-1]["view"], StaticContainerView)
     assert any(
         entry_level == level and ("_exc_info" in fields) is traceback
         for entry_level, _, fields in reports

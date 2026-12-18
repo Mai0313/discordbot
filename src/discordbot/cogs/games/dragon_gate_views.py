@@ -1,16 +1,19 @@
-"""Interactive components for multiplayer 射龍門 sessions."""
+"""Interactive Components V2 views and modal for multiplayer 射龍門 sessions."""
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, Final, cast
 import asyncio
+from decimal import Decimal, InvalidOperation
 
 import logfire
 import nextcord
-from nextcord import Embed, Message, ButtonStyle, Interaction, SelectOption
+from nextcord import Message, ButtonStyle, Interaction, SelectOption, SeparatorSpacingSize
 from nextcord.ui import View, Button, TextInput, StringSelect
+from nextcord.components import ActionRow, Component, Container, Separator, TextDisplay
 
-from discordbot.utils.logged_ui import LoggedModal
+from discordbot.utils.logged_ui import ModernModal
 from discordbot.cogs.games.lobby import (
     PrepareParticipant,
     RefreshParticipants,
@@ -19,13 +22,7 @@ from discordbot.cogs.games.lobby import (
 from discordbot.cogs.games.seats import release_seats, hand_over_seats, update_seat_stake
 from discordbot.utils.number_text import compact_amount
 from discordbot.utils.amount_parsing import parse_decimal_amount
-from discordbot.utils.discord_embeds import (
-    DISCORD_EMBED_TOTAL_LIMIT,
-    DISCORD_EMBED_DESCRIPTION_LIMIT,
-    utf16_length,
-    embed_text_length,
-    clip_to_utf16_limit,
-)
+from discordbot.utils.discord_embeds import utf16_length, clip_to_utf16_limit
 from discordbot.cogs.games.dragon_gate import (
     ANTE,
     GAME_ID,
@@ -43,10 +40,12 @@ from discordbot.cogs.games.dragon_gate import (
 )
 from discordbot.services.economy.holds import spending
 from discordbot.cogs.games.interactions import (
+    DISCORD_V2_TEXT_TOTAL_LIMIT,
     GameView,
     table_edit_kwargs,
     publish_final_table,
     set_view_item_visible,
+    build_header_component,
 )
 from discordbot.cogs.games.presentation import (
     PUSH_COLOR,
@@ -65,6 +64,7 @@ from discordbot.services.economy.presentation import amount_code, currency_text
 
 if TYPE_CHECKING:
     from random import Random
+    from collections.abc import Sequence
 
     from nextcord.ext import commands
 
@@ -73,9 +73,36 @@ if TYPE_CHECKING:
 
 DRAGON_GATE_ACTION_TIMEOUT_SECONDS: Final[int] = 180
 DRAGON_GATE_VISIBLE_PLAYER_LINES: Final[int] = 20
-# Turns kept in the history block. `_finalize_locked` sends the history embed beside the final
-# embed and Discord caps a message at 6000 characters across embeds.
+# Turns kept in the history block before trimming to Discord's 4000-char V2 TextDisplay cap.
 DRAGON_GATE_VISIBLE_HISTORY_LINES: Final[int] = 30
+_MODAL_TITLE_LIMIT: Final[int] = 45
+_SCALED_NUMBER_RE: Final[re.Pattern[str]] = re.compile(r"\d+(?:\.\d+)?")
+_AMOUNT_SUFFIX_MULTIPLIERS: Final[dict[str, int]] = {"k": 1_000, "m": 1_000_000}
+
+
+def _parse_bet_amount(raw: str | None) -> int | None:
+    """Parses a positive bet amount supporting commas and `k`/`m` multipliers.
+
+    Args:
+        raw (str | None): Raw user input or preset value string.
+    """
+    normalized = (raw or "").strip().replace(",", "").replace(" ", "")
+    if not normalized:
+        return None
+    plain = parse_decimal_amount(raw=normalized)
+    if plain is not None:
+        return plain
+    multiplier = _AMOUNT_SUFFIX_MULTIPLIERS.get(normalized[-1].lower())
+    number_part = normalized[:-1]
+    if multiplier is None or not _SCALED_NUMBER_RE.fullmatch(number_part):
+        return None
+    try:
+        scaled = Decimal(number_part) * multiplier
+    except InvalidOperation:
+        return None
+    if not scaled.is_finite() or scaled <= 0 or scaled != int(scaled):
+        return None
+    return int(scaled)
 
 
 def _participant_lines(participants: list[GameParticipant]) -> str:
@@ -113,7 +140,7 @@ def _outcome_label(outcome: DragonGateOutcome) -> str:
 
 
 def _result_line(result: DragonGateTurnResult) -> str:
-    """Formats the last resolved turn for the final embed's last-hand block."""
+    """Formats the last resolved turn for the final container's last-hand block."""
     outcome_label = _outcome_label(outcome=result.outcome)
     direction = f" · {_direction_label(direction=result.direction)}" if result.direction else ""
     pillars = " ".join(str(card) for card in result.pillars)
@@ -175,9 +202,9 @@ def _last_result_line(result: DragonGateTurnResult) -> str:
 
 
 def _gate_description_block(turn: DragonGateTurn) -> str:
-    """Formats the active gate and pair-choice hint for the main embed."""
+    """Formats the active gate and pair-choice hint for the main table section."""
     left_card, right_card = turn.pillars
-    cards = f"# {left_card} ------- {right_card}"
+    cards = f"# {left_card}  ──  ?  ──  {right_card}"
     if turn.is_pair:
         if turn.direction is None:
             hint = "> 請先按「同點猜大」或「同點猜小」"
@@ -187,7 +214,7 @@ def _gate_description_block(turn: DragonGateTurn) -> str:
 
 
 def _settlement_result_heading(delta: int) -> str:
-    """Formats one player's final net delta as an embed heading."""
+    """Formats one player's final net delta as a markdown heading."""
     if delta > 0:
         return f"## {WIN_RESULT_EMOJI} {amount_code(amount=delta, signed=True, compact=True)}"
     if delta < 0:
@@ -219,79 +246,8 @@ def _final_title(results: list[DragonGatePlayerResult]) -> str:
     )
 
 
-def build_dragon_gate_lobby_embed(
-    owner: GameParticipant,
-    participants: list[GameParticipant],
-    jackpot: int,
-    status: str | None = None,
-) -> Embed:
-    """Returns the lobby embed shown before a 射龍門 table starts.
-
-    Args:
-        owner (GameParticipant): Table owner who opened the lobby.
-        participants (list[GameParticipant]): Seated participants in join order.
-        jackpot (int): Live jackpot pool balance.
-        status (str | None): Optional status line placed in the embed description.
-    """
-    embed = Embed(title="♦️ 射龍門 · 開桌準備", color=PUSH_COLOR)
-    if status:
-        embed.description = status
-    embed.add_field(
-        name=f"{LOBBY_PLAYERS_FIELD_EMOJI} 桌上玩家 ({len(participants)})",
-        value=_participant_lines(participants=participants),
-        inline=False,
-    )
-    embed.add_field(
-        name=f"{POT_FIELD_EMOJI} 彩金池 (跨桌累積)",
-        value=amount_code(amount=jackpot, compact=True),
-        inline=False,
-    )
-    if owner.avatar_url:
-        embed.set_thumbnail(url=owner.avatar_url)
-    embed.set_footer(text=f"入場費 {currency_text(amount=ANTE, compact=True)} 進彩金池")
-    return embed
-
-
-def build_dragon_gate_in_progress_embed(
-    round_state: DragonGateRound, jackpot: int, insufficient_balance: bool = False
-) -> Embed:
-    """Returns the active 射龍門 table embed.
-
-    Args:
-        round_state (DragonGateRound): Current 射龍門 round state.
-        jackpot (int): Live jackpot pool balance.
-        insufficient_balance (bool): Whether the active player's wallet is below the minimum bet.
-    """
-    active_turn = round_state.active_turn
-
-    description_parts: list[str] = []
-    if round_state.last_result is not None:
-        description_parts.append(_last_result_line(result=round_state.last_result))
-        description_parts.append("")
-    description_parts.append(f"## {POT_FIELD_EMOJI} 彩金池 {compact_amount(amount=jackpot)}")
-    if active_turn is not None:
-        description_parts.append("")
-        description_parts.append(_gate_description_block(turn=active_turn))
-        description_parts.append("")
-        description_parts.append(
-            f"## {TURN_FIELD_EMOJI} 輪到 {active_turn.participant.display_name}"
-        )
-        if insufficient_balance:
-            description_parts.append("> ⚠️ 餘額不足最低下注，請按「離桌」")
-
-    embed = Embed(
-        title=f"♦️ 射龍門 · 第 {round_state.turn_number} 手",
-        description="\n".join(description_parts),
-        color=PUSH_COLOR,
-    )
-    if round_state.participants and round_state.participants[0].avatar_url:
-        embed.set_thumbnail(url=round_state.participants[0].avatar_url)
-    embed.set_footer(text=f"{DRAGON_GATE_ACTION_TIMEOUT_SECONDS} 秒無互動會結束牌桌")
-    return embed
-
-
 def _render_history_description(history_lines: list[str], scoreboard_lines: list[str]) -> str:
-    """Wraps history and scoreboard code lines inside the history embed description."""
+    """Wraps history and scoreboard code lines inside the history text block."""
     lines: list[str] = list(history_lines)
     if history_lines and scoreboard_lines:
         lines.append("")
@@ -299,19 +255,19 @@ def _render_history_description(history_lines: list[str], scoreboard_lines: list
     return "**紀錄:**\n```\n" + "\n".join(lines) + "\n```"
 
 
-def build_dragon_gate_history_embed(
+def build_dragon_gate_history_text(
     history: list[DragonGateTurnResult],
     round_state: DragonGateRound,
-    max_utf16: int = DISCORD_EMBED_DESCRIPTION_LIMIT,
-) -> Embed | None:
-    """Returns an auxiliary embed with recent turns and cumulative scoreboard, or None when empty.
+    max_utf16: int = DISCORD_V2_TEXT_TOTAL_LIMIT,
+) -> str | None:
+    """Returns a compact history and scoreboard block fitting `max_utf16`, or None when empty.
 
-    Trims older turns, then trailing scoreboard rows, to fit within `max_utf16` UTF-16 code units.
+    Trims older turns, then trailing scoreboard rows, to stay within `max_utf16` UTF-16 units.
 
     Args:
         history (list[DragonGateTurnResult]): Resolved turns in chronological order.
         round_state (DragonGateRound): Current 射龍門 round state.
-        max_utf16 (int): Maximum UTF-16 code-unit budget for the embed description.
+        max_utf16 (int): Maximum UTF-16 code-unit budget for the returned text block.
     """
     has_deltas = any(
         round_state.player_delta(user_id=participant.user_id) != 0
@@ -319,7 +275,7 @@ def build_dragon_gate_history_embed(
     )
     if not history and not has_deltas:
         return None
-    budget = min(max_utf16, DISCORD_EMBED_DESCRIPTION_LIMIT)
+    budget = min(max_utf16, DISCORD_V2_TEXT_TOTAL_LIMIT)
     prefix = "**紀錄:**\n```\n"
     suffix = "\n```"
     wrapper_len = utf16_length(value=prefix) + utf16_length(value=suffix)
@@ -357,7 +313,108 @@ def build_dragon_gate_history_embed(
         inner = description.removeprefix(prefix).removesuffix(suffix)
         clipped = clip_to_utf16_limit(text=inner, limit=budget - wrapper_len, notice="…")
         description = f"{prefix}{clipped}{suffix}"
-    return Embed(description=description, color=PUSH_COLOR)
+    return description
+
+
+def build_dragon_gate_lobby_container(
+    owner: GameParticipant,
+    participants: list[GameParticipant],
+    jackpot: int,
+    status: str | None = None,
+    action_rows: Sequence[ActionRow] = (),
+) -> Container:
+    """Returns the Components V2 lobby container shown before a 射龍門 table starts.
+
+    Args:
+        owner (GameParticipant): Table owner who opened the lobby.
+        participants (list[GameParticipant]): Seated participants in join order.
+        jackpot (int): Live jackpot pool balance.
+        status (str | None): Optional status line placed under the lobby title.
+        action_rows (Sequence[ActionRow]): Lobby control rows embedded inside the container.
+    """
+    header_parts: list[str] = ["### ♦️ 射龍門 · 開桌準備"]
+    if status:
+        header_parts.append(status)
+    header_parts.append(f"\n**{LOBBY_PLAYERS_FIELD_EMOJI} 桌上玩家 ({len(participants)})**")
+    header_parts.append(_participant_lines(participants=participants))
+    header_parts.append(
+        f"\n**{POT_FIELD_EMOJI} 彩金池 (跨桌累積)**\n{amount_code(amount=jackpot, compact=True)}"
+    )
+    footer_text = metadata_line(text=f"入場費 {currency_text(amount=ANTE, compact=True)} 進彩金池")
+    header_limit = max(DISCORD_V2_TEXT_TOTAL_LIMIT - utf16_length(value=footer_text), 1)
+    header_text = clip_to_utf16_limit(
+        text="\n".join(header_parts), limit=header_limit, notice="\n…（已截斷）"
+    )
+    components: list[Component] = [
+        build_header_component(text=header_text, avatar_url=owner.avatar_url)
+    ]
+    if action_rows:
+        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        components.extend(action_rows)
+    components.append(TextDisplay(content=footer_text))
+    return Container(components=components, accent_color=PUSH_COLOR)
+
+
+def build_dragon_gate_in_progress_container(
+    round_state: DragonGateRound,
+    jackpot: int,
+    history: list[DragonGateTurnResult] | None = None,
+    insufficient_balance: bool = False,
+    action_rows: Sequence[ActionRow] = (),
+) -> Container:
+    """Returns the unified Components V2 container for an active 射龍門 table.
+
+    Args:
+        round_state (DragonGateRound): Current 射龍門 round state.
+        jackpot (int): Live jackpot pool balance.
+        history (list[DragonGateTurnResult] | None): Resolved turns in chronological order.
+        insufficient_balance (bool): Whether the active player's wallet is below the minimum bet.
+        action_rows (Sequence[ActionRow]): Embedded action button rows for the active turn.
+    """
+    active_turn = round_state.active_turn
+
+    header_parts: list[str] = [f"### ♦️ 射龍門 · 第 {round_state.turn_number} 手"]
+    if round_state.last_result is not None:
+        header_parts.append(_last_result_line(result=round_state.last_result))
+    header_parts.append(f"## {POT_FIELD_EMOJI} 彩金池 {compact_amount(amount=jackpot)}")
+    if active_turn is not None:
+        header_parts.append(_gate_description_block(turn=active_turn))
+        header_parts.append(f"{TURN_FIELD_EMOJI} **輪到 {active_turn.participant.display_name}**")
+        if insufficient_balance:
+            header_parts.append("> ⚠️ 餘額不足最低下注，請按「離桌」")
+
+    footer_text = metadata_line(
+        text=f"{DRAGON_GATE_ACTION_TIMEOUT_SECONDS} 秒無互動會自動結束牌桌"
+    )
+    header_budget = max(DISCORD_V2_TEXT_TOTAL_LIMIT - utf16_length(value=footer_text), 1)
+    header_text = clip_to_utf16_limit(
+        text="\n".join(header_parts), limit=header_budget, notice="\n…（已截斷）"
+    )
+    avatar_url: str | None = None
+    if active_turn is not None and active_turn.participant.avatar_url:
+        avatar_url = active_turn.participant.avatar_url
+    elif round_state.participants and round_state.participants[0].avatar_url:
+        avatar_url = round_state.participants[0].avatar_url
+
+    components: list[Component] = [build_header_component(text=header_text, avatar_url=avatar_url)]
+
+    remaining_utf16 = (
+        DISCORD_V2_TEXT_TOTAL_LIMIT
+        - utf16_length(value=header_text)
+        - utf16_length(value=footer_text)
+    )
+    history_text = build_dragon_gate_history_text(
+        history=history or [], round_state=round_state, max_utf16=remaining_utf16
+    )
+    if history_text is not None:
+        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        components.append(TextDisplay(content=history_text))
+
+    if action_rows:
+        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        components.extend(action_rows)
+    components.append(TextDisplay(content=footer_text))
+    return Container(components=components, accent_color=PUSH_COLOR)
 
 
 def _final_result_blocks(results: list[DragonGatePlayerResult], visible_count: int) -> list[str]:
@@ -380,51 +437,129 @@ def _final_result_blocks(results: list[DragonGatePlayerResult], visible_count: i
     return parts
 
 
-def build_dragon_gate_final_embed(
-    round_state: DragonGateRound, results: list[DragonGatePlayerResult], jackpot: int, reason: str
-) -> Embed:
-    """Returns the final embed for a settled 射龍門 table.
+def build_dragon_gate_final_container(
+    round_state: DragonGateRound,
+    results: list[DragonGatePlayerResult],
+    jackpot: int,
+    reason: str,
+    history: list[DragonGateTurnResult] | None = None,
+) -> Container:
+    """Returns the unified Components V2 container for a settled 射龍門 table.
 
     Args:
         round_state (DragonGateRound): Settled 射龍門 round state.
         results (list[DragonGatePlayerResult]): Per-player final outcomes.
         jackpot (int): Final jackpot pool balance.
         reason (str): Human-readable reason the table closed.
+        history (list[DragonGateTurnResult] | None): Resolved turns in chronological order.
     """
-    header_parts: list[str] = [f"### {FINISH_REASON_FIELD_EMOJI} 結束原因", reason, ""]
-    header_parts.append(f"## {POT_FIELD_EMOJI} 彩金池 {compact_amount(amount=jackpot)}")
-    header_parts.append("")
+    header_parts: list[str] = [
+        f"### {_final_title(results=results)}",
+        f"**{FINISH_REASON_FIELD_EMOJI} 結束原因:** {reason}",
+        f"## {POT_FIELD_EMOJI} 彩金池 {compact_amount(amount=jackpot)}",
+    ]
     if round_state.last_result is not None:
         header_parts.append(f"### {LAST_HAND_FIELD_EMOJI} 最後一手")
         header_parts.append(_result_line(result=round_state.last_result))
-        header_parts.append("")
-    header_parts.append("### 結算")
+    header_text = clip_to_utf16_limit(
+        text="\n".join(header_parts), limit=DISCORD_V2_TEXT_TOTAL_LIMIT, notice="\n…（已截斷）"
+    )
+    avatar_url = (
+        round_state.participants[0].avatar_url
+        if round_state.participants and round_state.participants[0].avatar_url
+        else None
+    )
+    components: list[Component] = [build_header_component(text=header_text, avatar_url=avatar_url)]
 
+    settlement_budget = max(DISCORD_V2_TEXT_TOTAL_LIMIT - utf16_length(value=header_text), 0)
     visible_players = min(len(results), DRAGON_GATE_VISIBLE_PLAYER_LINES)
-    description = "\n".join([
-        *header_parts,
+    settlement_text = "\n".join([
+        "### 結算",
         *_final_result_blocks(results=results, visible_count=visible_players),
     ])
-    while (
-        visible_players > 0 and utf16_length(value=description) > DISCORD_EMBED_DESCRIPTION_LIMIT
-    ):
+    while visible_players > 0 and utf16_length(value=settlement_text) > settlement_budget:
         visible_players -= 1
-        description = "\n".join([
-            *header_parts,
+        settlement_text = "\n".join([
+            "### 結算",
             *_final_result_blocks(results=results, visible_count=visible_players),
         ])
-    description = clip_to_utf16_limit(
-        text=description, limit=DISCORD_EMBED_DESCRIPTION_LIMIT, notice="\n…（已截斷）"
+    if settlement_budget > 0:
+        settlement_text = clip_to_utf16_limit(
+            text=settlement_text, limit=settlement_budget, notice="\n…（已截斷）"
+        )
+        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        components.append(TextDisplay(content=settlement_text))
+        used_utf16 = utf16_length(value=header_text) + utf16_length(value=settlement_text)
+    else:
+        used_utf16 = utf16_length(value=header_text)
+
+    remaining_utf16 = DISCORD_V2_TEXT_TOTAL_LIMIT - used_utf16
+    history_text = build_dragon_gate_history_text(
+        history=history or [], round_state=round_state, max_utf16=remaining_utf16
+    )
+    if history_text is not None:
+        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        components.append(TextDisplay(content=history_text))
+
+    return Container(
+        components=components,
+        accent_color=delta_color(delta=sum(result.delta for result in results)),
     )
 
-    embed = Embed(
-        title=_final_title(results=results),
-        description=description,
-        color=delta_color(delta=sum(result.delta for result in results)),
+
+def build_bet_preset_options(minimum: int, maximum: int, jackpot: int) -> list[SelectOption]:
+    """Builds deduplicated quick-chip preset options bounded by `[minimum, maximum]`.
+
+    Args:
+        minimum (int): Minimum legal bet for the active turn.
+        maximum (int): Maximum legal bet bounded by pool, single-bet cap, and player balance.
+        jackpot (int): Live jackpot pool balance used to compute 1/4 and 1/2 pool presets.
+    """
+    options: list[SelectOption] = [
+        SelectOption(
+            label=f"底注 ({minimum:,})", value=str(minimum), emoji="🪙", description="最低下注金額"
+        )
+    ]
+    seen_values: set[int] = {minimum}
+    quarter = jackpot // 4
+    if minimum < quarter < maximum and quarter not in seen_values:
+        options.append(
+            SelectOption(
+                label=f"1/4 彩金池 ({quarter:,})",
+                value=str(quarter),
+                emoji="💵",
+                description="四分之一彩金池",
+            )
+        )
+        seen_values.add(quarter)
+    half = jackpot // 2
+    if minimum < half < maximum and half not in seen_values:
+        options.append(
+            SelectOption(
+                label=f"半池 ({half:,})", value=str(half), emoji="💰", description="半池衝刺"
+            )
+        )
+        seen_values.add(half)
+    if maximum > minimum and maximum not in seen_values:
+        is_full_pool = maximum == jackpot
+        options.append(
+            SelectOption(
+                label=(f"全池梭哈 ({maximum:,})" if is_full_pool else f"最大可下注 ({maximum:,})"),
+                value=str(maximum),
+                emoji="🔥",
+                description="一把定生死, 清空彩金池" if is_full_pool else "目前可下的最高金額",
+            )
+        )
+        seen_values.add(maximum)
+    options.append(
+        SelectOption(
+            label="自訂精確金額",
+            value="custom",
+            emoji="✏️",
+            description="於下方輸入精確金額 (支援逗號與 k / m)",
+        )
     )
-    if round_state.participants and round_state.participants[0].avatar_url:
-        embed.set_thumbnail(url=round_state.participants[0].avatar_url)
-    return embed
+    return options
 
 
 class DragonGateLobbyView(BaseJackpotLobbyView):
@@ -463,17 +598,18 @@ class DragonGateLobbyView(BaseJackpotLobbyView):
             initial_jackpot_generation=initial_jackpot_generation,
         )
 
-    def lobby_embed(self, status: str | None = None) -> Embed:
-        """Returns the 射龍門 lobby embed from participants and jackpot state.
+    def lobby_container(self, status: str | None = None) -> Container:
+        """Returns the 射龍門 lobby container from participants and jackpot state.
 
         Args:
-            status (str | None): Optional status line placed in the embed description.
+            status (str | None): Optional status line placed under the lobby title.
         """
-        return build_dragon_gate_lobby_embed(
+        return build_dragon_gate_lobby_container(
             owner=self.owner,
             participants=self.participants,
             jackpot=self._jackpot_snapshot,
             status=status,
+            action_rows=self.build_action_rows(),
         )
 
     async def _start_game_after_antes(
@@ -495,11 +631,7 @@ class DragonGateLobbyView(BaseJackpotLobbyView):
         )
         view.message = message
         view.keep_press(interaction=interaction)
-        embeds = view.in_progress_embeds()
-        await self._show_table(
-            interaction=interaction,
-            payload=table_edit_kwargs(embeds=embeds, view=view, target=message),
-        )
+        await self._show_table(interaction=interaction, payload=table_edit_kwargs(view=view))
         # Each seat starts at a 0 hold and updates after each turn to max(net_delta, 0) so
         # mid-round winnings stay protected for 逆贏不拿 while keeping the player off other tables.
         hand_over_seats(
@@ -508,7 +640,7 @@ class DragonGateLobbyView(BaseJackpotLobbyView):
 
 
 class DragonGateView(GameView):
-    """High / low buttons, bet select, and leave button for an active 射龍門 table."""
+    """Bet modal trigger, pair-direction buttons, and leave button for an active 射龍門 table."""
 
     interaction_failure_log = "Dragon Gate action interaction failed"
     notice_failure_log = "Failed to send Dragon Gate action notice"
@@ -544,6 +676,21 @@ class DragonGateView(GameView):
         # Set once the table has published its result: until then its players stay seated.
         self._seats_released = False
         self.sync_controls()
+
+    def build_container(self) -> Container:
+        """Returns the current in-progress V2 container with embedded controls."""
+        active_turn = self.round_state.active_turn
+        minimum = self.round_state.current_min_bet(jackpot=self._jackpot_snapshot)
+        insufficient_balance = (
+            not self._settled and active_turn is not None and self._active_max_bet() < minimum
+        )
+        return build_dragon_gate_in_progress_container(
+            round_state=self.round_state,
+            jackpot=self._jackpot_snapshot,
+            history=self._history,
+            insufficient_balance=insufficient_balance,
+            action_rows=self.build_action_rows(),
+        )
 
     def holds_seats(self) -> bool:
         """Returns whether the table still holds its players' seats."""
@@ -592,55 +739,29 @@ class DragonGateView(GameView):
             )
 
     @nextcord.ui.button(
-        label="同點猜大", emoji="⬆️", style=ButtonStyle.secondary, custom_id="dg:higher", row=1
+        label="下注 / 籌碼設定", emoji="🪙", style=ButtonStyle.primary, custom_id="dg:bet", row=0
     )
-    async def choose_higher(
+    async def open_bet_modal(
         self, _button: Button[DragonGateView], interaction: Interaction[commands.Bot]
     ) -> None:
-        """Chooses higher for a same-point gate.
+        """Opens the modern bet modal with chip presets and custom amount input.
 
         Args:
-            _button (Button[DragonGateView]): Clicked Higher button.
+            _button (Button[DragonGateView]): Clicked Bet button.
             interaction (Interaction[commands.Bot]): Button press interaction.
         """
-        await self._choose_direction(interaction=interaction, direction="higher")
-
-    @nextcord.ui.button(
-        label="同點猜小", emoji="⬇️", style=ButtonStyle.secondary, custom_id="dg:lower", row=1
-    )
-    async def choose_lower(
-        self, _button: Button[DragonGateView], interaction: Interaction[commands.Bot]
-    ) -> None:
-        """Chooses lower for a same-point gate.
-
-        Args:
-            _button (Button[DragonGateView]): Clicked Lower button.
-            interaction (Interaction[commands.Bot]): Button press interaction.
-        """
-        await self._choose_direction(interaction=interaction, direction="lower")
-
-    @nextcord.ui.string_select(
-        placeholder="🪙 選擇下注金額",
-        custom_id="dg:bet",
-        min_values=1,
-        max_values=1,
-        options=[
-            SelectOption(label="底注", value="min", emoji="🪙"),
-            SelectOption(label="全池", value="max", emoji="💰"),
-            SelectOption(label="自訂", value="custom", emoji="✏️"),
-        ],
-        row=2,
-    )
-    async def bet_select(
-        self, select: StringSelect[DragonGateView], interaction: Interaction[commands.Bot]
-    ) -> None:
-        """Routes the bet select choice to a fixed amount or a custom modal.
-
-        Args:
-            select (StringSelect[DragonGateView]): Bet amount select menu.
-            interaction (Interaction[commands.Bot]): Select menu interaction.
-        """
-        await self._handle_bet_choice(choice=select.values[0], interaction=interaction)
+        if self.round_state.needs_pair_choice():
+            await self._send_notice(interaction=interaction, content="同點門柱要先猜大或猜小")
+            return
+        minimum = self.round_state.current_min_bet(jackpot=self._jackpot_snapshot)
+        maximum = self._active_max_bet()
+        if maximum < minimum:
+            await self._send_notice(interaction=interaction, content="餘額不足以下注，請先離桌")
+            return
+        modal = DragonGateBetModal(
+            view=self, minimum=minimum, maximum=maximum, jackpot=self._jackpot_snapshot
+        )
+        await interaction.response.send_modal(modal=modal)
 
     @nextcord.ui.button(
         label="離桌", emoji="🚪", style=ButtonStyle.danger, custom_id="dg:leave", row=0
@@ -656,46 +777,75 @@ class DragonGateView(GameView):
         """
         await self._handle_leave(interaction=interaction)
 
-    async def _handle_bet_choice(
-        self, choice: str, interaction: Interaction[commands.Bot]
+    @nextcord.ui.button(
+        label="同點猜大", emoji="⬆️", style=ButtonStyle.secondary, custom_id="dg:higher", row=0
+    )
+    async def choose_higher(
+        self, _button: Button[DragonGateView], interaction: Interaction[commands.Bot]
     ) -> None:
-        """Routes a select-menu choice to a fixed bet or custom modal."""
-        if choice == "custom":
-            if self.round_state.needs_pair_choice():
-                await self._send_notice(interaction=interaction, content="同點門柱要先猜大或猜小")
-                return
-            modal = DragonGateBetModal(
-                view=self,
-                minimum=self.round_state.current_min_bet(jackpot=self._jackpot_snapshot),
-                maximum=self._active_max_bet(),
-            )
-            await interaction.response.send_modal(modal=modal)
-            return
-        if choice == "min":
-            amount = self.round_state.current_min_bet(jackpot=self._jackpot_snapshot)
-        else:
-            amount = self._active_max_bet()
-        await self._place_select_bet(interaction=interaction, amount=amount)
+        """Chooses higher for a same-point gate.
+
+        Args:
+            _button (Button[DragonGateView]): Clicked Higher button.
+            interaction (Interaction[commands.Bot]): Button press interaction.
+        """
+        await self._choose_direction(interaction=interaction, direction="higher")
+
+    @nextcord.ui.button(
+        label="同點猜小", emoji="⬇️", style=ButtonStyle.secondary, custom_id="dg:lower", row=0
+    )
+    async def choose_lower(
+        self, _button: Button[DragonGateView], interaction: Interaction[commands.Bot]
+    ) -> None:
+        """Chooses lower for a same-point gate.
+
+        Args:
+            _button (Button[DragonGateView]): Clicked Lower button.
+            interaction (Interaction[commands.Bot]): Button press interaction.
+        """
+        await self._choose_direction(interaction=interaction, direction="lower")
 
     async def submit_custom_bet(
-        self, interaction: Interaction[commands.Bot], raw_amount: str | None
+        self,
+        interaction: Interaction[commands.Bot],
+        raw_amount: str | None,
+        preset_value: str | None = None,
     ) -> None:
-        """Handles the custom bet modal submission.
+        """Resolves a bet modal submission from custom input or a selected chip preset.
+
+        A non-empty custom text input takes precedence over `preset_value`.
 
         Args:
             interaction (Interaction[commands.Bot]): Modal submission interaction.
-            raw_amount (str | None): Raw bet string entered by the player.
+            raw_amount (str | None): Raw custom bet string entered by the player, if any.
+            preset_value (str | None): Selected quick-chip preset value, if any.
         """
-        amount = parse_decimal_amount(raw=raw_amount)
-        if amount is None:
-            await self._send_notice(interaction=interaction, content="下注金額要是整數")
+        custom_text = (raw_amount or "").strip()
+        if custom_text:
+            amount = _parse_bet_amount(raw=custom_text)
+            if amount is None:
+                await self._send_notice(
+                    interaction=interaction, content="下注金額要是正整數 (支援逗號與 k / m)"
+                )
+                return
+        elif preset_value and preset_value != "custom":
+            amount = _parse_bet_amount(raw=preset_value)
+            if amount is None:
+                await self._send_notice(
+                    interaction=interaction, content="下注金額要是正整數 (支援逗號與 k / m)"
+                )
+                return
+        else:
+            await self._send_notice(
+                interaction=interaction, content="請選擇籌碼預設或輸入下注金額"
+            )
             return
         await interaction.response.defer()
         self.keep_press(interaction=interaction)
         await self._place_bet_locked_by_interaction(interaction=interaction, amount=amount)
 
     def sync_controls(self) -> None:
-        """Rebuilds control labels, options, and visibility from the table state."""
+        """Rebuilds control visibility from the current table state."""
         active = self.round_state.active_turn
         needs_pair_choice = not self._settled and self.round_state.needs_pair_choice()
         minimum = self.round_state.current_min_bet(jackpot=self._jackpot_snapshot)
@@ -707,34 +857,9 @@ class DragonGateView(GameView):
             and maximum >= minimum
         )
 
-        higher_button = cast('Button["DragonGateView"]', self.choose_higher)
-        lower_button = cast('Button["DragonGateView"]', self.choose_lower)
-        higher_button.disabled = False
-        lower_button.disabled = False
-        set_view_item_visible(view=self, item=higher_button, visible=needs_pair_choice)
-        set_view_item_visible(view=self, item=lower_button, visible=needs_pair_choice)
-
-        bet_select = cast('StringSelect["DragonGateView"]', self.bet_select)
-        bet_select.disabled = False
-        bet_select.placeholder = "🪙 選擇下注金額"
-        bet_select.options = [
-            SelectOption(
-                label=f"底注 {compact_amount(amount=minimum)}",
-                value="min",
-                emoji="🪙",
-                description="最低下注金額",
-            ),
-            SelectOption(
-                label=f"全池 {compact_amount(amount=maximum)}",
-                value="max",
-                emoji="💰",
-                description="一把定生死, 清空彩金池",
-            ),
-            SelectOption(
-                label="自訂", value="custom", emoji="✏️", description="彈出視窗輸入精確金額"
-            ),
-        ]
-        set_view_item_visible(view=self, item=bet_select, visible=can_bet)
+        bet_button = cast('Button["DragonGateView"]', self.open_bet_modal)
+        bet_button.disabled = False
+        set_view_item_visible(view=self, item=bet_button, visible=can_bet)
 
         leave_button = cast('Button["DragonGateView"]', self.leave_table)
         leave_button.disabled = False
@@ -742,6 +867,13 @@ class DragonGateView(GameView):
         set_view_item_visible(
             view=self, item=leave_button, visible=not self._settled and has_active_participant
         )
+
+        higher_button = cast('Button["DragonGateView"]', self.choose_higher)
+        lower_button = cast('Button["DragonGateView"]', self.choose_lower)
+        higher_button.disabled = False
+        lower_button.disabled = False
+        set_view_item_visible(view=self, item=higher_button, visible=needs_pair_choice)
+        set_view_item_visible(view=self, item=lower_button, visible=needs_pair_choice)
 
     async def _choose_direction(
         self, interaction: Interaction[commands.Bot], direction: DragonGateDirection
@@ -782,12 +914,6 @@ class DragonGateView(GameView):
         user_id = active.participant.user_id if active is not None else None
         return self._max_bet_for(user_id=user_id)
 
-    async def _place_select_bet(self, interaction: Interaction[commands.Bot], amount: int) -> None:
-        """Defers a select interaction and places the chosen fixed bet."""
-        await interaction.response.defer()
-        self.keep_press(interaction=interaction)
-        await self._place_bet_locked_by_interaction(interaction=interaction, amount=amount)
-
     @staticmethod
     def _is_stale_generation_win(
         turn_result: DragonGateTurnResult,
@@ -805,11 +931,9 @@ class DragonGateView(GameView):
     async def _edit_in_progress_locked(
         self, interaction: Interaction[commands.Bot], message: Message
     ) -> None:
-        """Rebuilds controls and renders the current in-progress embeds onto `message`."""
+        """Rebuilds controls and renders the current in-progress V2 container onto `message`."""
         self.sync_controls()
-        await interaction.edit_original_message(
-            **table_edit_kwargs(embeds=self.in_progress_embeds(), view=self, target=message)
-        )
+        await interaction.edit_original_message(**table_edit_kwargs(view=self))
 
     async def _resolve_bet_locked(
         self, user_id: int, amount: int
@@ -1029,30 +1153,6 @@ class DragonGateView(GameView):
                 return
             await self._edit_in_progress_locked(interaction=interaction, message=message)
 
-    def in_progress_embeds(self) -> list[Embed]:
-        """Returns the current table embed and optional history embed."""
-        active_turn = self.round_state.active_turn
-        minimum = self.round_state.current_min_bet(jackpot=self._jackpot_snapshot)
-        insufficient_balance = (
-            not self._settled and active_turn is not None and self._active_max_bet() < minimum
-        )
-        primary_embed = build_dragon_gate_in_progress_embed(
-            round_state=self.round_state,
-            jackpot=self._jackpot_snapshot,
-            insufficient_balance=insufficient_balance,
-        )
-        embeds: list[Embed] = [primary_embed]
-        remaining_utf16 = min(
-            DISCORD_EMBED_DESCRIPTION_LIMIT,
-            DISCORD_EMBED_TOTAL_LIMIT - embed_text_length(embed=primary_embed),
-        )
-        history_embed = build_dragon_gate_history_embed(
-            history=self._history, round_state=self.round_state, max_utf16=remaining_utf16
-        )
-        if history_embed is not None:
-            embeds.append(history_embed)
-        return embeds
-
     async def _refund_winnings_to_pool_locked(self, user_id: int, delta: int) -> None:
         """Pushes one player's positive table delta back into the jackpot ("逆贏不拿")."""
         participant = next(
@@ -1120,7 +1220,7 @@ class DragonGateView(GameView):
     async def _publish_result_locked(
         self, message: Message, reason: str, interaction: Interaction[commands.Bot] | None
     ) -> None:
-        """Builds the final results and publishes them, scheduling the table's deletion."""
+        """Builds the final V2 container and publishes it, scheduling the table's deletion."""
         results: list[DragonGatePlayerResult] = []
         for participant in self.round_state.participants:
             user_id = participant.user_id
@@ -1136,27 +1236,18 @@ class DragonGateView(GameView):
                 )
             )
 
-        final_embed = build_dragon_gate_final_embed(
+        final_container = build_dragon_gate_final_container(
             round_state=self.round_state,
             results=results,
             jackpot=self._jackpot_snapshot,
             reason=reason,
+            history=self._history,
         )
-        embeds: list[Embed] = [final_embed]
-        remaining_utf16 = min(
-            DISCORD_EMBED_DESCRIPTION_LIMIT,
-            DISCORD_EMBED_TOTAL_LIMIT - embed_text_length(embed=final_embed),
-        )
-        history_embed = build_dragon_gate_history_embed(
-            history=self._history, round_state=self.round_state, max_utf16=remaining_utf16
-        )
-        if history_embed is not None:
-            embeds.append(history_embed)
         self.clear_items()
         self.stop()
         await publish_final_table(
             message=message,
-            embeds=embeds,
+            container=final_container,
             user_name=self.owner.account_name,
             game_name="Dragon Gate",
             interaction=interaction,
@@ -1193,32 +1284,62 @@ class DragonGateView(GameView):
         return "這桌已經不能操作了"
 
 
-class DragonGateBetModal(LoggedModal):
-    """Modal for entering an exact 射龍門 bet amount."""
+class DragonGateBetModal(ModernModal):
+    """Modern Label modal with quick chip presets and optional custom 射龍門 bet input."""
 
-    def __init__(self, view: DragonGateView, minimum: int, maximum: int) -> None:
-        """Initializes the modal with a range-aware amount input.
+    def __init__(
+        self, view: DragonGateView, minimum: int, maximum: int, jackpot: int | None = None
+    ) -> None:
+        """Initializes the modal with filtered chip presets and a range-aware custom input.
 
         Args:
             view (DragonGateView): Active table view receiving the submission.
-            minimum (int): Minimum legal bet displayed in the placeholder.
-            maximum (int): Maximum legal bet displayed in the placeholder.
+            minimum (int): Minimum legal bet for the active turn.
+            maximum (int): Maximum legal bet bounded by pool, cap, and balance.
+            jackpot (int | None): Live jackpot pool balance for title and 1/4, 1/2 pool presets;
+                defaults to `maximum`.
         """
-        super().__init__(title="自訂下注")
+        effective_jackpot = jackpot if jackpot is not None else maximum
+        title = f"♦️ 射龍門下注 (彩金池 {compact_amount(amount=effective_jackpot)})"
+        if len(title) > _MODAL_TITLE_LIMIT:
+            title = "♦️ 射龍門下注"
+        super().__init__(title=title)
         self.view = view
-        self.amount: TextInput[View] = TextInput(
-            label="下注金額",
-            placeholder=f"{minimum:,} 到 {maximum:,}",
-            min_length=1,
-            max_length=max(len(f"{maximum:,}"), 1),
-            required=True,
+        self.preset: StringSelect[View] = StringSelect(
+            custom_id="dg:modal_preset",
+            placeholder="選擇快速籌碼預設...",
+            min_values=1,
+            max_values=1,
+            options=build_bet_preset_options(
+                minimum=minimum, maximum=maximum, jackpot=effective_jackpot
+            ),
         )
-        self.add_item(item=self.amount)
+        self.add_label(
+            label="快速籌碼預設",
+            component=self.preset,
+            description="可選預設籌碼；若下方有填金額將以輸入為準",
+            required=False,
+        )
+        self.amount: TextInput[View] = TextInput(
+            label="自訂精確金額",
+            custom_id="dg:modal_amount",
+            placeholder=f"{minimum:,} ~ {maximum:,} (支援 15k / 1.5m)",
+            max_length=max(len(f"{maximum:,}"), 16),
+            required=False,
+        )
+        self.add_label(
+            label="自訂精確金額 (可選)",
+            component=self.amount,
+            description="填寫此欄會覆蓋上方預設；留空則套用上方選項",
+        )
 
     async def callback(self, interaction: Interaction[commands.Bot]) -> None:
-        """Submits the custom bet amount back to the active table view.
+        """Submits the custom input or selected preset back to the active table view.
 
         Args:
             interaction (Interaction[commands.Bot]): Modal submission interaction.
         """
-        await self.view.submit_custom_bet(interaction=interaction, raw_amount=self.amount.value)
+        preset_value = self.preset.values[0] if self.preset.values else None
+        await self.view.submit_custom_bet(
+            interaction=interaction, raw_amount=self.amount.value, preset_value=preset_value
+        )

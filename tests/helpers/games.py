@@ -2,10 +2,12 @@
 
 from random import Random
 from typing import Any
+from collections.abc import Mapping, Sequence
 
 from nextcord import Interaction
 from nextcord.ui import View, Button, StringSelect
 from nextcord.ext import commands
+from nextcord.components import Section, Component, Container, TextDisplay
 
 from discordbot.typings.games import (
     Card,
@@ -17,6 +19,7 @@ from discordbot.cogs.games.shoe import BlackjackShoeStore
 from discordbot.cogs.games.lobby import PrepareParticipant
 from discordbot.cogs.games.blackjack import BlackjackRound, BlackjackHandState
 from discordbot.cogs.games.settlement import settle_blackjack_player
+from discordbot.cogs.games.interactions import GameView, StaticContainerView
 from discordbot.cogs.games.blackjack_views import BlackjackView, BlackjackLobbyView
 
 
@@ -176,3 +179,38 @@ def attached_select(view: View, custom_id: str) -> StringSelect[Any]:
         if isinstance(child, StringSelect) and child.custom_id == custom_id:
             return child
     raise AssertionError(f"no attached select {custom_id!r}; attached: {component_ids(view=view)}")
+
+
+def container_texts(container: Container) -> list[str]:
+    """Returns every `TextDisplay.content` string inside `container` in document order."""
+    texts: list[str] = []
+
+    def _walk(components: Sequence[Component]) -> None:
+        for component in components:
+            if isinstance(component, TextDisplay):
+                texts.append(component.content)
+            elif isinstance(component, (Section, Container)):
+                _walk(components=component.components)
+
+    _walk(components=container.components)
+    return texts
+
+
+def container_text(container: Container) -> str:
+    """Returns all `TextDisplay` contents inside `container` joined by newlines."""
+    return "\n".join(container_texts(container=container))
+
+
+def payload_container(payload: Mapping[str, Any]) -> Container:
+    """Extracts the Components V2 `Container` from a recorded Discord send or edit payload."""
+    components = payload.get("components")
+    if isinstance(components, Sequence) and components and isinstance(components[0], Container):
+        return components[0]
+    view = payload.get("view")
+    if isinstance(view, StaticContainerView):
+        return view.container
+    if isinstance(view, GameView):
+        built = view.build_container()
+        if built is not None:
+            return built
+    raise AssertionError(f"payload contains no V2 Container: {payload!r}")
