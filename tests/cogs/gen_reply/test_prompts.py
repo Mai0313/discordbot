@@ -225,3 +225,12 @@ def test_inline_image_instruction_forbids_claiming_completion_as_accomplished_fa
         INLINE_IMAGE_INSTRUCTION
     )
     assert INLINE_IMAGE_INSTRUCTION in inline_tags_section()
+
+
+def test_reply_prompt_treats_speaker_quota_context_as_ground_truth_without_nagging() -> None:
+    """`REPLY_PROMPT` treats speaker quota status as ground truth without nagging or USD leaks."""
+    assert "Current speaker's AI quota status in `Current Turn Context`" in REPLY_PROMPT
+    assert "authoritative ground truth" in REPLY_PROMPT
+    assert "never invent dollar/USD limits" in REPLY_PROMPT
+    assert "never nag unprompted" in REPLY_PROMPT
+    assert "never cite `Current Turn Context`, databases, or internal mechanics" in REPLY_PROMPT

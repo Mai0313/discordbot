@@ -30,15 +30,16 @@ from nextcord.components import (
     SeparatorSpacingSize,
 )
 
-from discordbot.utils.ai_quota import QuotaStatus, get_user_quota_status
+from discordbot.utils.ai_quota import (
+    QuotaStatus,
+    used_percent,
+    format_compact_tokens,
+    get_user_quota_status,
+)
 from discordbot.utils.usage_log import UsageRecorder
 from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
 from discordbot.utils.sqlite_config import ensure_database_upgraded
-from discordbot.cogs.usage.progress_bar import (
-    USAGE_BAR_FILENAME,
-    used_percent,
-    render_usage_progress_bar,
-)
+from discordbot.cogs.usage.progress_bar import USAGE_BAR_FILENAME, render_usage_progress_bar
 
 if TYPE_CHECKING:
     from nextcord.types.interactions import ApplicationCommandInteractionData
@@ -75,22 +76,6 @@ def command_path(data: "ApplicationCommandInteractionData") -> str:
         parts.append(nested["name"])
         options = nested.get("options") or []
     return " ".join(parts)
-
-
-def format_compact_tokens(total_tokens: int) -> str:
-    """Formats a non-negative token total compactly (e.g. `0`, `842`, `18.4k`, `1.42M`).
-
-    Args:
-        total_tokens (int): Combined input and output token count in the current window.
-    """
-    count = max(0, total_tokens)
-    if count < 1_000:
-        return str(count)
-    if count < 999_950:
-        return f"{count / 1_000:.1f}".rstrip("0").rstrip(".") + "k"
-    if count < 999_950_000:
-        return f"{count / 1_000_000:.2f}".rstrip("0").rstrip(".") + "M"
-    return f"{count / 1_000_000_000:.2f}".rstrip("0").rstrip(".") + "B"
 
 
 def format_window_hours(window_hours: float) -> str:

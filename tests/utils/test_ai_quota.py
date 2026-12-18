@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -377,11 +378,27 @@ async def test_uninitialized_reply_db_degrades_gracefully(
     )
     monkeypatch.setattr("discordbot.utils.sqlite_config.reply_db_engine", empty_engine)
 
-    await ensure_anchored_window_started(user_id=4004)
-    status = await get_user_quota_status(user_id=4004)
-    assert status.window_active is False
-    assert status.exceeded is False
-    assert await check_ai_quota_denial(user_id=4004) is None
+    try:
+        await ensure_anchored_window_started(user_id=4004)
+        status = await get_user_quota_status(user_id=4004)
+        assert status.window_active is False
+        assert status.exceeded is False
+        assert await check_ai_quota_denial(user_id=4004) is None
+
+        # Opting out of fail-open degradation surfaces `OperationalError` in both window modes.
+        with pytest.raises(OperationalError):
+            await get_user_quota_status(user_id=4004, degrade_on_error=False)
+
+        _write_quota_toml(
+            path=bot_config_isolated,
+            body="[global.reply.quota]\nenabled = true\nwindow_mode = 'rolling'\n",
+        )
+        rolling_status = await get_user_quota_status(user_id=4004)
+        assert rolling_status.window_active is False
+        with pytest.raises(OperationalError):
+            await get_user_quota_status(user_id=4004, degrade_on_error=False)
+    finally:
+        await empty_engine.dispose()
 
 
 def test_render_quota_notice_and_warning_footer_never_expose_usd() -> None:

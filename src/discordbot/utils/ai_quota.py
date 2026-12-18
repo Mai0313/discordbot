@@ -245,12 +245,13 @@ def _inactive_status(
 async def _execute_aggregate_or_zero(
     session: Any,  # noqa: ANN401 -- AsyncSession from open_reply_session
     stmt: Select[Any, Any, Any, Any],
+    degrade_on_error: bool = True,
 ) -> tuple[float, int, int, int]:
     """Runs a `(SUM(cost), COUNT(*), SUM(input), SUM(output))` query, degrading to zeros if absent."""
     try:
         row = (await session.execute(statement=stmt)).one()
     except OperationalError as exc:
-        if _is_missing_table_error(exc=exc):
+        if degrade_on_error and _is_missing_table_error(exc=exc):
             return 0.0, 0, 0, 0
         raise
     return float(row[0] or 0.0), int(row[1] or 0), int(row[2] or 0), int(row[3] or 0)
@@ -259,12 +260,13 @@ async def _execute_aggregate_or_zero(
 async def _execute_turn_rows_or_empty(
     session: Any,  # noqa: ANN401 -- AsyncSession from open_reply_session
     stmt: Select[Any, Any, Any, Any],
+    degrade_on_error: bool = True,
 ) -> list[tuple[datetime, float, int, int]]:
     """Runs a `(created_at, cost_usd, input_tokens, output_tokens)` query, returning `[]` if absent."""
     try:
         rows = (await session.execute(statement=stmt)).all()
     except OperationalError as exc:
-        if _is_missing_table_error(exc=exc):
+        if degrade_on_error and _is_missing_table_error(exc=exc):
             return []
         raise
     return [
@@ -302,15 +304,20 @@ def _rolling_reset_at(
     return turns[-1][0] + window_delta
 
 
-async def get_user_quota_status(user_id: int, now: datetime | None = None) -> QuotaStatus:
+async def get_user_quota_status(
+    user_id: int, now: datetime | None = None, degrade_on_error: bool = True
+) -> QuotaStatus:
     """Returns read-only AI spend quota status for `user_id` using live hot-reloaded config.
 
-    Never creates or modifies a `user_quota_window` row. Degrades to an inactive, non-exceeded
-    status when `reply.db` or its quota tables have not been initialized yet.
+    Never creates or modifies a `user_quota_window` row. When `degrade_on_error` is True
+    (default), degrades to an inactive, non-exceeded status on SQLite `OperationalError` (such as
+    uninitialized tables or a locked database); when False, propagates `OperationalError` so
+    callers presenting ground-truth quota context can omit it instead of fabricating 0% usage.
 
     Args:
         user_id (int): Discord user ID to inspect.
         now (datetime | None): Optional timestamp override for deterministic tests.
+        degrade_on_error (bool): Whether to swallow SQLite `OperationalError` as an inactive status.
     """
     policy = load_bot_config().global_config.reply.quota.for_user(user_id=user_id)
     current_taipei = as_taipei(dt=now) if now is not None else database_now()
@@ -352,14 +359,16 @@ async def get_user_quota_status(user_id: int, now: datetime | None = None) -> Qu
                     _RESEARCH_TABLE.c.created_at >= started_naive,
                 )
                 reply_cost, reply_count, reply_in, reply_out = await _execute_aggregate_or_zero(
-                    session=session, stmt=reply_stmt
+                    session=session, stmt=reply_stmt, degrade_on_error=degrade_on_error
                 )
                 (
                     research_cost,
                     research_count,
                     research_in,
                     research_out,
-                ) = await _execute_aggregate_or_zero(session=session, stmt=research_stmt)
+                ) = await _execute_aggregate_or_zero(
+                    session=session, stmt=research_stmt, degrade_on_error=degrade_on_error
+                )
                 return _build_status(
                     user_id=user_id,
                     policy=policy,
@@ -402,9 +411,13 @@ async def get_user_quota_status(user_id: int, now: datetime | None = None) -> Qu
                 )
                 .order_by(_RESEARCH_TABLE.c.created_at.asc())
             )
-            turns = await _execute_turn_rows_or_empty(session=session, stmt=reply_rows_stmt)
+            turns = await _execute_turn_rows_or_empty(
+                session=session, stmt=reply_rows_stmt, degrade_on_error=degrade_on_error
+            )
             turns.extend(
-                await _execute_turn_rows_or_empty(session=session, stmt=research_rows_stmt)
+                await _execute_turn_rows_or_empty(
+                    session=session, stmt=research_rows_stmt, degrade_on_error=degrade_on_error
+                )
             )
             turns.sort(key=lambda item: item[0])
             used_cost = math.fsum(cost for _, cost, _, _ in turns)
@@ -431,6 +444,8 @@ async def get_user_quota_status(user_id: int, now: datetime | None = None) -> Qu
                 ),
             )
     except OperationalError as exc:
+        if not degrade_on_error:
+            raise
         if _is_missing_table_error(exc=exc):
             logfire.debug(
                 "user_quota_window table absent; skipping quota status query", user_id=user_id
@@ -530,6 +545,38 @@ def render_quota_notice(template: str, status: QuotaStatus) -> str:
     return rendered.strip()
 
 
+def used_percent(used_ratio: float, exceeded: bool = False) -> int:
+    """Returns the display percentage in `[0, 100]` without rounding non-exceeded to 100.
+
+    Args:
+        used_ratio (float): Fraction of the quota window currently used.
+        exceeded (bool): Whether the user has reached or exceeded 100% of their quota.
+    """
+    if exceeded:
+        return 100
+    clamped = min(max(used_ratio, 0.0), 1.0)
+    pct = round(clamped * 100)
+    if pct >= 100:
+        return 99
+    return max(0, pct)
+
+
+def format_compact_tokens(total_tokens: int) -> str:
+    """Formats a non-negative token total compactly (e.g. `0`, `842`, `18.4k`, `1.42M`).
+
+    Args:
+        total_tokens (int): Combined input and output token count in the current window.
+    """
+    count = max(0, total_tokens)
+    if count < 1_000:
+        return str(count)
+    if count < 999_950:
+        return f"{count / 1_000:.1f}".rstrip("0").rstrip(".") + "k"
+    if count < 999_950_000:
+        return f"{count / 1_000_000:.2f}".rstrip("0").rstrip(".") + "M"
+    return f"{count / 1_000_000_000:.2f}".rstrip("0").rstrip(".") + "B"
+
+
 def format_quota_warning_footer(status: QuotaStatus) -> str | None:
     """Returns a subtle Discord subtext warning line when spend reaches `warning_threshold`.
 
@@ -548,7 +595,7 @@ def format_quota_warning_footer(status: QuotaStatus) -> str | None:
             remaining = format_remaining_cooldown(seconds=status.remaining_seconds)
             return f"-# 本輪 AI 額度已用滿 (距離重置還剩 {remaining}, 可用 /usage 查看)"
         return "-# 本輪 AI 額度已用滿 (可用 /usage 查看重置時間)"
-    pct = min(99, round(status.used_ratio * 100))
+    pct = used_percent(used_ratio=status.used_ratio, exceeded=False)
     return f"-# 本輪 AI 額度已用 {pct}% (可用 /usage 查看重置時間)"
 
 

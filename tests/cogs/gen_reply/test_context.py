@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, cast
 import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import create_async_engine
 from openai.types.responses.response_input_param import EasyInputMessageParam
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
@@ -18,11 +21,21 @@ from discordbot.utils.ai_ban import (
 )
 from discordbot.typings.config import CooldownConfig
 from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
+from discordbot.utils.ai_quota import (
+    QuotaStatus,
+    used_percent,
+    format_quota_warning_footer,
+    ensure_anchored_window_started,
+)
+from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
+from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.cogs.gen_reply.input import shorten_earlier_reply
+from discordbot.cogs.gen_reply.answer import apply_anthropic_cache_control
 from discordbot.cogs.gen_reply.recall import UserMemory, RecallContext, RecallCandidate
 from discordbot.cogs.gen_reply.context import (
     RecallPlan,
     ReplyContext,
+    ReplyContextBuilder,
     ActiveRestrictionEntry,
     gap_separator,
     latest_reply_ids,
@@ -30,9 +43,11 @@ from discordbot.cogs.gen_reply.context import (
     trim_history_to_budget,
     history_media_over_budget,
     render_turn_context_block,
+    format_speaker_quota_lines,
     format_omitted_history_files,
     format_active_restriction_lines,
 )
+from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
     HISTORY_MESSAGE_LIMIT,
@@ -47,7 +62,11 @@ from discordbot.typings.context_budgets import (
     HISTORY_EARLIER_REPLY_MAX_CHARS,
 )
 from discordbot.cogs.gen_reply.capabilities import render_capabilities_block
-from discordbot.cogs.gen_reply.feedback_store import record_reply_turn, record_downvote_with_reason
+from discordbot.cogs.gen_reply.feedback_store import (
+    ReplyTurnRow,
+    record_reply_turn,
+    record_downvote_with_reason,
+)
 from discordbot.cogs.gen_reply.attachment.base import AttachmentSource
 
 from tests.helpers.casting import as_message, step_dicts
@@ -69,6 +88,7 @@ from tests.helpers.reply_fakes import (
 from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from collections.abc import AsyncIterator
 
     from discordbot.utils.ai_ban import RestrictionSource
@@ -2320,3 +2340,472 @@ def test_format_active_restriction_lines_keeps_ai_ban_reason_in_its_own_guild() 
     dm_text = "\n".join(format_active_restriction_lines(entries=entries, guild_id=None))
     assert "reason3" not in dm_text
     assert "reason4" in dm_text
+
+
+def _quota_status(  # noqa: PLR0913 -- optional knobs for deterministic quota-context tests
+    enabled: bool = True,
+    window_mode: str = "anchored",
+    window_hours: float = 20.0,
+    window_active: bool = True,
+    used_ratio: float = 0.42,
+    exceeded: bool = False,
+    warning_threshold: float = 0.8,
+    total_tokens: int = 18_400,
+    reset_at: datetime | None = None,
+    remaining_seconds: int | None = 58_800,
+) -> QuotaStatus:
+    """Builds a `QuotaStatus` with distinctive USD sentinels to guard privacy invariants."""
+    return QuotaStatus(
+        user_id=777,
+        enabled=enabled,
+        window_mode="rolling" if window_mode == "rolling" else "anchored",
+        window_hours=window_hours,
+        max_cost_usd=12.89,
+        warning_threshold=warning_threshold,
+        usage_footer_note="secret $99 note",
+        notice="USD 12.89 limit",
+        window_active=window_active,
+        window_started_at=(
+            reset_at - timedelta(hours=window_hours) if reset_at is not None else None
+        ),
+        used_cost_usd=7.31,
+        remaining_cost_usd=5.58,
+        used_ratio=used_ratio,
+        turns_in_window=3 if window_active else 0,
+        input_tokens_in_window=total_tokens,
+        output_tokens_in_window=0,
+        total_tokens_in_window=total_tokens,
+        reset_at=reset_at,
+        remaining_seconds=remaining_seconds,
+        exceeded=exceeded,
+    )
+
+
+def _assert_no_usd_leak(text: str) -> None:
+    """Asserts that rendered quota text contains no raw USD amounts, currency markers, or notes."""
+    assert "$" not in text
+    assert "USD" not in text.upper()
+    for sentinel in ("7.31", "12.89", "5.58", "secret"):
+        assert sentinel not in text
+
+
+def test_format_speaker_quota_lines_covers_modes_states_percentages_and_privacy() -> None:
+    """Formatting omits disabled quota, covers anchored/rolling active/inactive states, and leaks no USD."""
+    reset_at = datetime(2026, 12, 19, 14, 30, 0, tzinfo=TAIWAN_TIMEZONE)
+
+    # Disabled quota is omitted completely.
+    assert format_speaker_quota_lines(status=_quota_status(enabled=False)) == []
+
+    # Inactive anchored window.
+    inactive_anchored = format_speaker_quota_lines(
+        status=_quota_status(
+            window_mode="anchored",
+            window_hours=20.0,
+            window_active=False,
+            used_ratio=0.0,
+            total_tokens=0,
+            reset_at=None,
+            remaining_seconds=None,
+        )
+    )
+    assert inactive_anchored == [
+        "Current speaker's AI quota: 0% used, 100% remaining, 0 tokens "
+        "(20h anchored window; inactive, starts on next AI turn)"
+    ]
+    _assert_no_usd_leak(text="\n".join(inactive_anchored))
+
+    # Inactive rolling window with sub-hour window duration.
+    inactive_rolling = format_speaker_quota_lines(
+        status=_quota_status(
+            window_mode="rolling",
+            window_hours=0.5,
+            window_active=False,
+            used_ratio=0.0,
+            total_tokens=0,
+            reset_at=None,
+            remaining_seconds=None,
+        )
+    )
+    assert inactive_rolling == [
+        "Current speaker's AI quota: 0% used, 100% remaining, 0 tokens "
+        "(30m rolling window; inactive, no usage in current window)"
+    ]
+    _assert_no_usd_leak(text="\n".join(inactive_rolling))
+
+    # Active anchored window (normal usage).
+    active_anchored = format_speaker_quota_lines(
+        status=_quota_status(
+            window_mode="anchored",
+            window_hours=20.0,
+            used_ratio=0.42,
+            total_tokens=18_400,
+            reset_at=reset_at,
+            remaining_seconds=16 * 3600 + 20 * 60,
+        )
+    )
+    assert active_anchored == [
+        "Current speaker's AI quota: 42% used, 58% remaining, 18.4k tokens "
+        "(20h anchored window; resets at 2026-12-19T14:30:00+08:00, in 16h 20m)"
+    ]
+    _assert_no_usd_leak(text="\n".join(active_anchored))
+
+    # Active anchored near-limit with 99.6% non-exceeded rounding consistency.
+    near_status = _quota_status(
+        window_mode="anchored",
+        window_hours=1.5,
+        used_ratio=0.996,
+        exceeded=False,
+        warning_threshold=0.8,
+        total_tokens=1_420_000,
+        reset_at=reset_at,
+        remaining_seconds=900,
+    )
+    near_lines = format_speaker_quota_lines(status=near_status)
+    expected_pct = used_percent(used_ratio=near_status.used_ratio, exceeded=near_status.exceeded)
+    assert expected_pct == 99
+    footer = format_quota_warning_footer(status=near_status)
+    assert footer is not None
+    assert f"{expected_pct}%" in footer
+    assert near_lines == [
+        "Current speaker's AI quota: 99% used, 1% remaining (near limit), 1.42M tokens "
+        "(1.5h anchored window; resets at 2026-12-19T14:30:00+08:00, in 15m)"
+    ]
+    _assert_no_usd_leak(text="\n".join(near_lines))
+
+    # Active rolling window (normal, >1 day remaining).
+    active_rolling = format_speaker_quota_lines(
+        status=_quota_status(
+            window_mode="rolling",
+            window_hours=48.0,
+            used_ratio=0.30,
+            exceeded=False,
+            total_tokens=842,
+            reset_at=reset_at,
+            remaining_seconds=90_000,
+        )
+    )
+    assert active_rolling == [
+        "Current speaker's AI quota: 30% used, 70% remaining, 842 tokens "
+        "(48h rolling window; oldest usage releases at 2026-12-19T14:30:00+08:00, in 1d 1h)"
+    ]
+    _assert_no_usd_leak(text="\n".join(active_rolling))
+
+    # Exceeded rolling window (sub-minute remaining).
+    exceeded_rolling = format_speaker_quota_lines(
+        status=_quota_status(
+            window_mode="rolling",
+            window_hours=20.0,
+            used_ratio=1.15,
+            exceeded=True,
+            total_tokens=250_000,
+            reset_at=reset_at,
+            remaining_seconds=45,
+        )
+    )
+    assert exceeded_rolling == [
+        "Current speaker's AI quota: 100% used, 0% remaining (limit reached), 250k tokens "
+        "(20h rolling window; quota recovers at 2026-12-19T14:30:00+08:00, in 45s)"
+    ]
+    _assert_no_usd_leak(text="\n".join(exceeded_rolling))
+
+    # Partial or absent reset timing still renders cleanly.
+    reset_only = format_speaker_quota_lines(
+        status=_quota_status(reset_at=reset_at, remaining_seconds=None)
+    )
+    assert reset_only == [
+        "Current speaker's AI quota: 42% used, 58% remaining, 18.4k tokens "
+        "(20h anchored window; resets at 2026-12-19T14:30:00+08:00)"
+    ]
+    remaining_only = format_speaker_quota_lines(
+        status=_quota_status(reset_at=None, remaining_seconds=95)
+    )
+    assert remaining_only == [
+        "Current speaker's AI quota: 42% used, 58% remaining, 18.4k tokens "
+        "(20h anchored window; resets in 1m 35s)"
+    ]
+    no_timing = format_speaker_quota_lines(
+        status=_quota_status(reset_at=None, remaining_seconds=None)
+    )
+    assert no_timing == [
+        "Current speaker's AI quota: 42% used, 58% remaining, 18.4k tokens (20h anchored window)"
+    ]
+
+
+def test_render_turn_context_block_places_quota_lines_and_preserves_cache_prefix() -> None:
+    """Quota lines sit in the dynamic suffix only, leaving cached prefixes and breakpoints untouched."""
+    created_at = datetime(2026, 12, 18, 6, 0, 0, tzinfo=UTC)
+    baseline = render_turn_context_block(
+        message_created_at=created_at,
+        guild_id=100,
+        trailing_gap="==== 45 minutes later ====",
+        restriction_lines=[
+            "Active AI restrictions for relevant participants:",
+            "- Bob (bob) [id: 400]: permanently banned from the bot (by operator, since 2026-12-02T14:30:00+08:00)",
+        ],
+        schedule_lines=[
+            "Current speaker's scheduled tasks (Asia/Taipei; max 3 active, stopped do not count):"
+        ],
+    )
+    assert (
+        render_turn_context_block(
+            message_created_at=created_at,
+            guild_id=100,
+            trailing_gap="==== 45 minutes later ====",
+            restriction_lines=[
+                "Active AI restrictions for relevant participants:",
+                "- Bob (bob) [id: 400]: permanently banned from the bot (by operator, since 2026-12-02T14:30:00+08:00)",
+            ],
+            quota_lines=(),
+            schedule_lines=[
+                "Current speaker's scheduled tasks (Asia/Taipei; max 3 active, stopped do not count):"
+            ],
+        )
+        == baseline
+    )
+    assert "Current speaker's AI quota:" not in _text(block=baseline)
+
+    quota_line = (
+        "Current speaker's AI quota: 50% used, 50% remaining, 25k tokens "
+        "(20h anchored window; resets at 2026-12-19T10:00:00+08:00, in 20h)"
+    )
+    with_quota = render_turn_context_block(
+        message_created_at=created_at,
+        guild_id=100,
+        trailing_gap="==== 45 minutes later ====",
+        restriction_lines=[
+            "Active AI restrictions for relevant participants:",
+            "- Bob (bob) [id: 400]: permanently banned from the bot (by operator, since 2026-12-02T14:30:00+08:00)",
+        ],
+        quota_lines=[quota_line],
+        schedule_lines=[
+            "Current speaker's scheduled tasks (Asia/Taipei; max 3 active, stopped do not count):"
+        ],
+    )
+    rendered = _text(block=with_quota)
+    assert (
+        rendered.index("Active AI restrictions")
+        < rendered.index("Current speaker's AI quota:")
+        < rendered.index("Current speaker's scheduled tasks")
+        < rendered.index("==== 45 minutes later ====")
+    )
+
+    server_memory = EasyInputMessageParam(role="user", content="==== Server Memory ====")
+    history = [EasyInputMessageParam(role="user", content="earlier turn")]
+    user_memory = EasyInputMessageParam(role="user", content="user memory")
+    tone = EasyInputMessageParam(role="user", content="tone preference")
+    reference = [EasyInputMessageParam(role="user", content="referenced message")]
+    links = [EasyInputMessageParam(role="user", content="linked post")]
+    current = [EasyInputMessageParam(role="user", content="current message")]
+
+    ctx_without = ReplyContext(
+        server_memory_block=server_memory,
+        hist_messages=history,
+        memory_block=user_memory,
+        tone_block=tone,
+        reference_messages=reference,
+        link_blocks=links,
+        turn_context_block=baseline,
+        current_message=current,
+    )
+    ctx_with = ctx_without.model_copy(update={"turn_context_block": with_quota})
+
+    config = _config_stub()
+    items_without = ctx_without.answer_input(config=config)
+    items_with = ctx_with.answer_input(config=config)
+    turn_idx = len(items_without) - 1 - len(current)
+    assert items_without[:turn_idx] == items_with[:turn_idx]
+    assert "Current speaker's AI quota:" not in str(items_with[:turn_idx])
+    assert items_with[turn_idx] == with_quota
+
+    cached_without = apply_anthropic_cache_control(
+        items=items_without, context=ctx_without, include_capabilities=True
+    )
+    cached_with = apply_anthropic_cache_control(
+        items=items_with, context=ctx_with, include_capabilities=True
+    )
+    assert cached_without[:turn_idx] == cached_with[:turn_idx]
+    assert "cache_control" not in cached_with[turn_idx]
+
+    persona_without = ctx_without.persona_input()
+    persona_with = ctx_with.persona_input()
+    persona_turn_idx = len(persona_without) - 1 - len(current)
+    assert persona_without[:persona_turn_idx] == persona_with[:persona_turn_idx]
+    assert persona_with[persona_turn_idx] == with_quota
+
+
+def _write_quota_config(path: Path, body: str) -> None:
+    """Writes `body` to `path` and advances `st_mtime_ns` so config hot-reload sees the change."""
+    prev_mtime = path.stat().st_mtime_ns if path.exists() else 0
+    path.write_text(data=body, encoding="utf-8")
+    st = path.stat()
+    if st.st_mtime_ns <= prev_mtime:
+        os.utime(path=path, ns=(st.st_atime_ns, prev_mtime + 1_000_000))
+
+
+async def _build_context(builder: ReplyContextBuilder) -> ReplyContext:
+    """Runs `ReplyContextBuilder.build` with resolved recall picks for integration assertions."""
+    parts_task = asyncio.create_task(coro=builder.render_parts(text_only=True))
+    recall = builder.plan_recall()
+    picks: asyncio.Future[list[str]] = asyncio.get_running_loop().create_future()
+    picks.set_result([])
+    return await builder.build(
+        history_limit=5, parts_task=parts_task, recall=recall, recall_picks=picks
+    )
+
+
+async def test_context_build_omits_disabled_quota_and_degrades_on_error(
+    tmp_path: Path, bot_config_isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`ReplyContextBuilder.build` skips disabled quota and omits quota on real SQLite errors."""
+    user_id = 8122
+    cog = _cog(bot_user_id=BOT_ID)
+
+    # Quota disabled by default: section omitted and `get_user_quota_status` never called.
+    called = False
+
+    async def _unexpected_quota_call(
+        user_id: int, now: datetime | None = None, degrade_on_error: bool = True
+    ) -> QuotaStatus:
+        nonlocal called
+        called = True
+        del user_id, now, degrade_on_error
+        raise AssertionError("quota status should not be queried when disabled")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "discordbot.cogs.gen_reply.context.get_user_quota_status", _unexpected_quota_call
+        )
+        disabled_msg = FakeMessage(content="hi", author=FakeAuthor(user_id=user_id))
+        disabled_ctx = await _build_context(
+            builder=_context_builder(cog=cog, message=as_message(fake=disabled_msg))
+        )
+    assert not called
+    assert disabled_ctx.turn_context_block is not None
+    assert "Current speaker's AI quota:" not in _text(block=disabled_ctx.turn_context_block)
+
+    # Error degradation: real SQLite `OperationalError` in either window mode must omit the quota
+    # line and log a warning rather than injecting a fabricated `0% used` fallback.
+    empty_engine = create_async_engine(
+        url=f"sqlite+aiosqlite:///{tmp_path / 'empty_quota.db'}", poolclass=NullPool
+    )
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr("discordbot.utils.sqlite_config.reply_db_engine", empty_engine)
+            for window_mode in ("anchored", "rolling"):
+                _write_quota_config(
+                    path=bot_config_isolated,
+                    body=(
+                        "[global.reply.quota]\n"
+                        "enabled = true\n"
+                        f'window_mode = "{window_mode}"\n'
+                        "max_cost_usd = 12.89\n"
+                    ),
+                )
+                logged = capture_logs(monkeypatch=mp, level="warn")
+                degraded_msg = FakeMessage(content="quota?", author=FakeAuthor(user_id=user_id))
+                degraded_ctx = await _build_context(
+                    builder=_context_builder(cog=cog, message=as_message(fake=degraded_msg))
+                )
+                assert degraded_ctx.turn_context_block is not None
+                assert "Current speaker's AI quota:" not in _text(
+                    block=degraded_ctx.turn_context_block
+                )
+                assert any(
+                    msg == "Failed to load speaker AI quota context"
+                    and fields.get("user_id") == user_id
+                    and fields.get("error_type") == "OperationalError"
+                    for msg, fields in logged
+                )
+    finally:
+        await empty_engine.dispose()
+
+
+async def test_context_build_injects_speaker_quota_across_live_scheduled_and_regen(
+    bot_config_isolated: Path,
+) -> None:
+    """`ReplyContextBuilder.build` injects user-safe live quota on live, scheduled, and regen turns."""
+    user_id = 8123
+    cog = _cog(bot_user_id=BOT_ID)
+    _write_quota_config(
+        path=bot_config_isolated,
+        body=(
+            "[global.reply.quota]\n"
+            "enabled = true\n"
+            "window_hours = 20.0\n"
+            'window_mode = "anchored"\n'
+            "max_cost_usd = 12.89\n"
+            "warning_threshold = 0.8\n"
+        ),
+    )
+    now = database_now()
+    await ensure_anchored_window_started(user_id=user_id, now=now - timedelta(hours=2))
+    async with open_reply_session() as session, session.begin():
+        session.add(
+            instance=ReplyTurnRow(
+                reply_message_id=9501,
+                source_message_id=9502,
+                guild_id=100,
+                channel_id=200,
+                author_id=user_id,
+                surface="gateway",
+                route="QA",
+                model="gemini-4-neon",
+                effort="low",
+                backend="responses",
+                question="q",
+                answer="a",
+                input_tokens=15_000,
+                output_tokens=3_400,
+                cost_usd=7.31,
+                created_at=now - timedelta(hours=1),
+            )
+        )
+
+    # Live turn reads live quota status with zero USD leakage.
+    live_msg = FakeMessage(content="how much quota left?", author=FakeAuthor(user_id=user_id))
+    live_ctx = await _build_context(
+        builder=_context_builder(cog=cog, message=as_message(fake=live_msg))
+    )
+    assert live_ctx.turn_context_block is not None
+    live_text = _text(block=live_ctx.turn_context_block)
+    assert (
+        "Current speaker's AI quota: 57% used, 43% remaining, 18.4k tokens (20h anchored window; resets at "
+        in live_text
+    )
+    _assert_no_usd_leak(text=live_text)
+
+    # Scheduled turn injects both speaker quota and scheduled trigger framing.
+    sched_msg = FakeMessage(content="morning digest", author=FakeAuthor(user_id=user_id))
+    sched_surface = TurnSurface.for_scheduled(
+        message=as_message(fake=sched_msg),
+        trigger=ScheduledTurnTrigger(
+            task_id=42,
+            owner_id=user_id,
+            schedule_summary="daily at 09:00",
+            scheduled_for=now,
+            delayed=False,
+        ),
+        guild_id=100,
+        is_direct_message=False,
+    )
+    sched_builder = ReplyContextBuilder(toolkit=cog.toolkit, surface=sched_surface)
+    sched_ctx = await _build_context(builder=sched_builder)
+    assert sched_ctx.turn_context_block is not None
+    sched_text = _text(block=sched_ctx.turn_context_block)
+    assert "Current speaker's AI quota: 57% used, 43% remaining, 18.4k tokens" in sched_text
+    assert "Scheduled task trigger: task #42" in sched_text
+    assert sched_text.index("Current speaker's AI quota:") < sched_text.index(
+        "Scheduled task trigger:"
+    )
+    _assert_no_usd_leak(text=sched_text)
+
+    # Regen turn on an older source message still queries live quota (`now=None`), not stale `created_at`.
+    old_msg = FakeMessage(content="old question", author=FakeAuthor(user_id=user_id))
+    old_msg.created_at = now.astimezone(tz=UTC) - timedelta(hours=12)
+    regen_ctx = await _build_context(
+        builder=_context_builder(cog=cog, message=as_message(fake=old_msg))
+    )
+    assert regen_ctx.turn_context_block is not None
+    regen_text = _text(block=regen_ctx.turn_context_block)
+    assert "Current speaker's AI quota: 57% used, 43% remaining, 18.4k tokens" in regen_text
+    _assert_no_usd_leak(text=regen_text)
