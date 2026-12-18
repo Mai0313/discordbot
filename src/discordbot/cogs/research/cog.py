@@ -18,7 +18,6 @@ from openai import AsyncOpenAI, OpenAIError
 import logfire
 import nextcord
 from nextcord import (
-    Embed,
     Locale,
     Thread,
     Message,
@@ -26,11 +25,13 @@ from nextcord import (
     Forbidden,
     Interaction,
     SlashOption,
+    MessageFlags,
     HTTPException,
     AllowedMentions,
 )
 from nextcord.ext import commands
 from google.genai.types import HttpOptions
+from nextcord.components import Container
 
 from discordbot.utils.llm import create_text_or_none
 from discordbot.typings.llm import LLMConfig
@@ -38,7 +39,6 @@ from discordbot.utils.ai_ban import reject_restricted_slash_interaction
 
 # Imported as a module so a test that swaps one store call on it reaches this cog.
 from discordbot.cogs.research import database as db
-from discordbot.typings.colors import DISCORD_RED
 from discordbot.typings.emojis import RESEARCH_EMOJI
 from discordbot.typings.models import RuntimeModelCatalog
 from discordbot.utils.ai_quota import (
@@ -63,8 +63,18 @@ from discordbot.utils.llm_transcript import render_usage_footer
 from discordbot.utils.media_delivery import build_media_delivery_planner
 from discordbot.cogs.research.prompts import THREAD_TITLE_PROMPT, RESEARCH_SYSTEM_INSTRUCTION
 from discordbot.utils.research_access import research_access_denial
-from discordbot.cogs.research.delivery import deliver_report, owner_allowed_mentions
-from discordbot.cogs.research.streaming import RESEARCHING_PREFIX, ResearchProgressStreamer
+from discordbot.cogs.research.delivery import (
+    deliver_report,
+    owner_allowed_mentions,
+    build_failure_container,
+)
+from discordbot.cogs.research.streaming import (
+    StaticV2View,
+    ResearchProgressStreamer,
+    dismiss_status_message,
+    build_progress_container,
+    is_research_status_message,
+)
 
 if TYPE_CHECKING:
     import asyncio
@@ -77,8 +87,6 @@ RESEARCH_LABEL = "Antigravity"
 THREAD_NAME_MAX = 90
 
 type StartOutcome = Literal["started", "exists", "unsupported", "forbidden", "error"]
-RESEARCHING_STATUS = f"{RESEARCHING_PREFIX} ({RESEARCH_LABEL})"
-RESEARCH_FAILED_STATUS = f"-# Research failed ({RESEARCH_LABEL})"
 
 
 def _fallback_thread_name(brief: str) -> str:
@@ -454,7 +462,9 @@ class ResearchCogs(commands.Cog):
 
     async def _run_research(self, thread: "Thread", owner_id: int, brief: str, agent: str) -> None:
         """Streams the Antigravity research and delivers the report into the thread."""
-        status = await self._safe_send(thread=thread, content=RESEARCHING_STATUS)
+        status = await self._safe_send_v2(
+            thread=thread, container=build_progress_container(label=RESEARCH_LABEL)
+        )
         streamer = ResearchProgressStreamer(status=status, label=RESEARCH_LABEL)
 
         async def _persist(interaction_id: str) -> None:
@@ -489,7 +499,7 @@ class ResearchCogs(commands.Cog):
     async def _fail_run(
         self, thread: "Thread", owner_id: int, status: Message | None, failure: Exception | str
     ) -> None:
-        """Notifies `owner_id` of a failed or non-completed run, updates `status`, and releases `thread`."""
+        """Notifies `owner_id` of a failed or non-completed run, clears `status`, and releases `thread`."""
         if isinstance(failure, Exception):
             await self._post_failure(thread=thread, owner_id=owner_id, exc=failure)
             phase: db.ResearchPhase = "failed"
@@ -498,7 +508,9 @@ class ResearchCogs(commands.Cog):
                 thread=thread, owner_id=owner_id, reason=_failure_text(status=failure)
             )
             phase = _terminal_phase(status=failure)
-        await self._finalize_status(status=status, thread=thread, content=RESEARCH_FAILED_STATUS)
+        await dismiss_status_message(
+            status=status, thread=thread, label=RESEARCH_LABEL, failed=True
+        )
         await self._release(thread_id=thread.id, phase=phase)
 
     async def _release(
@@ -561,6 +573,7 @@ class ResearchCogs(commands.Cog):
                 result=result,
                 footer=footer,
                 media_delivery=self.media_delivery,
+                label=RESEARCH_LABEL,
             )
         # Broad: a run task has nobody to raise to. Every write `deliver_report` makes is guarded,
         # so whatever it raises came before any of the report landed, and the run ends failed.
@@ -576,32 +589,6 @@ class ResearchCogs(commands.Cog):
             return
         await self._release(thread_id=thread.id, phase="done", usage=usage)
 
-    async def _finalize_status(
-        self, status: Message | None, thread: "Thread", content: str
-    ) -> None:
-        """Edits `status` to `content`, falling back to a new message in `thread` if unavailable."""
-        if status is not None:
-            try:
-                await status.edit(content=content, allowed_mentions=AllowedMentions.none())
-                return
-            except Exception as exc:
-                # Broad: any Discord failure is recoverable by the fallback send below.
-                report_discord_failure(
-                    error=exc,
-                    not_found_message="failed to edit research status message",
-                    not_found_level="warn",
-                    not_found_exc_info=True,
-                    forbidden_message="research thread refused the status edit",
-                    other_message="failed to edit research status message",
-                    thread_id=thread.id,
-                )
-        await self._safe_send(
-            thread=thread,
-            content=content,
-            refused="research thread refused the terminal status",
-            failed="failed to post terminal research status",
-        )
-
     async def _post_failure(
         self,
         thread: "Thread",
@@ -609,20 +596,18 @@ class ResearchCogs(commands.Cog):
         exc: Exception | None = None,
         reason: str | None = None,
     ) -> None:
-        """Posts an error embed in `thread` pinging `owner_id` with `exc` or `reason`."""
+        """Posts a V2 failure card in `thread` pinging `owner_id` with `exc` or `reason`."""
         if reason is None and exc is not None:
             reason = extract_friendly_error(exc=exc)
-        embed = Embed(
-            title="深度研究失敗",
-            description=f"```\n{reason or '未知錯誤'}\n```",
-            color=DISCORD_RED,
+        container = build_failure_container(
+            label=RESEARCH_LABEL,
+            reason=reason or "未知錯誤",
+            owner_id=owner_id,
+            error_type=type(exc).__name__ if exc is not None else None,
         )
-        if exc is not None:
-            embed.set_footer(text=type(exc).__name__)
-        await self._safe_send(
+        await self._safe_send_v2(
             thread=thread,
-            content=f"<@{owner_id}> ⚠️",
-            embed=embed,
+            container=container,
             allowed_mentions=owner_allowed_mentions(owner_id=owner_id),
             refused="research thread refused the failure notice",
             failed="failed to post research failure notice",
@@ -679,9 +664,11 @@ class ResearchCogs(commands.Cog):
         if session.interaction_id is None:
             await self._abandon_resume(session=session, thread=thread, status=status)
             return
-        # Post a fresh status line if none survived; status=None still drives the stream.
+        # Post a fresh status card if none survived; status=None still drives the stream.
         if thread is not None and status is None:
-            status = await self._safe_send(thread=thread, content=RESEARCHING_STATUS)
+            status = await self._safe_send_v2(
+                thread=thread, container=build_progress_container(label=RESEARCH_LABEL)
+            )
         streamer = ResearchProgressStreamer(status=status, label=RESEARCH_LABEL)
         try:
             result = await resume_research_stream(
@@ -753,21 +740,21 @@ class ResearchCogs(commands.Cog):
         await self._release(thread_id=session.thread_id, phase="failed")
         if thread is None:
             return
-        await self._finalize_status(status=status, thread=thread, content=RESEARCH_FAILED_STATUS)
-        await self._safe_send(
+        await self._post_failure(
             thread=thread,
-            content=f"<@{session.owner_id}> 重啟後沒辦法接回剛剛的研究,麻煩重新發起一次",
-            allowed_mentions=owner_allowed_mentions(owner_id=session.owner_id),
+            owner_id=session.owner_id,
+            reason="重啟後沒辦法接回剛剛的研究, 麻煩重新發起一次",
+        )
+        await dismiss_status_message(
+            status=status, thread=thread, label=RESEARCH_LABEL, failed=True
         )
 
     async def _find_prior_status(self, thread: "Thread") -> Message | None:
-        """Returns the bot's `RESEARCHING_PREFIX` status message from before the restart, if found."""
+        """Returns the bot's pre-restart status message (V2 card or legacy text), if found."""
         try:
             # after=thread starts at the thread's creation ID, returning oldest messages first.
             async for message in thread.history(after=thread):
-                if message.author == self.bot.user and message.content.startswith(
-                    RESEARCHING_PREFIX
-                ):
+                if message.author == self.bot.user and is_research_status_message(message=message):
                     return message
         except Exception as exc:
             # Broad: a resume must not die on a best-effort lookup it can do without.
@@ -803,22 +790,22 @@ class ResearchCogs(commands.Cog):
             return None
         return fetched if isinstance(fetched, Thread) else None
 
-    async def _safe_send(  # noqa: PLR0913 -- one thread post plus the two log lines naming it
+    async def _safe_send_v2(
         self,
         thread: "Thread",
-        content: str,
-        embed: Embed | None = None,
+        container: Container,
         allowed_mentions: "AllowedMentions | None" = None,
         refused: str = "research thread refused a message",
         failed: str = "failed to send research thread message",
     ) -> Message | None:
-        """Sends a message to `thread` best-effort, defaulting to `AllowedMentions.none()`."""
+        """Sends a Components V2 `container` to `thread` best-effort."""
         mentions = allowed_mentions if allowed_mentions is not None else AllowedMentions.none()
         try:
-            # None of nextcord's send overloads accepts embed=None.
-            if embed is None:
-                return await thread.send(content=content, allowed_mentions=mentions)
-            return await thread.send(content=content, embed=embed, allowed_mentions=mentions)
+            return await thread.send(
+                view=StaticV2View(components=[container]),
+                flags=MessageFlags(is_components_v2=True),
+                allowed_mentions=mentions,
+            )
         except Exception as exc:
             # Broad: missing message is a degraded outcome; failed-run cleanup must still finish.
             report_discord_failure(

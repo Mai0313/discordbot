@@ -1254,38 +1254,56 @@ body {
     </section>
 
     <!-- ═══════════════════════════════════════════════════ 02 -->
-    <section id="s2" class="section" data-keywords="research deep_research thread report attachment markdown png">
+    <section id="s2" class="section" data-keywords="research deep_research thread report attachment markdown png components v2 container mediagallery filedisplay">
       <div class="section-head">
         <span class="section-num">02</span>
         <h3>深度研究討論串</h3>
         <span class="section-src">cogs/research/</span>
       </div>
-      <p class="section-desc">由 `/deep_research` 或 `@mention` 觸發：開啟專屬討論串並掛上 🔬 反應，串流即時進度後以章節分段交付，最後一則附帶 `research.md`、`research.png`（若有）、發起人 ping 與用量頁尾。</p>
+      <p class="section-desc">由 `/deep_research` 或 `@mention` 觸發：開啟專屬討論串並掛上 🔬 反應，以 Components V2 `Container`（`#5865F2`）即時更新思考摘要（重啟恢復同時相容舊版純文字與 V2 進度卡）；完成後長報告正文以章節分段純文字貼出，結尾發送綠色 V2 交付卡（`#57F287`，內嵌 `MediaGallery` `research.png` 與 `FileDisplay` `research.md`）並清除進度卡；失敗時改發紅色 V2 失敗卡（`#ED4245`）。</p>
 
       <div class="stage-grid">
         <div class="stage">
-          <div class="stage-label"><span>討論串完稿交付</span><span class="badge-tag">delivery.py</span></div>
+          <div class="stage-label"><span>完稿交付總結卡（Components V2）</span><span class="badge-tag">#57F287</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:25</span></div>
-              <div class="dc-text">
-                <p><strong>結論摘要</strong>：2026 年主流輕量設定格式在 Python 生態中以 TOML 維護成本最低⋯⋯（報告分段正文）</p>
-                <p><span class="dc-mention">@Wei</span></p>
-                <span class="dc-subtext">antigravity-preview-09-2026 · ⬆ 48,120 ⬇ 6,430 · $0.1420</span>
-              </div>
-              <div class="dc-attach">
-                <div class="dc-attach-icon">📄</div>
+              <div class="dc-v2-container" style="--v2-accent:#57F287">
                 <div>
-                  <div class="dc-attach-name">research.md</div>
-                  <div class="dc-attach-size">24.6 KB</div>
+                  <div class="dc-v2-heading">🔬 深度研究完成 · Python 設定格式評比</div>
+                  <div class="dc-v2-headline">完整報告章節已分段發布於上方討論串，完整 Markdown 報告與引用來源請見下方檔案。</div>
                 </div>
-              </div>
-              <div class="dc-attach">
-                <div class="dc-attach-icon">📊</div>
-                <div>
-                  <div class="dc-attach-name">research.png</div>
-                  <div class="dc-attach-size">184.2 KB</div>
+                <div style="background:#1E1F22;border:1px solid #383A40;border-radius:8px;padding:10px 12px">
+                  <div style="display:flex;justify-content:space-between;font-size:11px;font-family:var(--f-mono);color:#949BA4;margin-bottom:6px">
+                    <span>attachment://research.png (MediaGallery)</span>
+                    <span>184.2 KB</span>
+                  </div>
+                  <svg viewBox="0 0 460 110" style="width:100%;height:auto;display:block;border-radius:6px" xmlns="http://www.w3.org/2000/svg">
+                    <rect width="460" height="110" rx="6" fill="#23252A"/>
+                    <text x="14" y="22" fill="#F2F3F5" font-size="11" font-weight="700" font-family="sans-serif">2026 Python Config Formats: Maintainability vs Parse Safety</text>
+                    <text x="14" y="46" fill="#949BA4" font-size="10" font-family="monospace">TOML</text>
+                    <rect x="64" y="36" width="330" height="13" rx="6" fill="#23A55A"/>
+                    <text x="402" y="46" fill="#F2F3F5" font-size="10" font-family="monospace">94/100</text>
+                    <text x="14" y="69" fill="#949BA4" font-size="10" font-family="monospace">JSON</text>
+                    <rect x="64" y="59" width="275" height="13" rx="6" fill="#5865F2"/>
+                    <text x="347" y="69" fill="#F2F3F5" font-size="10" font-family="monospace">79/100</text>
+                    <text x="14" y="92" fill="#949BA4" font-size="10" font-family="monospace">YAML</text>
+                    <rect x="64" y="82" width="215" height="13" rx="6" fill="#F0B232"/>
+                    <text x="287" y="92" fill="#F2F3F5" font-size="10" font-family="monospace">62/100</text>
+                  </svg>
+                </div>
+                <div class="dc-attach" style="margin-top:0;max-width:none">
+                  <div class="dc-attach-icon">📄</div>
+                  <div>
+                    <div class="dc-attach-name">research.md</div>
+                    <div class="dc-attach-size">24.6 KB · attachment://research.md (FileDisplay)</div>
+                  </div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-details">
+                  <div><span class="dc-mention">@Wei</span> 報告已整理完畢</div>
+                  <div class="dc-v2-footer" style="margin-top:6px">antigravity-preview-09-2026 · ⬆ 48,120 ⬇ 6,430 · $0.14200000</div>
                 </div>
               </div>
             </div>
@@ -1293,19 +1311,39 @@ body {
         </div>
 
         <div class="stage">
-          <div class="stage-label"><span>深度研究失敗 Embed</span><span class="badge-tag">#ED4245</span></div>
+          <div class="stage-label"><span>即時研究進度卡（Components V2）</span><span class="badge-tag">#5865F2</span></div>
+          <div class="dc-msg">
+            <div class="dc-avatar">破</div>
+            <div class="dc-msg-body">
+              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:22</span></div>
+              <div class="dc-v2-container" style="--v2-accent:#5865F2">
+                <div>
+                  <div class="dc-v2-heading">🔬 深度研究進行中 · Antigravity</div>
+                  <div class="dc-v2-footer">已耗時 2m14s · 每 3 秒更新思考摘要, 完成後自動標記發起人</div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-quote" style="margin:0">
+                  <div class="dc-v2-footer">Comparing PEP 680 tomllib adoption across PyPI top 500 packages...</div>
+                  <div class="dc-v2-footer">Cross-checking YAML 1.2 Norway problem regressions in CI parsers...</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stage">
+          <div class="stage-label"><span>深度研究失敗卡（Components V2）</span><span class="badge-tag">#ED4245</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:26</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#ED4245">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">深度研究失敗</div>
-                    <div class="dc-embed-desc"><div class="dc-pre">目前上游 AI 模型伺服器尖峰負載過高或暫時異常，請稍後再試一次。</div></div>
-                    <div class="dc-embed-footer">APIError</div>
-                  </div>
+              <div class="dc-v2-container" style="--v2-accent:#ED4245">
+                <div>
+                  <div class="dc-v2-heading">❌ 深度研究失敗 · Antigravity</div>
+                  <div class="dc-v2-headline">目前上游 AI 模型伺服器尖峰負載過高或暫時異常，請稍後再試一次。</div>
                 </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-footer">錯誤類型: <span class="dc-code">APIError</span> · <span class="dc-mention">@Wei</span></div>
               </div>
             </div>
           </div>
