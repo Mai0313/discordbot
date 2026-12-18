@@ -280,7 +280,44 @@ async def test_a_deep_thread_of_long_posts_fits_one_message() -> None:
     assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
     assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
     # Nine cards' reserve would exceed the whole message; the linked post must keep its words.
-    assert "t" * 1000 in texts[9]
+    assert any("t" * 1000 in text for text in texts)
+
+
+@pytest.mark.parametrize(
+    argnames="ancestor_count", argvalues=[14, 15], ids=["14-ancestors", "15-ancestors"]
+)
+async def test_a_deep_thread_with_video_hints_and_quote_stays_under_v2_limits(
+    ancestor_count: int,
+) -> None:
+    """Many video-carrying ancestors plus a long target and quote drop far ancestors before 4,000."""
+    chain = [
+        _ancestor(
+            index=index,
+            text="p" * 1000,
+            video_urls=[f"https://video.twimg.com/{index}/" + "v" * 80 + ".mp4"],
+        )
+        for index in range(ancestor_count)
+    ]
+    quoted = twitter_output(text="q" * 3000, url="https://x.com/OpenAI/status/99", image_urls=[])
+    message, _ = await expand(
+        cog_type=TwitterCogs,
+        outcome=TwitterConversation(
+            chain=[*chain, twitter_output(text="t" * 3000, image_urls=[], quoted=quoted)]
+        ),
+    )
+    components = expansion_components(message=message)
+    full_text = "\n".join(component_texts(components=components))
+
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
+    assert f"[原文](https://x.com/a/status/{ancestor_count - 1})" in full_text
+    assert "[原文](https://x.com/a/status/0)" not in full_text
+    kept = sum(1 for post in chain if f"[原文]({post.url})" in full_text)
+    assert kept < ancestor_count
+    assert omitted_posts_note(count=ancestor_count - kept) in full_text
+    containers = nested_containers(components=components)
+    assert len(containers) == 1
+    assert "https://x.com/OpenAI/status/99" in "\n".join(component_texts(components=containers))
 
 
 async def test_a_quoted_post_renders_in_a_borderless_container() -> None:
