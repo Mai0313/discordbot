@@ -23,6 +23,7 @@ from discordbot.cogs.games.seats import release_seats, hand_over_seats, update_s
 from discordbot.utils.number_text import compact_amount
 from discordbot.utils.amount_parsing import parse_decimal_amount
 from discordbot.utils.discord_embeds import utf16_length, clip_to_utf16_limit
+from discordbot.cogs.games.card_emojis import render_dragon_gate_card_row
 from discordbot.cogs.games.dragon_gate import (
     ANTE,
     GAME_ID,
@@ -78,6 +79,21 @@ DRAGON_GATE_VISIBLE_HISTORY_LINES: Final[int] = 30
 _MODAL_TITLE_LIMIT: Final[int] = 45
 _SCALED_NUMBER_RE: Final[re.Pattern[str]] = re.compile(r"\d+(?:\.\d+)?")
 _AMOUNT_SUFFIX_MULTIPLIERS: Final[dict[str, int]] = {"k": 1_000, "m": 1_000_000}
+_RANK_BY_VALUE: Final[dict[int, str]] = {
+    1: "A",
+    2: "2",
+    3: "3",
+    4: "4",
+    5: "5",
+    6: "6",
+    7: "7",
+    8: "8",
+    9: "9",
+    10: "10",
+    11: "J",
+    12: "Q",
+    13: "K",
+}
 
 
 def _parse_bet_amount(raw: str | None) -> int | None:
@@ -139,78 +155,90 @@ def _outcome_label(outcome: DragonGateOutcome) -> str:
     return labels[outcome]
 
 
-def _result_line(result: DragonGateTurnResult) -> str:
-    """Formats the last resolved turn for the final container's last-hand block."""
-    outcome_label = _outcome_label(outcome=result.outcome)
-    direction = f" · {_direction_label(direction=result.direction)}" if result.direction else ""
-    pillars = " ".join(str(card) for card in result.pillars)
-    return (
-        f"# {pillars}  →  {result.third_card}\n"
-        f"**{result.participant.display_name}** (第 {result.turn_number} 手){direction}\n"
-        f"### {outcome_label} {amount_code(amount=result.delta, signed=True, compact=True)}"
-    )
+def _rank_range_label(low_value: int, high_value: int) -> str:
+    """Formats an inclusive point range (`low_value..high_value`) as card ranks."""
+    low_rank = _RANK_BY_VALUE[low_value]
+    if low_value == high_value:
+        return low_rank
+    return f"{low_rank} 到 {_RANK_BY_VALUE[high_value]}"
 
 
-def _history_code_lines(
+def _goal_range_hint(turn: DragonGateTurn, insufficient_balance: bool = False) -> str:
+    """Returns the concise `-#` winning-range and penalty hint for the active gate."""
+    if turn.is_pair:
+        pillar_value = turn.lower_value
+        if turn.direction is None:
+            hint = (
+                f"{metadata_line(text='同點猜大或猜小 · 撞柱賠 3 倍')}\n"
+                "> ⚠️ 請先按「同點猜大」或「同點猜小」"
+            )
+        elif turn.pair_directions == ("higher",):
+            direction_text = _direction_label(direction="higher")
+            hint = metadata_line(text=f"同點固定 {direction_text} (2 到 K) · 撞柱賠 3 倍")
+        elif turn.pair_directions == ("lower",):
+            direction_text = _direction_label(direction="lower")
+            hint = metadata_line(text=f"同點固定 {direction_text} (A 到 Q) · 撞柱賠 3 倍")
+        elif turn.direction == "higher":
+            span = _rank_range_label(low_value=pillar_value + 1, high_value=13)
+            direction_text = _direction_label(direction="higher")
+            hint = metadata_line(text=f"已選 {direction_text} ({span}) · 撞柱賠 3 倍")
+        else:
+            span = _rank_range_label(low_value=1, high_value=pillar_value - 1)
+            direction_text = _direction_label(direction="lower")
+            hint = metadata_line(text=f"已選 {direction_text} ({span}) · 撞柱賠 3 倍")
+    elif turn.upper_value - turn.lower_value <= 1:
+        hint = metadata_line(text="相鄰門柱無中間點 · 撞柱賠 2 倍")
+    else:
+        span = _rank_range_label(low_value=turn.lower_value + 1, high_value=turn.upper_value - 1)
+        hint = metadata_line(text=f"{span} 進球 · 撞柱賠 2 倍")
+    if insufficient_balance:
+        return f"{hint}\n> ⚠️ 餘額不足最低下注，請按「離桌」"
+    return hint
+
+
+def _history_lines(
     history: list[DragonGateTurnResult], visible_count: int = DRAGON_GATE_VISIBLE_HISTORY_LINES
 ) -> list[str]:
-    """Builds monospace history lines for the most recent `visible_count` turns, counting older ones."""
+    """Builds compact `-#` history lines (newest first) for the latest `visible_count` turns."""
     lines: list[str] = []
+    if visible_count > 0:
+        for result in reversed(history[-visible_count:]):
+            outcome_label = _outcome_label(outcome=result.outcome)
+            pillars = " ".join(str(card) for card in result.pillars)
+            lines.append(
+                metadata_line(
+                    text=(
+                        f"#{result.turn_number} **{result.participant.account_name}** "
+                        f"{pillars} → {result.third_card} · {outcome_label} "
+                        f"{compact_amount(amount=result.delta, signed=True)}"
+                    )
+                )
+            )
     hidden_count = len(history) - visible_count
     if hidden_count > 0:
-        lines.append(f"(前 {hidden_count} 手省略)")
-    if visible_count <= 0:
-        return lines
-    for result in history[-visible_count:]:
-        outcome_label = _outcome_label(outcome=result.outcome)
-        pillars = " ".join(str(card) for card in result.pillars)
-        lines.append(
-            f"第 {result.turn_number} 手 {result.participant.account_name}: "
-            f"{pillars} → {result.third_card}  {outcome_label} "
-            f"{compact_amount(amount=result.delta, signed=True)}"
-        )
+        lines.append(metadata_line(text=f"… 另有 {hidden_count} 手較舊紀錄"))
     return lines
 
 
-def _scoreboard_code_lines(
+def _scoreboard_lines(
     round_state: DragonGateRound, visible_count: int = DRAGON_GATE_VISIBLE_PLAYER_LINES
 ) -> list[str]:
-    """Builds monospace scoreboard lines from current table deltas."""
-    lines: list[str] = []
+    """Builds compact `-#` scoreboard lines from current table deltas."""
     shown = round_state.participants[:visible_count]
+    if not shown:
+        return []
+    entries: list[str] = []
     for participant in shown:
         delta = round_state.player_delta(user_id=participant.user_id)
         suffix = " (已離桌)" if participant.user_id in round_state.withdrawn_user_ids else ""
-        lines.append(
-            f"{participant.account_name}{suffix}: {compact_amount(amount=delta, signed=True)}"
+        entries.append(
+            f"{participant.account_name}{suffix} {compact_amount(amount=delta, signed=True)}"
         )
+    lines = [metadata_line(text="戰績: " + " · ".join(entries))]
     hidden_count = len(round_state.participants) - len(shown)
     if hidden_count > 0:
-        lines.append(f"(還有 {hidden_count} 位玩家省略)")
+        lines.append(metadata_line(text=f"還有 {hidden_count} 位玩家省略"))
     return lines
-
-
-def _last_result_line(result: DragonGateTurnResult) -> str:
-    """Returns a one-line summary of the previous turn for placement above the current state."""
-    outcome_label = _outcome_label(outcome=result.outcome)
-    pillars = " ".join(str(card) for card in result.pillars)
-    return (
-        f"**{result.participant.display_name}**: "
-        f"{pillars} → `{result.third_card}`  {outcome_label} "
-        f"{amount_code(amount=result.delta, signed=True, compact=True)}"
-    )
-
-
-def _gate_description_block(turn: DragonGateTurn) -> str:
-    """Formats the active gate and pair-choice hint for the main table section."""
-    left_card, right_card = turn.pillars
-    cards = f"# {left_card}  ──  ?  ──  {right_card}"
-    if turn.is_pair:
-        if turn.direction is None:
-            hint = "> 請先按「同點猜大」或「同點猜小」"
-            return f"{cards}\n### ⚠️ 同點門柱\n{hint}"
-        return f"{cards}\n### {_direction_label(direction=turn.direction)}"
-    return cards
 
 
 def _settlement_result_heading(delta: int) -> str:
@@ -246,23 +274,14 @@ def _final_title(results: list[DragonGatePlayerResult]) -> str:
     )
 
 
-def _render_history_description(history_lines: list[str], scoreboard_lines: list[str]) -> str:
-    """Wraps history and scoreboard code lines inside the history text block."""
-    lines: list[str] = list(history_lines)
-    if history_lines and scoreboard_lines:
-        lines.append("")
-    lines.extend(scoreboard_lines)
-    return "**紀錄:**\n```\n" + "\n".join(lines) + "\n```"
-
-
 def build_dragon_gate_history_text(
     history: list[DragonGateTurnResult],
     round_state: DragonGateRound,
     max_utf16: int = DISCORD_V2_TEXT_TOTAL_LIMIT,
 ) -> str | None:
-    """Returns a compact history and scoreboard block fitting `max_utf16`, or None when empty.
+    """Returns compact `-#` newest-first history and scoreboard lines fitting `max_utf16`.
 
-    Trims older turns, then trailing scoreboard rows, to stay within `max_utf16` UTF-16 units.
+    Trims older turns, then trailing scoreboard entries, to stay within `max_utf16` UTF-16 units.
 
     Args:
         history (list[DragonGateTurnResult]): Resolved turns in chronological order.
@@ -276,44 +295,33 @@ def build_dragon_gate_history_text(
     if not history and not has_deltas:
         return None
     budget = min(max_utf16, DISCORD_V2_TEXT_TOTAL_LIMIT)
-    prefix = "**紀錄:**\n```\n"
-    suffix = "\n```"
-    wrapper_len = utf16_length(value=prefix) + utf16_length(value=suffix)
-    if budget <= wrapper_len:
+    if budget <= 0:
         return None
 
     visible_history = min(len(history), DRAGON_GATE_VISIBLE_HISTORY_LINES)
     visible_players = min(len(round_state.participants), DRAGON_GATE_VISIBLE_PLAYER_LINES)
     history_lines = (
-        _history_code_lines(history=history, visible_count=visible_history) if history else []
+        _history_lines(history=history, visible_count=visible_history) if history else []
     )
     scoreboard_lines = (
-        _scoreboard_code_lines(round_state=round_state, visible_count=visible_players)
+        _scoreboard_lines(round_state=round_state, visible_count=visible_players)
         if round_state.participants
         else []
     )
-    description = _render_history_description(
-        history_lines=history_lines, scoreboard_lines=scoreboard_lines
-    )
+    description = "\n".join([*history_lines, *scoreboard_lines])
     while visible_history > 0 and utf16_length(value=description) > budget:
         visible_history -= 1
-        history_lines = _history_code_lines(history=history, visible_count=visible_history)
-        description = _render_history_description(
-            history_lines=history_lines, scoreboard_lines=scoreboard_lines
-        )
+        history_lines = _history_lines(history=history, visible_count=visible_history)
+        description = "\n".join([*history_lines, *scoreboard_lines])
     while visible_players > 0 and utf16_length(value=description) > budget:
         visible_players -= 1
-        scoreboard_lines = _scoreboard_code_lines(
+        scoreboard_lines = _scoreboard_lines(
             round_state=round_state, visible_count=visible_players
         )
-        description = _render_history_description(
-            history_lines=history_lines, scoreboard_lines=scoreboard_lines
-        )
+        description = "\n".join([*history_lines, *scoreboard_lines])
     if utf16_length(value=description) > budget:
-        inner = description.removeprefix(prefix).removesuffix(suffix)
-        clipped = clip_to_utf16_limit(text=inner, limit=budget - wrapper_len, notice="…")
-        description = f"{prefix}{clipped}{suffix}"
-    return description
+        description = clip_to_utf16_limit(text=description, limit=budget, notice="…")
+    return description or None
 
 
 def build_dragon_gate_lobby_container(
@@ -364,6 +372,10 @@ def build_dragon_gate_in_progress_container(
 ) -> Container:
     """Returns the unified Components V2 container for an active 射龍門 table.
 
+    Places the 3 gate cards in their own standalone emoji-only `TextDisplay` so Discord renders
+    Application Emojis at 48x48px jumbo size, followed by the goal-range hint, controls, and
+    compact newest-first `-#` history lines.
+
     Args:
         round_state (DragonGateRound): Current 射龍門 round state.
         jackpot (int): Live jackpot pool balance.
@@ -372,24 +384,35 @@ def build_dragon_gate_in_progress_container(
         action_rows (Sequence[ActionRow]): Embedded action button rows for the active turn.
     """
     active_turn = round_state.active_turn
-
-    header_parts: list[str] = [f"### ♦️ 射龍門 · 第 {round_state.turn_number} 手"]
-    if round_state.last_result is not None:
-        header_parts.append(_last_result_line(result=round_state.last_result))
-    header_parts.append(f"## {POT_FIELD_EMOJI} 彩金池 {compact_amount(amount=jackpot)}")
+    title_line = f"♦️ 射龍門 · 第 {round_state.turn_number} 手"
     if active_turn is not None:
-        header_parts.append(_gate_description_block(turn=active_turn))
-        header_parts.append(f"{TURN_FIELD_EMOJI} **輪到 {active_turn.participant.display_name}**")
-        if insufficient_balance:
-            header_parts.append("> ⚠️ 餘額不足最低下注，請按「離桌」")
+        title_line += f" · {TURN_FIELD_EMOJI} 輪到 {active_turn.participant.display_name}"
+    header_raw = "\n".join([
+        metadata_line(text=title_line),
+        f"# {POT_FIELD_EMOJI} {compact_amount(amount=jackpot)}",
+    ])
 
     footer_text = metadata_line(
         text=f"{DRAGON_GATE_ACTION_TIMEOUT_SECONDS} 秒無互動會自動結束牌桌"
     )
-    header_budget = max(DISCORD_V2_TEXT_TOTAL_LIMIT - utf16_length(value=footer_text), 1)
-    header_text = clip_to_utf16_limit(
-        text="\n".join(header_parts), limit=header_budget, notice="\n…（已截斷）"
+    gate_cards_text = (
+        render_dragon_gate_card_row(pillars=active_turn.pillars, third_card=None)
+        if active_turn is not None
+        else ""
     )
+    hint_text = (
+        _goal_range_hint(turn=active_turn, insufficient_balance=insufficient_balance)
+        if active_turn is not None
+        else ""
+    )
+    fixed_utf16 = (
+        utf16_length(value=footer_text)
+        + utf16_length(value=gate_cards_text)
+        + utf16_length(value=hint_text)
+    )
+    header_budget = max(DISCORD_V2_TEXT_TOTAL_LIMIT - fixed_utf16, 1)
+    header_text = clip_to_utf16_limit(text=header_raw, limit=header_budget, notice="\n…（已截斷）")
+
     avatar_url: str | None = None
     if active_turn is not None and active_turn.participant.avatar_url:
         avatar_url = active_turn.participant.avatar_url
@@ -397,23 +420,27 @@ def build_dragon_gate_in_progress_container(
         avatar_url = round_state.participants[0].avatar_url
 
     components: list[Component] = [build_header_component(text=header_text, avatar_url=avatar_url)]
+    if active_turn is not None:
+        components.append(TextDisplay(content=gate_cards_text))
+        components.append(TextDisplay(content=hint_text))
+    if action_rows:
+        components.extend(action_rows)
 
-    remaining_utf16 = (
-        DISCORD_V2_TEXT_TOTAL_LIMIT
-        - utf16_length(value=header_text)
-        - utf16_length(value=footer_text)
+    effective_history = (
+        history
+        if history is not None
+        else ([round_state.last_result] if round_state.last_result is not None else [])
     )
+    used_utf16 = utf16_length(value=header_text) + fixed_utf16
+    remaining_utf16 = max(DISCORD_V2_TEXT_TOTAL_LIMIT - used_utf16 - 1, 0)
     history_text = build_dragon_gate_history_text(
-        history=history or [], round_state=round_state, max_utf16=remaining_utf16
+        history=effective_history, round_state=round_state, max_utf16=remaining_utf16
     )
     if history_text is not None:
         components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
-        components.append(TextDisplay(content=history_text))
-
-    if action_rows:
-        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
-        components.extend(action_rows)
-    components.append(TextDisplay(content=footer_text))
+        components.append(TextDisplay(content=f"{history_text}\n{footer_text}"))
+    else:
+        components.append(TextDisplay(content=footer_text))
     return Container(components=components, accent_color=PUSH_COLOR)
 
 
@@ -453,25 +480,58 @@ def build_dragon_gate_final_container(
         reason (str): Human-readable reason the table closed.
         history (list[DragonGateTurnResult] | None): Resolved turns in chronological order.
     """
-    header_parts: list[str] = [
+    header_raw = "\n".join([
         f"### {_final_title(results=results)}",
-        f"**{FINISH_REASON_FIELD_EMOJI} 結束原因:** {reason}",
-        f"## {POT_FIELD_EMOJI} 彩金池 {compact_amount(amount=jackpot)}",
-    ]
+        metadata_line(text=f"{FINISH_REASON_FIELD_EMOJI} {reason}"),
+        f"# {POT_FIELD_EMOJI} {compact_amount(amount=jackpot)}",
+    ])
+
+    last_label_text = ""
+    last_cards_text = ""
+    last_outcome_text = ""
     if round_state.last_result is not None:
-        header_parts.append(f"### {LAST_HAND_FIELD_EMOJI} 最後一手")
-        header_parts.append(_result_line(result=round_state.last_result))
-    header_text = clip_to_utf16_limit(
-        text="\n".join(header_parts), limit=DISCORD_V2_TEXT_TOTAL_LIMIT, notice="\n…（已截斷）"
+        last = round_state.last_result
+        direction = f" · {_direction_label(direction=last.direction)}" if last.direction else ""
+        last_label_text = metadata_line(
+            text=(
+                f"{LAST_HAND_FIELD_EMOJI} 最後一手 · **{last.participant.display_name}** "
+                f"(第 {last.turn_number} 手){direction}"
+            )
+        )
+        last_cards_text = render_dragon_gate_card_row(
+            pillars=last.pillars, third_card=last.third_card
+        )
+        last_outcome_text = (
+            f"### {_outcome_label(outcome=last.outcome)} "
+            f"{amount_code(amount=last.delta, signed=True, compact=True)}"
+        )
+
+    last_hand_utf16 = (
+        utf16_length(value=last_label_text)
+        + utf16_length(value=last_cards_text)
+        + utf16_length(value=last_outcome_text)
     )
+    header_budget = max(DISCORD_V2_TEXT_TOTAL_LIMIT - last_hand_utf16, 1)
+    header_text = clip_to_utf16_limit(text=header_raw, limit=header_budget, notice="\n…（已截斷）")
     avatar_url = (
         round_state.participants[0].avatar_url
         if round_state.participants and round_state.participants[0].avatar_url
         else None
     )
     components: list[Component] = [build_header_component(text=header_text, avatar_url=avatar_url)]
+    used_utf16 = utf16_length(value=header_text)
 
-    settlement_budget = max(DISCORD_V2_TEXT_TOTAL_LIMIT - utf16_length(value=header_text), 0)
+    if (
+        round_state.last_result is not None
+        and used_utf16 + last_hand_utf16 <= DISCORD_V2_TEXT_TOTAL_LIMIT
+    ):
+        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        components.append(TextDisplay(content=last_label_text))
+        components.append(TextDisplay(content=last_cards_text))
+        components.append(TextDisplay(content=last_outcome_text))
+        used_utf16 += last_hand_utf16
+
+    settlement_budget = max(DISCORD_V2_TEXT_TOTAL_LIMIT - used_utf16, 0)
     visible_players = min(len(results), DRAGON_GATE_VISIBLE_PLAYER_LINES)
     settlement_text = "\n".join([
         "### 結算",
@@ -489,9 +549,7 @@ def build_dragon_gate_final_container(
         )
         components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
         components.append(TextDisplay(content=settlement_text))
-        used_utf16 = utf16_length(value=header_text) + utf16_length(value=settlement_text)
-    else:
-        used_utf16 = utf16_length(value=header_text)
+        used_utf16 += utf16_length(value=settlement_text)
 
     remaining_utf16 = DISCORD_V2_TEXT_TOTAL_LIMIT - used_utf16
     history_text = build_dragon_gate_history_text(

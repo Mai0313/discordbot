@@ -171,11 +171,12 @@ async def test_build_in_progress_container_force_show_hole_reveals_dealer_total(
     )
 
     container = build_in_progress_container(round_state=round_state, force_show_hole=True)
-    dealer_text = container_texts(container=container)[0]
+    dealer_label, dealer_cards = container_texts(container=container)[:2]
 
-    assert str(card(rank="A", suit="♣")) in dealer_text
-    assert str(card(rank="K", suit="♦")) in dealer_text
-    assert "🂠" not in dealer_text
+    assert "21" in dealer_label
+    assert str(card(rank="A", suit="♣")) in dealer_cards
+    assert str(card(rank="K", suit="♦")) in dealer_cards
+    assert "🂠" not in dealer_cards
 
 
 def test_blackjack_in_progress_dealer_seat_hides_hole_card() -> None:
@@ -186,10 +187,10 @@ def test_blackjack_in_progress_dealer_seat_hides_hole_card() -> None:
     )
 
     container = build_in_progress_container(round_state=round_state)
-    dealer_text = container_texts(container=container)[0]
+    dealer_cards = container_texts(container=container)[1]
 
-    assert str(card(rank="K", suit="♦")) in dealer_text
-    assert str(card(rank="8", suit="♣")) not in dealer_text
+    assert str(card(rank="K", suit="♦")) in dealer_cards
+    assert str(card(rank="8", suit="♣")) not in dealer_cards
 
 
 def test_blackjack_in_progress_dealer_seat_single_card_is_visible() -> None:
@@ -199,10 +200,10 @@ def test_blackjack_in_progress_dealer_seat_single_card_is_visible() -> None:
     )
 
     container = build_in_progress_container(round_state=round_state)
-    dealer_text = container_texts(container=container)[0]
+    dealer_cards = container_texts(container=container)[1]
 
-    assert str(card(rank="8", suit="♣")) in dealer_text
-    assert "🂠" not in dealer_text
+    assert str(card(rank="8", suit="♣")) in dealer_cards
+    assert "🂠" not in dealer_cards
 
 
 async def test_blackjack_worst_case_six_players_with_splits_stays_under_v2_limits() -> None:
@@ -439,14 +440,14 @@ async def test_a_bot_call_closing_insurance_without_a_natural_keeps_the_hole_fac
     )
 
     assert round_state.phase == "player_actions"
-    dealer_seats = [
-        container_texts(container=payload_container(payload=edit))[0] for edit in message.edits
+    dealer_cards = [
+        container_texts(container=payload_container(payload=edit))[1] for edit in message.edits
     ]
-    assert dealer_seats, "the bot's call re-renders the table"
+    assert dealer_cards, "the bot's call re-renders the table"
     hole, up_card = str(card(rank="9", suit="♦")), str(card(rank="A", suit="♣"))
-    assert all(
-        hole not in dealer_seat and up_card in dealer_seat for dealer_seat in dealer_seats
-    ), "the hole stays face down"
+    assert all(hole not in dealer_row and up_card in dealer_row for dealer_row in dealer_cards), (
+        "the hole stays face down"
+    )
 
 
 async def test_a_bot_bet_too_small_to_insure_declines_without_a_warning(
@@ -959,7 +960,7 @@ async def test_a_blackjack_natural_at_the_deal_settles_inside_the_start_press(
     # The controls going dead, the peek's two frames, and the settled table.
     assert len(message.edits) == 4
     hidden, revealed = (
-        container_texts(container=payload_container(payload=edit))[0]
+        container_texts(container=payload_container(payload=edit))[1]
         for edit in message.edits[1:3]
     )
     hole = str(card(rank="A"))

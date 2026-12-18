@@ -223,7 +223,9 @@ async def test_a_seat_whose_settlement_fails_leaves_the_rest_of_the_table_to_set
     await view.wait_for_background_tasks()
 
     assert [await get_balance(user_id=user_id) for user_id in (1, 2, 3)] == [1_100, 1_000, 1_100]
-    _, alice, bob, carol = container_texts(container=payload_container(payload=message.edits[-1]))
+    _, _, alice, bob, carol = container_texts(
+        container=payload_container(payload=message.edits[-1])
+    )
     assert "結算失敗" in bob
     assert "結算失敗" not in alice
     assert "結算失敗" not in carol
@@ -296,7 +298,9 @@ async def test_blackjack_view_dealer_plays_h17_rule(scheduled_cleanups: Schedule
     ledger = await get_casino_ledger()
     assert ledger.balance == 50
     assert "embeds" not in message.edits[0]
-    dealer_text = container_texts(container=payload_container(payload=message.edits[1]))[0]
+    dealer_text = "\n".join(
+        container_texts(container=payload_container(payload=message.edits[1]))[:3]
+    )
     dealer_path = _format_dealer_decision_path(
         steps=[
             BlackjackDealerStep(
@@ -545,7 +549,7 @@ async def test_blackjack_final_container_shows_five_card_bonus_metadata() -> Non
         ],
     )
 
-    seat_text = container_texts(container=container)[1]
+    seat_text = container_texts(container=container)[2]
     assert settlement.five_card_bonus > 0
     assert (
         player_result_title(outcome="five_card_twenty_one", player_total=21, dealer_total=19)
@@ -576,7 +580,7 @@ async def test_blackjack_final_container_shows_five_card_win_without_bonus_metad
         ],
     )
 
-    seat_text = container_texts(container=container)[1]
+    seat_text = container_texts(container=container)[2]
     assert settlement.five_card_bonus == 0
     assert (
         player_result_title(outcome="five_card_win", player_total=20, dealer_total=21) in seat_text
@@ -607,7 +611,7 @@ async def test_a_lost_hand_beside_winning_insurance_nets_a_push() -> None:
         results=[BlackjackPlayerResult(participant=player.participant, settlement=settlement)],
     )
 
-    seat_text = container_texts(container=container)[1]
+    seat_text = container_texts(container=container)[2]
     insurance_line = _format_settlement_insurance_line(settlement=settlement)
     assert container.accent_color == PUSH_COLOR
     assert settlement_metadata(delta=0, new_balance=300, is_allin=False) in seat_text

@@ -1,7 +1,5 @@
 """Shared presentation helpers for casino game Components V2 cards."""
 
-from typing import Final
-
 from discordbot.typings.games import Card, SettleOutcome
 from discordbot.typings.colors import DISCORD_RED, NEUTRAL_BLUE, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.cogs.games.blackjack import BlackjackPlayerHand, dealer_up_card
@@ -12,8 +10,6 @@ LOSE_COLOR = DISCORD_RED
 PUSH_COLOR = DISCORD_YELLOW
 ERROR_COLOR = DISCORD_RED
 IN_PROGRESS_COLOR = NEUTRAL_BLUE
-
-SYSTEM_NARRATOR_NAME: Final[str] = "賭場系統"
 
 LOBBY_PLAYERS_FIELD_EMOJI = "👥"
 POT_FIELD_EMOJI = "💰"
@@ -39,18 +35,6 @@ def delta_color(delta: int) -> int:
     if delta < 0:
         return LOSE_COLOR
     return PUSH_COLOR
-
-
-def card_line(cards_text: str) -> str:
-    """Returns `cards_text` as an H1 line with doubled inter-card spacing, or `""` when empty.
-
-    Args:
-        cards_text (str): Pre-rendered hand string (e.g. `"A♠ K♥"` or `"🂠 K♥"`).
-    """
-    if not cards_text:
-        return ""
-    spaced = cards_text.replace(" ", "  ")
-    return f"# {spaced}"
 
 
 def render_hand(cards: list[Card], hide_first: bool = False) -> str:
