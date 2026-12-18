@@ -8,8 +8,10 @@ from pathlib import Path
 from mimetypes import guess_type
 
 from nextcord import Attachment, StickerItem
+import requests
 
 from discordbot.typings.media import LoadedMedia
+from discordbot.typings.timeouts import IMAGE_FETCH_TIMEOUT_SECONDS
 from discordbot.cogs.gen_reply.images import get_image_data, shrink_image_bytes
 from discordbot.cogs.gen_reply.attachment.archive import (
     AttachmentArchiveMeta,
@@ -86,15 +88,31 @@ def attachment_mime(attachment: Attachment) -> str:
     return content_type.split(";")[0].strip().lower()
 
 
+def _fetch_file_url(url: str, fallback_mime: str) -> LoadedMedia:
+    """Downloads raw file bytes from `url` off the event loop."""
+    response = requests.get(url=url, timeout=IMAGE_FETCH_TIMEOUT_SECONDS)
+    response.raise_for_status()
+    header_mime = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    return LoadedMedia(data=response.content, mime_type=fallback_mime or header_mime)
+
+
 async def load_attachment_bytes(
-    attachment: Attachment, archive_meta: AttachmentArchiveMeta | None = None
+    attachment: Attachment | str,
+    archive_meta: AttachmentArchiveMeta | None = None,
+    content_type: str = "",
 ) -> LoadedMedia:
     """Returns `attachment`'s raw bytes and resolved MIME type, archiving when `archive_meta` is set.
 
+    Accepts either a Discord `Attachment` or an `http(s)://` URL (for Components V2 `FileDisplay`
+    and `MediaGallery` non-image media).
+
     Args:
-        attachment (Attachment): Discord file attachment to read.
+        attachment (Attachment | str): Discord file attachment or media URL to read.
         archive_meta (AttachmentArchiveMeta | None): Optional metadata to archive original bytes.
+        content_type (str): Fallback MIME type used when `attachment` is a URL.
     """
+    if isinstance(attachment, str):
+        return await asyncio.to_thread(_fetch_file_url, url=attachment, fallback_mime=content_type)
     data = await attachment.read()
     if archive_meta is not None:
         await archive_attachment_bytes(meta=archive_meta, data=data)

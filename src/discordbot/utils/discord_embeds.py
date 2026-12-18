@@ -3,6 +3,7 @@
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Final
 from functools import cache
+from urllib.parse import urlsplit
 
 from PIL import Image
 from nextcord import File, Embed, Attachment
@@ -76,6 +77,18 @@ def embed_text_length(embed: Embed) -> int:
 def embed_spacer_url() -> str:
     """Returns the attachment URL for a transparent embed spacer image."""
     return f"attachment://{DEFAULT_EMBED_SPACER_FILENAME}"
+
+
+def is_embed_spacer_url(url: str) -> bool:
+    """Returns True when `url` points to the bot's transparent embed width spacer.
+
+    Args:
+        url (str): Attachment or CDN URL to check.
+    """
+    return (
+        url == embed_spacer_url()
+        or urlsplit(url=url).path.rsplit("/", 1)[-1] == DEFAULT_EMBED_SPACER_FILENAME
+    )
 
 
 def build_embed_spacer_file() -> File:

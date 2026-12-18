@@ -284,6 +284,56 @@ async def test_carries_and_dropped_modalities_gate_unsupported_and_oversize_sour
     assert fake_files.upload_calls == []
 
 
+async def test_unknown_size_oversize_files_are_recorded_as_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """URL-backed V2 files (`size=None`) past Anthropic caps are dropped and rejected by `carries`."""
+    uploader, fake_files = _uploader()
+    payloads: dict[str, tuple[bytes, str]] = {
+        "https://cdn.discordapp.com/attachments/1/2/huge.pdf": (
+            b"%" + b"0" * ANTHROPIC_PDF_MAX_BYTES,
+            "application/pdf",
+        ),
+        "https://cdn.discordapp.com/attachments/1/2/huge.txt": (
+            b"a" * (MAX_INLINE_ATTACHMENT_BYTES + 1),
+            "text/plain",
+        ),
+    }
+
+    def fake_get(url: str, timeout: int) -> SimpleNamespace:
+        del timeout
+        body, mime = payloads[url]
+        return SimpleNamespace(
+            content=body, headers={"Content-Type": mime}, raise_for_status=lambda: None
+        )
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.attachment.loaders.requests.get", fake_get)
+
+    pdf_source = AttachmentSource(
+        handle="https://cdn.discordapp.com/attachments/1/2/huge.pdf",
+        kind="file",
+        content_type="application/pdf",
+        cache_key=306,
+        filename="huge.pdf",
+        size=None,
+    )
+    txt_source = AttachmentSource(
+        handle="https://cdn.discordapp.com/attachments/1/2/huge.txt",
+        kind="file",
+        content_type="text/plain",
+        cache_key=307,
+        filename="huge.txt",
+        size=None,
+    )
+    assert uploader.carries(source=pdf_source) is True
+    assert uploader.carries(source=txt_source) is True
+    assert await uploader.render_file(source=pdf_source) is None
+    assert await uploader.render_file(source=txt_source) is None
+    assert uploader.carries(source=pdf_source) is False
+    assert uploader.carries(source=txt_source) is False
+    assert fake_files.upload_calls == []
+
+
 async def test_upload_degrades_cleanly_on_missing_client_error_empty_id_and_missing_expiry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

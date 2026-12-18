@@ -124,13 +124,15 @@ class InlineRenderer(AttachmentRenderer):
                 mime_type=source.content_type,
             )
             return None
-        # Only attachments are classified as `kind="file"`; stickers and embeds are images.
-        attachment = cast("Attachment", source.handle)
+        # Non-image sources are either Discord `Attachment`s or V2 component media URLs.
+        attachment = cast("Attachment | str", source.handle)
         loaded = await self._load_source_bytes(
             cache_key=source.cache_key,
             filename=source.filename,
             load_data=lambda: load_attachment_bytes(
-                attachment=attachment, archive_meta=source.archive_meta
+                attachment=attachment,
+                archive_meta=source.archive_meta,
+                content_type=source.content_type,
             ),
             allow_dead_cache=False,
         )
@@ -146,7 +148,18 @@ class InlineRenderer(AttachmentRenderer):
     def _inline_file_part(
         self, filename: str, data: bytes, mime_type: str, cache_key: int | str
     ) -> RenderedAttachment | None:
-        """Returns a base64 PDF or UTF-8 text part, recording non-UTF-8 keys in `_unreadable`."""
+        """Returns a base64 PDF or UTF-8 text part, recording oversized/non-UTF-8 keys in `_unreadable`."""
+        if len(data) > MAX_INLINE_ATTACHMENT_BYTES:
+            logfire.warn(
+                "dropping file attachment exceeding inline size limit",
+                filename=filename,
+                mime_type=mime_type,
+                bytes=len(data),
+                max_bytes=MAX_INLINE_ATTACHMENT_BYTES,
+                cache_key=loggable_cache_key(cache_key=cache_key),
+            )
+            self._unreadable.set(key=cache_key, value=None)
+            return None
         if mime_type == "application/pdf":
             pdf_part = ResponseInputFileParam(
                 type="input_file",

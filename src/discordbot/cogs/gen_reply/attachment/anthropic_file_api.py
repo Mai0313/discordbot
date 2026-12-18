@@ -178,8 +178,8 @@ class AnthropicFileUploader(FileUploadRenderer):
             return None
         if allow_dead_cache and self._is_known_dead(cache_key=source.cache_key):
             return None
-        # Only attachments are classified as `kind="file"`; stickers and embeds are images.
-        attachment = cast("Attachment", source.handle)
+        # Non-image sources are either Discord `Attachment`s or V2 component media URLs.
+        attachment = cast("Attachment | str", source.handle)
         wait_started = time.monotonic()
         async with media_semaphore.get():
             logfire.debug(
@@ -191,7 +191,9 @@ class AnthropicFileUploader(FileUploadRenderer):
                 cache_key=source.cache_key,
                 filename=source.filename,
                 load_data=lambda: load_attachment_bytes(
-                    attachment=attachment, archive_meta=source.archive_meta
+                    attachment=attachment,
+                    archive_meta=source.archive_meta,
+                    content_type=source.content_type,
                 ),
                 allow_dead_cache=allow_dead_cache,
             )
@@ -217,7 +219,9 @@ class AnthropicFileUploader(FileUploadRenderer):
                 filename=source.filename,
                 bytes=len(data),
                 max_bytes=ANTHROPIC_PDF_MAX_BYTES,
+                cache_key=loggable_cache_key(cache_key=source.cache_key),
             )
+            self._unreadable.set(key=source.cache_key, value=None)
             return None
         uploaded = await self._upload_file(
             cache_key=source.cache_key,
@@ -238,7 +242,7 @@ class AnthropicFileUploader(FileUploadRenderer):
     def _inline_text_part(
         self, filename: str, data: bytes, mime_type: str, cache_key: int | str
     ) -> RenderedAttachment | None:
-        """Inlines a UTF-8 file as `input_text`, recording non-UTF-8 keys in `_unreadable`."""
+        """Inlines a UTF-8 file as `input_text`, recording oversized/non-UTF-8 keys in `_unreadable`."""
         if len(data) > MAX_INLINE_ATTACHMENT_BYTES:
             logfire.warn(
                 "dropping text attachment exceeding inline size limit",
@@ -246,7 +250,9 @@ class AnthropicFileUploader(FileUploadRenderer):
                 mime_type=mime_type,
                 bytes=len(data),
                 max_bytes=MAX_INLINE_ATTACHMENT_BYTES,
+                cache_key=loggable_cache_key(cache_key=cache_key),
             )
+            self._unreadable.set(key=cache_key, value=None)
             return None
         try:
             text = data.decode("utf-8")

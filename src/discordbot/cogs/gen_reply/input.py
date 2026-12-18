@@ -23,7 +23,7 @@ from discordbot.typings.media import (
 from discordbot.typings.models import RuntimeModelCatalog
 from discordbot.utils.mentions import bot_mention_pattern, bot_managed_role_ids
 from discordbot.utils.model_pricing import get_supported_modalities
-from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, embed_spacer_url
+from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, is_embed_spacer_url
 from discordbot.utils.llm_transcript import (
     FORWARDED_MESSAGE_MARKER,
     without_usage_footer,
@@ -31,6 +31,11 @@ from discordbot.utils.llm_transcript import (
     defuse_separator_fences,
 )
 from discordbot.typings.context_budgets import HISTORY_EARLIER_REPLY_MAX_CHARS
+from discordbot.utils.discord_components import (
+    ComponentMedia,
+    extract_component_text,
+    extract_component_media,
+)
 from discordbot.cogs.gen_reply.attachment.base import (
     AttachmentSource,
     AttachmentRenderer,
@@ -47,16 +52,70 @@ from discordbot.cogs.gen_reply.attachment.loaders import (
 if TYPE_CHECKING:
     from collections.abc import Sequence, Coroutine
 
+    from nextcord.components import Component
+
 type AttachmentCache = BoundedLRU[
     tuple[int, datetime | None, tuple[int | str, ...]], tuple[datetime, list[RenderedPart]]
 ]
 
 
-def _is_embed_spacer_url(url: str) -> bool:
-    """Returns True when `url` points to the bot's transparent embed width spacer."""
-    return (
-        url == embed_spacer_url()
-        or urlsplit(url=url).path.rsplit("/", 1)[-1] == DEFAULT_EMBED_SPACER_FILENAME
+def _url_basename(url: str) -> str:
+    """Returns the final path segment of `url` (stripped of query/fragment), or `""`."""
+    return urlsplit(url=url).path.rsplit("/", 1)[-1]
+
+
+def _resolve_component_media(
+    media: ComponentMedia, is_own_message: bool, seen_attachment_ids: set[int], seen_urls: set[str]
+) -> AttachmentSource | None:
+    """Classifies one `ComponentMedia` into an `AttachmentSource`, or `None` when skipped."""
+    if media.attachment_id is not None and media.attachment_id in seen_attachment_ids:
+        return None
+    candidates = [candidate for candidate in (media.proxy_url, media.url) if candidate]
+    if any(candidate in seen_urls for candidate in candidates):
+        return None
+    if is_own_message and any(is_embed_spacer_url(url=candidate) for candidate in candidates):
+        return None
+
+    filename = _url_basename(url=media.url) or (
+        _url_basename(url=media.proxy_url) if media.proxy_url else ""
+    )
+    if is_own_message and filename == VOICE_REPLY_FILENAME:
+        return None
+
+    content_type = (
+        media.content_type
+        or guess_type(urlsplit(url=media.url).path)[0]
+        or (guess_type(urlsplit(url=media.proxy_url).path)[0] if media.proxy_url else None)
+        or ("image/png" if media.source in {"thumbnail", "media_gallery"} else "")
+    ).lower()
+    kind: Literal["image", "file"] = "image" if content_type.startswith("image/") else "file"
+
+    # Prefer Discord's proxy URL for images (matching embeds), and the direct CDN URL for
+    # non-image files/videos so raw bytes are downloaded rather than a transcoded preview.
+    ordered_urls = (
+        (media.proxy_url, media.url) if kind == "image" else (media.url, media.proxy_url)
+    )
+    chosen_url = next(
+        (
+            candidate
+            for candidate in ordered_urls
+            if candidate and candidate.startswith(("http://", "https://"))
+        ),
+        None,
+    )
+    if chosen_url is None:
+        return None
+
+    if media.attachment_id is not None:
+        seen_attachment_ids.add(media.attachment_id)
+    seen_urls.update(candidates)
+
+    return AttachmentSource(
+        handle=chosen_url,
+        kind=kind,
+        content_type=content_type,
+        cache_key=media.attachment_id if media.attachment_id is not None else chosen_url,
+        filename=filename or ("image.png" if kind == "image" else "file"),
     )
 
 
@@ -65,6 +124,64 @@ def _snowflake_int(value: object) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return None
+
+
+def _record_attachment_identities(
+    attachment: Attachment, seen_attachment_ids: set[int], seen_urls: set[str]
+) -> None:
+    """Records `attachment`'s snowflake ID and URLs so V2 component media does not duplicate it."""
+    attachment_id = _snowflake_int(value=getattr(attachment, "id", None))
+    if attachment_id is not None:
+        seen_attachment_ids.add(attachment_id)
+    for candidate in (getattr(attachment, "url", None), getattr(attachment, "proxy_url", None)):
+        if isinstance(candidate, str) and candidate:
+            seen_urls.add(candidate)
+
+
+def _embed_sources(
+    embeds: list[Embed], is_own_message: bool, seen_urls: set[str]
+) -> list[AttachmentSource]:
+    """Classifies `embeds`' image and thumbnail URLs while recording them in `seen_urls`."""
+    sources: list[AttachmentSource] = []
+    for embed in embeds:
+        for media in (embed.image, embed.thumbnail):
+            if media and (url := media.proxy_url or media.url):
+                candidates = [c for c in (media.proxy_url, media.url) if c]
+                if is_own_message and any(is_embed_spacer_url(url=c) for c in candidates):
+                    continue
+                seen_urls.update(candidates)
+                sources.append(
+                    AttachmentSource(
+                        handle=url,
+                        kind="image",
+                        content_type=guess_type(url)[0] or "image/png",
+                        cache_key=url,
+                        filename="image.png",
+                    )
+                )
+    return sources
+
+
+def _component_sources(
+    components: "Sequence[Component]",
+    is_own_message: bool,
+    seen_attachment_ids: set[int],
+    seen_urls: set[str],
+) -> list[AttachmentSource]:
+    """Classifies deduplicated Components V2 media sources from `components`."""
+    sources: list[AttachmentSource] = []
+    for component_media in extract_component_media(
+        components=components, exclude_embed_spacer=is_own_message
+    ):
+        source = _resolve_component_media(
+            media=component_media,
+            is_own_message=is_own_message,
+            seen_attachment_ids=seen_attachment_ids,
+            seen_urls=seen_urls,
+        )
+        if source is not None:
+            sources.append(source)
+    return sources
 
 
 def _build_archive_meta(
@@ -200,7 +317,7 @@ class MessageInputBuilder(BaseModel):
 
     @staticmethod
     def snapshot_text(snapshot: MessageSnapshot) -> str:
-        """Returns the rendered text of `snapshot`: its content (minus usage footer) or embed text.
+        """Returns the rendered text of `snapshot`: content (minus usage footer), embed, or V2 text.
 
         Strips the usage footer unconditionally (snapshots carry no `author`).
 
@@ -211,6 +328,8 @@ class MessageInputBuilder(BaseModel):
         text = without_usage_footer(text=snapshot.content)
         if not content_present and snapshot.embeds:
             text = MessageInputBuilder.extract_embed_text(embeds=list(snapshot.embeds))
+        if not content_present and not text and snapshot.components:
+            text = extract_component_text(components=snapshot.components)
         return text
 
     def _forwarded_snapshot_text(self, message: Message) -> str:
@@ -252,6 +371,8 @@ class MessageInputBuilder(BaseModel):
         content = content.strip()
         if not content_present and message.embeds:
             content = self.extract_embed_text(embeds=list(message.embeds))
+        if not content_present and not content and message.components:
+            content = extract_component_text(components=message.components)
         if not content and message.is_system():
             content = message.system_content
         # A forward can also carry the forwarder's own comment, so append rather than replace.
@@ -284,6 +405,7 @@ class MessageInputBuilder(BaseModel):
             attachments=list(message.attachments),
             stickers=list(message.stickers),
             embeds=list(message.embeds),
+            components=list(message.components),
             is_own_message=is_own_message,
             archive_message=archive_message,
             guild_id=guild_id,
@@ -296,6 +418,7 @@ class MessageInputBuilder(BaseModel):
                     attachments=list(snapshot.attachments),
                     stickers=list(snapshot.sticker_items),
                     embeds=list(snapshot.embeds),
+                    components=list(snapshot.components),
                     is_own_message=False,
                     archive_message=archive_message,
                     guild_id=guild_id,
@@ -309,14 +432,20 @@ class MessageInputBuilder(BaseModel):
         attachments: list[Attachment],
         stickers: list[StickerItem],
         embeds: list[Embed],
+        components: "Sequence[Component]",
         is_own_message: bool,
         archive_message: Message | None = None,
         guild_id: int | None = None,
         is_forwarded: bool = False,
     ) -> list[AttachmentSource]:
-        """Classifies one message or snapshot's attachments, stickers, and embeds into sources."""
+        """Classifies one message or snapshot's attachments, stickers, embeds, and V2 media."""
         sources: list[AttachmentSource] = []
+        seen_attachment_ids: set[int] = set()
+        seen_urls: set[str] = set()
         for attachment in attachments:
+            _record_attachment_identities(
+                attachment=attachment, seen_attachment_ids=seen_attachment_ids, seen_urls=seen_urls
+            )
             # Skip the bot's own voice clip (already in transcript) and transparent embed spacer.
             if is_own_message and attachment.filename in {
                 VOICE_REPLY_FILENAME,
@@ -357,24 +486,17 @@ class MessageInputBuilder(BaseModel):
                     filename=resolve_source_filename(source=sticker, url_fallback="image.png"),
                 )
             )
-        for embed in embeds:
-            for media in (embed.image, embed.thumbnail):
-                if media and (url := media.proxy_url or media.url):
-                    if is_own_message and any(
-                        _is_embed_spacer_url(url=candidate)
-                        for candidate in (media.proxy_url, media.url)
-                        if candidate
-                    ):
-                        continue
-                    sources.append(
-                        AttachmentSource(
-                            handle=url,
-                            kind="image",
-                            content_type=guess_type(url)[0] or "image/png",
-                            cache_key=url,
-                            filename="image.png",
-                        )
-                    )
+        sources.extend(
+            _embed_sources(embeds=embeds, is_own_message=is_own_message, seen_urls=seen_urls)
+        )
+        sources.extend(
+            _component_sources(
+                components=components,
+                is_own_message=is_own_message,
+                seen_attachment_ids=seen_attachment_ids,
+                seen_urls=seen_urls,
+            )
+        )
         return sources
 
     def _split_on_modality(
@@ -532,12 +654,16 @@ class MessageInputBuilder(BaseModel):
             for source in self.collect_attachment_sources(
                 message=source_message, guild_id=guild_id
             ):
-                if source.content_type.startswith("video/") and isinstance(
-                    source.handle, Attachment
+                if (
+                    source.kind == "file"
+                    and source.content_type.startswith("video/")
+                    and isinstance(source.handle, (Attachment, str))
                 ):
                     try:
                         return await load_attachment_bytes(
-                            attachment=source.handle, archive_meta=source.archive_meta
+                            attachment=source.handle,
+                            archive_meta=source.archive_meta,
+                            content_type=source.content_type,
                         )
                     except Exception as exc:
                         # Broad: a Discord/transport read failure degrades to trying the next clip.
