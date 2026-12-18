@@ -137,22 +137,31 @@ def _extract_image(interaction: _ResearchInteraction) -> bytes | None:
 
 
 def _to_result(interaction: _ResearchInteraction) -> ResearchResult:
-    """Maps a terminal interaction to a `ResearchResult`, reading absent token counts as zero."""
+    """Maps a terminal interaction to a `ResearchResult`, reading absent token counts as zero.
+
+    Includes Interactions `total_tool_use_tokens` in `input_tokens` and `total_thought_tokens`
+    in `output_tokens` so billed tool-prompt and thinking tokens are not dropped.
+    """
+    usage = interaction.usage
+    if usage is None:
+        input_tokens = 0
+        output_tokens = 0
+        cached_tokens = 0
+    else:
+        input_tokens = int(usage.total_input_tokens or 0) + int(
+            getattr(usage, "total_tool_use_tokens", None) or 0
+        )
+        output_tokens = int(usage.total_output_tokens or 0) + int(
+            getattr(usage, "total_thought_tokens", None) or 0
+        )
+        cached_tokens = int(getattr(usage, "total_cached_tokens", None) or 0)
     return ResearchResult(
         status=str(interaction.status),
         report_text=(interaction.output_text or ""),
         image_bytes=_extract_image(interaction=interaction),
-        input_tokens=(
-            int(interaction.usage.total_input_tokens or 0) if interaction.usage is not None else 0
-        ),
-        output_tokens=(
-            int(interaction.usage.total_output_tokens or 0) if interaction.usage is not None else 0
-        ),
-        cached_tokens=(
-            int(getattr(interaction.usage, "total_cached_tokens", None) or 0)
-            if interaction.usage is not None
-            else 0
-        ),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
     )
 
 

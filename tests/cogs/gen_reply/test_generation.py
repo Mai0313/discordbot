@@ -20,6 +20,7 @@ from discordbot.cogs.gen_reply.generation import (
     VideoGenerator,
     VoiceGenerator,
     PromptGenerator,
+    MediaRenderTelemetry,
     speechify_discord_markup,
 )
 
@@ -583,3 +584,209 @@ async def test_video_generator_render_extracts_interaction_usage_and_cost(
     assert rendered_unpriced.telemetry.input_tokens == 1000
     assert rendered_unpriced.telemetry.output_tokens == 20500
     assert rendered_unpriced.telemetry.cost_usd is None
+
+
+async def test_voice_generator_captures_interaction_usage_and_cost(
+    monkeypatch: pytest.MonkeyPatch, model_price_mirror_isolated: Path
+) -> None:
+    """`VoiceGenerator.generate` records TTS token usage and USD cost, degrading to None cleanly."""
+    monkeypatch.setattr("discordbot.utils.model_pricing._LOADED_TABLE", None)
+    table = {
+        "gemini/gemini-3.8-flash-tts": {
+            "input_cost_per_token": 5e-7,
+            "output_cost_per_audio_token": 9e-6,
+            "output_cost_per_token": 9e-6,
+        }
+    }
+    _write_price_table(path=model_price_mirror_isolated, table=table)
+
+    audio_b64 = base64.b64encode(b"RIFFwav").decode()
+    usage = SimpleNamespace(
+        total_input_tokens=120,
+        total_output_tokens=800,
+        total_cached_tokens=0,
+        output_tokens_by_modality=[SimpleNamespace(modality="audio", tokens=800)],
+    )
+
+    class _Interactions:
+        def __init__(self, current_usage: object | None) -> None:
+            self.current_usage = current_usage
+
+        async def create(self, **kwargs: object) -> SimpleNamespace:
+            del kwargs
+            return SimpleNamespace(
+                output_audio=SimpleNamespace(data=audio_b64, mime_type="audio/wav"),
+                usage=self.current_usage,
+            )
+
+    interactions = _Interactions(current_usage=usage)
+    generator = VoiceGenerator(
+        client=FakeGeminiClient(interactions=interactions), model_name="gemini-3.8-flash-tts"
+    )
+    clip = await generator.generate(text="hello", end_user_id="alice")
+    assert clip.outcome == "ok"
+    assert clip.audio == b"RIFFwav"
+    assert clip.telemetry.input_tokens == 120
+    assert clip.telemetry.output_tokens == 800
+    assert clip.telemetry.cost_usd == pytest.approx(120 * 5e-7 + 800 * 9e-6)
+
+    # Absent usage degrades cleanly to None tokens and None cost.
+    interactions.current_usage = None
+    no_usage_clip = await generator.generate(text="hello", end_user_id="alice")
+    assert no_usage_clip.outcome == "ok"
+    assert no_usage_clip.telemetry == MediaRenderTelemetry()
+
+    # Unlisted model keeps extracted tokens and leaves cost_usd as None.
+    interactions.current_usage = usage
+    unpriced = VoiceGenerator(
+        client=FakeGeminiClient(interactions=interactions), model_name="unlisted-tts"
+    )
+    unpriced_clip = await unpriced.generate(text="hello", end_user_id="alice")
+    assert unpriced_clip.telemetry.input_tokens == 120
+    assert unpriced_clip.telemetry.output_tokens == 800
+    assert unpriced_clip.telemetry.cost_usd is None
+
+
+async def test_music_generator_captures_lyria_flat_cost_and_unpriced_none(
+    monkeypatch: pytest.MonkeyPatch, model_price_mirror_isolated: Path
+) -> None:
+    """`MusicGenerator.generate` records Lyria's flat clip cost and degrades unlisted models to None."""
+    monkeypatch.setattr("discordbot.utils.model_pricing._LOADED_TABLE", None)
+    table = {
+        "gemini/lyria-3.5": {
+            "input_cost_per_token": 0,
+            "output_cost_per_token": 0,
+            "output_cost_per_image": 0.08,
+        }
+    }
+    _write_price_table(path=model_price_mirror_isolated, table=table)
+
+    audio_b64 = base64.b64encode(b"ID3mp3").decode()
+
+    class _Interactions:
+        def __init__(self, current_usage: object | None = None) -> None:
+            self.current_usage = current_usage
+
+        async def create(self, **kwargs: object) -> SimpleNamespace:
+            del kwargs
+            return SimpleNamespace(
+                output_audio=SimpleNamespace(data=audio_b64, mime_type="audio/mp3"),
+                usage=self.current_usage,
+            )
+
+    interactions = _Interactions(current_usage=None)
+    generator = MusicGenerator(
+        client=FakeGeminiClient(interactions=interactions),
+        music_model=ModelSettings(name="lyria-3.5"),
+    )
+    clip = await generator.generate(user_prompt="upbeat synthwave")
+    assert clip is not None
+    assert clip.audio == b"ID3mp3"
+    assert clip.telemetry.input_tokens is None
+    assert clip.telemetry.output_tokens is None
+    assert clip.telemetry.cost_usd == pytest.approx(0.08)
+
+    # Even when usage carries token counts, Lyria's zero token rates defer to its $0.08 clip price.
+    interactions.current_usage = SimpleNamespace(total_input_tokens=40, total_output_tokens=60)
+    clip_with_usage = await generator.generate(user_prompt="upbeat synthwave")
+    assert clip_with_usage is not None
+    assert clip_with_usage.telemetry.input_tokens == 40
+    assert clip_with_usage.telemetry.output_tokens == 60
+    assert clip_with_usage.telemetry.cost_usd == pytest.approx(0.08)
+
+    unpriced = MusicGenerator(
+        client=FakeGeminiClient(interactions=interactions),
+        music_model=ModelSettings(name="unlisted-music"),
+    )
+    unpriced_clip = await unpriced.generate(user_prompt="upbeat synthwave")
+    assert unpriced_clip is not None
+    assert unpriced_clip.telemetry.cost_usd is None
+
+
+async def test_image_and_video_generate_with_telemetry_returns_rendered_media_and_none_on_error(
+    monkeypatch: pytest.MonkeyPatch, model_price_mirror_isolated: Path
+) -> None:
+    """`generate_with_telemetry` preserves `RenderedMedia` on success and returns None on error."""
+    monkeypatch.setattr("discordbot.utils.model_pricing._LOADED_TABLE", None)
+    table = {
+        "gemini/gemini-nano-banana-3": {"output_cost_per_image": 0.04},
+        "gemini/gemini-omni-1.2-flash": {"output_cost_per_video": 0.25},
+    }
+    _write_price_table(path=model_price_mirror_isolated, table=table)
+
+    img_client = FakeClient()
+    img_gen = ImageGenerator(
+        client=img_client, image_model=ModelSettings(name="gemini-nano-banana-3")
+    )
+    rendered_img = await img_gen.generate_with_telemetry(user_prompt="cat", end_user_id="alice")
+    assert rendered_img is not None
+    assert rendered_img.data == _png_bytes()
+    assert rendered_img.telemetry.cost_usd == pytest.approx(0.04)
+
+    async def _fail_image(**kwargs: object) -> SimpleNamespace:
+        del kwargs
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(img_client.images, "generate", _fail_image)
+    assert await img_gen.generate_with_telemetry(user_prompt="cat", end_user_id="alice") is None
+
+    async def _create_video(**kwargs: object) -> SimpleNamespace:
+        del kwargs
+        return SimpleNamespace(
+            status="completed",
+            output_text=None,
+            output_video=SimpleNamespace(uri="https://files.test/v"),
+            usage=None,
+        )
+
+    async def _download(file: object) -> bytes:
+        del file
+        return b"mp4-bytes"
+
+    vid_client = FakeGeminiClient(
+        interactions=SimpleNamespace(create=_create_video),
+        files=SimpleNamespace(download=_download),
+    )
+    vid_gen = VideoGenerator(
+        client=vid_client, video_model=ModelSettings(name="gemini-omni-1.2-flash")
+    )
+    rendered_vid = await vid_gen.generate_with_telemetry(user_prompt="wave")
+    assert rendered_vid is not None
+    assert rendered_vid.data == b"mp4-bytes"
+    assert rendered_vid.telemetry.cost_usd == pytest.approx(0.25)
+
+    async def _fail_video(**kwargs: object) -> SimpleNamespace:
+        del kwargs
+        raise RuntimeError("boom")
+
+    failing_vid_gen = VideoGenerator(
+        client=FakeGeminiClient(interactions=SimpleNamespace(create=_fail_video)),
+        video_model=ModelSettings(name="gemini-omni-1.2-flash"),
+    )
+    assert await failing_vid_gen.generate_with_telemetry(user_prompt="wave") is None
+
+
+def test_media_render_telemetry_combine() -> None:
+    """`MediaRenderTelemetry.combine` sums present fields and preserves None when all items omit a field."""
+    assert MediaRenderTelemetry.combine(items=[]) == MediaRenderTelemetry()
+    assert (
+        MediaRenderTelemetry.combine(items=[MediaRenderTelemetry(), MediaRenderTelemetry()])
+        == MediaRenderTelemetry()
+    )
+    combined = MediaRenderTelemetry.combine(
+        items=[
+            MediaRenderTelemetry(
+                input_tokens=100, output_tokens=500, cached_tokens=20, cost_usd=0.04
+            ),
+            MediaRenderTelemetry(
+                input_tokens=None, output_tokens=None, cached_tokens=None, cost_usd=0.08
+            ),
+            MediaRenderTelemetry(
+                input_tokens=50, output_tokens=200, cached_tokens=None, cost_usd=None
+            ),
+        ]
+    )
+    assert combined.input_tokens == 150
+    assert combined.output_tokens == 700
+    assert combined.cached_tokens == 20
+    assert combined.cost_usd == pytest.approx(0.12)

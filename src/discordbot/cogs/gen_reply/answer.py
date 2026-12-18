@@ -100,6 +100,7 @@ from discordbot.cogs.gen_reply.feedback_store import (
     ReplyRoute,
     ReplyTurnTelemetry,
     record_reply_turn,
+    add_reply_turn_cost,
     update_reply_message_ids,
 )
 from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView
@@ -1210,6 +1211,7 @@ class AnswerTurn(BaseModel):
                 selected_tools=resolved_tools,
             )
         await self._sync_extra_reply_chunk_ids(streamer=streamer)
+        await self._sync_inline_media_cost(streamer=streamer)
         if schedules_offered:
             await self._apply_schedule_markers(streamer=streamer)
         if cooldown_offered:
@@ -1418,6 +1420,26 @@ class AnswerTurn(BaseModel):
                 "Failed to update reply_message_ids after hosted-link follow-up",
                 message_id=self.message.id,
                 reply_message_id=streamer.last_reply.id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+
+    async def _sync_inline_media_cost(self, streamer: ResponseStreamer) -> None:
+        """Adds inline media USD spend onto `reply_turn.cost_usd` after inline media finishes."""
+        inline_cost = streamer.inline_media_telemetry.cost_usd
+        if not self.config.feedback_enabled or streamer.last_reply is None or inline_cost is None:
+            return
+        try:
+            await add_reply_turn_cost(
+                reply_message_id=streamer.last_reply.id, additional_cost_usd=inline_cost
+            )
+        except Exception as exc:
+            # Broad on purpose: best-effort cost sync must not fail a delivered reply.
+            logfire.warn(
+                "Failed to add inline media cost onto reply_turn",
+                message_id=self.message.id,
+                reply_message_id=streamer.last_reply.id,
+                inline_media_cost=inline_cost,
                 error_type=type(exc).__name__,
                 _exc_info=exc,
             )

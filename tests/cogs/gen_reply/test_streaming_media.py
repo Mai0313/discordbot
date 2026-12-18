@@ -31,10 +31,12 @@ from discordbot.cogs.gen_reply.generation import (
     MusicClip,
     VoiceClip,
     VoiceOutcome,
+    RenderedMedia,
     ImageGenerator,
     MusicGenerator,
     VideoGenerator,
     VoiceGenerator,
+    MediaRenderTelemetry,
 )
 from discordbot.cogs.gen_reply.inline_media import (
     IMAGE_FAILURE_NOTICE,
@@ -126,11 +128,15 @@ class _FakeVoiceGenerator:
     """Records generate calls and returns a configurable VoiceClip for streamer voice tests."""
 
     def __init__(
-        self, audio: bytes | None = b"RIFFfake-wav", outcome: VoiceOutcome = "ok"
+        self,
+        audio: bytes | None = b"RIFFfake-wav",
+        outcome: VoiceOutcome = "ok",
+        telemetry: MediaRenderTelemetry | None = None,
     ) -> None:
         """Stores the audio bytes (None to simulate failure) and the reported outcome."""
         self.audio = audio
         self.outcome = outcome
+        self.telemetry = telemetry or MediaRenderTelemetry()
         self.calls: list[dict[str, str]] = []
         self.styles: list[str | None] = []
 
@@ -138,7 +144,7 @@ class _FakeVoiceGenerator:
         """Records the spoken-text request and its style, and returns the preset VoiceClip."""
         self.calls.append({"text": text, "end_user_id": end_user_id})
         self.styles.append(style)
-        return VoiceClip(audio=self.audio, outcome=self.outcome)
+        return VoiceClip(audio=self.audio, outcome=self.outcome, telemetry=self.telemetry)
 
 
 def _voice_marker_events() -> list[SimpleNamespace]:
@@ -553,21 +559,26 @@ async def test_voice_text_strips_discord_markup() -> None:
 
 
 class _FakeImageGenerator:
-    """Records generate calls and returns configurable PNG bytes for streamer image tests."""
+    """Records generate calls and returns configurable RenderedMedia for streamer image tests."""
 
-    def __init__(self, image: bytes | None = b"\x89PNG-fake") -> None:
-        """Stores the PNG bytes (None to simulate a failed render) returned by generate."""
+    def __init__(
+        self, image: bytes | None = b"\x89PNG-fake", telemetry: MediaRenderTelemetry | None = None
+    ) -> None:
+        """Stores the PNG bytes (None to simulate a failed render) and telemetry."""
         self.image = image
+        self.telemetry = telemetry or MediaRenderTelemetry()
         self.calls: list[dict[str, str]] = []
         self.image_bytes_lists: list[list[bytes] | None] = []
 
-    async def generate(
+    async def generate_with_telemetry(
         self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
-    ) -> bytes | None:
+    ) -> RenderedMedia | None:
         """Records the description request (and any edit source bytes) and returns the image."""
         self.calls.append({"user_prompt": user_prompt, "end_user_id": end_user_id})
         self.image_bytes_lists.append(image_bytes_list)
-        return self.image
+        if self.image is None:
+            return None
+        return RenderedMedia(data=self.image, telemetry=self.telemetry)
 
 
 def _image_marker_events() -> list[SimpleNamespace]:
@@ -674,12 +685,17 @@ async def test_image_generation_failure_writes_plain_subtext_without_warning_rea
 async def test_partial_image_success_attaches_image_and_writes_failure_subtext() -> None:
     """When one inline image succeeds and another fails, the attachment stays and -# notice lands."""
     message = FakeMessage()
-    outcomes: list[bytes | None] = [b"\x89PNG-ok", None]
+    outcomes: list[RenderedMedia | None] = [
+        RenderedMedia(
+            data=b"\x89PNG-ok", telemetry=MediaRenderTelemetry(input_tokens=50, cost_usd=0.04)
+        ),
+        None,
+    ]
 
     class _PartialImageGenerator:
-        async def generate(
+        async def generate_with_telemetry(
             self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
-        ) -> bytes | None:
+        ) -> RenderedMedia | None:
             del user_prompt, end_user_id, image_bytes_list
             return outcomes.pop(0)
 
@@ -796,10 +812,19 @@ class _FakeMusicGenerator:
     """Records generate calls and returns a configurable MusicClip (or None) for streamer tests."""
 
     def __init__(
-        self, audio: bytes | None = b"ID3-fake-mp3", mime_type: str = "audio/mp3"
+        self,
+        audio: bytes | None = b"ID3-fake-mp3",
+        mime_type: str = "audio/mp3",
+        telemetry: MediaRenderTelemetry | None = None,
     ) -> None:
         """Stores the clip (None audio simulates a failed render) returned by generate."""
-        self.clip = MusicClip(audio=audio, mime_type=mime_type) if audio is not None else None
+        self.clip = (
+            MusicClip(
+                audio=audio, mime_type=mime_type, telemetry=telemetry or MediaRenderTelemetry()
+            )
+            if audio is not None
+            else None
+        )
         self.calls: list[str] = []
 
     async def generate(self, user_prompt: str) -> MusicClip | None:
@@ -877,21 +902,28 @@ async def test_music_generation_failure_writes_plain_subtext() -> None:
 
 
 class _FakeVideoGenerator:
-    """Records generate calls and returns configurable MP4 bytes (or None) for streamer tests."""
+    """Records generate calls and returns configurable RenderedMedia (or None) for streamer tests."""
 
-    def __init__(self, video: bytes | None = b"\x00\x00\x00\x18ftypmp4") -> None:
-        """Stores the MP4 bytes (None simulates a failed render) returned by generate."""
+    def __init__(
+        self,
+        video: bytes | None = b"\x00\x00\x00\x18ftypmp4",
+        telemetry: MediaRenderTelemetry | None = None,
+    ) -> None:
+        """Stores the MP4 bytes (None simulates a failed render) and telemetry."""
         self.video = video
+        self.telemetry = telemetry or MediaRenderTelemetry()
         self.calls: list[str] = []
         self.reference_sources: list[list[tuple[bytes, str]] | None] = []
 
-    async def generate(
+    async def generate_with_telemetry(
         self, user_prompt: str, reference_image_sources: list[tuple[bytes, str]] | None = None
-    ) -> bytes | None:
+    ) -> RenderedMedia | None:
         """Records the description request (and any reference source images) and returns the clip."""
         self.calls.append(user_prompt)
         self.reference_sources.append(reference_image_sources)
-        return self.video
+        if self.video is None:
+            return None
+        return RenderedMedia(data=self.video, telemetry=self.telemetry)
 
 
 def _video_marker_events() -> list[SimpleNamespace]:
@@ -1314,3 +1346,83 @@ async def test_cooldown_note_sits_between_schedule_and_memory_notes_and_is_strip
     assert content.index("-# ⏰ 已建立排程 #1") < content.index("-# 🧊 已套用 AI 冷靜 10 分")
     assert content.index("-# 🧊 已套用 AI 冷靜 10 分") < content.index("-# ✏️ 記下了 喜歡黑貓")
     assert "🧊" not in streamer.final_answer_text()
+
+
+async def test_inline_media_accumulates_telemetry_across_multi_image_video_music_and_voice() -> (
+    None
+):
+    """Inline media telemetry sums tokens and USD cost across multi-image, video, music, and voice."""
+    message = FakeMessage()
+    image_gen = _FakeImageGenerator(
+        telemetry=MediaRenderTelemetry(
+            input_tokens=100, output_tokens=1000, cached_tokens=10, cost_usd=0.04
+        )
+    )
+    video_gen = _FakeVideoGenerator(
+        telemetry=MediaRenderTelemetry(
+            input_tokens=300, output_tokens=5000, cached_tokens=50, cost_usd=0.25
+        )
+    )
+    music_gen = _FakeMusicGenerator(
+        telemetry=MediaRenderTelemetry(
+            input_tokens=None, output_tokens=None, cached_tokens=None, cost_usd=0.08
+        )
+    )
+    voice_gen = _FakeVoiceGenerator(
+        telemetry=MediaRenderTelemetry(
+            input_tokens=40, output_tokens=600, cached_tokens=0, cost_usd=0.0054
+        )
+    )
+    streamer = _streamer(
+        message=message,
+        image_generator=cast("ImageGenerator", image_gen),
+        video_generator=cast("VideoGenerator", video_gen),
+        music_generator=cast("MusicGenerator", music_gen),
+        voice_generator=cast("VoiceGenerator", voice_gen),
+    )
+
+    events = [
+        _text_event(delta="<generate-voice>嗨</generate-voice>"),
+        _text_event(delta="<generate-image>first cat</generate-image>"),
+        _text_event(delta="<generate-image>second dog</generate-image>"),
+        _text_event(delta="<generate-music>lofi beat</generate-music>"),
+        _text_event(delta="<generate-video>sunset waves</generate-video>"),
+        _completed_event(input_tokens=10, output_tokens=20),
+    ]
+    await _stream(streamer=streamer, responses=_stream_events_from(events=events))
+
+    assert streamer.inline_media_telemetry.input_tokens == 100 + 100 + 300 + 40
+    assert streamer.inline_media_telemetry.output_tokens == 1000 + 1000 + 5000 + 600
+    assert streamer.inline_media_telemetry.cached_tokens == 10 + 10 + 50 + 0
+    assert streamer.inline_media_telemetry.cost_usd == pytest.approx(
+        0.04 + 0.04 + 0.25 + 0.08 + 0.0054
+    )
+
+
+async def test_inline_media_retains_incurred_cost_when_attach_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Incurred generation cost stays recorded on the streamer even when Discord file attach fails."""
+    message = FakeMessage()
+    reply = FakeReply()
+    original_edit = reply.edit
+
+    async def reject_files_only(**kwargs: Any) -> None:  # noqa: ANN401 -- FakeReply.edit kwargs
+        if kwargs.get("files"):
+            raise RuntimeError("discord attach 500")
+        await original_edit(**kwargs)
+
+    monkeypatch.setattr(reply, "edit", reject_files_only)
+    generator = _FakeImageGenerator(
+        telemetry=MediaRenderTelemetry(input_tokens=100, output_tokens=1000, cost_usd=0.04)
+    )
+    streamer = _streamer(
+        message=message,
+        reply=as_message(fake=reply),
+        image_generator=cast("ImageGenerator", generator),
+    )
+
+    await _stream(streamer=streamer, responses=_stream_events_from(events=_image_marker_events()))
+
+    assert streamer.inline_media_telemetry.cost_usd == pytest.approx(0.04)
+    assert streamer.inline_media_telemetry.input_tokens == 100

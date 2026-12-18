@@ -1264,6 +1264,61 @@ async def test_completed_research_persists_token_and_cost_usage_in_reply_db(
     assert row.cost_usd == pytest.approx(1234 * 1e-6 + 567 * 2e-6)
 
 
+async def test_completed_research_leaves_cost_none_for_unpriced_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing price entry (e.g. antigravity-preview-09-2026) keeps tokens and stores cost_usd=None."""
+    cog = _running_cog(monkeypatch=monkeypatch, client=_settling_client(status="completed"))
+    monkeypatch.setattr("discordbot.utils.model_pricing.load_model_info", dict)
+    await _launch_run(cog=cog, thread=_RunThread())
+
+    async with rdb.open_session() as session:
+        unpriced_row = await session.get(entity=rdb.ResearchSessionRow, ident=_THREAD_ID)
+    assert unpriced_row is not None
+    assert unpriced_row.phase == "done"
+    assert unpriced_row.input_tokens == 1234
+    assert unpriced_row.output_tokens == 567
+    assert unpriced_row.cost_usd is None
+
+
+async def test_headless_resumed_research_persists_usage_and_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Headless resumed completion (thread unreachable) still records usage and priced cost_usd."""
+
+    async def _always_fail_fetch(channel_id: int) -> MagicMock:
+        del channel_id
+        raise make_server_error()
+
+    cog = _running_cog(
+        monkeypatch=monkeypatch, client=_settling_client(status="completed"), thread=None
+    )
+    cog.bot = as_bot(
+        fake=SimpleNamespace(
+            user=_ThreadBot.user,
+            get_channel=lambda channel_id: None,
+            fetch_channel=_always_fail_fetch,
+        )
+    )
+    agent_name = cog.runtime_models.antigravity_model.name
+    rates = {
+        agent_name: ModelPriceEntry(
+            input_cost_per_token=1e-6, output_cost_per_token=2e-6, cache_read_input_token_cost=1e-7
+        )
+    }
+    monkeypatch.setattr("discordbot.utils.model_pricing.load_model_info", lambda: rates)
+
+    await _resume_run(cog=cog)
+
+    async with rdb.open_session() as session:
+        headless_row = await session.get(entity=rdb.ResearchSessionRow, ident=_THREAD_ID)
+    assert headless_row is not None
+    assert headless_row.phase == "done"
+    assert headless_row.input_tokens == 1234
+    assert headless_row.output_tokens == 567
+    assert headless_row.cost_usd == pytest.approx(1234 * 1e-6 + 567 * 2e-6)
+
+
 async def test_deep_research_blocks_banned_user_before_defer_with_public_then_ephemeral_anti_flood(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

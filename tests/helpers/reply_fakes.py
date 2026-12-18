@@ -36,6 +36,7 @@ from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
 from discordbot.cogs.gen_reply.streaming import ResponseStreamer
+from discordbot.cogs.gen_reply.generation import MediaRenderTelemetry
 from discordbot.cogs.gen_reply.media_reply import MediaReplyRoutes
 from discordbot.cogs.gen_reply.attachment.base import AttachmentSource
 from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
@@ -666,6 +667,7 @@ def _install_streamer(
         content_started = False
         model_name = ""
         last_reply: object | None = None
+        inline_media_telemetry = MediaRenderTelemetry()
 
         def __init__(self, **kwargs: object) -> None:
             """Records the constructor kwargs and seeds the marker notes."""

@@ -18,6 +18,7 @@ from discordbot.cogs.gen_reply.feedback_store import (
     open_session,
     load_reply_turn,
     record_reply_turn,
+    add_reply_turn_cost,
     clear_feedback_vote,
     set_feedback_reason,
     record_reply_failure,
@@ -923,3 +924,42 @@ async def test_feedback_store_writes_upsert_reply_user_and_skip_missing_turn() -
         "Regen Global",
         "https://cdn.test/405.png",
     )
+
+
+async def test_add_reply_turn_cost_adds_atomically_and_handles_null_and_missing() -> None:
+    """`add_reply_turn_cost` adds onto float, initializes NULL, ignores missing rows, and rejects negative."""
+    await record_reply_turn(
+        reply_message_id=9501,
+        source_message_id=8501,
+        guild_id=500,
+        channel_id=600,
+        author_id=100,
+        surface="gateway",
+        route="QA",
+        model="gemini-4-neon",
+        effort="medium",
+        backend="responses",
+        question="draw a cat",
+        answer="here",
+        telemetry=ReplyTurnTelemetry(cost_usd=0.015),
+    )
+    await add_reply_turn_cost(reply_message_id=9501, additional_cost_usd=0.04)
+    await add_reply_turn_cost(reply_message_id=9501, additional_cost_usd=0.08)
+    row = await load_reply_turn(reply_message_id=9501)
+    assert row is not None
+    assert row.cost_usd == pytest.approx(0.015 + 0.04 + 0.08)
+
+    # Unpriced QA row (`cost_usd=None`) still captures incurred inline media spend.
+    await _seed_turn(reply_message_id=9502)
+    before = await load_reply_turn(reply_message_id=9502)
+    assert before is not None
+    assert before.cost_usd is None
+    await add_reply_turn_cost(reply_message_id=9502, additional_cost_usd=0.08)
+    after = await load_reply_turn(reply_message_id=9502)
+    assert after is not None
+    assert after.cost_usd == pytest.approx(0.08)
+
+    # Missing row is a clean no-op; negative cost raises ValueError.
+    await add_reply_turn_cost(reply_message_id=999998, additional_cost_usd=0.05)
+    with pytest.raises(ValueError, match="non-negative"):
+        await add_reply_turn_cost(reply_message_id=9501, additional_cost_usd=-0.01)

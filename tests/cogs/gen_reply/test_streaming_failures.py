@@ -26,6 +26,7 @@ from discordbot.cogs.gen_reply.streaming import (
     IncompleteAnswerError,
     stream_answer,
 )
+from discordbot.cogs.gen_reply.generation import MediaRenderTelemetry
 from discordbot.cogs.gen_reply.status_marks import ANSWER_EMOJI
 
 from tests.helpers.casting import as_message, make_not_found
@@ -872,6 +873,7 @@ def test_reset_for_retry_clears_per_attempt_state_and_keeps_reply_surface() -> N
     streamer.cached_tokens = 3
     streamer.cache_write_tokens = 4
     streamer.cost_usd = 0.05
+    streamer.inline_media_telemetry = MediaRenderTelemetry(input_tokens=10, cost_usd=0.04)
     streamer.first_reasoning_seconds = 1.2
     streamer.first_token_seconds = 2.3
     streamer._answer_seconds = 3.4
@@ -891,6 +893,7 @@ def test_reset_for_retry_clears_per_attempt_state_and_keeps_reply_surface() -> N
         streamer.cache_write_tokens,
     ) == (0, 0, 0, 0)
     assert streamer.cost_usd is None
+    assert streamer.inline_media_telemetry == MediaRenderTelemetry()
     assert streamer.first_reasoning_seconds is None
     assert streamer.first_token_seconds is None
     assert streamer.answer_seconds == 0.0
