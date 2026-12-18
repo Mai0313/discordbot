@@ -39,32 +39,35 @@ from discordbot.services.platforms.threads import (
     ThreadsConversation,
 )
 
-# Off the greyscale chain gradient (`0x40`-`0xC0`) so quoted posts read as out-of-chain.
+# Off the greyscale chain gradient (`0x40`-`0xC0`) so the quoted post's images read as out-of-chain.
 _QUOTED_POST_COLOR = Color.blurple()
 
-# Appended to the target embed; tombstones lack username/shortcode and deletion-vs-privacy info.
-_QUOTED_UNAVAILABLE_HINT = "\n\n🔗 *引用的貼文目前無法瀏覽(可能已刪除或改為私人)*"
+# Stands in for the quote block; tombstones lack username/shortcode and deletion-vs-privacy info.
+_QUOTED_UNAVAILABLE_LINE = "> 🔗 *引用的貼文目前無法瀏覽(可能已刪除或改為私人)*"
 
 # UTF-16 budget reserved for remainder footer notes appended after slot allocation.
 _REMAINDER_RESERVE = 64
 
 
 def _allocate_embed_slots(
-    posts: list[ThreadsOutput], priority: list[int], reserved: list[int]
+    image_counts: list[int], priority: list[int], text_posts: list[int]
 ) -> list[int]:
-    """Allocates Discord's ten embed slots in relevance order."""
-    slots = [0] * len(posts)
-    budget = DISCORD_EMBED_COUNT_LIMIT
-    for index in reserved:
-        slots[index] = 1
-        budget -= 1
+    """Allocates Discord's ten embed slots in relevance order.
+
+    `priority[0]` (the target) always keeps its card; images then go out in `priority` order, and
+    each of `text_posts` still without a slot gets its card. An index outside `text_posts` is an
+    image-only gallery, which needs no slot for text.
+    """
+    slots = [0] * len(image_counts)
+    slots[priority[0]] = 1
+    budget = DISCORD_EMBED_COUNT_LIMIT - 1
 
     for index in priority:
-        take = min(max(len(posts[index].image_urls) - slots[index], 0), budget)
+        take = min(max(image_counts[index] - slots[index], 0), budget)
         slots[index] += take
         budget -= take
 
-    for index in priority:
+    for index in text_posts:
         if budget <= 0:
             break
         if slots[index] == 0:
@@ -200,10 +203,36 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
         return Color.from_rgb(r=shade, g=shade, b=shade)
 
     @staticmethod
-    def _build_post_embed(output: ThreadsOutput, color: Color) -> Embed:
-        """Builds an embed for a single Threads post."""
+    def _quote_block(output: ThreadsOutput, quoted_images_shown: int) -> str:
+        """Returns the blockquote standing for the post `output` quotes, or "" when it quotes none.
+
+        Every line carries its own `> `: Discord's `>>>` would swallow the quoting post's text too.
+        Quoted images are linked from the block only when no embed of the card shows them.
+        """
+        quoted = output.quoted
+        if quoted is None:
+            return _QUOTED_UNAVAILABLE_LINE if output.quoted_unavailable else ""
+        lines: list[str] = []
+        if quoted.url:
+            lines.append(f"[@{quoted.author_name}]({quoted.url})")
+        elif quoted.author_name:
+            lines.append(f"@{quoted.author_name}")
+        lines.extend(quoted.text.splitlines())
+        if quoted.url and quoted.image_urls and quoted_images_shown == 0:
+            lines.append(f"🖼️ [{len(quoted.image_urls)} 張圖片]({quoted.url})")
+        # Quoted videos are never downloaded, so they are linked.
+        if quoted.url and quoted.video_urls:
+            lines.append(VIDEO_HINT.strip().format(url=quoted.url))
+        return "\n".join(f"> {line}" for line in lines)
+
+    def _build_post_embed(
+        self, output: ThreadsOutput, color: Color, quoted_images_shown: int
+    ) -> Embed:
+        """Builds an embed for a single Threads post, the post it quotes shown above its text."""
+        quote = self._quote_block(output=output, quoted_images_shown=quoted_images_shown)
+        description = "\n\n".join(part for part in (quote, output.text) if part)
         embed = Embed(
-            description=output.text, url=output.url, color=color, timestamp=output.taken_at
+            description=description, url=output.url, color=color, timestamp=output.taken_at
         )
         if output.author_name:
             embed.set_author(
@@ -218,41 +247,42 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
         color: Color,
         image_count: int,
         is_target: bool,
-        is_quoted: bool = False,
+        quoted_images_shown: int = 0,
     ) -> list[Embed]:
-        """Builds the main embed plus gallery embeds for one post, showing `image_count` images."""
-        main_embed = self._build_post_embed(output=output, color=color)
-        # Label quoted posts explicitly since they sit outside the thread gradient.
-        if is_quoted:
-            main_embed.description = f"🔗 **被引用的貼文**\n\n{main_embed.description or ''}"
+        """Builds the main embed plus gallery embeds for one post, showing `image_count` images.
+
+        `quoted_images_shown` of the quoted post's images ride after the post's own gallery, as
+        image-only embeds under the quoted post's URL.
+        """
+        main_embed = self._build_post_embed(
+            output=output, color=color, quoted_images_shown=quoted_images_shown
+        )
         embeds = with_gallery(card=main_embed, images=output.image_urls[:image_count])
-        # Ancestor/quoted videos are not downloaded; add a link hint so embeds stay non-empty.
+        # Ancestor videos are not downloaded; add a link hint so embeds stay non-empty.
         if not is_target and output.video_urls and output.url:
             hint = VIDEO_HINT.format(url=output.url)
             main_embed.description = (main_embed.description or "") + hint
-        # Only the target's quote is rendered, so only the target reports an unavailable quote.
-        if is_target and output.quoted_unavailable:
-            main_embed.description = (main_embed.description or "") + _QUOTED_UNAVAILABLE_HINT
+        if output.quoted is not None and quoted_images_shown > 0:
+            gallery = Embed(url=output.quoted.url, color=_QUOTED_POST_COLOR)
+            embeds.extend(
+                with_gallery(card=gallery, images=output.quoted.image_urls[:quoted_images_shown])
+            )
         return embeds
 
     def _select_posts_within_text_limit(
-        self, posts: list[ThreadsOutput], priority: list[int], chain_depth: int, quoted_index: int
+        self, posts: list[ThreadsOutput], priority: list[int]
     ) -> set[int]:
         """Selects complete posts within the message text budget; always keeps the target."""
         selected: set[int] = set()
         text_budget = DISCORD_EMBED_TOTAL_LIMIT - _REMAINDER_RESERVE
+        chain_depth = len(posts)
         for index in priority:
-            is_quoted = index == quoted_index
+            # Measured with no quoted image shown, the longest the quote block gets.
             main_embed = self._build_post_embeds(
                 output=posts[index],
-                color=(
-                    _QUOTED_POST_COLOR
-                    if is_quoted
-                    else self._gradient_color(index=index, total=chain_depth)
-                ),
+                color=self._gradient_color(index=index, total=chain_depth),
                 image_count=0,
                 is_target=index == chain_depth - 1,
-                is_quoted=is_quoted,
             )[0]
             length = embed_text_length(embed=main_embed)
             if index != chain_depth - 1 and length > text_budget:
@@ -263,57 +293,52 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
 
     def _build_embeds(self, results: list[ThreadsOutput]) -> list[Embed]:
         """Builds at most ten embeds for the ordered reply chain `[root, ..., direct_parent, target]`."""
-        # Keep at most 10 newest posts; prioritize target, quoted post, then nearest ancestors.
+        # Keep at most 10 newest posts; prioritize target, its quoted images, then nearest ancestors.
         trimmed = 0
         if len(results) > DISCORD_EMBED_COUNT_LIMIT:
             trimmed = len(results) - DISCORD_EMBED_COUNT_LIMIT
             results = results[-DISCORD_EMBED_COUNT_LIMIT:]
         chain_depth = len(results)
-        # Allocated alongside the chain, emitted after it.
-        quoted = results[-1].quoted if results else None
-        posts = [*results, *([quoted] if quoted is not None else [])]
-        quoted_index = chain_depth if quoted is not None else -1
+        target_index = chain_depth - 1
 
-        # Allocation order (target, quoted, nearest ancestors) differs from emission order.
-        priority = [chain_depth - 1, quoted_index, *reversed(range(chain_depth - 1))]
-        priority = [index for index in priority if index >= 0]
+        # Allocation order (target, nearest ancestors) differs from emission order (root first).
+        priority = [target_index, *reversed(range(target_index))]
+        selected = self._select_posts_within_text_limit(posts=results, priority=priority)
+        text_posts = [index for index in priority if index in selected]
 
-        selected = self._select_posts_within_text_limit(
-            posts=posts, priority=priority, chain_depth=chain_depth, quoted_index=quoted_index
+        # The target's quoted images get an image-only gallery, allocated after the target's own.
+        quoted = results[-1].quoted
+        quoted_index = chain_depth
+        image_counts = [len(output.image_urls) for output in results]
+        image_counts.append(len(quoted.image_urls) if quoted is not None else 0)
+        slots = _allocate_embed_slots(
+            image_counts=image_counts,
+            priority=[target_index, quoted_index, *text_posts[1:]],
+            text_posts=text_posts,
         )
-        priority = [index for index in priority if index in selected]
-
-        # Reserve one slot each for target and quoted post before gallery images.
-        reserved = [index for index in (chain_depth - 1, quoted_index) if index in selected]
-        slots = _allocate_embed_slots(posts=posts, priority=priority, reserved=reserved)
 
         embeds: list[Embed] = []
-        target_index = chain_depth - 1
         target_embed: Embed | None = None
-        for index, output in enumerate(posts):
+        for index, output in enumerate(results):
             if slots[index] == 0:
                 continue
-            is_quoted = index == quoted_index
+            is_target = index == target_index
             built = self._build_post_embeds(
                 output=output,
-                color=(
-                    _QUOTED_POST_COLOR
-                    if is_quoted
-                    else self._gradient_color(index=index, total=chain_depth)
-                ),
+                color=self._gradient_color(index=index, total=chain_depth),
                 image_count=min(slots[index], len(output.image_urls)),
-                is_target=index == target_index,
-                is_quoted=is_quoted,
+                is_target=is_target,
+                quoted_images_shown=slots[quoted_index] if is_target else 0,
             )
-            if index == target_index:
+            if is_target:
                 target_embed = built[0]
             embeds.extend(built)
 
         # Count only omitted posts and omitted target images (ancestor images are best-effort).
         if target_embed is not None:
             notes = _remainder_notes(
-                omitted_posts=trimmed + sum(1 for slot in slots if slot == 0),
-                omitted_images=len(posts[target_index].image_urls) - slots[target_index],
+                omitted_posts=trimmed + sum(1 for slot in slots[:chain_depth] if slot == 0),
+                omitted_images=len(results[target_index].image_urls) - slots[target_index],
             )
             if notes:
                 carried = [part for part in (target_embed.footer.text, *notes) if part]

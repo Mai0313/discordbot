@@ -201,7 +201,7 @@ async def test_threads_cog_trims_long_chain_to_the_message_wide_embed_limit() ->
 
 
 async def test_threads_cog_keeps_the_target_quote_and_nearest_ancestor() -> None:
-    """The quoted post remains second in priority while a farther ancestor is dropped."""
+    """The quote shares the target's card, so it costs the farthest ancestor, not the nearest."""
     cog = _cog()
     root = _thread_output(text="root-" + "r" * 1095, author_name="root")
     parent = _thread_output(text="parent-" + "p" * 1093, author_name="parent")
@@ -215,29 +215,25 @@ async def test_threads_cog_keeps_the_target_quote_and_nearest_ancestor() -> None
     embeds = cog._build_embeds(results=[root, parent, target])
 
     assert sum(embed_text_length(embed=embed) for embed in embeds) <= 6000
-    assert [embed.author.name for embed in embeds if embed.author] == [
-        "parent",
-        "target",
-        "quoted",
-    ]
-    assert sum(1 for embed in embeds if embed.image) == 2
+    assert [embed.author.name for embed in embeds if embed.author] == ["parent", "target"]
+    assert "quoted-" in cast("str", embeds[1].description)
+    assert [embed.image.url for embed in embeds[2:]] == target.quoted.image_urls
 
 
 async def test_threads_cog_drops_an_over_budget_post_with_its_gallery() -> None:
-    """A quote that cannot fit does not leave its image-only embeds detached from their text."""
+    """An ancestor that cannot fit does not leave its image-only embeds detached from their text."""
     cog = _cog()
-    parent = _thread_output(text="nearby context", author_name="parent")
-    target = _thread_output(text="t" * 3500, author_name="target")
-    target.quoted = _thread_output(
-        text="q" * 3000,
-        author_name="quoted",
-        image_urls=[f"https://example.test/quoted-{index}.png" for index in range(4)],
+    root = _thread_output(
+        text="r" * 3000,
+        author_name="root",
+        image_urls=[f"https://example.test/root-{index}.png" for index in range(4)],
     )
+    target = _thread_output(text="t" * 3500, author_name="target")
 
-    embeds = cog._build_embeds(results=[parent, target])
+    embeds = cog._build_embeds(results=[root, target])
 
     assert sum(embed_text_length(embed=embed) for embed in embeds) <= 6000
-    assert [embed.author.name for embed in embeds if embed.author] == ["parent", "target"]
+    assert [embed.author.name for embed in embeds if embed.author] == ["target"]
     assert all(not embed.image for embed in embeds)
     (note,) = parse_threads._remainder_notes(omitted_posts=1, omitted_images=0)
     assert note in cast("str", embeds[-1].footer.text)
@@ -324,10 +320,13 @@ async def test_threads_cog_logs_a_failed_step_with_its_own_cause(
 
 
 async def test_threads_cog_shows_the_post_a_quote_post_quotes() -> None:
-    """The quoted post is the subject of a quote post, so it earns its own marked embed."""
+    """The quoted post is a blockquote above the quote post's own words, as Threads shows them.
+
+    Each line is quoted on its own: `>>>` would swallow the quoting post's text as well.
+    """
     cog = _cog()
     quoted = _thread_output(
-        text="the original argument",
+        text="the original\nargument",
         author_name="bob",
         video_urls=["https://example.test/quoted.mp4"],
     )
@@ -336,18 +335,15 @@ async def test_threads_cog_shows_the_post_a_quote_post_quotes() -> None:
 
     embeds = cog._build_embeds(results=[target])
 
-    assert len(embeds) == 2
-    # The target owns the message, so it stays first and the quoted post hangs off the end.
-    assert embeds[0].description == "這根本是胡說"
-    quoted_embed = embeds[1]
-    assert quoted_embed.author.name == "bob"
-    assert quoted_embed.description is not None
-    # Something says what the embed is before the quoted post's own words begin.
-    assert quoted_embed.description.index("the original argument") > 0
-    # Its clip is never downloaded, so it is linked instead of showing as an empty embed.
-    assert VIDEO_HINT.format(url=quoted.url) in quoted_embed.description
-    # Off the greyscale chain gradient on purpose: it is not a layer of the thread.
-    assert quoted_embed.colour == parse_threads._QUOTED_POST_COLOR
+    assert len(embeds) == 1
+    assert embeds[0].description == (
+        f"> [@bob]({quoted.url})\n"
+        "> the original\n"
+        "> argument\n"
+        # Its clip is never downloaded, so it is linked from inside the quote.
+        f"> {VIDEO_HINT.strip().format(url=quoted.url)}\n\n"
+        "這根本是胡說"
+    )
 
 
 async def test_threads_cog_keeps_the_commentary_beside_a_quoted_gallery() -> None:
@@ -368,14 +364,34 @@ async def test_threads_cog_keeps_the_commentary_beside_a_quoted_gallery() -> Non
     embeds = cog._build_embeds(results=[target])
 
     assert len(embeds) == 10
-    assert embeds[0].description == "一句話評論"
-    assert embeds[1].author.name == "bob"
+    assert embeds[0].description == f"> [@bob]({quoted.url})\n> the subject\n\n一句話評論"
+    # The quoted images follow under the quoted post's URL, off the chain's greyscale.
+    assert embeds[1].colour == parse_threads._QUOTED_POST_COLOR
+    assert [embed.url for embed in embeds[1:]] == [quoted.url] * 9
     # Nine of the quoted post's ten images fit; the tenth loses to the commentary, not the reverse.
-    assert sum(1 for embed in embeds if embed.image) == 9
+    assert [embed.image.url for embed in embeds[1:]] == quoted.image_urls[:9]
+
+
+async def test_threads_cog_links_the_quoted_images_the_target_left_no_room_for() -> None:
+    """A target whose own carousel fills the card still says its quote had images, and where."""
+    cog = _cog()
+    quoted = _thread_output(
+        text="the subject", author_name="bob", image_urls=["https://example.test/q.png"]
+    )
+    target = _thread_output(
+        text="ten of mine", image_urls=[f"https://example.test/{index}.png" for index in range(10)]
+    )
+    target.quoted = quoted
+
+    embeds = cog._build_embeds(results=[target])
+
+    assert len(embeds) == 10
+    assert all(embed.url == target.url for embed in embeds)
+    assert f"> 🖼️ [1 張圖片]({quoted.url})" in cast("str", embeds[0].description)
 
 
 async def test_threads_cog_notes_a_quoted_post_that_is_gone() -> None:
-    """A gone quoted post has nothing to show, so it rides on the target instead of an embed."""
+    """A gone quoted post has nothing to show, so a quote line says so where it would have been."""
     cog = _cog()
     target = _thread_output(text="回應一下")
     target.quoted_unavailable = True
@@ -383,17 +399,11 @@ async def test_threads_cog_notes_a_quoted_post_that_is_gone() -> None:
     embeds = cog._build_embeds(results=[target])
 
     assert len(embeds) == 1
-    assert embeds[0].description is not None
-    assert embeds[0].description.endswith(parse_threads._QUOTED_UNAVAILABLE_HINT)
+    assert embeds[0].description == f"{parse_threads._QUOTED_UNAVAILABLE_LINE}\n\n回應一下"
 
 
-async def test_threads_cog_reserves_the_quoted_posts_slot_against_an_ancestors_gallery() -> None:
-    """The quoted post's reservation only bites when something else wants the last slot.
-
-    A text-only target quoting a text-only post leaves the whole budget to an image-heavy
-    ancestor, so without the reservation the ancestor's tenth image takes the slot and the quoted
-    post disappears from a message that is supposed to be about it.
-    """
+async def test_threads_cog_gives_the_targets_quoted_images_before_an_ancestors() -> None:
+    """The quoted gallery is about the linked post, so an ancestor's carousel yields to it."""
     cog = _cog()
     ancestor = _thread_output(
         text="ancestor",
@@ -401,41 +411,59 @@ async def test_threads_cog_reserves_the_quoted_posts_slot_against_an_ancestors_g
         image_urls=[f"https://example.test/{index}.png" for index in range(10)],
     )
     target = _thread_output(text="commentary")
-    target.quoted = _thread_output(text="the post being argued with", author_name="bob")
+    target.quoted = _thread_output(
+        text="the post being argued with",
+        author_name="bob",
+        image_urls=[f"https://example.test/bob-{index}.png" for index in range(3)],
+    )
 
     embeds = cog._build_embeds(results=[ancestor, target])
 
     assert len(embeds) == 10
-    assert "bob" in [embed.author.name for embed in embeds if embed.author]
-    assert "commentary" in [embed.description for embed in embeds]
-    # The ancestor gives up two of its ten images, not the target or the quoted post.
-    assert sum(1 for embed in embeds if embed.image) == 8
+    assert sum(1 for embed in embeds if embed.url == ancestor.url and embed.image) == 6
+    assert sum(1 for embed in embeds if embed.url == target.quoted.url) == 3
 
 
-async def test_threads_cog_says_nothing_about_an_ancestors_quote() -> None:
-    """The expansion shows the target's quote only, so an ancestor's must not be half-announced.
+async def test_threads_cog_quotes_inside_an_ancestor_too() -> None:
+    """An ancestor's quote is a blockquote in its own card, its images one link rather than embeds.
 
-    `_build_output` fills `quoted_unavailable` on every parsed post, so an ungated hint told the
-    reader about an ancestor's quote in exactly the case where there was nothing to show, while an
-    ancestor quoting a live post said nothing at all.
+    Without it, an ancestor that is a quote post reads as an answer to nothing.
     """
     cog = _cog()
-    root = _thread_output(text="root commentary", author_name="root")
-    root.quoted_unavailable = True
+    quoted = _thread_output(
+        text="Hatred is a core value of fandom.",
+        author_name="bob",
+        image_urls=[f"https://example.test/{index}.png" for index in range(3)],
+        video_urls=["https://example.test/quoted.mp4"],
+    )
+    root = _thread_output(text="Bro go start a family", author_name="root", quoted=quoted)
+    parent = _thread_output(text="parent commentary", author_name="parent")
+    parent.quoted_unavailable = True
 
-    embeds = cog._build_embeds(results=[root, _thread_output(text="target")])
+    embeds = cog._build_embeds(results=[root, parent, _thread_output(text="target")])
 
-    assert embeds[0].description == "root commentary"
-    assert all(
-        parse_threads._QUOTED_UNAVAILABLE_HINT not in (embed.description or "") for embed in embeds
+    assert len(embeds) == 3
+    assert embeds[0].description == (
+        f"> [@bob]({quoted.url})\n"
+        "> Hatred is a core value of fandom.\n"
+        f"> 🖼️ [3 張圖片]({quoted.url})\n"
+        f"> {VIDEO_HINT.strip().format(url=quoted.url)}\n\n"
+        "Bro go start a family"
+    )
+    assert all(not embed.image for embed in embeds)
+    assert embeds[1].description == (
+        f"{parse_threads._QUOTED_UNAVAILABLE_LINE}\n\nparent commentary"
     )
 
 
-async def test_threads_cog_refuses_an_oversize_quoted_post_with_a_warning() -> None:
-    """The user-visible outcome of that overflow is the ⚠️ skip, never the ❌ a 400 would give."""
+async def test_threads_cog_refuses_a_quote_post_over_the_description_limit() -> None:
+    """The quote and the quoting post share one description, so the 4096 limit counts both.
+
+    The user-visible outcome of that overflow is the ⚠️ skip, never the ❌ a 400 would give.
+    """
     cog = _cog()
-    target = _thread_output(text="t")
-    target.quoted = _thread_output(text="q" * 4096, author_name="bob")
+    target = _thread_output(text="t" * 2100)
+    target.quoted = _thread_output(text="q" * 2100, author_name="bob")
     _wire_threads(cog=cog, downloader=ThreadsDownloaderStub(results=[target]))
 
     message = guild_message(content=_URL)
