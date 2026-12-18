@@ -206,8 +206,8 @@ def route_prompt(available_tools: Sequence[AnswerToolName] = ANSWER_TOOL_NAMES) 
         )
     else:
         tools_section = (
-            "Also fill in the `select_tools` field: leave it empty (`[]`), because no built-in "
-            "answer tools are available for this model."
+            "Also fill in the `select_tools` field: leave it empty (`[]`), because built-in "
+            "answer tools are not selected here."
         )
     return f"""
 You are a routing classifier and effort grader for a Discord bot. Read the user's latest message together with any referenced or attached context, then fill in every field according to the rules below.

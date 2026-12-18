@@ -529,7 +529,7 @@ footer.end{
 
           <!-- parallel -->
           <a class="n dx" href="#s11"><rect class="box" x="40" y="128" width="280" height="56" rx="6"/><rect class="pill" x="42" y="136" width="3" height="40" rx="1.5"/><text class="t" x="58" y="152">附件上傳</text><text class="d" x="58" y="171">Files API · 用到時才等</text></a>
-          <a class="n px" href="#s3"><rect class="box" x="360" y="128" width="280" height="56" rx="6"/><rect class="pill" x="362" y="136" width="3" height="40" rx="1.5"/><text class="t" x="378" y="152">路由分類</text><text class="d" x="378" y="171">路線 · 強度 · 工具 · 要讀的連結與影片</text></a>
+          <a class="n px" href="#s3"><rect class="box" x="360" y="128" width="280" height="56" rx="6"/><rect class="pill" x="362" y="136" width="3" height="40" rx="1.5"/><text class="t" x="378" y="152">路由分類</text><text class="d" x="378" y="171">路線 · 強度 · 要讀的連結與影片</text></a>
           <a class="n" href="#s2"><rect class="box" x="680" y="128" width="280" height="56" rx="6"/><rect class="pill" x="682" y="136" width="3" height="40" rx="1.5"/><text class="t" x="698" y="152">讀頻道歷史</text><text class="d" x="698" y="171">歷史 · 歷史裡的附件 · 語氣偏好</text></a>
 
           <!-- dispatch -->
@@ -673,8 +673,8 @@ footer.end{
         </div>
         <div class="node px">
           <span class="nlabel">線 B · Proxy · 一支呼叫</span>
-          <span class="ntitle">路由分類 ＋ 思考強度 ＋ 工具挑選 ＋ 第三人記憶</span>
-          <span class="nbody">一支 triage 模型的 Responses 結構化輸出，也是唯一擋住分派的呼叫。強度與工具挑選只有 QA 會用。公開頻道的暱稱表裡有沒說話的成員時，同一支呼叫多帶伺服器記憶與候選清單，順便回答要讀誰的記憶；它不帶頻道歷史，所以從不等歷史讀完。</span>
+          <span class="ntitle">路由分類 ＋ 思考強度 ＋ 第三人記憶（＋ 可選工具挑選）</span>
+          <span class="nbody">一支 triage 模型的 Responses 結構化輸出，也是唯一擋住分派的呼叫。強度與工具挑選只有 QA 會用；預設關閉 <code>triage_tool_selection_enabled</code> 時不挑工具，QA 一律掛載當輪模型支援的全套內建工具。公開頻道的暱稱表裡有沒說話的成員時，同一支呼叫多帶伺服器記憶與候選清單，順便回答要讀誰的記憶；它不帶頻道歷史，所以從不等歷史讀完。</span>
         </div>
         <div class="node">
           <span class="nlabel">線 C · 本地為主</span>
@@ -682,13 +682,13 @@ footer.end{
           <span class="nbody">頻道歷史（連同歷史裡的附件上傳）與語氣偏好，全部只讀不寫，所以走錯路線可以安全丟棄。伺服器記憶與程式端確定的參與者記憶在三條線開跑前就讀好了，因為分類那支呼叫要帶著它們。分類挑中的第三人，會在歷史與上傳都好了之後併進記憶區塊。</span>
         </div>
       </div>
-      <p class="lf-foot"><strong>會合點：</strong>分類一回來，它挑中的第三人就交給線 C。強度、工具和挑人都是分類本身的欄位，所以沒有另外的寬限期要等；分類解析失敗、撞上暫時性錯誤或超過 15 秒沒回時一起退回保守值：走 QA、強度退回該輪抽中候選模型在 <code>[global.models.slow].candidates</code> 裡各自的預設 <code>effort</code>、掛回該模型支援的全套內建工具、只保留程式端確定的那幾個人。</p>
+      <p class="lf-foot"><strong>會合點：</strong>分類一回來，它挑中的第三人就交給線 C。強度、挑人（以及開啟 <code>triage_tool_selection_enabled</code> 時的工具挑選）都是分類本身的欄位，所以沒有另外的寬限期要等；分類解析失敗、撞上暫時性錯誤或超過 15 秒沒回時一起退回保守值：走 QA、強度退回該輪抽中候選模型在 <code>[global.models.slow].candidates</code> 裡各自的預設 <code>effort</code>、掛回該模型支援的全套內建工具、只保留程式端確定的那幾個人。</p>
     </div>
 
     <ol class="flow" start="2">
       <li class="px">
         <span class="st">分類回來，決定這輪的形狀</span>
-        <span class="sd">分類同時吐出這一輪的形狀：走哪條路、思考強度、要掛哪些內建工具、要不要看 YouTube、要不要讀哪些連結貼文，有候選人時再加上要讀誰的記憶。解析失敗、暫時性錯誤或超過 15 秒沒回就退回 QA 與全套內建工具。若有選中的連結來源，此刻固定一個共用的 180 秒截止時間。</span>
+        <span class="sd">分類同時吐出這一輪的形狀：走哪條路、思考強度、要不要看 YouTube、要不要讀哪些連結貼文，有候選人時再加上要讀誰的記憶（開啟 <code>triage_tool_selection_enabled</code> 時才由它挑選內建工具；預設關閉時每輪 QA 統一掛載當輪模型支援的全套工具）。解析失敗、暫時性錯誤或超過 15 秒沒回就退回 QA 與全套內建工具。若有選中的連結來源，此刻固定一個共用的 180 秒截止時間。</span>
       </li>
       <li>
         <span class="st">換表情，分派</span>
@@ -734,8 +734,8 @@ footer.end{
         <tr>
           <td class="nowrap"><b>內建工具</b></td>
           <td class="m">web_search / url_fetch</td>
-          <td>只展示當輪答案模型支援的工具（Gemini 與 Claude 兩者皆有；OpenAI 與 Grok 只有 <code>web_search</code>）。需要即時資訊、查證具名人物／梗／產品／事件，或短追問指向路由看不到的上下文時選 <code>web_search</code>；有非社群網址要直接讀頁時才選 <code>url_fetch</code>。閒聊、翻譯、純記憶／歷史回顧與定型知識則留空，讓答案請求省略 <code>tools</code></td>
-          <td class="nowrap">只有 QA</td>
+          <td>受 <code>[global.reply].triage_tool_selection_enabled</code> 控制（預設 <code>false</code>）。關閉時路由只填 <code>[]</code>，由程式統一為每輪 QA 掛上當輪答案模型支援的全套工具（Gemini 與 Claude 兩者皆有；OpenAI 與 Grok 只有 <code>web_search</code>）。開啟時只展示當輪模型支援的工具：需要即時資訊、查證具名人物／梗／產品／事件，或短追問指向路由看不到的上下文時選 <code>web_search</code>；有非社群網址要直接讀頁時才選 <code>url_fetch</code>；閒聊、翻譯、純記憶／歷史回顧與定型知識則留空，讓答案請求省略 <code>tools</code></td>
+          <td class="nowrap">只有 QA（預設全掛；開啟開關才挑選）</td>
         </tr>
         <tr>
           <td class="nowrap"><b>思考強度</b></td>
@@ -785,14 +785,14 @@ footer.end{
       <div class="branch-col">
         <header><b>預設後端</b><span class="chip proxy">Proxy</span></header>
         <div class="bc-body">
-          <p>由 <code>[global.models.slow].candidates</code> 定義候選池（預設為 <code>gemini-4-neon</code>，部署時可放多個模型並以 <code>weight</code> 加權抽樣，預設 <code>1</code>、<code>0</code> 可暫停該候選），每輪開頭抽好候選模型後，用路由給的強度（僅在路由失敗時退回該候選各自的預設 <code>effort</code>），依路由 <code>select_tools</code> 掛上對應供應商的內建工具（未選中時省略 <code>tools</code> 欄位，路由失敗退回全套），串流。</p>
+          <p>由 <code>[global.models.slow].candidates</code> 定義候選池（預設為 <code>gemini-4-neon</code>，部署時可放多個模型並以 <code>weight</code> 加權抽樣，預設 <code>1</code>、<code>0</code> 可暫停該候選），每輪開頭抽好候選模型後，用路由給的強度（僅在路由失敗時退回該候選各自的預設 <code>effort</code>），依 <code>triage_tool_selection_enabled</code> 掛上對應供應商的內建工具（預設關閉時統一掛該模型支援的全套工具；開啟時依路由 <code>select_tools</code> 掛載，未選中省略 <code>tools</code>、路由失敗退回全套），串流。</p>
           <p class="mut">這一輪不掛任何自訂 function tool，這是刻意的：一旦掛上，Gemini 那一輪會變成「呼叫工具就結束、正文空白」，接地引用歸零。</p>
         </div>
       </div>
       <div class="branch-col">
         <header><b>YouTube 後端</b><span class="chip direct">直連</span></header>
         <div class="bc-body">
-          <p>同一個模型、同一套系統指令、依路由 <code>select_tools</code> 掛上的內建工具（未選中時同樣省略 <code>tools</code>），只是改用 Interactions API 送出，讓 Gemini 自己去抓影片。</p>
+          <p>同一個模型、同一套系統指令、同樣的內建工具規則（預設全掛，開啟 <code>triage_tool_selection_enabled</code> 時依路由 <code>select_tools</code> 掛載、未選中省略 <code>tools</code>），只是改用 Interactions API 送出，讓 Gemini 自己去抓影片。</p>
           <p class="mut">事件流會被翻譯回 Responses 的形狀，所以預覽、頁尾、標記處理、記憶排程整套完全共用。詳見 <a href="#s8">08</a>。</p>
         </div>
       </div>
@@ -1159,6 +1159,7 @@ footer.end{
         <tr><td class="m">feedback_enabled</td><td>完成的回覆不再附帶 👍 / 👎 / 🔄 按鈕與評分小字，也不寫入 <code>reply.db</code> 回合快照，並停用 🔄 重新生成與回饋歷史注入</td><td>否</td></tr>
         <tr><td class="m">feedback_context_enabled</td><td>關閉時不在尾端 <code>Current Turn Context</code> 注入參與者回饋歷史（預設開啟，需同時開啟 <code>feedback_enabled</code>）</td><td>否</td></tr>
         <tr><td class="m">schedules_enabled</td><td>關閉時 QA 提示詞不提供排程標記（<code>set-schedule</code>／<code>stop-schedule</code>／<code>remove-schedule</code>）、略過 <code>Current Turn Context</code> 排程摘要注入與標記寫入（標記仍靜默剝除），並停止背景排程器觸發</td><td>否</td></tr>
+        <tr><td class="m">triage_tool_selection_enabled</td><td>控制路由是否逐輪挑選 QA 內建工具（<code>select_tools</code>，預設 <code>false</code>）。關閉時路由略過工具挑選規則並回傳 <code>[]</code>，每輪 QA（含一般提及、私訊、🔄 重抽與排程回合）統一掛載當輪答案模型支援的全套內建工具；開啟時恢復由路由逐輪篩選</td><td>否</td></tr>
         <tr><td class="m">file_api_enabled</td><td>附件與連結貼文圖片改成 base64 內嵌（附件影音在模態閘擋下，連結貼文影片則直接跳過不下載也不上傳）。這是<strong>營運用</strong>的開關，擋的是機制不是功能</td><td>否</td></tr>
         <tr><td class="m">banned_user_notice</td><td>永久全站封鎖帳號觸發時收到的提示模板（支援多行 TOML 字串與 <code>{reason}</code> 佔位符，無原因時自動省略該行）。提及／私訊公開提醒受每 <code>(channel_id, user_id)</code> 5 分鐘防洗版冷卻節流；所有斜線指令、UI 按鈕與表單一律僅本人可見拒絕，被動觸發（連結展開、歡樂豆、關鍵字反應）靜默跳過</td><td>否</td></tr>
         <tr><td class="m">temp_banned_user_notice</td><td>暫時全站封鎖帳號觸發時收到的提示模板（支援多行 TOML 字串與 <code>{reason}</code>、<code>{remaining}</code> 佔位符）。拒絕規則同永久封鎖</td><td>否</td></tr>

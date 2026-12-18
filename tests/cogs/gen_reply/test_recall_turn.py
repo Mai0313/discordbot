@@ -62,13 +62,20 @@ def _assert_route_offered(cog: ReplyGeneratorCogs, candidates: set[int]) -> None
     """
     responses = _recorded(cog).responses
     (route_input,) = responses.parse_inputs
+    base_prompt = route_prompt(
+        available_tools=(
+            cog.toolkit.runtime_models.slow_model.available_tool_names
+            if cog.config.triage_tool_selection_enabled
+            else ()
+        )
+    )
     if candidates:
         assert responses.parse_text_formats == [RecallRouteClassification]
-        assert responses.parse_instructions == [route_prompt() + ROUTE_RECALL_SECTION]
+        assert responses.parse_instructions == [base_prompt + ROUTE_RECALL_SECTION]
         assert extract_callable_user_ids(request=route_input) == candidates
     else:
         assert responses.parse_text_formats == [RouteClassification]
-        assert responses.parse_instructions == [route_prompt()]
+        assert responses.parse_instructions == [base_prompt]
         assert extract_callable_user_ids(request=route_input) == set()
         assert extract_server_memory_block(request=route_input) is None
 

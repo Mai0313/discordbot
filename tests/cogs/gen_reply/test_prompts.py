@@ -59,14 +59,21 @@ def test_the_route_prompt_names_the_link_sources_as_measured() -> None:
 
 @pytest.mark.usefixtures("no_memory_review")
 async def test_the_route_call_uses_route_prompt() -> None:
-    """A turn's route call sends `route_prompt()` as its instructions."""
+    """A turn's route call sends `route_prompt()` matching `triage_tool_selection_enabled`."""
     cog = _cog()
-
     await _run_pipeline(
         cog=cog, message=FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=1))
     )
 
-    assert _recorded(cog).responses.parse_instructions == [route_prompt()]
+    cog.config.triage_tool_selection_enabled = True
+    await _run_pipeline(
+        cog=cog, message=FakeMessage(content="<@999> hi again", author=FakeAuthor(user_id=1))
+    )
+
+    assert _recorded(cog).responses.parse_instructions == [
+        route_prompt(available_tools=()),
+        route_prompt(),
+    ]
 
 
 async def test_a_recall_turn_appends_its_section_to_route_prompt() -> None:

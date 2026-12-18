@@ -31,7 +31,7 @@ flowchart TD
     U(["@mention · DM · schedule"]) --> UP & RT & CX
 
     UP["Upload attachments"]
-    RT["Route + effort + tools + recall"]
+    RT["Route + effort + recall"]
     CX["Channel history · tone"]
 
     RT --> R{"Route"}

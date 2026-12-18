@@ -465,6 +465,7 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
     default_config = load_bot_config()
     reply = default_config.global_config.reply
     assert reply.feedback_context_enabled is True
+    assert reply.triage_tool_selection_enabled is False
     assert reply.cooldown == CooldownConfig(
         enabled=True,
         button_spam_seconds=600,
@@ -476,12 +477,14 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
 
     default_llm = LLMConfig()
     assert default_llm.feedback_context_enabled is True
+    assert default_llm.triage_tool_selection_enabled is False
     assert default_llm.cooldown == reply.cooldown
 
     bot_config_isolated.write_text(
         data=(
             "[global.reply]\n"
             "feedback_context_enabled = false\n"
+            "triage_tool_selection_enabled = true\n"
             "\n"
             "[global.reply.cooldown]\n"
             "enabled = false\n"
@@ -501,6 +504,7 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
 
     overridden = load_bot_config().global_config.reply
     assert overridden.feedback_context_enabled is False
+    assert overridden.triage_tool_selection_enabled is True
     assert overridden.cooldown == CooldownConfig(
         enabled=False,
         button_spam_seconds=120,
@@ -512,6 +516,7 @@ def test_feedback_context_and_cooldown_config_defaults_overrides_and_validation(
 
     llm_overridden = LLMConfig()
     assert llm_overridden.feedback_context_enabled is False
+    assert llm_overridden.triage_tool_selection_enabled is True
     assert llm_overridden.cooldown == overridden.cooldown
 
     for bad_kwargs in (
