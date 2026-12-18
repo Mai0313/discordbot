@@ -19,6 +19,7 @@ from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, embed
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE, FORWARDED_MESSAGE_MARKER
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.typings.context_budgets import MAX_INLINE_ATTACHMENT_BYTES
+from discordbot.cogs.gen_reply.references import message_link_texts, authored_link_texts
 
 from tests.helpers.casting import as_message, step_dicts
 from tests.helpers.gen_reply import FakeGeminiFiles
@@ -288,6 +289,28 @@ def test_cleaned_content_includes_forwarded_snapshot_text() -> None:
     rendered = builder.get_cleaned_content(message=as_message(fake=captioned))
     assert "funny" in rendered
     assert "youtu.be" not in rendered
+
+
+def test_a_footer_sent_as_its_own_message_never_reaches_later_history() -> None:
+    """Discord trims the blank line a footer that went out alone opens with, so it is put back."""
+    builder = _media_builder()
+    # As Discord stores it: the leading blank line the footer was sent with is gone.
+    trimmed = "-# model · ⬆ 1 ⬇ 2 · $0.0\n-# 📖 讀了 Tester (tester) 的記憶"
+    footer_alone = as_message(fake=FakeMessage(content=trimmed, author=FakeAuthor(user_id=999)))
+
+    assert builder.get_cleaned_content(message=footer_alone) == ""
+    assert message_link_texts(message=footer_alone, strip_usage_footer=True) == [""]
+    assert authored_link_texts(message=footer_alone) == [""]
+
+    forward = FakeMessage(author=FakeAuthor(user_id=1))
+    forward.snapshots = [FakeSnapshot(content=trimmed)]
+    assert (
+        builder.get_cleaned_content(message=as_message(fake=forward)) == FORWARDED_MESSAGE_MARKER
+    )
+
+    # Subtext that is not a usage footer stays.
+    note = as_message(fake=FakeMessage(content="-# 圖片生成失敗", author=FakeAuthor(user_id=999)))
+    assert builder.get_cleaned_content(message=note) == "-# 圖片生成失敗"
 
 
 def test_forwarded_request_text_is_untagged() -> None:

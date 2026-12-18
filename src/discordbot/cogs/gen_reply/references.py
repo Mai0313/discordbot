@@ -8,7 +8,7 @@ from nextcord import Message
 
 from discordbot.utils.urls import PostLink
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
-from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
+from discordbot.utils.llm_transcript import without_usage_footer
 from discordbot.services.platforms.youtube import YOUTUBE_URL_RE
 from discordbot.cogs.gen_reply.link_sources import LinkContextSource
 
@@ -40,19 +40,15 @@ def message_link_texts(message: Message, strip_usage_footer: bool) -> list[str]:
     """
     content = message.content or ""
     content_present = bool(content.strip())
-    # Strip before `.strip()` and again on snapshot spans: `USAGE_FOOTER_RE` anchors on the leading
-    # blank line, which `.strip()` would remove on a footer-only message. `content_present` is read
-    # before stripping so a footer-only message still counts as having content and skips embeds.
-    if strip_usage_footer:
-        content = USAGE_FOOTER_RE.sub("", content)
-    content = content.strip()
-    texts = [content]
+    # `content_present` is read before stripping so a footer-only message still counts as having
+    # content and skips embeds.
+    texts = [content.strip()]
     if not content_present:
         texts.append(MessageInputBuilder.extract_embed_text(embeds=list(message.embeds)))
     for snapshot in message.snapshots:
         texts.append(MessageInputBuilder.snapshot_text(snapshot=snapshot))
     if strip_usage_footer:
-        return [USAGE_FOOTER_RE.sub("", text).strip() for text in texts]
+        return [without_usage_footer(text=text) for text in texts]
     return texts
 
 
@@ -66,7 +62,7 @@ def authored_link_texts(message: Message) -> list[str]:
         message (Message): Replied-to Discord message to scan.
     """
     spans = [message.content or "", *(snapshot.content for snapshot in message.snapshots)]
-    return [USAGE_FOOTER_RE.sub("", span).strip() for span in spans]
+    return [without_usage_footer(text=span) for span in spans]
 
 
 def link_url_for_source(source: LinkContextSource, message: Message) -> str | None:

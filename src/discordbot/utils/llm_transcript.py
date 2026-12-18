@@ -15,6 +15,19 @@ USAGE_FOOTER_RE = re.compile(
     r"(?:(?:^|\n)-# (?:✏️|[🩹⏰🧊⛔]) [^\n]*)*\n\n-#[^\n]*⬆[^\n]*⬇[^\n]*(?:\n-#[^\n]*)*$"
 )
 
+
+def without_usage_footer(text: str) -> str:
+    """Returns `text` without a trailing usage footer, stripped of surrounding whitespace.
+
+    Puts back the blank line `USAGE_FOOTER_RE` anchors on, which Discord trims from a footer that
+    went out as a message of its own (`cogs/gen_reply/chunking.py::split_reply_for_discord`).
+
+    Args:
+        text (str): Message text that may end in a usage footer.
+    """
+    return USAGE_FOOTER_RE.sub("", f"\n\n{text}").strip()
+
+
 # Neutralizes `[id:` lookalikes in display names that could spoof trusted author prefixes.
 _ID_PREFIX_LOOKALIKE_RE = re.compile(r"\[\s*id\s*:", flags=re.IGNORECASE)
 

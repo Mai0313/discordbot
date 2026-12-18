@@ -19,7 +19,7 @@ from discordbot.typings.media import INLINE_IMAGE_FILENAME, INLINE_VIDEO_FILENAM
 from discordbot.typings.timeouts import GENERATED_VIDEO_ACTIVATION_TIMEOUT_SECONDS
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.utils.discord_errors import report_discord_failure
-from discordbot.utils.llm_transcript import USAGE_FOOTER_RE, defuse_separator_fences
+from discordbot.utils.llm_transcript import without_usage_footer, defuse_separator_fences
 from discordbot.utils.media_delivery import MediaItem, upload_limit_for
 from discordbot.cogs.gen_reply.answer import AnswerTurn
 from discordbot.cogs.gen_reply.images import to_data_uri
@@ -67,7 +67,7 @@ def _extract_refine_message_line(
     text = input_builder.get_cleaned_content(message=msg)
     if text:
         # Strip usage footers even when bot.user is unset or author id differs in synthetic tests.
-        text = USAGE_FOOTER_RE.sub("", f"\n\n{text}").strip()
+        text = without_usage_footer(text=text)
     if not text:
         return None
     safe_author = " ".join(defuse_separator_fences(text=msg.author.display_name).split()) or "User"
