@@ -8,16 +8,19 @@ from unittest.mock import MagicMock
 
 from openai import OpenAIError
 import pytest
-from nextcord import Embed, TextChannel
+from nextcord import Embed, ButtonStyle, TextChannel
 from pydantic import BaseModel
 from sqlalchemy import select
 from nextcord.utils import utcnow
+from nextcord.components import Button as ComponentButton
+from nextcord.components import Section, Container, TextDisplay, resolve_component
 
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.typings.colors import DISCORD_RED, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.typings.config import CooldownConfig
 from discordbot.typings.models import ModelSettings
-from discordbot.cogs.memory.cog import MemoryCogs, _catchup_tasks
+from discordbot.cogs.memory.cog import MemoryCogs, _catchup_tasks, _catchup_result
+from discordbot.cogs.memory.views import V2_MESSAGE_TEXT_LIMIT
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.services.memory.store import server_scope, count_raw_entries
 from discordbot.cogs.gen_reply.markers import MAX_MEMORY_NOTES
@@ -95,11 +98,12 @@ def _member_message(content: str, message_id: int = 1) -> SimpleNamespace:
         author=author,
         content=content,
         embeds=[],
+        components=[],
     )
 
 
-def _bot_result(color: int, message_id: int, read_until: int) -> SimpleNamespace:
-    """One of the bot's catchup results, linking to the newest message its run read."""
+def _bot_legacy_result(color: int, message_id: int, read_until: int) -> SimpleNamespace:
+    """One of the bot's legacy embed catchup results, linking to the newest message its run read."""
     author = SimpleNamespace(id=BOT_ID, bot=True, display_name="破貓", name="pocat")
     embed = Embed(title="📚 跟上進度", color=color, url=_jump_url(message_id=read_until))
     return SimpleNamespace(
@@ -108,6 +112,31 @@ def _bot_result(color: int, message_id: int, read_until: int) -> SimpleNamespace
         author=author,
         content="",
         embeds=[embed],
+        components=[],
+    )
+
+
+def _bot_v2_result(
+    observations: tuple[MemoryObservation, ...] | None, message_id: int, read_until: int
+) -> SimpleNamespace:
+    """One of the bot's V2 catchup result cards, round-tripped through `resolve_component`."""
+    author = SimpleNamespace(id=BOT_ID, bot=True, display_name="破貓", name="pocat")
+    container = _catchup_result(
+        intro="讀了上次跟上進度之後的 3 則新對話",
+        message_count=3,
+        since_checkpoint=True,
+        observations=observations,
+        invoker="小李",
+        read_until=_jump_url(message_id=read_until),
+    )
+    resolved = resolve_component(container.to_dict())
+    return SimpleNamespace(
+        id=message_id,
+        jump_url=_jump_url(message_id=message_id),
+        author=author,
+        content="",
+        embeds=[],
+        components=[resolved],
     )
 
 
@@ -163,15 +192,49 @@ def _cog(writer: MemoryWriterAI) -> MemoryCogs:
     return cog
 
 
-def _last_embed(payloads: list[DiscordPayload]) -> Embed:
-    """The embed of the last recorded send."""
-    embed = payloads[-1]["embed"]
-    assert isinstance(embed, Embed)
-    return embed
+def _last_container(payloads: list[DiscordPayload]) -> Container:
+    """Asserts a Components V2 send payload and returns its single `Container`."""
+    payload = payloads[-1]
+    assert "content" not in payload
+    assert "embed" not in payload
+    assert "embeds" not in payload
+    flags = payload.get("flags")
+    assert flags is not None
+    assert flags.is_components_v2 is True
+    components = payload.get("components")
+    assert components is not None
+    assert len(components) == 1
+    container = components[0]
+    assert isinstance(container, Container)
+    return container
+
+
+def _container_texts(container: Container) -> list[str]:
+    """Returns all `TextDisplay.content` strings in `container` in order."""
+    texts: list[str] = []
+    for child in container.components:
+        if isinstance(child, TextDisplay):
+            texts.append(child.content)
+        elif isinstance(child, Section):
+            texts.extend(
+                text_child.content
+                for text_child in child.components
+                if isinstance(text_child, TextDisplay)
+            )
+    return texts
+
+
+def _checkpoint_link(container: Container) -> ComponentButton:
+    """Returns the top `Section`'s Link Button accessory from a catchup result container."""
+    first = container.components[0]
+    assert isinstance(first, Section)
+    assert isinstance(first.accessory, ComponentButton)
+    assert first.accessory.style is ButtonStyle.link
+    return first.accessory
 
 
 async def test_catchup_posts_its_start_then_replaces_it_with_what_it_recorded() -> None:
-    """A run says what it read, stages what the review kept, and posts that in public."""
+    """A run says what it read, stages what the review kept, and posts a V2 result card in public."""
     writer, client = _writer(
         notes=("大家每週五晚上一起打 Valorant",),
         draft=RawMemoryDraft(
@@ -179,26 +242,36 @@ async def test_catchup_posts_its_start_then_replaces_it_with_what_it_recorded() 
         ),
     )
     interaction = _CatchupInteraction(
-        channel=_channel(messages=[_member_message("今晚老樣子"), _member_message("週五打瓦")])
+        channel=_channel(
+            messages=[
+                _member_message("今晚老樣子", message_id=200),
+                _member_message("週五打瓦", message_id=199),
+            ]
+        )
     )
     await _catch_up(cog=_cog(writer=writer), interaction=interaction)
 
     assert "ephemeral" not in interaction.response.sent[-1]
-    assert isinstance(interaction.response.sent[-1]["embed"], Embed)
+    _last_container(payloads=interaction.response.sent)
     proposal = client.responses.parse_bodies[0]
     assert "今晚老樣子" in proposal
     assert "週五打瓦" in proposal
-    result = _last_embed(payloads=interaction.followup.sent)
-    assert result.colour is not None
-    assert result.colour.value == DISCORD_GREEN
-    assert "每週五晚上打 Valorant" in (result.description or "")
+    result = _last_container(payloads=interaction.followup.sent)
+    assert result.accent_color == DISCORD_GREEN
+    texts = _container_texts(container=result)
+    assert "📚 已跟上頻道進度" in texts[0]
+    assert "已記入小本本" in texts[0]
+    assert "每週五晚上打 Valorant" in texts[1]
+    link = _checkpoint_link(container=result)
+    assert link.label == "↗ 檢查點訊息"
+    assert link.url == _jump_url(message_id=200)
     assert interaction.original_deleted
     assert count_raw_entries(scope=SCOPE) == 1
     assert catchup_on_cooldown(scope=SCOPE)
 
 
-async def test_catchup_reads_on_from_where_the_last_finished_run_stopped() -> None:
-    """Reading stops at what a green or yellow result read, not at the result.
+async def test_catchup_reads_on_from_where_the_last_finished_legacy_embed_stopped() -> None:
+    """Reading still stops at legacy green/yellow embed checkpoints while skipping red embeds.
 
     What members said while that run worked sits below its result and is read now; a red
     result is read past, since its run recorded nothing.
@@ -206,9 +279,9 @@ async def test_catchup_reads_on_from_where_the_last_finished_run_stopped() -> No
     writer, client = _writer(notes=(), draft=None)
     history = [
         _member_message("新的一句", message_id=60),
-        _bot_result(color=DISCORD_RED, message_id=55, read_until=52),
+        _bot_legacy_result(color=DISCORD_RED, message_id=55, read_until=52),
         _member_message("失敗那次讀過的", message_id=52),
-        _bot_result(color=DISCORD_YELLOW, message_id=45, read_until=30),
+        _bot_legacy_result(color=DISCORD_YELLOW, message_id=45, read_until=30),
         _member_message("跑的時候說的", message_id=40),
         _member_message("上次讀過的", message_id=30),
         _member_message("更早的一句", message_id=20),
@@ -222,10 +295,54 @@ async def test_catchup_reads_on_from_where_the_last_finished_run_stopped() -> No
     assert "失敗那次讀過的" in body
     assert "上次讀過的" not in body
     assert "更早的一句" not in body
-    result = _last_embed(payloads=interaction.followup.sent)
-    assert result.colour is not None
-    assert result.colour.value == DISCORD_YELLOW
-    assert result.url == _jump_url(message_id=60)
+    result = _last_container(payloads=interaction.followup.sent)
+    assert result.accent_color == DISCORD_YELLOW
+    assert _checkpoint_link(container=result).url == _jump_url(message_id=60)
+
+
+async def test_catchup_reads_on_from_where_the_last_finished_v2_card_stopped() -> None:
+    """Reading stops at V2 green/yellow catchup checkpoints via Link Button and skips V2 red cards."""
+    writer, client = _writer(notes=(), draft=None)
+    history = [
+        _member_message("最新對話", message_id=90),
+        _bot_v2_result(observations=None, message_id=85, read_until=82),
+        _member_message("紅卡那次讀過的", message_id=82),
+        _bot_v2_result(
+            observations=(_observation("每週五晚上打 Valorant"),), message_id=75, read_until=60
+        ),
+        _member_message("跑的時候聊的", message_id=70),
+        _member_message("上次 V2 檢查點", message_id=60),
+        _member_message("更早之前", message_id=50),
+    ]
+    interaction = _CatchupInteraction(channel=_channel(messages=history))
+    await _catch_up(cog=_cog(writer=writer), interaction=interaction)
+
+    body = client.responses.parse_bodies[0]
+    assert "最新對話" in body
+    assert "跑的時候聊的" in body
+    assert "紅卡那次讀過的" in body
+    assert "上次 V2 檢查點" not in body
+    assert "更早之前" not in body
+    result = _last_container(payloads=interaction.followup.sent)
+    assert result.accent_color == DISCORD_YELLOW
+    assert _checkpoint_link(container=result).url == _jump_url(message_id=90)
+
+
+def test_catchup_result_clips_long_notes_within_v2_message_text_limit() -> None:
+    """Oversized catchup notes clip so total `TextDisplay` characters never exceed 4,000."""
+    observations = tuple(_observation("長筆記" * 500) for _ in range(5))
+    container = _catchup_result(
+        intro="讀了上次跟上進度之後的 24 則新對話",
+        message_count=24,
+        since_checkpoint=True,
+        observations=observations,
+        invoker="Wei",
+        read_until=_jump_url(message_id=123),
+    )
+    texts = _container_texts(container=container)
+    assert sum(len(text) for text in texts) <= V2_MESSAGE_TEXT_LIMIT
+    assert "讀取 24 則新對話 · 已記入小本本" in texts[0]
+    assert "/memory server show" in texts[1]
 
 
 async def test_catchup_reports_a_failed_review_in_red() -> None:
@@ -234,9 +351,8 @@ async def test_catchup_reports_a_failed_review_in_red() -> None:
     interaction = _CatchupInteraction(channel=_channel(messages=[_member_message("週五打瓦")]))
     await _catch_up(cog=_cog(writer=writer), interaction=interaction)
 
-    result = _last_embed(payloads=interaction.followup.sent)
-    assert result.colour is not None
-    assert result.colour.value == DISCORD_RED
+    result = _last_container(payloads=interaction.followup.sent)
+    assert result.accent_color == DISCORD_RED
     assert interaction.original_deleted
     assert count_raw_entries(scope=SCOPE) == 0
 
@@ -250,6 +366,7 @@ async def test_catchup_refuses_a_channel_everyone_cannot_see() -> None:
     await _catch_up(cog=_cog(writer=writer), interaction=interaction)
 
     assert interaction.response.sent[-1]["ephemeral"] is True
+    assert _last_container(payloads=interaction.response.sent).accent_color == DISCORD_YELLOW
     assert client.responses.parse_bodies == []
 
 
@@ -269,7 +386,9 @@ async def test_catchup_with_nothing_said_refuses_and_gives_the_cooldown_back() -
     """A window of bot messages alone starts no run and leaves no cooldown behind."""
     writer, client = _writer(notes=(), draft=None)
     interaction = _CatchupInteraction(
-        channel=_channel(messages=[_bot_result(color=DISCORD_RED, message_id=5, read_until=3)])
+        channel=_channel(
+            messages=[_bot_legacy_result(color=DISCORD_RED, message_id=5, read_until=3)]
+        )
     )
     await _catch_up(cog=_cog(writer=writer), interaction=interaction)
 
@@ -373,7 +492,7 @@ async def test_propose_server_notes_keeps_at_most_five() -> None:
 
 
 async def test_catchup_without_proxy_key_replies_ephemerally_and_skips_cooldown() -> None:
-    """Missing OpenAI credentials reply with an error embed instead of crashing the command."""
+    """Missing OpenAI credentials reply with an error V2 card instead of crashing the command."""
     cog = make_memory_cog()
     interaction = _CatchupInteraction(channel=_channel(messages=[_member_message("週五打瓦")]))
 
@@ -381,11 +500,9 @@ async def test_catchup_without_proxy_key_replies_ephemerally_and_skips_cooldown(
 
     sent = interaction.response.sent[-1]
     assert sent["ephemeral"] is True
-    embed = sent["embed"]
-    assert isinstance(embed, Embed)
-    assert embed.colour is not None
-    assert embed.colour.value == DISCORD_RED
-    assert embed.footer.text == OpenAIError.__name__
+    container = _last_container(payloads=interaction.response.sent)
+    assert container.accent_color == DISCORD_RED
+    assert _container_texts(container=container)[-1] == f"-# {OpenAIError.__name__}"
     assert not catchup_on_cooldown(scope=SCOPE)
 
 

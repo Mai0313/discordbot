@@ -1644,13 +1644,13 @@ body {
     </section>
 
     <!-- ═══════════════════════════════════════════════════ 05 -->
-    <section id="s5" class="section" data-keywords="memory show server catchup clear regenerate pagination">
+    <section id="s5" class="section" data-keywords="memory show server catchup clear regenerate pagination components v2 container">
       <div class="section-head">
         <span class="section-num">05</span>
         <h3>長期記憶 /memory</h3>
         <span class="section-src">cogs/memory/</span>
       </div>
-      <p class="section-desc">個人記憶檢視與清除全程 Ephemeral，`/memory server catchup` 則公開貼出並把標題連結綁在最後讀取的訊息作為下次檢查點。</p>
+      <p class="section-desc">全面改為 Discord Components V2 <code>Container</code>（<code>is_components_v2=True</code>）：個人記憶檢視以 <code>Separator</code> 分隔各記憶隔間並內嵌翻頁按鈕，清除確認改為紅框警示卡並內嵌危險按鈕，<code>/memory server catchup</code> 則以頂部 <code>Section</code> 右側 Link Button 連結最後讀取的訊息作為下次檢查點（並向後相容讀取舊版 Embed 檢查點）。</p>
 
       <div class="tab-bar" data-tabs="s5">
         <button class="tab-btn active" data-target="s5-show">/memory show 分頁</button>
@@ -1661,25 +1661,27 @@ body {
 
       <div id="s5-show" class="tab-panel active">
         <div class="stage">
-          <div class="stage-label"><span>MemoryPagesView · 可點 ◀ 上一頁 / 下一頁 ▶ 切換分頁</span><span class="badge-tag">#5865F2 · 180s</span></div>
+          <div class="stage-label"><span>MemoryPagesView · V2 Container + Separator 分區 + 內嵌翻頁按鈕</span><span class="badge-tag">#5865F2 · V2 · 180s</span></div>
           <div class="dc-msg ephemeral">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:38</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#5865F2">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">🧠 我對你的記憶</div>
-                    <div class="dc-embed-desc" id="mem-page-body"></div>
-                    <div class="dc-embed-footer" id="mem-page-footer"></div>
+              <div class="dc-v2-container" style="--v2-accent:#5865F2">
+                <div>
+                  <div class="dc-v2-heading">🧠 我對你的記憶</div>
+                  <div class="dc-v2-footer" id="mem-page-sub">第 1 / 2 頁</div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div id="mem-page-body" style="display:flex;flex-direction:column;gap:10px;"></div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-rows" style="margin-top:0;">
+                  <div class="dc-row">
+                    <button class="dc-btn secondary" type="button" id="mem-prev">◀ 上一頁</button>
+                    <button class="dc-btn secondary" type="button" id="mem-ind" disabled>第 1 / 2 頁</button>
+                    <button class="dc-btn secondary" type="button" id="mem-next">下一頁 ▶</button>
                   </div>
                 </div>
-              </div>
-              <div class="dc-rows">
-                <div class="dc-row">
-                  <button class="dc-btn secondary" type="button" id="mem-prev">◀ 上一頁</button>
-                  <button class="dc-btn secondary" type="button" id="mem-next">下一頁 ▶</button>
-                </div>
+                <div class="dc-v2-footer" id="mem-page-footer">記憶會在你與我對話後於背景慢慢更新</div>
               </div>
               <div class="dc-ephemeral-note">👁️ 只有你看得到這些訊息</div>
             </div>
@@ -1689,24 +1691,25 @@ body {
 
       <div id="s5-clear" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>MemoryClearConfirmView · 點擊按鈕可預覽確認清除與取消狀態</span><span class="badge-tag">#FEE75C → #57F287</span></div>
+          <div class="stage-label"><span>MemoryClearConfirmView · 紅框警示 V2 Container + 內嵌確認按鈕</span><span class="badge-tag">#ED4245 → #57F287 · V2</span></div>
           <div class="dc-msg ephemeral">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:39</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" id="mem-clear-embed" style="--embed-color:#FEE75C">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">🧠 清除記憶</div>
-                    <div class="dc-embed-desc" id="mem-clear-desc">這會刪掉我對你的所有長期記憶：整理好的記憶、還沒整理的觀察、觀察記錄，還有語氣偏好，而且沒辦法復原。<br>伺服器記憶不受影響。清掉之後我會從下一次聊天重新開始認識你。<br>想先看看我記得什麼，可以先取消，用 <span class="dc-code">/memory show</span> 看過再回來。</div>
-                  </div>
+              <div class="dc-v2-container" id="mem-clear-card" style="--v2-accent:#ED4245">
+                <div class="dc-v2-details" id="mem-clear-desc">
+                  <div class="dc-v2-heading">⚠️ 清除所有個人長期記憶</div>
+                  <div>這個操作<strong>無法復原</strong>，將會移除以下個人資料：</div>
+                  <div>- 整理好的長期記憶與語氣偏好<br>- 尚未整理的背景觀察與觀察記錄</div>
+                  <div class="dc-v2-footer" style="margin-top:4px;">伺服器記憶不受影響 · 想先確認內容可先按取消並執行 <span class="dc-code">/memory show</span></div>
                 </div>
-              </div>
-              <div class="dc-rows" id="mem-clear-btns">
-                <div class="dc-row">
-                  <button class="dc-btn danger" type="button" id="mem-clear-confirm">確認清除</button>
-                  <button class="dc-btn secondary" type="button" id="mem-clear-cancel">取消</button>
-                  <button class="dc-btn secondary" type="button" id="mem-clear-reset" style="display:none;">重播確認畫面</button>
+                <div class="dc-v2-sep" id="mem-clear-sep"></div>
+                <div class="dc-rows" id="mem-clear-btns" style="margin-top:0;">
+                  <div class="dc-row">
+                    <button class="dc-btn danger" type="button" id="mem-clear-confirm">🗑️ 確認永久清除</button>
+                    <button class="dc-btn secondary" type="button" id="mem-clear-cancel">取消</button>
+                    <button class="dc-btn secondary" type="button" id="mem-clear-reset" style="display:none;">重播確認畫面</button>
+                  </div>
                 </div>
               </div>
               <div class="dc-ephemeral-note">👁️ 只有你看得到這些訊息</div>
@@ -1717,19 +1720,23 @@ body {
 
       <div id="s5-catchup" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>公開貼出 · 標題連結指向最新訊息作為下次 checkpoint</span><span class="badge-tag">#57F287</span></div>
+          <div class="stage-label"><span>公開 V2 摘要卡 · 頂部 Section 右側 Link Button 作為下次檢查點</span><span class="badge-tag">#57F287 · V2</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:40</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#57F287">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title"><a class="dc-link" href="#s5">📚 跟上進度</a></div>
-                    <div class="dc-embed-desc">讀了上次跟上進度之後的 24 則新對話，✏️ 已記入小本本：<br>- 群內週五晚上九點固定打 21 點跟射龍門<br>- 大家決定把這個群的 Twitter 自動展開先保留開啟</div>
-                    <div class="dc-embed-footer">由 Wei 發起 · 記下的內容會在背景併入伺服器記憶，過程中可能被合併或捨棄</div>
+              <div class="dc-v2-container" style="--v2-accent:#57F287">
+                <div class="dc-v2-section">
+                  <div>
+                    <div class="dc-v2-heading">📚 已跟上頻道進度</div>
+                    <div class="dc-v2-footer">讀取 24 則新對話 · 已記入小本本</div>
                   </div>
+                  <a class="dc-btn secondary" href="#s5" style="text-decoration:none;">↗ 檢查點訊息</a>
                 </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-details">- 群內週五晚上九點固定打 21 點跟射龍門<br>- 大家決定把這個群的 Twitter 自動展開先保留開啟</div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-footer">由 Wei 發起 · 記下的內容會在背景併入伺服器記憶，過程中可能被合併或捨棄</div>
               </div>
             </div>
           </div>
@@ -1738,18 +1745,15 @@ body {
 
       <div id="s5-regen" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>/memory regenerate · 背景重建排程回應</span><span class="badge-tag">#57F287</span></div>
+          <div class="stage-label"><span>/memory regenerate · 背景重建排程 V2 通知卡</span><span class="badge-tag">#57F287 · V2</span></div>
           <div class="dc-msg ephemeral">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:41</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#57F287">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">🔄 記憶重建</div>
-                    <div class="dc-embed-desc">已排程重建記憶，整理完成後可以用 <span class="dc-code">/memory show</span> 查看。</div>
-                  </div>
-                </div>
+              <div class="dc-v2-container" style="--v2-accent:#57F287">
+                <div class="dc-v2-heading">🔄 記憶重建</div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-details">已排程重建記憶，整理完成後可以用 <span class="dc-code">/memory show</span> 查看。</div>
               </div>
               <div class="dc-ephemeral-note">👁️ 只有你看得到這些訊息</div>
             </div>
@@ -2755,19 +2759,30 @@ Bob    -10K</div>
     });
   }
 
-  // Section 05: Memory pagination & clear demo
+  // Section 05: Memory V2 pagination & clear demo
   const memPages = [
-    '<div class="md-h2">語氣偏好</div>- 慣用繁體中文、回答精簡直接<br><br><div class="md-h1">全部聊天都看得到</div>- 負責維護破貓 Discord Bot（Python / uv / SQLite）',
-    '<div class="md-h1">只有 破貓測試群 看得到</div>- 週五晚上常開 21 點跟射龍門牌桌<br>- 喜歡比較不同 LLM 在盲測裡的回覆風格<br><br><div class="md-h1">只有我們的私訊看得到</div><div class="md-h2">語氣偏好</div>- 私訊裡可以輕鬆撒嬌聊心事'
+    [
+      '<div class="md-h2">語氣偏好</div>- 慣用繁體中文、回答精簡直接',
+      '<div class="md-h1">全部聊天都看得到</div>- 負責維護破貓 Discord Bot（Python / uv / SQLite）'
+    ],
+    [
+      '<div class="md-h1">只有 破貓測試群 看得到</div>- 週五晚上常開 21 點跟射龍門牌桌<br>- 喜歡比較不同 LLM 在盲測裡的回覆風格',
+      '<div class="md-h1">只有我們的私訊看得到</div><div class="md-h2">語氣偏好</div>- 私訊裡可以輕鬆撒嬌聊心事'
+    ]
   ];
   let memIdx = 0;
   const memBody = document.getElementById("mem-page-body");
-  const memFoot = document.getElementById("mem-page-footer");
+  const memSub = document.getElementById("mem-page-sub");
+  const memInd = document.getElementById("mem-ind");
   const memPrev = document.getElementById("mem-prev");
   const memNext = document.getElementById("mem-next");
   function renderMemPage() {
-    memBody.innerHTML = memPages[memIdx];
-    memFoot.textContent = "第 " + (memIdx + 1) + "/" + memPages.length + " 頁 | 記憶會在你與我對話後於背景慢慢更新";
+    memBody.innerHTML = memPages[memIdx].map((block, idx) =>
+      (idx > 0 ? '<div class="dc-v2-sep"></div>' : "") + '<div class="dc-v2-details">' + block + "</div>"
+    ).join("");
+    const label = "第 " + (memIdx + 1) + " / " + memPages.length + " 頁";
+    memSub.textContent = label;
+    memInd.textContent = label;
     memPrev.disabled = memIdx === 0;
     memNext.disabled = memIdx === memPages.length - 1;
   }
@@ -2775,23 +2790,23 @@ Bob    -10K</div>
   memNext.addEventListener("click", () => { if (memIdx < memPages.length - 1) { memIdx++; renderMemPage(); } });
   renderMemPage();
 
-  const clearEmbed = document.getElementById("mem-clear-embed");
+  const clearCard = document.getElementById("mem-clear-card");
   const clearDesc = document.getElementById("mem-clear-desc");
   const clearOrigDesc = clearDesc.innerHTML;
   const clearConfirm = document.getElementById("mem-clear-confirm");
   const clearCancel = document.getElementById("mem-clear-cancel");
   const clearReset = document.getElementById("mem-clear-reset");
-  function setClearResult(color, text) {
-    clearEmbed.style.setProperty("--embed-color", color);
-    clearDesc.textContent = text;
+  function setClearResult(color, html) {
+    clearCard.style.setProperty("--v2-accent", color);
+    clearDesc.innerHTML = html;
     clearConfirm.style.display = "none";
     clearCancel.style.display = "none";
     clearReset.style.display = "inline-flex";
   }
-  clearConfirm.addEventListener("click", () => setClearResult("#57F287", "已經把我對你的記憶都清掉了，從下一次聊天開始重新認識你。"));
-  clearCancel.addEventListener("click", () => setClearResult("#5865F2", "已取消，沒有清掉任何東西。"));
+  clearConfirm.addEventListener("click", () => setClearResult("#57F287", '<div class="dc-v2-heading">✅ 個人長期記憶已清除</div><div>已經把我對你的記憶都清掉了，從下一次聊天開始重新認識你。</div>'));
+  clearCancel.addEventListener("click", () => setClearResult("#5865F2", '<div class="dc-v2-heading">🧠 已取消清除</div><div>已取消，沒有清掉任何東西。可使用 <span class="dc-code">/memory show</span> 檢視現有記憶。</div>'));
   clearReset.addEventListener("click", () => {
-    clearEmbed.style.setProperty("--embed-color", "#FEE75C");
+    clearCard.style.setProperty("--v2-accent", "#ED4245");
     clearDesc.innerHTML = clearOrigDesc;
     clearConfirm.style.display = "inline-flex";
     clearCancel.style.display = "inline-flex";

@@ -1,13 +1,23 @@
-"""Views and embed builders for showing and clearing memory."""
+"""Components V2 builders and views for showing and clearing memory."""
 
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 import contextlib
+from collections.abc import Sequence
 
 import logfire
 import nextcord
-from nextcord import Embed, ButtonStyle, Interaction
+from nextcord import ButtonStyle, Interaction
 from nextcord.ui import Button
 from nextcord.ext import commands
+from nextcord.components import Button as ComponentButton
+from nextcord.components import (
+    ActionRow,
+    Component,
+    Container,
+    Separator,
+    TextDisplay,
+    SeparatorSpacingSize,
+)
 
 from discordbot.typings.colors import DISCORD_RED, NEUTRAL_BLUE, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.utils.logged_ui import LoggedView
@@ -18,11 +28,25 @@ from discordbot.services.memory.store import (
 )
 from discordbot.services.memory.pipeline import clear_scope_memory
 
+if TYPE_CHECKING:
+    from nextcord.types.components import ActionRow as ActionRowPayload
+
 MEMORY_VIEW_TIMEOUT_SECONDS = 180
 
-MEMORY_EMBED_COLOR = NEUTRAL_BLUE
+MEMORY_ACCENT_COLOR = NEUTRAL_BLUE
 
 MEMORY_CLEAR_TITLE = "🧠 清除記憶"
+
+# Discord Components V2 caps total `TextDisplay` characters per message at 4,000.
+V2_MESSAGE_TEXT_LIMIT = 4_000
+
+# Below `V2_MESSAGE_TEXT_LIMIT` to reserve headroom for the header, pager, and footer subtext.
+MEMORY_PAGE_MAX_CHARS = 3_500
+
+# Keeps one page's component count (9 fixed + 2*N - 1 <= 32) safely below Discord's 40-component cap.
+MEMORY_PAGE_MAX_BLOCKS = 12
+
+_PAGE_INDICATOR_CUSTOM_ID = "memory_page_indicator"
 
 
 def compartment_label(compartment: str, bot: commands.Bot) -> str:
@@ -42,10 +66,6 @@ def compartment_label(compartment: str, bot: commands.Bot) -> str:
     guild_id = compartment_guild_id(compartment=compartment)
     guild = bot.get_guild(guild_id) if guild_id is not None else None
     return f"只有 {guild.name} 看得到" if guild is not None else f"只有伺服器 {guild_id} 看得到"
-
-
-# Below Discord's 4,096-char description cap to leave headroom for footer and page indicator.
-MEMORY_PAGE_MAX_CHARS = 4_000
 
 
 def paginate_on_lines(text: str, limit: int) -> list[str]:
@@ -83,6 +103,49 @@ def paginate_on_lines(text: str, limit: int) -> list[str]:
     return pages or [""]
 
 
+def paginate_sections(
+    sections: Sequence[str],
+    limit: int = MEMORY_PAGE_MAX_CHARS,
+    max_blocks: int = MEMORY_PAGE_MAX_BLOCKS,
+) -> list[list[str]]:
+    """Packs `sections` into pages of compartment blocks within V2 character and component budgets.
+
+    Each section stays intact as its own block unless it exceeds `limit`, in which case it splits
+    on line boundaries via `paginate_on_lines`.
+
+    Args:
+        sections (Sequence[str]): Rendered memory sections (tone and per-compartment blocks).
+        limit (int): Maximum combined characters across all blocks on one page.
+        max_blocks (int): Maximum number of blocks on one page.
+
+    Raises:
+        ValueError: `limit` or `max_blocks` is not positive.
+    """
+    if limit <= 0:
+        raise ValueError(f"limit must be positive, got {limit}")
+    if max_blocks <= 0:
+        raise ValueError(f"max_blocks must be positive, got {max_blocks}")
+    pages: list[list[str]] = []
+    current_page: list[str] = []
+    current_chars = 0
+    for section in sections:
+        if not section:
+            continue
+        for chunk in paginate_on_lines(text=section, limit=limit):
+            if current_page and (
+                current_chars + len(chunk) > limit or len(current_page) >= max_blocks
+            ):
+                pages.append(current_page)
+                current_page = [chunk]
+                current_chars = len(chunk)
+            else:
+                current_page.append(chunk)
+                current_chars += len(chunk)
+    if current_page:
+        pages.append(current_page)
+    return pages or [[""]]
+
+
 def memory_footer_text(pending_count: int) -> str:
     """Returns the footer line describing pending background observations.
 
@@ -94,79 +157,158 @@ def memory_footer_text(pending_count: int) -> str:
     return "記憶會在你與我對話後於背景慢慢更新"
 
 
-def build_memory_embed(
-    page_text: str, page_index: int, page_count: int, footer_text: str, title: str
-) -> Embed:
-    """Returns one memory embed page with its page indicator and shared footer.
+def build_memory_notice_container(
+    title: str, description: str, accent_color: int, footer_text: str = ""
+) -> Container:
+    """Builds a Components V2 status or notice container with optional footer subtext.
 
     Args:
-        page_text (str): Page body markdown.
+        title (str): Heading line displayed at the top of the card.
+        description (str): Body markdown.
+        accent_color (int): Left accent strip RGB integer.
+        footer_text (str): Optional muted subtext shown below a bottom divider.
+    """
+    items: list[Component] = [
+        TextDisplay(content=f"### {title}"),
+        Separator(divider=True, spacing=SeparatorSpacingSize.small),
+        TextDisplay(content=description),
+    ]
+    if footer_text:
+        items.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        items.append(TextDisplay(content=f"-# {footer_text}"))
+    return Container(accent_color=accent_color, components=items)
+
+
+def build_memory_page_container(  # noqa: PLR0913 -- explicit page metadata plus optional embedded pager row
+    page_blocks: Sequence[str],
+    page_index: int,
+    page_count: int,
+    footer_text: str,
+    title: str,
+    pager_row: ActionRow | None = None,
+) -> Container:
+    """Builds one Components V2 memory page with `Separator` dividers between compartment blocks.
+
+    Args:
+        page_blocks (Sequence[str]): Compartment/section markdown blocks on this page.
         page_index (int): Zero-based index of the page.
         page_count (int): Total number of pages.
-        footer_text (str): Shared footer text.
-        title (str): Embed title.
+        footer_text (str): Shared muted subtext shown at the bottom of the card.
+        title (str): Card heading.
+        pager_row (ActionRow | None): Optional embedded pagination button row for multi-page views.
     """
-    embed = Embed(title=title, description=page_text, color=MEMORY_EMBED_COLOR)
-    footer = footer_text
-    if page_count > 1:
-        footer = f"第 {page_index + 1}/{page_count} 頁 | {footer}"
-    embed.set_footer(text=footer)
-    return embed
+    header = (
+        f"### {title}\n-# 第 {page_index + 1} / {page_count} 頁"
+        if page_count > 1
+        else f"### {title}"
+    )
+    items: list[Component] = [
+        TextDisplay(content=header),
+        Separator(divider=True, spacing=SeparatorSpacingSize.small),
+    ]
+    non_empty_blocks = [block for block in page_blocks if block]
+    if not non_empty_blocks:
+        # Discord rejects empty `TextDisplay` payloads; keep a zero-width placeholder if empty.
+        items.append(TextDisplay(content="\u200b"))
+    else:
+        for index, block in enumerate(non_empty_blocks):
+            if index > 0:
+                items.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+            items.append(TextDisplay(content=block))
+    items.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+    if pager_row is not None:
+        items.append(pager_row)
+    items.append(TextDisplay(content=f"-# {footer_text}"))
+    return Container(accent_color=MEMORY_ACCENT_COLOR, components=items)
 
 
-def build_clear_confirm_embed() -> Embed:
-    """Returns the warning embed shown above the clear buttons, naming all erased tiers."""
-    return Embed(
-        title=MEMORY_CLEAR_TITLE,
-        description=(
-            "這會刪掉我對你的所有長期記憶：整理好的記憶、還沒整理的觀察、觀察記錄，"
-            "還有語氣偏好，而且沒辦法復原。\n"
-            "伺服器記憶不受影響。清掉之後我會從下一次聊天重新開始認識你。\n"
-            "想先看看我記得什麼，可以先取消，用 `/memory show` 看過再回來。"
-        ),
-        color=DISCORD_YELLOW,
+def build_clear_confirm_container(action_row: ActionRow) -> Container:
+    """Returns the red-accent V2 confirmation container naming all erased tiers.
+
+    Args:
+        action_row (ActionRow): Embedded confirm and cancel button row.
+    """
+    return Container(
+        accent_color=DISCORD_RED,
+        components=[
+            TextDisplay(
+                content=(
+                    "### ⚠️ 清除所有個人長期記憶\n"
+                    "這個操作**無法復原**，將會移除以下個人資料：\n"
+                    "- 整理好的長期記憶與語氣偏好\n"
+                    "- 尚未整理的背景觀察與觀察記錄\n"
+                    "-# 伺服器記憶不受影響 · 想先確認內容可先按取消並執行 `/memory show`"
+                )
+            ),
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+            action_row,
+        ],
     )
 
 
-def build_clear_result_embed(removed: bool) -> Embed:
-    """Returns the outcome embed for a completed personal-memory clear.
+def build_clear_result_container(removed: bool) -> Container:
+    """Returns the outcome V2 container for a completed personal-memory clear.
 
     Args:
         removed (bool): Whether any stored memory or job row was removed.
     """
     if removed:
-        return Embed(
-            title=MEMORY_CLEAR_TITLE,
-            description="已經把我對你的記憶都清掉了，從下一次聊天開始重新認識你。",
-            color=DISCORD_GREEN,
+        return Container(
+            accent_color=DISCORD_GREEN,
+            components=[
+                TextDisplay(
+                    content=(
+                        "### ✅ 個人長期記憶已清除\n"
+                        "已經把我對你的記憶都清掉了，從下一次聊天開始重新認識你。"
+                    )
+                )
+            ],
         )
-    return Embed(
-        title=MEMORY_CLEAR_TITLE,
-        description="我目前沒有留下任何對你的記憶，所以沒有東西需要清除。",
-        color=DISCORD_YELLOW,
+    return Container(
+        accent_color=DISCORD_YELLOW,
+        components=[
+            TextDisplay(
+                content=(
+                    f"### {MEMORY_CLEAR_TITLE}\n"
+                    "我目前沒有留下任何對你的記憶，所以沒有東西需要清除。"
+                )
+            )
+        ],
     )
 
 
-def build_clear_failed_embed() -> Embed:
-    """Returns the outcome embed for an incomplete clear, directing the user to retry."""
-    return Embed(
-        title=MEMORY_CLEAR_TITLE,
-        description="清除沒有完成，可能還有一部分沒清掉。等一下再試一次，重複清除不會有問題。",
-        color=DISCORD_RED,
+def build_clear_failed_container() -> Container:
+    """Returns the outcome V2 container for an incomplete clear, directing the user to retry."""
+    return Container(
+        accent_color=DISCORD_RED,
+        components=[
+            TextDisplay(
+                content=(
+                    f"### {MEMORY_CLEAR_TITLE}\n"
+                    "清除沒有完成，可能還有一部分沒清掉。等一下再試一次，重複清除不會有問題。"
+                )
+            )
+        ],
     )
 
 
-def build_clear_cancelled_embed() -> Embed:
-    """Returns the outcome embed for a cancelled clear."""
-    return Embed(
-        title=MEMORY_CLEAR_TITLE,
-        description="已取消，沒有清掉任何東西。",
-        color=MEMORY_EMBED_COLOR,
+def build_clear_cancelled_container() -> Container:
+    """Returns the outcome V2 container for a cancelled clear."""
+    return Container(
+        accent_color=MEMORY_ACCENT_COLOR,
+        components=[
+            TextDisplay(
+                content=(
+                    "### 🧠 已取消清除\n"
+                    "已取消，沒有清掉任何東西。可使用 `/memory show` 檢視現有記憶。"
+                )
+            )
+        ],
     )
 
 
 class _OriginBoundView(LoggedView):
-    """Ephemeral view tracking its newest interaction handle so `on_timeout` can disable buttons.
+    """Ephemeral V2 view tracking its newest interaction handle so `on_timeout` can disable buttons.
 
     No author check is needed because only the invoker can see or press an ephemeral prompt.
     """
@@ -180,6 +322,14 @@ class _OriginBoundView(LoggedView):
         """Records the interaction the timeout disables the buttons through."""
         self._origin = interaction
 
+    def build_container(self) -> Container:
+        """Builds the Components V2 container reflecting this view's current button state."""
+        raise NotImplementedError
+
+    def to_components(self) -> list["ActionRowPayload"]:
+        """Serializes the V2 `Container` payload while keeping `ViewStore` button dispatch intact."""
+        return cast("list[ActionRowPayload]", [self.build_container().to_dict()])
+
     async def on_timeout(self) -> None:
         """Disables the buttons once the view goes idle, ignoring cleanup errors."""
         if self._origin is None:
@@ -190,11 +340,16 @@ class _OriginBoundView(LoggedView):
         # Broad on purpose: inert cleanup when the ephemeral prompt may already be dismissed or
         # unreachable; suppressing aiohttp/HTTP errors avoids noise.
         with contextlib.suppress(Exception):
-            await self._origin.edit_original_message(view=self)
+            await self._origin.edit_original_message(components=[self.build_container()])
+
+
+def _component_button(button: Button[Any]) -> ComponentButton:
+    """Converts a bound `nextcord.ui.Button` into its `nextcord.components.Button` equivalent."""
+    return ComponentButton.from_dict(button.to_component_dict())
 
 
 class MemoryClearConfirmView(_OriginBoundView):
-    """Confirmation buttons guarding an irreversible personal-memory clear.
+    """Confirmation buttons embedded in a V2 container guarding an irreversible memory clear.
 
     An idle prompt disables its buttons and clears nothing: only the confirm button
     ever calls `clear_scope_memory`.
@@ -212,11 +367,25 @@ class MemoryClearConfirmView(_OriginBoundView):
         super().__init__(timeout=MEMORY_VIEW_TIMEOUT_SECONDS)
         self.scope = scope
 
-    @nextcord.ui.button(label="確認清除", style=ButtonStyle.danger)
+    def build_container(self) -> Container:
+        """Returns the confirmation V2 container embedding the confirm and cancel buttons."""
+        action_row = ActionRow(
+            components=[
+                _component_button(
+                    button=cast("Button[MemoryClearConfirmView]", self.confirm_clear)
+                ),
+                _component_button(
+                    button=cast("Button[MemoryClearConfirmView]", self.cancel_clear)
+                ),
+            ]
+        )
+        return build_clear_confirm_container(action_row=action_row)
+
+    @nextcord.ui.button(label="確認永久清除", emoji="🗑️", style=ButtonStyle.danger)
     async def confirm_clear(
         self, _button: Button["MemoryClearConfirmView"], interaction: Interaction[commands.Bot]
     ) -> None:
-        """Erases the scope's memory and replaces the prompt with the outcome.
+        """Erases the scope's memory and replaces the prompt with the outcome container.
 
         Args:
             _button (Button["MemoryClearConfirmView"]): Pressed confirm button.
@@ -237,7 +406,7 @@ class MemoryClearConfirmView(_OriginBoundView):
             # unedited rather than showing Discord's "This interaction failed" — either
             # way the user learns nothing about what happened to their memory. A failed
             # delete of the reply.db row leaves every file in place; a filesystem
-            # error can leave the scope half cleared, so the embed points at a
+            # error can leave the scope half cleared, so the card points at a
             # retry rather than claiming either outcome.
             logfire.error(
                 "Personal memory clear failed",
@@ -245,10 +414,10 @@ class MemoryClearConfirmView(_OriginBoundView):
                 error_type=type(exc).__name__,
                 _exc_info=exc,
             )
-            await interaction.edit_original_message(embed=build_clear_failed_embed(), view=None)
+            await interaction.edit_original_message(components=[build_clear_failed_container()])
             return
         await interaction.edit_original_message(
-            embed=build_clear_result_embed(removed=removed), view=None
+            components=[build_clear_result_container(removed=removed)]
         )
 
     @nextcord.ui.button(label="取消", style=ButtonStyle.secondary)
@@ -266,42 +435,56 @@ class MemoryClearConfirmView(_OriginBoundView):
             await interaction.response.defer()
             return
         self.stop()
-        await interaction.response.edit_message(embed=build_clear_cancelled_embed(), view=None)
+        await interaction.response.edit_message(components=[build_clear_cancelled_container()])
 
 
 class MemoryPagesView(_OriginBoundView):
-    """Ephemeral pagination view for an oversized memory embed, personal or per-server.
+    """Ephemeral V2 pagination view for an oversized memory view, personal or per-server.
 
     Attributes:
-        pages (list[str]): Pre-split page texts, each within one embed description.
-        footer_text (str): Footer line shared by every page.
-        title (str): Embed title shared by every page.
+        pages (list[list[str]]): Pre-split pages of compartment blocks, each within V2 budgets.
+        footer_text (str): Footer subtext shared by every page.
+        title (str): Card heading shared by every page.
         page_index (int): Zero-based index of the currently displayed page.
     """
 
-    def __init__(self, pages: list[str], footer_text: str, title: str) -> None:
+    def __init__(self, pages: Sequence[str | Sequence[str]], footer_text: str, title: str) -> None:
         """Initializes the view on the first page.
 
         Args:
-            pages (list[str]): Pre-split page texts.
-            footer_text (str): Footer line shared by every page.
-            title (str): Embed title shared by every page.
+            pages (Sequence[str | Sequence[str]]): Pre-split page texts or lists of section blocks.
+            footer_text (str): Footer subtext shared by every page.
+            title (str): Card heading shared by every page.
         """
         super().__init__(timeout=MEMORY_VIEW_TIMEOUT_SECONDS)
-        self.pages = pages
+        self.pages: list[list[str]] = [
+            [page] if isinstance(page, str) else list(page) for page in pages
+        ]
         self.footer_text = footer_text
         self.title = title
         self.page_index = 0
         self._sync_buttons()
 
-    def current_embed(self) -> Embed:
-        """Returns the embed for the currently displayed page."""
-        return build_memory_embed(
-            page_text=self.pages[self.page_index],
+    def build_container(self) -> Container:
+        """Returns the Components V2 container for the currently displayed page."""
+        pager_row = ActionRow(
+            components=[
+                _component_button(button=cast("Button[MemoryPagesView]", self.previous_page)),
+                ComponentButton.as_secondary(
+                    custom_id=_PAGE_INDICATOR_CUSTOM_ID,
+                    label=f"第 {self.page_index + 1} / {len(self.pages)} 頁",
+                    disabled=True,
+                ),
+                _component_button(button=cast("Button[MemoryPagesView]", self.next_page)),
+            ]
+        )
+        return build_memory_page_container(
+            page_blocks=self.pages[self.page_index],
             page_index=self.page_index,
             page_count=len(self.pages),
             footer_text=self.footer_text,
             title=self.title,
+            pager_row=pager_row,
         )
 
     def _sync_buttons(self) -> None:
@@ -323,7 +506,7 @@ class MemoryPagesView(_OriginBoundView):
         """
         self.page_index = max(self.page_index - 1, 0)
         self._sync_buttons()
-        await interaction.response.edit_message(embed=self.current_embed(), view=self)
+        await interaction.response.edit_message(view=self)
         self.bind_origin(interaction=interaction)
 
     @nextcord.ui.button(label="下一頁 ▶", style=ButtonStyle.secondary)
@@ -338,5 +521,5 @@ class MemoryPagesView(_OriginBoundView):
         """
         self.page_index = min(self.page_index + 1, len(self.pages) - 1)
         self._sync_buttons()
-        await interaction.response.edit_message(embed=self.current_embed(), view=self)
+        await interaction.response.edit_message(view=self)
         self.bind_origin(interaction=interaction)
