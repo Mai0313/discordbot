@@ -28,12 +28,7 @@ from discordbot.utils.ai_ban import (
     interaction_channel_id,
     format_remaining_cooldown,
 )
-from discordbot.typings.config import (
-    QuotaWindowMode,
-    ResolvedQuotaPolicy,
-    QuotaProgressBarStyle,
-    load_bot_config,
-)
+from discordbot.typings.config import QuotaWindowMode, ResolvedQuotaPolicy, load_bot_config
 from discordbot.utils.timezone import as_taipei, database_now
 from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.sqlite_config import open_reply_session
@@ -86,9 +81,6 @@ class QuotaStatus(BaseModel):
     max_cost_usd: float = Field(..., description="Effective maximum spend in USD per window.")
     warning_threshold: float = Field(
         ..., description="Effective near-limit warning threshold ratio in `[0.0, 1.0]`."
-    )
-    progress_bar_style: QuotaProgressBarStyle = Field(
-        ..., description="Effective `/usage` progress bar style (`line` or `blocks`)."
     )
     usage_footer_note: str = Field(
         ..., description="Effective optional short footer note for `/usage`."
@@ -224,7 +216,6 @@ def _build_status(
         window_hours=policy.window_hours,
         max_cost_usd=policy.max_cost_usd,
         warning_threshold=policy.warning_threshold,
-        progress_bar_style=policy.progress_bar_style,
         usage_footer_note=policy.usage_footer_note,
         notice=policy.notice,
         window_active=metrics.window_active,

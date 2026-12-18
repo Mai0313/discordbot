@@ -394,7 +394,6 @@ def test_render_quota_notice_and_warning_footer_never_expose_usd() -> None:
         window_hours=20.0,
         max_cost_usd=12.34,
         warning_threshold=0.8,
-        progress_bar_style="line",
         usage_footer_note="",
         notice="額度用完了 ({used_pct})\n-# 還剩 {remaining}\n-# 重置 {reset_at}\n-# 保留 {unknown}",
         window_active=True,
