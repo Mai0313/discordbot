@@ -1,13 +1,12 @@
 """Slash commands for balances, leaderboards, transfers, loans, VIP, and admin tax."""
 
-from io import BytesIO
 from time import monotonic
 from typing import TYPE_CHECKING
 from datetime import UTC, datetime
 
 import logfire
 import nextcord
-from nextcord import File, Locale, Member, Message, Interaction, SlashOption
+from nextcord import Locale, Member, Message, Interaction, SlashOption
 from nextcord.ext import commands
 
 from discordbot.utils.ai_ban import check_bot_ban_denial
@@ -30,44 +29,40 @@ from discordbot.cogs.economy.views import (
     CentralBankLoanDecisionView,
     is_guild_admin,
 )
-from discordbot.cogs.economy.boards import (
-    LOSS_LEADERBOARD_BOARD_FILENAME,
-    BALANCE_LEADERBOARD_BOARD_FILENAME,
-    build_loss_leaderboard_board_image,
-    build_balance_leaderboard_board_image,
-)
-from discordbot.cogs.economy.embeds import (
-    ON_TABLE_NOTE,
-    EmbedParty,
-    build_error_embed,
-    build_pocat_embed,
-    build_casino_embed,
-    build_balance_embed,
-    build_transfer_embed,
-    build_credit_call_embed,
-    build_leaderboard_embed,
-    build_vip_already_embed,
-    build_vip_success_embed,
-    build_credit_repay_embed,
-    build_credit_status_embed,
-    build_credit_request_embed,
-    build_invalid_amount_embed,
-    build_admin_adjustment_embed,
-    build_loss_leaderboard_embed,
-    build_vip_insufficient_embed,
-    build_central_bank_call_embed,
-    build_empty_leaderboard_embed,
-    build_central_bank_repay_embed,
-    build_central_bank_status_embed,
-    build_central_bank_ceiling_embed,
-    build_central_bank_request_embed,
-    build_transfer_insufficient_embed,
-    build_empty_loss_leaderboard_embed,
-)
 from discordbot.utils.asyncio_locks import spawn_tracked
 from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.utils.amount_parsing import parse_decimal_amount
 from discordbot.services.economy.holds import held_amount
+from discordbot.cogs.economy.presentation import (
+    ON_TABLE_NOTE,
+    EconomyParty,
+    build_error_message,
+    build_pocat_message,
+    build_casino_message,
+    build_balance_message,
+    send_private_followup,
+    build_transfer_message,
+    send_expiring_followup,
+    send_ephemeral_response,
+    build_credit_call_message,
+    build_leaderboard_message,
+    build_vip_already_message,
+    build_vip_success_message,
+    build_credit_repay_message,
+    send_tracked_view_followup,
+    build_credit_status_message,
+    build_invalid_amount_message,
+    build_admin_adjustment_message,
+    build_loan_request_attachments,
+    build_loss_leaderboard_message,
+    build_vip_insufficient_message,
+    build_central_bank_call_message,
+    build_central_bank_repay_message,
+    build_central_bank_status_message,
+    build_central_bank_ceiling_message,
+    build_transfer_insufficient_message,
+    send_expiring_followup_after_private_defer,
+)
 from discordbot.services.economy.database import (
     top_n,
     buy_vip,
@@ -93,13 +88,6 @@ from discordbot.services.economy.database import (
     create_central_bank_loan_request,
     reject_loan_proposals_created_before,
 )
-from discordbot.utils.interaction_responses import (
-    send_private_followup,
-    send_expiring_followup,
-    send_ephemeral_response,
-    send_tracked_view_followup,
-    send_expiring_followup_after_private_defer,
-)
 from discordbot.services.economy.presentation import CURRENCY_NAME, currency_text
 
 if TYPE_CHECKING:
@@ -119,7 +107,7 @@ async def _amount_or_refuse(
     if amount is not None and (collect or amount > 0):
         return amount
     await send_ephemeral_response(
-        interaction=interaction, embed=build_invalid_amount_embed(title=title)
+        interaction=interaction, message=build_invalid_amount_message(title=title)
     )
     return None
 
@@ -391,11 +379,11 @@ class EconomyCogs(commands.Cog):
         if not await get_admin(user_id=actor.id):
             await send_private_followup(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="權限不足",
                     description="### 只有 economy admin 可以執行這個操作",
-                    author_name=actor.display_name,
-                    author_icon_url=actor_avatar_url,
+                    actor_name=actor.display_name,
+                    thumbnail_url=actor_avatar_url or None,
                 ),
             )
             return
@@ -407,17 +395,16 @@ class EconomyCogs(commands.Cog):
             allow_negative=False,
             avatar_url=member_avatar_url,
         )
-        embed = build_admin_adjustment_embed(
+        msg = build_admin_adjustment_message(
             title=title,
             member_mention=member.mention,
             actor_name=actor.display_name,
-            actor_avatar_url=actor_avatar_url,
             member_avatar_url=member_avatar_url,
             requested_delta=delta,
             result=result,
             is_collect_clamped=result.applied_delta != delta,
         )
-        await send_expiring_followup_after_private_defer(interaction=interaction, embed=embed)
+        await send_expiring_followup_after_private_defer(interaction=interaction, message=msg)
 
     @nextcord.slash_command(
         name="balance",
@@ -456,17 +443,15 @@ class EconomyCogs(commands.Cog):
         if interaction.user is None:
             return
         target = member or interaction.user
-        target_avatar_url = await guild_avatar_url(user=target, guild=interaction.guild)
         portfolio = await get_portfolio(user_id=target.id)
         age_days = (datetime.now(tz=UTC) - target.created_at).days
-        embed = build_balance_embed(
+        msg = await build_balance_message(
             display_name=target.display_name,
-            avatar_url=target_avatar_url,
             portfolio=portfolio,
             is_vip=portfolio.is_vip,
             age_days=age_days,
         )
-        await send_private_followup(interaction=interaction, embed=embed)
+        await send_private_followup(interaction=interaction, message=msg)
 
     @nextcord.slash_command(
         name="leaderboard",
@@ -488,20 +473,8 @@ class EconomyCogs(commands.Cog):
         """
         await interaction.response.defer()
         rows = await top_n(limit=LEADERBOARD_SIZE)
-        if not rows:
-            await send_expiring_followup(
-                interaction=interaction, embed=build_empty_leaderboard_embed()
-            )
-            return
-
-        champion = rows[0]
-        board = build_balance_leaderboard_board_image(rows=rows)
-        embed = build_leaderboard_embed(champion=champion)
-        await send_expiring_followup(
-            interaction=interaction,
-            embed=embed,
-            file=File(fp=BytesIO(board), filename=BALANCE_LEADERBOARD_BOARD_FILENAME),
-        )
+        msg = await build_leaderboard_message(rows=rows)
+        await send_expiring_followup(interaction=interaction, message=msg)
 
     @nextcord.slash_command(
         name="loss_leaderboard",
@@ -523,20 +496,8 @@ class EconomyCogs(commands.Cog):
         """
         await interaction.response.defer()
         rows = await top_losers(limit=LEADERBOARD_SIZE)
-        if not rows:
-            await send_expiring_followup(
-                interaction=interaction, embed=build_empty_loss_leaderboard_embed()
-            )
-            return
-
-        champion = rows[0]
-        board = build_loss_leaderboard_board_image(rows=rows)
-        embed = build_loss_leaderboard_embed(champion=champion)
-        await send_expiring_followup(
-            interaction=interaction,
-            embed=embed,
-            file=File(fp=BytesIO(board), filename=LOSS_LEADERBOARD_BOARD_FILENAME),
-        )
+        msg = await build_loss_leaderboard_message(rows=rows)
+        await send_expiring_followup(interaction=interaction, message=msg)
 
     @nextcord.slash_command(
         name="give",
@@ -598,11 +559,11 @@ class EconomyCogs(commands.Cog):
         if member.id == sender.id:
             await send_expiring_followup(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="轉帳失敗",
                     description="### 不能轉給自己",
-                    author_name=sender.display_name,
-                    author_icon_url=sender_avatar_url,
+                    actor_name=sender.display_name,
+                    thumbnail_url=sender_avatar_url or None,
                 ),
             )
             return
@@ -621,7 +582,7 @@ class EconomyCogs(commands.Cog):
             balance_now = await get_spendable_balance(user_id=sender.id)
             await send_expiring_followup(
                 interaction=interaction,
-                embed=build_transfer_insufficient_embed(
+                message=build_transfer_insufficient_message(
                     sender_name=sender.display_name,
                     sender_avatar_url=sender_avatar_url,
                     balance_now=balance_now,
@@ -631,21 +592,21 @@ class EconomyCogs(commands.Cog):
             )
             return
 
-        embed = build_transfer_embed(
+        msg = await build_transfer_message(
             amount=parsed_amount,
-            sender=EmbedParty(
+            sender=EconomyParty(
                 mention=sender.mention,
                 display_name=sender.display_name,
                 avatar_url=sender_avatar_url,
             ),
-            receiver=EmbedParty(
+            receiver=EconomyParty(
                 mention=member.mention,
                 display_name=member.display_name,
                 avatar_url=receiver_avatar_url,
             ),
             result=transfer_result,
         )
-        await send_expiring_followup(interaction=interaction, embed=embed)
+        await send_expiring_followup(interaction=interaction, message=msg)
 
     @nextcord.slash_command(
         name="casino",
@@ -667,8 +628,8 @@ class EconomyCogs(commands.Cog):
         """
         await interaction.response.defer()
         snapshot = await get_casino_ledger()
-        embed = build_casino_embed(snapshot=snapshot)
-        await send_expiring_followup(interaction=interaction, embed=embed)
+        msg = await build_casino_message(snapshot=snapshot)
+        await send_expiring_followup(interaction=interaction, message=msg)
 
     @nextcord.slash_command(
         name="pocat",
@@ -692,7 +653,9 @@ class EconomyCogs(commands.Cog):
         if self.bot.user is None:
             await send_expiring_followup(
                 interaction=interaction,
-                embed=build_error_embed(title="❌ 無法查詢", description="目前無法取得機器人身份"),
+                message=build_error_message(
+                    title="❌ 無法查詢", description="目前無法取得機器人身份"
+                ),
             )
             return
 
@@ -706,14 +669,10 @@ class EconomyCogs(commands.Cog):
             total_earned = account.total_earned
             total_spent = account.total_spent
 
-        embed = build_pocat_embed(
-            name=name,
-            avatar_url=bot_user.display_avatar.url,
-            balance=balance,
-            total_earned=total_earned,
-            total_spent=total_spent,
+        msg = await build_pocat_message(
+            name=name, balance=balance, total_earned=total_earned, total_spent=total_spent
         )
-        await send_expiring_followup(interaction=interaction, embed=embed)
+        await send_expiring_followup(interaction=interaction, message=msg)
 
     @nextcord.slash_command(
         name="credit",
@@ -804,22 +763,22 @@ class EconomyCogs(commands.Cog):
         if member.bot:
             await send_expiring_followup(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="借款失敗",
                     description="### 不能向 bot 借款",
-                    author_name=user.display_name,
-                    author_icon_url=user_avatar_url,
+                    actor_name=user.display_name,
+                    thumbnail_url=user_avatar_url or None,
                 ),
             )
             return
         if member.id == user.id:
             await send_expiring_followup(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="借款失敗",
                     description="### 不能向自己借款",
-                    author_name=user.display_name,
-                    author_icon_url=user_avatar_url,
+                    actor_name=user.display_name,
+                    thumbnail_url=user_avatar_url or None,
                 ),
             )
             return
@@ -835,24 +794,27 @@ class EconomyCogs(commands.Cog):
             amount=parsed_amount,
             monthly_rate_bps=monthly_rate_bps,
         )
-        embed = build_credit_request_embed(
-            borrower=EmbedParty(
-                mention=user.mention, display_name=user.display_name, avatar_url=user_avatar_url
-            ),
-            lender=EmbedParty(
-                mention=member.mention,
-                display_name=member.display_name,
-                avatar_url=lender_avatar_url,
-            ),
+        attachments = await build_loan_request_attachments(
+            kind="credit",
+            borrower_name=user.display_name,
+            lender_name=member.display_name,
             amount=parsed_amount,
             monthly_rate_bps=monthly_rate_bps,
         )
         await send_tracked_view_followup(
             interaction=interaction,
-            embed=embed,
             view=CreditLoanDecisionView(
-                proposal_id=proposal.proposal_id, lender_id=member.id, creator_id=user.id
+                proposal_id=proposal.proposal_id,
+                lender_id=member.id,
+                creator_id=user.id,
+                borrower_name=user.display_name,
+                borrower_mention=user.mention,
+                lender_name=member.display_name,
+                lender_mention=member.mention,
+                amount=parsed_amount,
+                monthly_rate_bps=monthly_rate_bps,
             ),
+            attachments=attachments,
         )
 
     @credit.subcommand(
@@ -914,7 +876,7 @@ class EconomyCogs(commands.Cog):
         if result is None:
             await send_private_followup(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="還款失敗",
                     description=(
                         f"### 沒有可還的餘額\n{ON_TABLE_NOTE}"
@@ -923,20 +885,19 @@ class EconomyCogs(commands.Cog):
                         )
                         else f"### 沒有可還給 {member.display_name} 的有效個人借款"
                     ),
-                    author_name=user.display_name,
-                    author_icon_url=user_avatar_url,
-                    thumbnail_url=user_avatar_url,
+                    actor_name=user.display_name,
+                    thumbnail_url=user_avatar_url or None,
                 ),
             )
             return
 
-        embed = build_credit_repay_embed(
+        msg = build_credit_repay_message(
             actor_name=user.display_name,
             actor_avatar_url=user_avatar_url,
             lender_display_name=member.display_name,
             result=result,
         )
-        await send_expiring_followup_after_private_defer(interaction=interaction, embed=embed)
+        await send_expiring_followup_after_private_defer(interaction=interaction, message=msg)
 
     @credit.subcommand(
         name="call",
@@ -1002,21 +963,21 @@ class EconomyCogs(commands.Cog):
         if result is None:
             await send_private_followup(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="催收失敗",
                     description=f"### {member.display_name} 沒有欠你有效個人借款，或目前無可扣餘額",
-                    author_name=user.display_name,
-                    author_icon_url=actor_avatar_url,
+                    actor_name=user.display_name,
+                    thumbnail_url=actor_avatar_url or None,
                 ),
             )
             return
-        embed = build_credit_call_embed(
+        msg = build_credit_call_message(
             actor_name=user.display_name,
             actor_avatar_url=actor_avatar_url,
             borrower_mention=member.mention,
             result=result,
         )
-        await send_expiring_followup_after_private_defer(interaction=interaction, embed=embed)
+        await send_expiring_followup_after_private_defer(interaction=interaction, message=msg)
 
     @credit.subcommand(
         name="status",
@@ -1041,8 +1002,12 @@ class EconomyCogs(commands.Cog):
             for contract in await list_loan_contracts(user_id=interaction.user.id)
             if contract.lender_type == LoanLenderType.USER
         ]
-        embed = build_credit_status_embed(contracts=contracts, viewer_id=interaction.user.id)
-        await send_private_followup(interaction=interaction, embed=embed)
+        msg = await build_credit_status_message(
+            viewer_name=interaction.user.display_name,
+            contracts=contracts,
+            viewer_id=interaction.user.id,
+        )
+        await send_private_followup(interaction=interaction, message=msg)
 
     @nextcord.slash_command(
         name="central_bank",
@@ -1116,7 +1081,7 @@ class EconomyCogs(commands.Cog):
         if interaction.guild_id is None:
             await send_ephemeral_response(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="央行借款失敗", description="### 央行借款只能在伺服器裡提出"
                 ),
             )
@@ -1132,7 +1097,7 @@ class EconomyCogs(commands.Cog):
         if ceiling < parsed_amount:
             await send_expiring_followup(
                 interaction=interaction,
-                embed=build_central_bank_ceiling_embed(
+                message=build_central_bank_ceiling_message(
                     borrower_mention=user.mention, requested=parsed_amount, ceiling=ceiling
                 ),
             )
@@ -1144,21 +1109,25 @@ class EconomyCogs(commands.Cog):
             amount=parsed_amount,
             monthly_rate_bps=monthly_rate_bps,
         )
-        embed = build_central_bank_request_embed(
-            borrower=EmbedParty(
-                mention=user.mention, display_name=user.display_name, avatar_url=user_avatar_url
-            ),
+        attachments = await build_loan_request_attachments(
+            kind="central_bank",
+            borrower_name=user.display_name,
+            lender_name="中央銀行",
             amount=parsed_amount,
             monthly_rate_bps=monthly_rate_bps,
         )
         await send_tracked_view_followup(
             interaction=interaction,
-            embed=embed,
             view=CentralBankLoanDecisionView(
                 proposal_id=proposal.proposal_id,
                 creator_id=user.id,
                 allow_self_approval=self.economy_config.allow_central_bank_self_approval,
+                borrower_name=user.display_name,
+                borrower_mention=user.mention,
+                amount=parsed_amount,
+                monthly_rate_bps=monthly_rate_bps,
             ),
+            attachments=attachments,
         )
 
     @central_bank.subcommand(
@@ -1213,7 +1182,7 @@ class EconomyCogs(commands.Cog):
         if result is None:
             await send_private_followup(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="央行還款失敗",
                     description=(
                         f"### 沒有可還的餘額\n{ON_TABLE_NOTE}"
@@ -1225,13 +1194,13 @@ class EconomyCogs(commands.Cog):
                 ),
             )
             return
-        embed = build_central_bank_repay_embed(
+        msg = build_central_bank_repay_message(
             actor_name=user.display_name,
             actor_avatar_url=user_avatar_url,
             user_mention=user.mention,
             result=result,
         )
-        await send_expiring_followup_after_private_defer(interaction=interaction, embed=embed)
+        await send_expiring_followup_after_private_defer(interaction=interaction, message=msg)
 
     @central_bank.subcommand(
         name="call",
@@ -1284,7 +1253,7 @@ class EconomyCogs(commands.Cog):
         if interaction.guild_id is None or not is_guild_admin(interaction=interaction):
             await send_ephemeral_response(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="權限不足", description="### 只有這個伺服器的管理員可以執行央行催收"
                 ),
             )
@@ -1293,7 +1262,6 @@ class EconomyCogs(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         borrower_avatar_url = await guild_avatar_url(user=member, guild=guild)
-        actor_avatar_url = await guild_avatar_url(user=interaction.user, guild=guild)
         await record_guild_participant(guild_id=interaction.guild_id, user_id=interaction.user.id)
         result = await call_central_bank_loans(
             guild_id=interaction.guild_id,
@@ -1305,20 +1273,19 @@ class EconomyCogs(commands.Cog):
         if result is None:
             await send_private_followup(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="央行催收失敗",
                     description="### 目標不是本伺服器的參與者、沒有有效央行借款，或目前無可扣餘額",
                 ),
             )
             return
-        embed = build_central_bank_call_embed(
+        msg = build_central_bank_call_message(
             actor_name=interaction.user.display_name,
-            actor_avatar_url=actor_avatar_url,
             borrower_mention=member.mention,
             borrower_avatar_url=borrower_avatar_url,
             result=result,
         )
-        await send_expiring_followup_after_private_defer(interaction=interaction, embed=embed)
+        await send_expiring_followup_after_private_defer(interaction=interaction, message=msg)
 
     @central_bank.subcommand(
         name="status",
@@ -1338,7 +1305,7 @@ class EconomyCogs(commands.Cog):
         if interaction.guild_id is None:
             await send_ephemeral_response(
                 interaction=interaction,
-                embed=build_error_embed(
+                message=build_error_message(
                     title="央行狀態", description="### 央行額度是每個伺服器各自計算的"
                 ),
             )
@@ -1349,8 +1316,8 @@ class EconomyCogs(commands.Cog):
                 guild_id=interaction.guild_id, user_id=interaction.user.id
             )
         status = await get_central_bank_status(guild_id=interaction.guild_id)
-        embed = build_central_bank_status_embed(status=status)
-        await send_expiring_followup(interaction=interaction, embed=embed)
+        msg = await build_central_bank_status_message(status=status)
+        await send_expiring_followup(interaction=interaction, message=msg)
 
     @nextcord.slash_command(
         name="vip",
@@ -1380,30 +1347,26 @@ class EconomyCogs(commands.Cog):
         user_avatar_url = await guild_avatar_url(user=user, guild=interaction.guild)
         result = await buy_vip(user_id=user.id, name=user.name, avatar_url=user_avatar_url)
         if result is not None:
-            embed = build_vip_success_embed(
-                actor_name=user.display_name, avatar_url=user_avatar_url, result=result
-            )
+            msg = await build_vip_success_message(actor_name=user.display_name, result=result)
         elif await get_vip(user_id=user.id):
-            embed = build_vip_already_embed(
-                actor_name=user.display_name, avatar_url=user_avatar_url
-            )
+            msg = await build_vip_already_message(actor_name=user.display_name)
         else:
             balance_now = await get_spendable_balance(user_id=user.id)
             if balance_now < VIP_PURCHASE_COST:
-                embed = build_vip_insufficient_embed(
+                msg = build_vip_insufficient_message(
                     actor_name=user.display_name,
                     avatar_url=user_avatar_url,
                     balance_now=balance_now,
                     on_table=held_amount(user_id=user.id) != 0,
                 )
             else:
-                embed = build_error_embed(
+                msg = build_error_message(
                     title="VIP 購買未完成",
                     description="### 購買未能完成，請稍後再試",
-                    author_name=user.display_name,
-                    author_icon_url=user_avatar_url,
+                    actor_name=user.display_name,
+                    thumbnail_url=user_avatar_url or None,
                 )
-        await send_private_followup(interaction=interaction, embed=embed)
+        await send_private_followup(interaction=interaction, message=msg)
 
 
 def setup(bot: commands.Bot) -> None:

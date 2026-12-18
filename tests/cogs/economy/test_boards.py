@@ -2,7 +2,7 @@
 
 from io import BytesIO
 from time import monotonic
-from collections.abc import Iterator
+from collections.abc import Mapping, Iterator
 
 from PIL import Image
 import pytest
@@ -31,6 +31,21 @@ def _empty_board_cache() -> Iterator[None]:
     _board_image_cache.clear()
 
 
+def _solid_png(color: tuple[int, int, int]) -> bytes:
+    """Builds a minimal valid PNG image for avatar rendering tests."""
+    buf = BytesIO()
+    Image.new(mode="RGB", size=(64, 64), color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _assert_valid_png(data: bytes) -> None:
+    """Verifies that bytes decode cleanly as a non-empty PNG image."""
+    assert data
+    with Image.open(BytesIO(data)) as opened:
+        assert opened.format == "PNG"
+        opened.verify()
+
+
 def test_balance_leaderboard_board_handles_large_balances_and_long_names() -> None:
     """Balance leaderboard rendering stays image-backed for long table values."""
     image = build_balance_leaderboard_board_image(
@@ -40,10 +55,7 @@ def test_balance_leaderboard_board_handles_large_balances_and_long_names() -> No
             ),
         )
     )
-
-    with Image.open(BytesIO(image)) as opened:
-        assert opened.format == "PNG"
-        opened.verify()
+    _assert_valid_png(data=image)
 
 
 def test_loss_leaderboard_board_handles_large_losses() -> None:
@@ -51,10 +63,39 @@ def test_loss_leaderboard_board_handles_large_losses() -> None:
     image = build_loss_leaderboard_board_image(
         rows=(LossLeaderboardEntry(user_id=1, name="alice", loss_amount=987_654_321_000),)
     )
+    _assert_valid_png(data=image)
 
-    with Image.open(BytesIO(image)) as opened:
-        assert opened.format == "PNG"
-        opened.verify()
+
+@pytest.mark.parametrize("row_count", [1, 2, 3, 10])
+def test_podium_board_renders_cleanly_for_one_to_ten_rows(row_count: int) -> None:
+    """Both podium boards decode cleanly across partial podiums and full top-10 lists."""
+    balance_rows = tuple(
+        LeaderboardEntry(
+            user_id=idx,
+            name=f"玩家{idx}",
+            balance=100_000 // idx,
+            avatar_url=f"https://cdn.test/{idx}.png",
+        )
+        for idx in range(1, row_count + 1)
+    )
+    loss_rows = tuple(
+        LossLeaderboardEntry(
+            user_id=idx,
+            name=f"苦主{idx}",
+            loss_amount=50_000 // idx,
+            avatar_url=f"https://cdn.test/{idx}.png",
+        )
+        for idx in range(1, row_count + 1)
+    )
+    avatars = {
+        "https://cdn.test/1.png": _solid_png(color=(220, 180, 60)),
+        "https://cdn.test/2.png": b"not-a-valid-png",
+    }
+
+    _assert_valid_png(
+        data=build_balance_leaderboard_board_image(rows=balance_rows, avatars=avatars)
+    )
+    _assert_valid_png(data=build_loss_leaderboard_board_image(rows=loss_rows, avatars=avatars))
 
 
 def test_balance_leaderboard_board_image_cache(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -64,12 +105,31 @@ def test_balance_leaderboard_board_image_cache(monkeypatch: pytest.MonkeyPatch) 
     rows = (LeaderboardEntry(user_id=1, name="alice", balance=100),)
     first = build_balance_leaderboard_board_image(rows=rows)
 
-    def fail_render(spec: _RankingBoardSpec) -> bytes:
-        del spec
+    def fail_render(spec: _RankingBoardSpec, avatars: Mapping[str, bytes] | None = None) -> bytes:
+        del spec, avatars
         raise AssertionError("render should be cached")
 
     monkeypatch.setattr("discordbot.cogs.economy.boards._render_ranking_board_image", fail_render)
     assert build_balance_leaderboard_board_image(rows=rows) == first
+
+
+def test_board_cache_key_differentiates_avatar_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Different fetched avatar bytes produce distinct cached board renders."""
+    monkeypatch.setattr("discordbot.cogs.economy.boards.monotonic", lambda: 1_000.0)
+    rows = (
+        LeaderboardEntry(
+            user_id=1, name="alice", balance=100, avatar_url="https://cdn.test/alice.png"
+        ),
+    )
+    first = build_balance_leaderboard_board_image(
+        rows=rows, avatars={"https://cdn.test/alice.png": _solid_png(color=(255, 0, 0))}
+    )
+    second = build_balance_leaderboard_board_image(
+        rows=rows, avatars={"https://cdn.test/alice.png": _solid_png(color=(0, 0, 255))}
+    )
+
+    assert first != second
+    assert len(_board_image_cache) == 2
 
 
 def test_an_expired_board_renders_again(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -80,10 +140,10 @@ def test_an_expired_board_renders_again(monkeypatch: pytest.MonkeyPatch) -> None
 
     calls = 0
 
-    def count_render(spec: _RankingBoardSpec) -> bytes:
+    def count_render(spec: _RankingBoardSpec, avatars: Mapping[str, bytes] | None = None) -> bytes:
         nonlocal calls
         calls += 1
-        return _render_ranking_board_image(spec=spec)
+        return _render_ranking_board_image(spec=spec, avatars=avatars or {})
 
     monkeypatch.setattr("discordbot.cogs.economy.boards._render_ranking_board_image", count_render)
     build_balance_leaderboard_board_image(rows=rows)

@@ -272,6 +272,18 @@ def report_press_failure(error: HTTPException, message: Message, action: str) ->
     )
 
 
+def _reset_payload_files(payload: dict[str, Any]) -> None:
+    """Rewinds any `nextcord.File` handles in `payload` before retrying through `message.edit`."""
+    single = payload.get("file")
+    if hasattr(single, "reset"):
+        single.reset(seek=True)
+    multiple = payload.get("files")
+    if isinstance(multiple, (list, tuple)):
+        for item in multiple:
+            if hasattr(item, "reset"):
+                item.reset(seek=True)
+
+
 async def edit_public_message(
     message: Message, interaction: Interaction[commands.Bot] | None, payload: dict[str, Any]
 ) -> None:
@@ -291,6 +303,7 @@ async def edit_public_message(
             await interaction.edit_original_message(**payload)
         except HTTPException as error:
             report_press_failure(error=error, message=message, action="edit")
+            _reset_payload_files(payload=payload)
         else:
             return
     await message.edit(**payload)

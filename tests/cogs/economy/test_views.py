@@ -1,7 +1,7 @@
 """Tests for the loan-decision panels: who may press each button, and how a panel closes."""
 
 from typing import Any
-from collections.abc import Callable, Awaitable
+from collections.abc import Mapping, Callable, Awaitable
 
 import pytest
 from sqlalchemy import select
@@ -12,7 +12,10 @@ from discordbot.typings.economy import (
     LOAN_PROPOSAL_TIMEOUT_SECONDS,
     LoanProposalStatus,
 )
+from discordbot.cogs.economy.cards import LoanCardStatus, loan_note_filename
 from discordbot.cogs.economy.views import CreditLoanDecisionView, CentralBankLoanDecisionView
+from discordbot.utils.discord_components import extract_component_text, extract_component_media
+from discordbot.cogs.economy.presentation import StaticContainerView
 from discordbot.services.economy.database import (
     LoanProposal,
     get_balance,
@@ -39,6 +42,35 @@ from tests.helpers.economy import (
 from tests.helpers.discord_mocks import FakeUser, FakeInteraction, FakeDiscordMessage
 from tests.helpers.logfire_capture import capture_levels
 from tests.helpers.message_cleanup import record_scheduled_deletes
+
+
+def _v2_text(payload: Mapping[str, Any]) -> str:
+    """Asserts a sent payload carries Components V2 flags and returns its extracted text."""
+    flags = payload.get("flags")
+    assert flags is not None
+    assert flags.is_components_v2 is True
+    components = payload.get("components")
+    assert components is not None
+    return extract_component_text(components=components)
+
+
+def _assert_closed_v2_edit(
+    edit: Mapping[str, Any], expected_status: LoanCardStatus, expected_title: str | None = None
+) -> str:
+    """Asserts a closed loan edit carries a stopped V2 container, cleared attachments, and stamped PNG."""
+    closed_view = edit["view"]
+    assert isinstance(closed_view, StaticContainerView)
+    assert closed_view.is_finished()
+    assert edit["attachments"] == []
+    filename = loan_note_filename(status=expected_status)
+    assert [file.filename for file in edit["files"]] == [filename]
+    assert [item.url for item in extract_component_media(components=[closed_view.container])] == [
+        f"attachment://{filename}"
+    ]
+    text = extract_component_text(components=[closed_view.container])
+    if expected_title is not None:
+        assert expected_title in text
+    return text
 
 
 async def _status(proposal_id: int) -> str:
@@ -97,7 +129,7 @@ async def test_central_bank_decision_buttons_require_admin_and_allow_self_approv
         user=FakeUser(user_id=1, name="alice"), guild_id=LENDING_GUILD, administrator=True
     )
     await approve_button.callback(as_interaction(fake=allowed))
-    assert allowed.edits[0]["view"] is None
+    _assert_closed_v2_edit(edit=allowed.edits[0], expected_status="approved")
     assert await get_balance(user_id=1) == CENTRAL_BANK_BASE_CAPACITY + amount
 
     withdrawn = await create_central_bank_loan_request(
@@ -108,16 +140,19 @@ async def test_central_bank_decision_buttons_require_admin_and_allow_self_approv
     denied_cancel = FakeInteraction(user=FakeUser(user_id=2, name="bob"))
     await cancel_button.callback(as_interaction(fake=denied_cancel))
     assert denied_cancel.followup.sent[0]["ephemeral"] is True
-    assert (
-        denied_cancel.followup.sent[0]["embed"].description
-        == CentralBankLoanDecisionView.CANCEL_DENIED_NOTICE
+    assert CentralBankLoanDecisionView.CANCEL_DENIED_NOTICE in _v2_text(
+        payload=denied_cancel.followup.sent[0]
     )
     assert await _status(proposal_id=withdrawn.proposal_id) == LoanProposalStatus.PENDING
 
     allowed_cancel = FakeInteraction(user=FakeUser(user_id=1, name="alice"))
     await cancel_button.callback(as_interaction(fake=allowed_cancel))
     assert await _status(proposal_id=withdrawn.proposal_id) == LoanProposalStatus.CANCELED
-    assert allowed_cancel.edits[0]["view"] is None
+    _assert_closed_v2_edit(
+        edit=allowed_cancel.edits[0],
+        expected_status="canceled",
+        expected_title=CentralBankLoanDecisionView.CANCEL_TITLE,
+    )
 
 
 async def test_credit_decision_buttons_gate_lender_and_creator() -> None:
@@ -137,48 +172,53 @@ async def test_credit_decision_buttons_gate_lender_and_creator() -> None:
     denied_approve = FakeInteraction(user=FakeUser(user_id=3, name="charlie"))
     await approve_button.callback(as_interaction(fake=denied_approve))
     assert denied_approve.followup.sent[0]["ephemeral"] is True
-    assert (
-        denied_approve.followup.sent[0]["embed"].description
-        != CreditLoanDecisionView.APPROVE_FAILED_NOTICE
+    assert CreditLoanDecisionView.APPROVE_FAILED_NOTICE not in _v2_text(
+        payload=denied_approve.followup.sent[0]
     )
     assert await _status(proposal_id=approved) == LoanProposalStatus.PENDING
 
     allowed_approve = FakeInteraction(user=FakeUser(user_id=2, name="bob"))
     await approve_button.callback(as_interaction(fake=allowed_approve))
     assert await get_balance(user_id=1) == 100
-    assert allowed_approve.edits[0]["view"] is None
+    _assert_closed_v2_edit(edit=allowed_approve.edits[0], expected_status="approved")
 
     reject_view = CreditLoanDecisionView(proposal_id=rejected, lender_id=2, creator_id=1)
     reject_button = attached_button(view=reject_view, custom_id="credit:reject")
     denied_reject = FakeInteraction(user=FakeUser(user_id=3, name="charlie"))
     await reject_button.callback(as_interaction(fake=denied_reject))
     assert denied_reject.followup.sent[0]["ephemeral"] is True
-    assert (
-        denied_reject.followup.sent[0]["embed"].description
-        != CreditLoanDecisionView.REJECT_FAILED_NOTICE
+    assert CreditLoanDecisionView.REJECT_FAILED_NOTICE not in _v2_text(
+        payload=denied_reject.followup.sent[0]
     )
     assert await _status(proposal_id=rejected) == LoanProposalStatus.PENDING
 
     allowed_reject = FakeInteraction(user=FakeUser(user_id=2, name="bob"))
     await reject_button.callback(as_interaction(fake=allowed_reject))
     assert await _status(proposal_id=rejected) == LoanProposalStatus.REJECTED
-    assert allowed_reject.edits[0]["view"] is None
+    _assert_closed_v2_edit(
+        edit=allowed_reject.edits[0],
+        expected_status="rejected",
+        expected_title=CreditLoanDecisionView.REJECT_TITLE,
+    )
 
     cancel_view = CreditLoanDecisionView(proposal_id=withdrawn, lender_id=2, creator_id=1)
     cancel_button = attached_button(view=cancel_view, custom_id="credit:cancel")
     denied_cancel = FakeInteraction(user=FakeUser(user_id=2, name="bob"))
     await cancel_button.callback(as_interaction(fake=denied_cancel))
     assert denied_cancel.followup.sent[0]["ephemeral"] is True
-    assert (
-        denied_cancel.followup.sent[0]["embed"].description
-        == CreditLoanDecisionView.CANCEL_DENIED_NOTICE
+    assert CreditLoanDecisionView.CANCEL_DENIED_NOTICE in _v2_text(
+        payload=denied_cancel.followup.sent[0]
     )
     assert await _status(proposal_id=withdrawn) == LoanProposalStatus.PENDING
 
     allowed_cancel = FakeInteraction(user=FakeUser(user_id=1, name="alice"))
     await cancel_button.callback(as_interaction(fake=allowed_cancel))
     assert await _status(proposal_id=withdrawn) == LoanProposalStatus.CANCELED
-    assert allowed_cancel.edits[0]["view"] is None
+    _assert_closed_v2_edit(
+        edit=allowed_cancel.edits[0],
+        expected_status="canceled",
+        expected_title=CreditLoanDecisionView.CANCEL_TITLE,
+    )
 
 
 async def test_a_loan_button_is_acknowledged_before_it_writes(
@@ -273,10 +313,16 @@ async def test_loan_decision_timeout_rejects_and_schedules_cleanup(
     assert await _status(proposal_id=central.proposal_id) == LoanProposalStatus.REJECTED
     # order-contract: same sequential awaits, so cleanup is scheduled in construction order.
     assert scheduled.messages == [credit_message, central_message]
-    assert credit_message.edits[0]["view"] is None
-    assert central_message.edits[0]["view"] is None
-    assert credit_message.edits[0]["embed"].title == CreditLoanDecisionView.TIMEOUT_TITLE
-    assert central_message.edits[0]["embed"].title == CentralBankLoanDecisionView.TIMEOUT_TITLE
+    _assert_closed_v2_edit(
+        edit=credit_message.edits[0],
+        expected_status="expired",
+        expected_title=CreditLoanDecisionView.TIMEOUT_TITLE,
+    )
+    _assert_closed_v2_edit(
+        edit=central_message.edits[0],
+        expected_status="expired",
+        expected_title=CentralBankLoanDecisionView.TIMEOUT_TITLE,
+    )
 
 
 @pytest.mark.parametrize(
@@ -339,9 +385,12 @@ async def test_a_loan_panel_kept_open_by_a_refused_press_closes_through_it(
     )
     await view.on_timeout()
 
-    assert [(edit["embed"].title, edit["view"]) for edit in press.edits] == [
-        (CreditLoanDecisionView.TIMEOUT_TITLE, None)
-    ]
+    assert len(press.edits) == 1
+    _assert_closed_v2_edit(
+        edit=press.edits[0],
+        expected_status="expired",
+        expected_title=CreditLoanDecisionView.TIMEOUT_TITLE,
+    )
     assert (scheduled.messages, scheduled.interactions) == ([panel], [press])
     assert [sent["ephemeral"] for sent in press.followup.sent] == [True]
 
@@ -366,7 +415,11 @@ async def test_a_decided_loan_panel_is_deleted_through_the_deciding_press(
 
     await button.callback(as_interaction(fake=press))
 
-    assert press.edits[0]["embed"].title == CreditLoanDecisionView.CANCEL_TITLE
+    _assert_closed_v2_edit(
+        edit=press.edits[0],
+        expected_status="canceled",
+        expected_title=CreditLoanDecisionView.CANCEL_TITLE,
+    )
     assert (scheduled.messages, scheduled.interactions) == ([panel], [press])
 
 
@@ -400,8 +453,11 @@ async def test_a_press_past_the_window_closes_the_panel_as_expired(
     await button.callback(as_interaction(fake=presser))
 
     assert presser.followup.sent == []
-    assert presser.edits[0]["embed"].title == CreditLoanDecisionView.TIMEOUT_TITLE
-    assert presser.edits[0]["view"] is None
+    _assert_closed_v2_edit(
+        edit=presser.edits[0],
+        expected_status="expired",
+        expected_title=CreditLoanDecisionView.TIMEOUT_TITLE,
+    )
     assert view.is_finished()
     assert scheduled.messages == [panel]
     assert await get_balance(user_id=2) == 1_000
@@ -426,7 +482,11 @@ async def test_an_administrator_rejects_a_central_bank_request_from_its_panel() 
     await reject_button.callback(as_interaction(fake=admin))
 
     assert admin.followup.sent == []
-    assert admin.edits[0]["embed"].title == CentralBankLoanDecisionView.REJECT_TITLE
+    _assert_closed_v2_edit(
+        edit=admin.edits[0],
+        expected_status="rejected",
+        expected_title=CentralBankLoanDecisionView.REJECT_TITLE,
+    )
     assert (
         await approve_as_admin(proposal_id=proposal.proposal_id, actor_id=99, name="banker")
         is None
@@ -510,3 +570,9 @@ async def test_loan_decision_views_namespace_their_shared_buttons() -> None:
     ]
     assert all(child.is_persistent() for child in central.children)
     assert all(child.is_persistent() for child in credit.children)
+    for view in (central, credit):
+        payload = view.to_components()
+        assert len(payload) == 1
+        assert [
+            item.url for item in extract_component_media(components=[view.build_container()])
+        ] == [f"attachment://{loan_note_filename(status='pending')}"]

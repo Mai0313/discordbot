@@ -62,6 +62,7 @@ class OriginalEditPayload(TypedDict, total=False):
     components: list[Component] | None
     file: File
     files: list[File]
+    attachments: list[Attachment]
     allowed_mentions: AllowedMentions
 
 

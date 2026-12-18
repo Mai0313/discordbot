@@ -12,29 +12,35 @@ import asyncio
 
 import pytest
 from sqlalchemy import select
+from nextcord.components import Component, Container
 
 from discordbot.cogs.economy import cog as economy
-from discordbot.cogs.economy import views
+from discordbot.cogs.economy import views, presentation
 from discordbot.utils.ai_ban import record_user_restriction
 from discordbot.typings.economy import (
     VIP_PURCHASE_COST,
     LOAN_PROPOSAL_TIMEOUT_SECONDS,
+    PortfolioView,
     VipPurchaseResult,
 )
 from discordbot.cogs.economy.cog import EconomyCogs
-from discordbot.cogs.economy.embeds import (
-    LEADERBOARD_TITLE,
-    LOSS_LEADERBOARD_TITLE,
-    build_vip_already_embed,
-    build_vip_success_embed,
-    build_credit_status_embed,
-    build_invalid_amount_embed,
-    build_vip_insufficient_embed,
-    build_empty_leaderboard_embed,
-    build_transfer_insufficient_embed,
-    build_empty_loss_leaderboard_embed,
+from discordbot.cogs.economy.cards import BALANCE_CARD_FILENAME, loan_note_filename
+from discordbot.cogs.economy.boards import (
+    LOSS_LEADERBOARD_BOARD_FILENAME,
+    BALANCE_LEADERBOARD_BOARD_FILENAME,
 )
 from discordbot.utils.message_cleanup import list_pending_public_messages
+from discordbot.utils.discord_components import extract_component_text, extract_component_media
+from discordbot.cogs.economy.presentation import (
+    build_vip_already_message,
+    build_vip_success_message,
+    build_credit_status_message,
+    build_invalid_amount_message,
+    build_vip_insufficient_message,
+    build_empty_leaderboard_message,
+    build_transfer_insufficient_message,
+    build_empty_loss_leaderboard_message,
+)
 from discordbot.services.economy.database import (
     CreditResult,
     LoanProposal,
@@ -78,6 +84,33 @@ if TYPE_CHECKING:
     from nextcord.ext import commands
 
     from tests.helpers.discord_mocks import DiscordPayload
+
+
+def _assert_v2_flags(payload: DiscordPayload) -> None:
+    """Asserts a fake Discord payload carries the Components V2 message flag."""
+    flags = payload.get("flags")
+    assert flags is not None
+    assert flags.is_components_v2 is True
+
+
+def _v2_components(payload: DiscordPayload) -> list[Component]:
+    """Asserts a fake Discord payload carries Components V2 components and returns them."""
+    _assert_v2_flags(payload=payload)
+    components = payload.get("components")
+    assert components is not None
+    return components
+
+
+def _v2_text(payload: DiscordPayload) -> str:
+    """Returns extracted Components V2 text after asserting the V2 flag is set."""
+    return extract_component_text(components=_v2_components(payload=payload))
+
+
+def _v2_media_urls(payload: DiscordPayload) -> list[str]:
+    """Returns extracted Components V2 media URLs after asserting the V2 flag is set."""
+    return [
+        item.url for item in extract_component_media(components=_v2_components(payload=payload))
+    ]
 
 
 def _bot() -> commands.Bot:
@@ -244,6 +277,7 @@ async def test_each_command_answers_the_audience_its_result_is_for(
     )
 
     answer = interaction.followup.sent[-1]
+    _assert_v2_flags(payload=answer)
     assert (answer.get("ephemeral") is True) is (audience == "caller")
     assert len(scheduled.messages) == (1 if audience == "channel" else 0)
     assert ("view" in answer) is (audience == "panel")
@@ -251,11 +285,16 @@ async def test_each_command_answers_the_audience_its_result_is_for(
         view = answer["view"]
         assert isinstance(view, views.LoanDecisionViewBase)
         assert view.message is not None
-        assert str(LOAN_PROPOSAL_TIMEOUT_SECONDS) in (answer["embed"].footer.text or "")
+        assert str(LOAN_PROPOSAL_TIMEOUT_SECONDS) in extract_component_text(
+            components=[view.build_container()]
+        )
+        assert [file.filename for file in answer["files"]] == [
+            loan_note_filename(status="pending")
+        ]
 
 
-async def test_balance_shows_cash_debt_and_net_worth() -> None:
-    """`/balance` reports the cash, the debt and the net worth, for the caller or a member."""
+async def test_balance_shows_cash_debt_and_net_worth(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`/balance` renders the cash, debt, and net worth card for the caller or a member."""
     await seed_balance(user_id=1, name="alice", amount=555)
     await seed_balance(user_id=2, name="bob", amount=222)
     request = await create_personal_loan_request(
@@ -269,16 +308,32 @@ async def test_balance_shows_cash_debt_and_net_worth() -> None:
     assert await accept_loan_proposal(
         proposal_id=request.proposal_id, actor_id=2, actor_name="bob"
     )
+    rendered_cards: list[tuple[str, PortfolioView, bool]] = []
+    real_render_balance_card = presentation.render_balance_card
+
+    def spy_render_balance_card(
+        display_name: str, portfolio: PortfolioView, is_vip: bool
+    ) -> bytes:
+        rendered_cards.append((display_name, portfolio, is_vip))
+        return real_render_balance_card(
+            display_name=display_name, portfolio=portfolio, is_vip=is_vip
+        )
+
+    monkeypatch.setattr(presentation, "render_balance_card", spy_render_balance_card)
     cog = EconomyCogs(bot=_bot())
     interaction = FakeInteraction(user=FakeUser(user_id=1), slash_command=True)
 
     await EconomyCogs.balance.callback(cog, as_interaction(fake=interaction), member=None)
 
-    embed = interaction.followup.sent[0]["embed"]
-    field_values = [field.value or "" for field in embed.fields]
-    assert any("777" in value for value in field_values)
-    assert any("222" in value for value in field_values)
-    assert "555" in (embed.description or "")
+    sent = interaction.followup.sent[0]
+    assert [file.filename for file in sent["files"]] == [BALANCE_CARD_FILENAME]
+    assert _v2_media_urls(payload=sent) == [f"attachment://{BALANCE_CARD_FILENAME}"]
+    _, self_portfolio, _ = rendered_cards[0]
+    assert (
+        self_portfolio.balance,
+        self_portfolio.debt_principal + self_portfolio.debt_interest,
+        self_portfolio.net_worth,
+    ) == (777, 222, 555)
 
     inspected_member = FakeInteraction(user=FakeUser(user_id=1))
     await EconomyCogs.balance.callback(
@@ -286,7 +341,7 @@ async def test_balance_shows_cash_debt_and_net_worth() -> None:
         as_interaction(fake=inspected_member),
         member=FakeUser(user_id=2, name="bob", display_name="Bob"),
     )
-    assert "Bob" in (inspected_member.followup.sent[0]["embed"].description or "")
+    assert rendered_cards[1][0] == "Bob"
 
 
 @pytest.mark.parametrize(
@@ -458,13 +513,16 @@ async def test_a_refused_transfer_is_a_public_expiring_embed(
     )
 
     assert await get_balance(user_id=1) == 500
-    shortfall = build_transfer_insufficient_embed(
+    shortfall = build_transfer_insufficient_message(
         sender_name="Alice", sender_avatar_url="", balance_now=500, amount=amount
     )
-    assert (interaction.followup.sent[0]["embed"].description == shortfall.description) is short
+    sent = interaction.followup.sent[0]
+    assert (
+        _v2_text(payload=sent) == extract_component_text(components=[shortfall.container])
+    ) is short
     assert interaction.response.deferred is True
     assert interaction.response.deferred_ephemeral is False
-    assert interaction.followup.sent[0].get("ephemeral") is not True
+    assert sent.get("ephemeral") is not True
     assert len(scheduled.messages) == 1
 
 
@@ -605,7 +663,10 @@ async def test_economy_money_commands_reject_invalid_amount_text() -> None:
 
         refusal = interaction.response.sent[0]
         assert refusal["ephemeral"] is True, command.name
-        assert refusal["embed"].description == build_invalid_amount_embed(title="").description
+        invalid_body = extract_component_text(
+            components=[build_invalid_amount_message(title="").container]
+        ).split("\n", maxsplit=1)[1]
+        assert invalid_body in _v2_text(payload=refusal)
         assert interaction.followup.sent == [], command.name
 
     assert (
@@ -616,13 +677,16 @@ async def test_economy_money_commands_reject_invalid_amount_text() -> None:
 
 
 @pytest.mark.parametrize(
-    argnames=("command", "title"),
-    argvalues=[("leaderboard", LEADERBOARD_TITLE), ("loss_leaderboard", LOSS_LEADERBOARD_TITLE)],
+    argnames=("command", "filename"),
+    argvalues=[
+        ("leaderboard", BALANCE_LEADERBOARD_BOARD_FILENAME),
+        ("loss_leaderboard", LOSS_LEADERBOARD_BOARD_FILENAME),
+    ],
 )
 async def test_a_board_goes_to_the_channel_with_its_png(
-    monkeypatch: pytest.MonkeyPatch, command: str, title: str
+    monkeypatch: pytest.MonkeyPatch, command: str, filename: str
 ) -> None:
-    """Each board is posted for the channel with the PNG its embed shows, and cleaned up with it."""
+    """Each board is posted for the channel with the PNG its V2 gallery shows, and cleaned up."""
     for user_id, name, loss in ((1, "alice", 500), (2, "bob", 200)):
         await seed_balance(user_id=user_id, name=name, amount=2 * loss)
         await apply_blackjack_settlement(
@@ -636,9 +700,9 @@ async def test_a_board_goes_to_the_channel_with_its_png(
     )
 
     sent = interaction.followup.sent[0]
-    assert sent["embed"].title == title
-    # The PNG shows only if the embed points at the very file sent with it.
-    assert sent["embed"].image.url == f"attachment://{sent['files'][0].filename}"
+    assert sent["files"][0].filename == filename
+    # The PNG shows only if the V2 MediaGallery points at the very file sent with it.
+    assert _v2_media_urls(payload=sent) == [f"attachment://{filename}"]
     assert sent.get("ephemeral") is not True
     assert len(scheduled.messages) == 1
 
@@ -652,10 +716,13 @@ async def test_an_empty_board_or_credit_list_answers_with_its_own_panel(
     """
     scheduled = record_scheduled_deletes(monkeypatch=monkeypatch)
     cog = EconomyCogs(bot=_bot())
+    empty_credit = await build_credit_status_message(
+        viewer_name="Alice", contracts=[], viewer_id=1
+    )
     for command, panel, private in (
-        (EconomyCogs.leaderboard, build_empty_leaderboard_embed(), False),
-        (EconomyCogs.loss_leaderboard, build_empty_loss_leaderboard_embed(), False),
-        (EconomyCogs.credit_status, build_credit_status_embed(contracts=[], viewer_id=1), True),
+        (EconomyCogs.leaderboard, build_empty_leaderboard_message(), False),
+        (EconomyCogs.loss_leaderboard, build_empty_loss_leaderboard_message(), False),
+        (EconomyCogs.credit_status, empty_credit, True),
     ):
         expired_before = len(scheduled.messages)
         interaction = FakeInteraction(user=FakeUser(user_id=1), slash_command=True)
@@ -663,12 +730,12 @@ async def test_an_empty_board_or_credit_list_answers_with_its_own_panel(
         await command.callback(cog, as_interaction(fake=interaction))
 
         sent = interaction.followup.sent[0]
-        embed = sent["embed"]
-        assert (embed.title, embed.description, embed.colour) == (
-            panel.title,
-            panel.description,
-            panel.colour,
+        container = _v2_components(payload=sent)[0]
+        assert isinstance(container, Container)
+        assert extract_component_text(components=[container]) == extract_component_text(
+            components=[panel.container]
         )
+        assert container.accent_color == panel.container.accent_color
         assert (sent.get("ephemeral") is True) is private, command.name
         assert len(scheduled.messages) - expired_before == (0 if private else 1), command.name
 
@@ -720,23 +787,31 @@ async def test_overlapping_vip_purchases_report_one_purchase(
             )
         )
 
-    expected_titles = {
-        build_vip_already_embed(actor_name="alice", avatar_url="").title,
-        build_vip_success_embed(
-            actor_name="alice",
-            avatar_url="",
-            result=VipPurchaseResult(
-                new_balance=balance - VIP_PURCHASE_COST, cost=VIP_PURCHASE_COST
-            ),
-        ).title,
+    expected_texts = {
+        extract_component_text(
+            components=[(await build_vip_already_message(actor_name="alice")).container]
+        ),
+        extract_component_text(
+            components=[
+                (
+                    await build_vip_success_message(
+                        actor_name="alice",
+                        result=VipPurchaseResult(
+                            new_balance=balance - VIP_PURCHASE_COST, cost=VIP_PURCHASE_COST
+                        ),
+                    )
+                ).container
+            ]
+        ),
     }
     assert {
-        interaction.followup.sent[0]["embed"].title for interaction in interactions
-    } == expected_titles
+        _v2_text(payload=interaction.followup.sent[0]) for interaction in interactions
+    } == expected_texts
     for interaction in interactions:
         assert interaction.response.deferred_ephemeral is True
         assert len(interaction.followup.sent) == 1
         assert interaction.followup.sent[0]["ephemeral"] is True
+        _assert_v2_flags(payload=interaction.followup.sent[0])
     assert await get_vip(user_id=1) is True
     account = await get_account(user_id=1)
     assert account is not None
@@ -754,11 +829,12 @@ async def test_vip_purchase_reports_an_insufficient_balance(balance: int) -> Non
         self=EconomyCogs(bot=stub_bot()), interaction=as_interaction(fake=interaction)
     )
 
-    assert (
-        interaction.followup.sent[0]["embed"].title
-        == build_vip_insufficient_embed(
-            actor_name="alice", avatar_url="", balance_now=balance
-        ).title
+    assert _v2_text(payload=interaction.followup.sent[0]) == extract_component_text(
+        components=[
+            build_vip_insufficient_message(
+                actor_name="Alice", avatar_url="", balance_now=balance
+            ).container
+        ]
     )
     assert await get_vip(user_id=1) is False
     assert await get_balance(user_id=1) == balance
@@ -773,9 +849,8 @@ async def test_existing_vip_is_not_charged_again() -> None:
         self=EconomyCogs(bot=stub_bot()), interaction=as_interaction(fake=interaction)
     )
 
-    assert (
-        interaction.followup.sent[0]["embed"].title
-        == build_vip_already_embed(actor_name="alice", avatar_url="").title
+    assert _v2_text(payload=interaction.followup.sent[0]) == extract_component_text(
+        components=[(await build_vip_already_message(actor_name="alice")).container]
     )
     assert await get_balance(user_id=1) == 0
 
@@ -792,18 +867,30 @@ async def test_exhausted_vip_purchase_does_not_claim_insufficient_balance(
     )
 
     # Whatever it says, it is none of the answers that would misstate what happened.
-    assert interaction.followup.sent[0]["embed"].title not in {
-        build_vip_success_embed(
-            actor_name="alice",
-            avatar_url="",
-            result=VipPurchaseResult(new_balance=0, cost=VIP_PURCHASE_COST),
-        ).title,
-        build_vip_already_embed(actor_name="alice", avatar_url="").title,
-        build_vip_insufficient_embed(
-            actor_name="alice", avatar_url="", balance_now=VIP_PURCHASE_COST
-        ).title,
+    sent_text = _v2_text(payload=interaction.followup.sent[0])
+    assert sent_text not in {
+        extract_component_text(
+            components=[
+                (
+                    await build_vip_success_message(
+                        actor_name="alice",
+                        result=VipPurchaseResult(new_balance=0, cost=VIP_PURCHASE_COST),
+                    )
+                ).container
+            ]
+        ),
+        extract_component_text(
+            components=[(await build_vip_already_message(actor_name="alice")).container]
+        ),
+        extract_component_text(
+            components=[
+                build_vip_insufficient_message(
+                    actor_name="alice", avatar_url="", balance_now=VIP_PURCHASE_COST
+                ).container
+            ]
+        ),
     }
-    assert interaction.followup.sent[0]["embed"].title == "VIP 購買未完成"
+    assert "VIP 購買未完成" in sent_text
     assert await get_vip(user_id=1) is False
     assert await get_balance(user_id=1) == VIP_PURCHASE_COST
 
@@ -895,7 +982,7 @@ async def test_balance_uses_portfolio_vip_flag_without_second_session(
     await EconomyCogs.balance.callback(cog, as_interaction(fake=interaction), member=None)
 
     assert len(interaction.followup.sent) == 1
-    assert "VIP" in str(interaction.followup.sent[0]["embed"].footer.text)
+    assert "VIP" in _v2_text(payload=interaction.followup.sent[0])
 
 
 @pytest.fixture
