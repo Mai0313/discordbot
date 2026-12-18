@@ -57,7 +57,7 @@ uv run manage-ban list --all [--kind ban|cooldown|all]    # include expired and 
 ```
 
 - **Restrictions and denials**: query `user_restriction` (`kind` in `('ban', 'cooldown')`, where `ban` is bot-wide and `cooldown` is AI-only, `source` in `('operator', 'ai', 'button_spam')`, `reason`, `comment`, `expires_at`), `user_quota_window` (`user_id`, `window_started_at` in naive `Asia/Taipei`), and `access_denial` (`restriction` in `('ban', 'cooldown', 'quota')`) hit ranking by user and `surface` (`gateway`, `slash_command`, `ui_component`, `modal_submit`, `link_expand`, `deep_research`, `memory_regenerate`, `memory_catchup`, `feedback_button`, `regen_button`, `scheduled`, `content`, `notice_sent`) to see whether bans, AI/button-spam cooldowns, or per-user AI spend quotas are firing and whether restricted users keep hammering the bot.
-- **Channel reactions**: check `messages.db` for notable channel reactions or appeals from restricted users and their peers.
+- **Channel reactions**: check `messages.db` for notable channel reactions or appeals from restricted users and their peers. Because `messages.db` does not store other bots' replies or live Components V2 / embed content, proactively fetch missing channel messages or bot profiles read-only via Discord's REST API inside `discordbot-bot-1` (using the container's own `DISCORD_BOT_TOKEN`, never echoing it) whenever cross-bot context or live message payloads matter.
 
 ## 5. Abuse Screening and Watch List
 
