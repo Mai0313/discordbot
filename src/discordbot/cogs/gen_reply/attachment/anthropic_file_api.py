@@ -178,8 +178,8 @@ class AnthropicFileUploader(FileUploadRenderer):
             return None
         if allow_dead_cache and self._is_known_dead(cache_key=source.cache_key):
             return None
-        # Only attachments are classified as `kind="file"`; stickers and embeds are images.
-        attachment = cast("Attachment", source.handle)
+        # Non-image sources are either Discord `Attachment`s or V2 component media URLs.
+        attachment = cast("Attachment | str", source.handle)
         wait_started = time.monotonic()
         async with media_semaphore.get():
             logfire.debug(
@@ -191,7 +191,9 @@ class AnthropicFileUploader(FileUploadRenderer):
                 cache_key=source.cache_key,
                 filename=source.filename,
                 load_data=lambda: load_attachment_bytes(
-                    attachment=attachment, archive_meta=source.archive_meta
+                    attachment=attachment,
+                    archive_meta=source.archive_meta,
+                    content_type=source.content_type,
                 ),
                 allow_dead_cache=allow_dead_cache,
             )

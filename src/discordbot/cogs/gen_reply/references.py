@@ -9,6 +9,7 @@ from nextcord import Message
 from discordbot.utils.urls import PostLink
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.utils.llm_transcript import without_usage_footer
+from discordbot.utils.discord_components import extract_component_text
 from discordbot.services.platforms.youtube import YOUTUBE_URL_RE
 from discordbot.cogs.gen_reply.link_sources import LinkContextSource
 
@@ -31,8 +32,9 @@ def replied_to_message(message: Message) -> Message | None:
 def message_link_texts(message: Message, strip_usage_footer: bool) -> list[str]:
     """Returns the text spans `message` renders to the model, for URL scanning.
 
-    Matches `MessageInputBuilder`: `content` takes precedence, embeds are included only when
-    `content` is empty, and forwarded messages contribute `snapshot_text` from `message.snapshots`.
+    Matches `MessageInputBuilder`: `content` takes precedence, embeds or Components V2 text are
+    included only when `content` is empty, and forwarded messages contribute `snapshot_text` from
+    `message.snapshots`.
 
     Args:
         message (Message): Discord message to extract rendered text spans from.
@@ -41,10 +43,16 @@ def message_link_texts(message: Message, strip_usage_footer: bool) -> list[str]:
     content = message.content or ""
     content_present = bool(content.strip())
     # `content_present` is read before stripping so a footer-only message still counts as having
-    # content and skips embeds.
+    # content and skips embeds and components.
     texts = [content.strip()]
     if not content_present:
-        texts.append(MessageInputBuilder.extract_embed_text(embeds=list(message.embeds)))
+        embed_text = MessageInputBuilder.extract_embed_text(embeds=list(message.embeds))
+        if embed_text:
+            texts.append(embed_text)
+        elif message.components:
+            texts.append(extract_component_text(components=message.components))
+        else:
+            texts.append("")
     for snapshot in message.snapshots:
         texts.append(MessageInputBuilder.snapshot_text(snapshot=snapshot))
     if strip_usage_footer:

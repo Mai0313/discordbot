@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from discordbot.utils.asyncio_locks import spawn_tracked
 from discordbot.utils.sqlite_config import SqliteBootstrap, sqlite_url
+from discordbot.utils.discord_components import extract_component_text
 
 if TYPE_CHECKING:
     import asyncio
@@ -165,12 +166,15 @@ class MessageLogger(BaseModel):
         try:
             attachment_paths = [attachment.url for attachment in self.message.attachments]
             sticker_paths = [sticker.url for sticker in self.message.stickers]
+            raw_content = self.message.content
+            if not raw_content and self.message.components:
+                raw_content = extract_component_text(components=self.message.components)
             row: dict[str, str] = {
                 "discord_message_id": str(self.message.id),
                 "source_type": self.source_type,
                 "author": self.sanitize_text(s=self.message.author.name),
                 "author_id": str(self.message.author.id),
-                "content": self.sanitize_text(s=self.message.content),
+                "content": self.sanitize_text(s=raw_content),
                 "created_at": self.message.created_at.strftime(format="%Y-%m-%d %H:%M:%S"),
                 "channel_name": self.channel_name_or_author_name,
                 "channel_id": self.channel_id_or_author_id,

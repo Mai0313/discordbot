@@ -242,13 +242,15 @@ class FileUploadRenderer(AttachmentRenderer):
             source (AttachmentSource): Classified Discord file attachment to upload.
             allow_dead_cache (bool): Whether to skip and record sources whose fetch failed.
         """
-        # Only attachments are classified as `kind="file"`; stickers and embeds are images.
-        attachment = cast("Attachment", source.handle)
+        # Non-image sources are either Discord `Attachment`s or V2 component media URLs.
+        attachment = cast("Attachment | str", source.handle)
         uploaded = await self._resolve_file_upload(
             cache_key=source.cache_key,
             filename=source.filename,
             load_data=lambda: load_attachment_bytes(
-                attachment=attachment, archive_meta=source.archive_meta
+                attachment=attachment,
+                archive_meta=source.archive_meta,
+                content_type=source.content_type,
             ),
             kind="file",
             allow_dead_cache=allow_dead_cache,

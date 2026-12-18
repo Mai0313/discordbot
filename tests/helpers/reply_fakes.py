@@ -53,6 +53,7 @@ if TYPE_CHECKING:
 
     import pytest
     from nextcord import File, Embed, Message, Attachment
+    from nextcord.components import Component
     from openai.types.responses import ResponseStreamEvent
     from openai.types.responses.response_input_param import ResponseInputParam
 
@@ -247,6 +248,7 @@ class FakeMessage:
         self.author = author or FakeAuthor()
         self.content = content
         self.embeds: list[Embed] = []
+        self.components: list[Component] = []
         self.attachments: list[FakeAttachment] = []
         self.stickers: list[FakeAttachment] = []
         self.snapshots: list[FakeSnapshot] = []
@@ -336,12 +338,14 @@ class FakeSnapshot:
         self,
         content: str = "",
         embeds: list[Embed] | None = None,
+        components: Sequence[Component] | None = None,
         attachments: list[FakeAttachment] | None = None,
         sticker_items: list[FakeAttachment] | None = None,
     ) -> None:
         """Initializes the forwarded snapshot's content and media (stickers as sticker_items)."""
         self.content = content
         self.embeds = embeds or []
+        self.components: list[Component] = list(components) if components else []
         self.attachments = attachments or []
         self.sticker_items = sticker_items or []
 

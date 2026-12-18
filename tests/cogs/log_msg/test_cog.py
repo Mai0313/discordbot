@@ -9,9 +9,10 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
-from nextcord import Message, DMChannel
+from nextcord import Embed, Message, DMChannel, ButtonStyle
 from sqlalchemy import text
 from nextcord.ext import commands
+from nextcord.components import Button, Section, ActionRow, Component, Container, TextDisplay
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from discordbot.cogs.log_msg import cog as log_msg
@@ -158,7 +159,11 @@ async def test_setup_leaves_logging_off_while_messages_db_is_behind(
 
 
 def _dm_message(
-    channel: MagicMock, author: FakeUser, message_id: int = 1, content: str = "hi"
+    channel: MagicMock,
+    author: FakeUser,
+    message_id: int = 1,
+    content: str = "hi",
+    components: list[Component] | None = None,
 ) -> Message:
     """Builds a `Message` spec double with the given DM channel, author, id, and content."""
     msg = MagicMock(spec=Message)
@@ -169,6 +174,8 @@ def _dm_message(
     msg.created_at = datetime(2026, 11, 21, 12, 0, 0, tzinfo=UTC)
     msg.attachments = []
     msg.stickers = []
+    msg.embeds = []
+    msg.components = components or []
     return msg
 
 
@@ -247,3 +254,88 @@ async def test_log_msg_still_logs_messages_from_banned_users() -> None:
 
     rows = await _query(sql='SELECT discord_message_id, author_id, content FROM "messages"')
     assert rows == [("74010", "7401", "still here")]
+
+
+async def test_log_msg_falls_back_to_components_v2_text_on_send_and_edit() -> None:
+    """Components V2 messages log extracted `TextDisplay` text on send and update on edit."""
+    partner = FakeUser(user_id=800, name="alice", display_name="Alice")
+    bot_user = FakeUser(user_id=999, name="bot", display_name="Bot", bot=True)
+    dm_channel = MagicMock(spec=DMChannel)
+    dm_channel.id = 557
+    dm_channel.recipient = partner
+
+    cog = log_msg.LogMessageCog(bot=as_bot(fake=SimpleNamespace(user=bot_user)))
+    initial = _dm_message(
+        channel=dm_channel,
+        author=bot_user,
+        message_id=9001,
+        content="",
+        components=[
+            Container(
+                components=[
+                    Section(
+                        accessory=Button(style=ButtonStyle.primary, label="Run", custom_id="run"),
+                        components=[TextDisplay(content="### Quota\x00 Status")],
+                    ),
+                    TextDisplay(content="Used 20%"),
+                ]
+            )
+        ],
+    )
+    await cog.on_message(message=initial)
+    await asyncio.gather(*cog._tasks)
+
+    rows = await _query(sql='SELECT discord_message_id, content FROM "messages"')
+    assert rows == [("9001", "### Quota Status\nUsed 20%")]
+
+    edited = _dm_message(
+        channel=dm_channel,
+        author=bot_user,
+        message_id=9001,
+        content="",
+        components=[Container(components=[TextDisplay(content="### Quota Status\nUsed 40%")])],
+    )
+    await cog.on_message_edit(_before=initial, after=edited)
+    await asyncio.gather(*cog._tasks)
+
+    rows = await _query(sql='SELECT discord_message_id, content FROM "messages"')
+    assert rows == [("9001", "### Quota Status\nUsed 40%")]
+
+
+async def test_log_msg_preserves_content_precedence_and_legacy_embed_only_behavior() -> None:
+    """Non-empty `content` wins over V2 components, and legacy embed-only messages still log empty."""
+    partner = FakeUser(user_id=800, name="alice", display_name="Alice")
+    bot_user = FakeUser(user_id=999, name="bot", display_name="Bot", bot=True)
+    dm_channel = MagicMock(spec=DMChannel)
+    dm_channel.id = 558
+    dm_channel.recipient = partner
+
+    cog = log_msg.LogMessageCog(bot=as_bot(fake=SimpleNamespace(user=bot_user)))
+    with_content = _dm_message(
+        channel=dm_channel,
+        author=bot_user,
+        message_id=9002,
+        content="plain text wins",
+        components=[Container(components=[TextDisplay(content="should not override")])],
+    )
+    legacy_embed = _dm_message(
+        channel=dm_channel,
+        author=bot_user,
+        message_id=9003,
+        content="",
+        components=[
+            ActionRow(components=[Button(style=ButtonStyle.secondary, label="Btn", custom_id="b")])
+        ],
+    )
+    legacy_embed.embeds = [Embed(title="Legacy Embed", description="Old description")]
+    await cog.on_message(message=with_content)
+    await cog.on_message(message=legacy_embed)
+    await asyncio.gather(*cog._tasks)
+
+    rows = await _query(
+        sql=(
+            'SELECT discord_message_id, content FROM "messages" '
+            "ORDER BY CAST(discord_message_id AS INTEGER)"
+        )
+    )
+    assert rows == [("9002", "plain text wins"), ("9003", "")]

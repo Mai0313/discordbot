@@ -8,7 +8,20 @@ import asyncio
 from datetime import UTC, datetime
 
 import pytest
-from nextcord import Embed, Message, Attachment
+from nextcord import Embed, Message, Attachment, ButtonStyle
+from nextcord.components import (
+    Button,
+    Section,
+    ActionRow,
+    Container,
+    Separator,
+    Thumbnail,
+    FileDisplay,
+    TextDisplay,
+    MediaGallery,
+    UnfurledMedia,
+    MediaGalleryItem,
+)
 from openai.types.responses.response_input_param import EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
@@ -1250,3 +1263,396 @@ def test_get_user_prompt_strips_managed_role_mentions_and_keeps_other_roles() ->
         )
         == "<@&501> hello"
     )
+
+
+def test_cleaned_content_reads_components_v2_and_preserves_legacy_precedence() -> None:
+    """Falls back to Components V2 text only when content and embeds are absent, preserving legacy paths."""
+    builder = _media_builder()
+
+    v2_container = Container(
+        components=[
+            Section(
+                accessory=Thumbnail.from_url(url="https://example.test/thumb.png"),
+                components=[
+                    TextDisplay(content="### V2 Title"),
+                    TextDisplay(content="V2 details"),
+                ],
+            ),
+            Separator(divider=True),
+            TextDisplay(content="https://youtu.be/jNQXAC9IVRw"),
+            ActionRow(components=[Button(style=ButtonStyle.primary, label="Go", custom_id="go")]),
+        ]
+    )
+
+    # Pure V2 message: reads TextDisplays in order; link scanner sees it, authored scanner skips it.
+    v2_msg = FakeMessage(content="", author=FakeAuthor(bot=True, user_id=999))
+    v2_msg.components = [v2_container]
+    discord_v2 = as_message(fake=v2_msg)
+    assert builder.get_cleaned_content(message=discord_v2) == (
+        "### V2 Title\nV2 details\nhttps://youtu.be/jNQXAC9IVRw"
+    )
+    assert any(
+        "https://youtu.be/jNQXAC9IVRw" in span
+        for span in message_link_texts(message=discord_v2, strip_usage_footer=True)
+    )
+    assert authored_link_texts(message=discord_v2) == [""]
+
+    # Precedence 1: non-empty content wins over V2 components.
+    with_content = FakeMessage(content="human text", author=FakeAuthor(user_id=1))
+    with_content.components = [v2_container]
+    assert builder.get_cleaned_content(message=as_message(fake=with_content)) == "human text"
+
+    # Precedence 2: footer-only bot content counts as content present and never falls back to V2.
+    footer_only = FakeMessage(
+        content="\n\n-# model · ⬆ 1 ⬇ 2 · $0.0", author=FakeAuthor(bot=True, user_id=999)
+    )
+    footer_only.components = [v2_container]
+    assert builder.get_cleaned_content(message=as_message(fake=footer_only)) == ""
+
+    # Precedence 3: legacy embeds still win over V2 components (legacy behavior intact).
+    with_embed = FakeMessage(content="", author=FakeAuthor(user_id=1))
+    with_embed.embeds = [Embed(title="Legacy Embed", description="Old body")]
+    with_embed.components = [v2_container]
+    embed_rendered = builder.get_cleaned_content(message=as_message(fake=with_embed))
+    assert "Legacy Embed" in embed_rendered
+    assert "V2 Title" not in embed_rendered
+
+    # Legacy button-only message with no content/embeds stays empty.
+    buttons_only = FakeMessage(content="", author=FakeAuthor(bot=True, user_id=999))
+    buttons_only.components = [
+        ActionRow(components=[Button(style=ButtonStyle.secondary, label="Btn", custom_id="b1")])
+    ]
+    assert builder.get_cleaned_content(message=as_message(fake=buttons_only)) == ""
+
+
+def test_forwarded_components_v2_snapshot_reads_text_and_media() -> None:
+    """Forwarded `MessageSnapshot` carrying Components V2 surfaces both its text and media."""
+    builder = _media_builder()
+    v2_components = [
+        Container(
+            components=[
+                TextDisplay(content="Forwarded V2 card"),
+                MediaGallery(
+                    items=[
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url="https://cdn.discordapp.com/attachments/1/2/fwd.jpg",
+                                proxy_url="https://media.discordapp.net/attachments/1/2/fwd.jpg",
+                                content_type="image/jpeg",
+                                attachment_id=701,
+                            )
+                        )
+                    ]
+                ),
+            ]
+        )
+    ]
+
+    msg = FakeMessage(content="", author=FakeAuthor(user_id=1))
+    msg.snapshots = [FakeSnapshot(content="", components=v2_components)]
+    discord_msg = as_message(fake=msg)
+
+    rendered = builder.get_cleaned_content(message=discord_msg)
+    assert rendered == f"{FORWARDED_MESSAGE_MARKER}: Forwarded V2 card"
+    assert builder.forwarded_request_text(message=discord_msg) == "Forwarded V2 card"
+
+    sources = builder.collect_attachment_sources(message=discord_msg)
+    assert len(sources) == 1
+    assert sources[0].kind == "image"
+    assert sources[0].handle == "https://media.discordapp.net/attachments/1/2/fwd.jpg"
+    assert sources[0].cache_key == 701
+    assert sources[0].filename == "fwd.jpg"
+
+
+def test_collect_sources_reads_components_v2_media_with_classification_and_dedupe() -> None:
+    """Collects V2 Thumbnail, MediaGallery (image + video), and FileDisplay while deduping and filtering."""
+    builder = _media_builder()  # bot user id 999
+
+    dup_attachment = FakeAttachment(
+        filename="already.png",
+        content_type="image/png",
+        url="https://cdn.discordapp.com/attachments/1/2/already.png",
+        attachment_id=501,
+    )
+    embed_img = Embed(description="legacy")
+    embed_img.set_image(url="https://cdn.discordapp.com/attachments/1/2/from_embed.png")
+
+    bot_msg = FakeMessage(content="", author=FakeAuthor(bot=True, user_id=999))
+    bot_msg.attachments = [dup_attachment]
+    bot_msg.embeds = [embed_img]
+    bot_msg.components = [
+        Container(
+            components=[
+                Section(
+                    accessory=Thumbnail(
+                        media=UnfurledMedia(
+                            url="https://cdn.discordapp.com/attachments/1/2/avatar.png?ex=1",
+                            proxy_url="https://media.discordapp.net/attachments/1/2/avatar.png?ex=1",
+                            content_type="image/png",
+                        )
+                    ),
+                    components=[TextDisplay(content="Card")],
+                ),
+                MediaGallery(
+                    items=[
+                        # Duplicate by attachment_id: skipped.
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url="https://cdn.discordapp.com/attachments/1/2/already_copy.png",
+                                attachment_id=501,
+                                content_type="image/png",
+                            )
+                        ),
+                        # Duplicate by embed URL: skipped.
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url="https://cdn.discordapp.com/attachments/1/2/from_embed.png",
+                                content_type="image/png",
+                            )
+                        ),
+                        # Bot's own spacer URL: skipped.
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url=f"https://cdn.discordapp.com/attachments/1/2/{DEFAULT_EMBED_SPACER_FILENAME}?ex=1",
+                                content_type="image/png",
+                            )
+                        ),
+                        # Unresolved attachment:// without proxy_url: skipped.
+                        MediaGalleryItem(media=UnfurledMedia(url="attachment://unsent.png")),
+                        # Distinct image: prefers proxy_url.
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url="https://cdn.discordapp.com/attachments/1/2/pic.jpg?ex=1",
+                                proxy_url="https://media.discordapp.net/attachments/1/2/pic.jpg?ex=1",
+                                content_type="image/jpeg",
+                                attachment_id=502,
+                            )
+                        ),
+                        # Video in MediaGallery: kind=file, prefers direct CDN url.
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url="https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=1",
+                                proxy_url="https://media.discordapp.net/attachments/1/2/clip.mp4?ex=1",
+                                content_type="video/mp4",
+                                attachment_id=503,
+                            )
+                        ),
+                    ]
+                ),
+                # FileDisplay PDF: kind=file, prefers direct CDN url.
+                FileDisplay(
+                    file=UnfurledMedia(
+                        url="https://cdn.discordapp.com/attachments/1/2/doc.pdf?ex=1",
+                        proxy_url="https://media.discordapp.net/attachments/1/2/doc.pdf?ex=1",
+                        content_type="application/pdf",
+                        attachment_id=504,
+                    )
+                ),
+                # Bot's own voice reply inside FileDisplay: skipped.
+                FileDisplay(
+                    file=UnfurledMedia(
+                        url="https://cdn.discordapp.com/attachments/1/2/reply.wav?ex=1",
+                        content_type="audio/wav",
+                        attachment_id=505,
+                    )
+                ),
+            ]
+        )
+    ]
+
+    sources = builder.collect_attachment_sources(message=as_message(fake=bot_msg))
+    assert [(s.kind, s.content_type, s.filename, s.cache_key, s.handle) for s in sources] == [
+        ("image", "image/png", "already.png", 501, dup_attachment),
+        (
+            "image",
+            "image/png",
+            "image.png",
+            "https://cdn.discordapp.com/attachments/1/2/from_embed.png",
+            "https://cdn.discordapp.com/attachments/1/2/from_embed.png",
+        ),
+        (
+            "image",
+            "image/png",
+            "avatar.png",
+            "https://media.discordapp.net/attachments/1/2/avatar.png?ex=1",
+            "https://media.discordapp.net/attachments/1/2/avatar.png?ex=1",
+        ),
+        (
+            "image",
+            "image/jpeg",
+            "pic.jpg",
+            502,
+            "https://media.discordapp.net/attachments/1/2/pic.jpg?ex=1",
+        ),
+        (
+            "file",
+            "video/mp4",
+            "clip.mp4",
+            503,
+            "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=1",
+        ),
+        (
+            "file",
+            "application/pdf",
+            "doc.pdf",
+            504,
+            "https://cdn.discordapp.com/attachments/1/2/doc.pdf?ex=1",
+        ),
+    ]
+
+
+async def test_components_v2_file_display_and_gallery_video_render_via_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """URL-backed V2 `FileDisplay` and `MediaGallery` videos load bytes via HTTP across renderers and VIDEO route."""
+    _pin_gemini_slow_model(monkeypatch=monkeypatch)
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image", "video"},
+    )
+
+    fetched_urls: list[str] = []
+
+    def fake_get(url: str, timeout: float) -> SimpleNamespace:
+        del timeout
+        fetched_urls.append(url)
+        if url.endswith("doc.pdf"):
+            return SimpleNamespace(
+                content=b"%PDF-1.7",
+                headers={"Content-Type": "application/pdf"},
+                raise_for_status=lambda: None,
+            )
+        if url.endswith("notes.txt"):
+            return SimpleNamespace(
+                content=b"hello from v2 file",
+                headers={"Content-Type": "text/plain"},
+                raise_for_status=lambda: None,
+            )
+        return SimpleNamespace(
+            content=b"mp4-bytes",
+            headers={"Content-Type": "video/mp4"},
+            raise_for_status=lambda: None,
+        )
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.attachment.loaders.requests.get", fake_get)
+
+    msg = FakeMessage(content="", author=FakeAuthor(user_id=1))
+    msg.components = [
+        Container(
+            components=[
+                TextDisplay(content="Check these files"),
+                FileDisplay(
+                    file=UnfurledMedia(
+                        url="https://cdn.discordapp.com/attachments/1/2/doc.pdf",
+                        content_type="application/pdf",
+                        attachment_id=801,
+                    )
+                ),
+                FileDisplay(
+                    file=UnfurledMedia(
+                        url="https://cdn.discordapp.com/attachments/1/2/notes.txt",
+                        content_type="text/plain",
+                        attachment_id=802,
+                    )
+                ),
+                MediaGallery(
+                    items=[
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url="https://cdn.discordapp.com/attachments/1/2/clip.mp4",
+                                content_type="video/mp4",
+                                attachment_id=803,
+                            )
+                        )
+                    ]
+                ),
+            ]
+        )
+    ]
+
+    # Gemini Files API renderer uploads all three URL-backed sources cleanly.
+    gemini_builder = _cog(file_api_enabled=True).toolkit.input_builder
+    gemini_parts = await _attachment_parts(builder=gemini_builder, message=msg)
+    assert [part["type"] for part in gemini_parts] == ["input_file", "input_file", "input_file"]
+
+    # Inline renderer inlines PDF + UTF-8 text and drops video via modality gate.
+    inline_builder = _cog(file_api_enabled=False).toolkit.input_builder
+    inline_parts = await _attachment_parts(builder=inline_builder, message=msg)
+    assert [part["type"] for part in inline_parts] == ["input_file", "input_text"]
+    assert "hello from v2 file" in str(step_dicts(steps=inline_parts)[1]["text"])
+
+    # VIDEO route reads the V2 MediaGallery video clip cleanly.
+    loaded_video = await gemini_builder.get_turn_video_source(
+        message=as_message(fake=msg), replied_to=None
+    )
+    assert loaded_video == LoadedMedia(data=b"mp4-bytes", mime_type="video/mp4")
+    assert "https://cdn.discordapp.com/attachments/1/2/doc.pdf" in fetched_urls
+    assert "https://cdn.discordapp.com/attachments/1/2/clip.mp4" in fetched_urls
+
+
+async def test_components_v2_human_keeps_spacer_and_inline_drops_oversize_url_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Human V2 media keeps spacer/voice filenames, and InlineRenderer drops oversize URL files."""
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image", "audio"},
+    )
+    builder = _cog(file_api_enabled=False).toolkit.input_builder
+
+    human_msg = FakeMessage(content="", author=FakeAuthor(user_id=1))
+    human_msg.components = [
+        Container(
+            components=[
+                MediaGallery(
+                    items=[
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url=f"https://cdn.discordapp.com/attachments/1/2/{DEFAULT_EMBED_SPACER_FILENAME}",
+                                content_type="image/png",
+                                attachment_id=901,
+                            )
+                        )
+                    ]
+                ),
+                FileDisplay(
+                    file=UnfurledMedia(
+                        url="https://cdn.discordapp.com/attachments/1/2/reply.wav",
+                        content_type="audio/wav",
+                        attachment_id=902,
+                    )
+                ),
+                FileDisplay(
+                    file=UnfurledMedia(
+                        url="https://cdn.discordapp.com/attachments/1/2/huge.txt",
+                        content_type="text/plain",
+                        attachment_id=903,
+                    )
+                ),
+                FileDisplay(
+                    file=UnfurledMedia(
+                        url="https://cdn.discordapp.com/attachments/1/2/archive.zip",
+                        attachment_id=904,
+                    )
+                ),
+            ]
+        )
+    ]
+
+    collected = builder.collect_attachment_sources(message=as_message(fake=human_msg))
+    assert [s.cache_key for s in collected] == [901, 902, 903, 904]
+    # InlineRenderer drops audio (`reply.wav`) and unknown binary (`archive.zip`), keeping image + text.
+    accepted = builder.accepted_sources(message=as_message(fake=human_msg))
+    assert [s.cache_key for s in accepted] == [901, 903]
+
+    # When the URL-backed FileDisplay exceeds MAX_INLINE_ATTACHMENT_BYTES, InlineRenderer drops it.
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.attachment.loaders.requests.get",
+        lambda url, timeout: SimpleNamespace(
+            content=b"a" * (MAX_INLINE_ATTACHMENT_BYTES + 1),
+            headers={"Content-Type": "text/plain"},
+            raise_for_status=lambda: None,
+        ),
+    )
+    rendered = await builder.attachment_handler.render_file(source=accepted[1])
+    assert rendered is None
