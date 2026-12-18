@@ -1,12 +1,12 @@
 ---
 name: bot-stories
 description: >-
-  Explore real user life stories, DM confidant arcs, friend-group dynamics, server gossip, and developer mentions from data/memories/, data/database/reply.db, and data/database/messages.db. Use when surfacing notable users or real-life slices across the bot, deep-diving into a specific person or server circle, checking what users say about the operator or bot behavior, or assembling a narrative or interactive HTML showcase of interesting conversations. Not for operational health, cache/latency metrics, downvotes, bans, or abuse audits (bot-monitor).
+  Explore real user life stories, DM confidant arcs, friend-group dynamics, server gossip, developer mentions, and real user sentiment or lived experience with 破貓 from data/memories/, data/database/reply.db, and data/database/messages.db. Use when surfacing notable users or real-life slices across the bot, surveying how sticky or active users actually feel about 破貓 (praise, friction, implicit tone corrections, or side-by-side bot comparisons), deep-diving into a person or server circle, checking what users say about the operator, or assembling a narrative or interactive HTML showcase. Not for operational health, reply_failure or log error diagnosis, cache/latency/fallback/spend metrics, abuse or manage-ban audits, or pre-edit prompts.py diagnosis (bot-monitor).
 ---
 
 # Bot Stories
 
-Surface grounded, narrative portraits of real users, social circles, and notable conversations from live bot history and long-term memories without touching the running bot or its users.
+Surface grounded, narrative portraits of real users, social circles, notable conversations, and lived user sentiment toward 破貓 from live bot history and long-term memories without touching the running bot or its users.
 
 ## Data Sources and Traps
 
@@ -38,7 +38,8 @@ Match the scope of the request rather than running every angle unconditionally:
 - **Broad slice-of-life sweep**: discover distinct stories by combining `dm/*.md` card counts, memory folder density, and active DM/guild bot-conversation accounts in `reply_user_summary` / `reply_turn` / `feature_usage` (excluding the operator `1010833712956592200` and obvious spam noise unless asked). Favor variety across life stages, occupations, and interaction styles.
 - **Single-user deep dive**: combine `tone.md`, all memory compartments (`global`, `dm`, `g`, `raw.md`), `reply_turn`, and indexed `messages.db` lookups across career, finances, relationships, hobbies, and quirks. Check which servers and regulars the person overlaps with, and clearly separate verified quotes from inference.
 - **Friend-group dynamics and gossip**: inspect `bot_memories/<guild_id>/`, co-occurring speakers across servers (one real-life circle often spans a main server plus smaller private/couple servers), and surrounding `channel_id` time windows in `messages.db` so multi-person banter and reactions around bot turns stay intact.
-- **Operator or bot-behavior mentions**: search indexed messages of target users or channels for operator/bot references (`1010833712956592200`, `mai`, creator/developer mentions, or model/tone reactions) and pull the full surrounding window rather than isolated snippets.
+- **Real user sentiment and lived experience with 破貓**: when surveying how users actually feel about 破貓, start from high-retention and sticky users (`reply_user_summary` longevity and recent active `reply_turn` participants) rather than isolated complaints. Read their actual conversation arcs across `reply_turn`, `tone.md`, and surrounding `messages.db` channel windows for implicit tone or behavior corrections, follow-up friction, praise, model or tone reactions, and behind-the-back or side-by-side comparisons against other bots (fetching other bots' replies read-only via Discord's REST API inside `discordbot-bot-1` when relevant). Treat explicit `👍`/`👎`/`🔄` rows in `reply_feedback` as supplemental leads rather than the whole truth, because most real satisfaction and friction surface in how sticky users keep returning to, steering, or talking about 破貓 rather than in button clicks.
+- **Operator and developer mentions**: search indexed messages of target users or channels for operator or creator references (`1010833712956592200`, `mai`, owner/developer mentions) and pull the full surrounding window rather than isolated snippets.
 
 ## Storytelling and Evidence Standards
 
