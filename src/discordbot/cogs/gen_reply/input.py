@@ -25,8 +25,8 @@ from discordbot.utils.mentions import bot_mention_pattern, bot_managed_role_ids
 from discordbot.utils.model_pricing import get_supported_modalities
 from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, embed_spacer_url
 from discordbot.utils.llm_transcript import (
-    USAGE_FOOTER_RE,
     FORWARDED_MESSAGE_MARKER,
+    without_usage_footer,
     render_author_identity,
     defuse_separator_fences,
 )
@@ -202,13 +202,13 @@ class MessageInputBuilder(BaseModel):
     def snapshot_text(snapshot: MessageSnapshot) -> str:
         """Returns the rendered text of `snapshot`: its content (minus usage footer) or embed text.
 
-        Strips `USAGE_FOOTER_RE` unconditionally (snapshots carry no `author`).
+        Strips the usage footer unconditionally (snapshots carry no `author`).
 
         Args:
             snapshot (MessageSnapshot): Forwarded message snapshot to render.
         """
         content_present = bool(snapshot.content.strip())
-        text = USAGE_FOOTER_RE.sub("", snapshot.content).strip()
+        text = without_usage_footer(text=snapshot.content)
         if not content_present and snapshot.embeds:
             text = MessageInputBuilder.extract_embed_text(embeds=list(snapshot.embeds))
         return text
@@ -248,7 +248,7 @@ class MessageInputBuilder(BaseModel):
         content = message.content
         content_present = bool(content.strip())
         if content and self.bot.user and message.author.id == self.bot.user.id:
-            content = USAGE_FOOTER_RE.sub("", content)
+            content = without_usage_footer(text=content)
         content = content.strip()
         if not content_present and message.embeds:
             content = self.extract_embed_text(embeds=list(message.embeds))
