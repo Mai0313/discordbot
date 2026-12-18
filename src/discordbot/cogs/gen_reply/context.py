@@ -24,9 +24,16 @@ from discordbot.utils.ai_ban import (
     is_bot_owner,
     load_active_restrictions_for_users,
 )
+from discordbot.typings.config import load_bot_config
 from discordbot.typings.memory import MemoryCredits
 from discordbot.typings.models import ModelSettings
-from discordbot.utils.timezone import TAIWAN_TIMEZONE
+from discordbot.utils.ai_quota import (
+    QuotaStatus,
+    used_percent,
+    format_compact_tokens,
+    get_user_quota_status,
+)
+from discordbot.utils.timezone import TAIWAN_TIMEZONE, as_taipei
 from discordbot.cogs.gen_reply.input import MessageInputBuilder, shorten_earlier_reply
 from discordbot.utils.llm_transcript import (
     USAGE_FOOTER_RE,
@@ -134,9 +141,9 @@ class ReplyContext(BaseModel):
     turn_context_block: SkipValidation[EasyInputMessageParam | None] = Field(
         default=None,
         description=(
-            "Per-turn location, current time, optional feedback and active restriction lines, "
-            "and optional trailing history gap marker placed right before the current message "
-            "so the earlier prefix stays cacheable."
+            "Per-turn location, current time, optional feedback, active restriction, speaker AI "
+            "quota, and schedule lines, plus optional trailing history gap marker placed right "
+            "before the current message so the earlier prefix stays cacheable."
         ),
     )
     memory_credits: MemoryCredits = Field(
@@ -870,20 +877,120 @@ def format_scheduled_trigger_lines(trigger: ScheduledTurnTrigger) -> list[str]:
     return lines
 
 
+def _format_quota_window_duration(window_hours: float) -> str:
+    """Formats `window_hours` concisely in English (e.g. `30m`, `1h`, `20h`, `1.5h`)."""
+    if window_hours < 1.0:
+        minutes = round(window_hours * 60)
+        if minutes >= 1:
+            return f"{minutes}m"
+    if window_hours.is_integer():
+        return f"{int(window_hours)}h"
+    return f"{window_hours:g}h"
+
+
+def _format_remaining_duration(seconds: int) -> str:
+    """Formats a positive remaining duration concisely in English (e.g. `45s`, `12m`, `3h 15m`, `2d 4h`)."""
+    total = max(1, seconds)
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        minutes, secs = divmod(total, 60)
+        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
+    if total < 86400:
+        hours, rem = divmod(total, 3600)
+        minutes = rem // 60
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    days, rem = divmod(total, 86400)
+    hours = rem // 3600
+    return f"{days}d {hours}h" if hours else f"{days}d"
+
+
+def format_speaker_quota_lines(status: QuotaStatus) -> list[str]:
+    """Formats user-safe current-speaker AI quota status for `Current Turn Context`.
+
+    Never exposes raw USD spend, USD limits, or `$` values. Returns an empty list when quota
+    enforcement is disabled for the speaker.
+
+    Args:
+        status (QuotaStatus): Read-only AI quota status for the current speaker.
+    """
+    if not status.enabled:
+        return []
+    window_label = _format_quota_window_duration(window_hours=status.window_hours)
+    if not status.window_active and not status.exceeded:
+        inactive_note = (
+            "inactive, starts on next AI turn"
+            if status.window_mode == "anchored"
+            else "inactive, no usage in current window"
+        )
+        return [
+            f"Current speaker's AI quota: 0% used, 100% remaining, 0 tokens "
+            f"({window_label} {status.window_mode} window; {inactive_note})"
+        ]
+
+    pct = used_percent(used_ratio=status.used_ratio, exceeded=status.exceeded)
+    rem_pct = 100 - pct
+    tokens_text = format_compact_tokens(total_tokens=status.total_tokens_in_window)
+    if status.exceeded:
+        state_note = " (limit reached)"
+    elif status.warning_threshold > 0.0 and status.used_ratio >= status.warning_threshold:
+        state_note = " (near limit)"
+    else:
+        state_note = ""
+
+    if status.window_mode == "anchored":
+        reset_verb = "resets"
+    elif status.exceeded:
+        reset_verb = "quota recovers"
+    else:
+        reset_verb = "oldest usage releases"
+
+    reset_iso = (
+        as_taipei(dt=status.reset_at).isoformat(timespec="seconds")
+        if status.reset_at is not None
+        else None
+    )
+    remaining_text = (
+        _format_remaining_duration(seconds=status.remaining_seconds)
+        if status.remaining_seconds is not None
+        else None
+    )
+    if reset_iso is not None and remaining_text is not None:
+        timing = f"{reset_verb} at {reset_iso}, in {remaining_text}"
+    elif reset_iso is not None:
+        timing = f"{reset_verb} at {reset_iso}"
+    elif remaining_text is not None:
+        timing = f"{reset_verb} in {remaining_text}"
+    else:
+        timing = None
+
+    details = (
+        f"{window_label} {status.window_mode} window; {timing}"
+        if timing is not None
+        else f"{window_label} {status.window_mode} window"
+    )
+    return [
+        f"Current speaker's AI quota: {pct}% used, {rem_pct}% remaining{state_note}, "
+        f"{tokens_text} tokens ({details})"
+    ]
+
+
 def render_turn_context_block(  # noqa: PLR0913 -- combines per-turn context sections cleanly
     message_created_at: datetime,
     guild_id: int | None,
     trailing_gap: str | None = None,
     feedback_lines: "Sequence[str]" = (),
     restriction_lines: "Sequence[str]" = (),
+    quota_lines: "Sequence[str]" = (),
     schedule_lines: "Sequence[str]" = (),
     guild_member_count: int | None = None,
 ) -> EasyInputMessageParam:
-    """Returns the per-turn location, time, trailing-gap, feedback, restriction, and schedule block.
+    """Returns the per-turn location, time, trailing-gap, feedback, restriction, quota, and schedule block.
 
     Keeping per-turn location, guild size, timestamp, trailing gap, participant feedback history,
-    active AI restrictions, and speaker schedule summaries out of `instructions` and
-    `hist_messages` preserves prefix caching across turns. Location never includes guild name.
+    active AI restrictions, speaker AI quota status, and speaker schedule summaries out of
+    `instructions` and `hist_messages` preserves prefix caching across turns. Location never
+    includes guild name.
 
     Args:
         message_created_at (datetime): Creation timestamp of the message being answered.
@@ -891,6 +998,7 @@ def render_turn_context_block(  # noqa: PLR0913 -- combines per-turn context sec
         trailing_gap (str | None): Gap separator from the last history message to this turn, if any.
         feedback_lines (Sequence[str]): Optional sanitized per-participant feedback history lines.
         restriction_lines (Sequence[str]): Optional sanitized active AI restriction lines.
+        quota_lines (Sequence[str]): Optional user-safe current-speaker AI quota status lines.
         schedule_lines (Sequence[str]): Optional speaker schedule summary or trigger lines.
         guild_member_count (int | None): Optional total server member count (including bots) from
             the cached guild; omitted when None, non-positive, or outside a guild.
@@ -923,6 +1031,8 @@ def render_turn_context_block(  # noqa: PLR0913 -- combines per-turn context sec
         lines.extend(feedback_lines)
     if restriction_lines:
         lines.extend(restriction_lines)
+    if quota_lines:
+        lines.extend(quota_lines)
     if schedule_lines:
         lines.extend(schedule_lines)
     if trailing_gap is not None:
@@ -1585,6 +1695,26 @@ class ReplyContextBuilder(BaseModel):
             return []
         return format_user_schedule_lines(tasks=user_schedules)
 
+    async def _load_quota_context(self) -> list[str]:
+        """Returns user-safe AI quota status lines for the current speaker, or `[]` when disabled."""
+        user_id = self.message.author.id
+        try:
+            policy = load_bot_config().global_config.reply.quota.for_user(user_id=user_id)
+            if not policy.enabled:
+                return []
+            status = await get_user_quota_status(user_id=user_id, degrade_on_error=False)
+        except Exception as exc:
+            # Broad on purpose: best-effort quota context must never fail a reply turn.
+            logfire.warn(
+                "Failed to load speaker AI quota context",
+                message_id=self.message.id,
+                user_id=user_id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            return []
+        return format_speaker_quota_lines(status=status)
+
     async def build(
         self,
         history_limit: int,
@@ -1686,6 +1816,7 @@ class ReplyContextBuilder(BaseModel):
                 )
 
         schedule_lines = await self._load_schedule_context()
+        quota_lines = await self._load_quota_context()
 
         turn_context_block = render_turn_context_block(
             message_created_at=self.message.created_at,
@@ -1693,6 +1824,7 @@ class ReplyContextBuilder(BaseModel):
             trailing_gap=trailing_gap,
             feedback_lines=feedback_lines,
             restriction_lines=restriction_lines,
+            quota_lines=quota_lines,
             schedule_lines=schedule_lines,
             guild_member_count=self.surface.guild_member_count,
         )

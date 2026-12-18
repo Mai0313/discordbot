@@ -6,6 +6,8 @@ from functools import cache
 
 from PIL import Image, ImageDraw, ImageFont
 
+from discordbot.utils.ai_quota import used_percent
+
 type _Font = ImageFont.ImageFont | ImageFont.FreeTypeFont
 
 USAGE_BAR_FILENAME: Final[str] = "usage_bar.png"
@@ -37,22 +39,6 @@ _FONT_CANDIDATES: Final[tuple[str, ...]] = (
     "DejaVuSans-Bold.ttf",
     "NotoSansCJK-Bold.ttc",
 )
-
-
-def used_percent(used_ratio: float, exceeded: bool = False) -> int:
-    """Returns the display percentage in `[0, 100]` without rounding non-exceeded to 100.
-
-    Args:
-        used_ratio (float): Fraction of the quota window currently used.
-        exceeded (bool): Whether the user has reached or exceeded 100% of their quota.
-    """
-    if exceeded:
-        return 100
-    clamped = min(max(used_ratio, 0.0), 1.0)
-    pct = round(clamped * 100)
-    if pct >= 100:
-        return 99
-    return max(0, pct)
 
 
 @cache
