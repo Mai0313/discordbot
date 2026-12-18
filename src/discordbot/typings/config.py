@@ -13,7 +13,6 @@ from pydantic_settings import BaseSettings
 
 AutoExpandPlatform = Literal["twitter", "threads", "facebook", "instagram", "douyin"]
 QuotaWindowMode = Literal["anchored", "rolling"]
-QuotaProgressBarStyle = Literal["line", "blocks"]
 ReasoningEffortGrade = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 SlowEffortGrade = Literal["low", "medium", "high"]
 LocalConfigSignature = tuple[str | None, bool, int, int]
@@ -466,9 +465,6 @@ class ResolvedQuotaPolicy(BaseModel):
         ...,
         description="Fraction of `max_cost_usd` in `[0.0, 1.0]` that triggers the near-limit footer (`0.0` disables it).",
     )
-    progress_bar_style: QuotaProgressBarStyle = Field(
-        ..., description="Progress bar style for `/usage` (`line` or `blocks`)."
-    )
     usage_footer_note: str = Field(
         ..., description="Optional short footer note shown in `/usage` (empty disables it)."
     )
@@ -506,10 +502,6 @@ class QuotaUserOverrideConfig(BaseModel):
         le=1.0,
         allow_inf_nan=False,
         description="Optional per-user warning threshold fraction in `[0.0, 1.0]` (`0.0` disables the footer).",
-    )
-    progress_bar_style: QuotaProgressBarStyle | None = Field(
-        default=None,
-        description="Optional per-user progress bar style for `/usage` (`line` or `blocks`).",
     )
     usage_footer_note: str | None = Field(
         default=None,
@@ -604,11 +596,6 @@ class QuotaConfig(BaseModel):
         ),
         examples=[0.8, 0.0],
     )
-    progress_bar_style: QuotaProgressBarStyle = Field(
-        default="line",
-        description="Default progress bar style for `/usage` (`line` or `blocks`).",
-        examples=["line", "blocks"],
-    )
     usage_footer_note: str = Field(
         default="",
         description="Optional short single-line footer note shown in `/usage` (empty disables it).",
@@ -671,7 +658,6 @@ class QuotaConfig(BaseModel):
                 window_mode=self.window_mode,
                 max_cost_usd=self.max_cost_usd,
                 warning_threshold=self.warning_threshold,
-                progress_bar_style=self.progress_bar_style,
                 usage_footer_note=self.usage_footer_note,
                 notice=self.notice,
             )
@@ -690,11 +676,6 @@ class QuotaConfig(BaseModel):
                 self.warning_threshold
                 if override.warning_threshold is None
                 else override.warning_threshold
-            ),
-            progress_bar_style=(
-                self.progress_bar_style
-                if override.progress_bar_style is None
-                else override.progress_bar_style
             ),
             usage_footer_note=(
                 self.usage_footer_note

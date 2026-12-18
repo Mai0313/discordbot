@@ -1,22 +1,26 @@
-"""Tests for the public self-only `/usage` slash command and embed rendering."""
+"""Tests for the public self-only `/usage` Components V2 card and progress bar PNG."""
 
+from io import BytesIO
 import os
+import json
 from pathlib import Path
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock
 
+from PIL import Image, ImageFont
 import pytest
-from nextcord import Embed
+from nextcord import File, MessageFlags
+from nextcord.components import Section, Container, Separator, Thumbnail, TextDisplay, MediaGallery
+from nextcord.webhook.async_ import handle_message_parameters
 
 from discordbot.cogs.usage.cog import (
     UsageCogs,
     setup,
-    build_usage_embed,
+    build_usage_message,
     format_window_hours,
-    render_progress_bar,
     format_compact_tokens,
 )
-from discordbot.typings.config import QuotaWindowMode, QuotaProgressBarStyle
+from discordbot.typings.config import QuotaWindowMode
 from discordbot.utils.ai_quota import (
     QuotaStatus,
     UserQuotaWindowRow,
@@ -24,6 +28,14 @@ from discordbot.utils.ai_quota import (
 )
 from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
 from discordbot.utils.sqlite_config import open_reply_session
+from discordbot.cogs.usage.progress_bar import (
+    PROGRESS_BAR_WIDTH,
+    USAGE_BAR_FILENAME,
+    PROGRESS_BAR_HEIGHT,
+    used_percent,
+    _load_bold_font,
+    render_usage_progress_bar,
+)
 from discordbot.cogs.gen_reply.feedback_store import ReplyTurnRow
 
 from tests.helpers.casting import as_bot, as_interaction
@@ -45,7 +57,6 @@ def _make_status(  # noqa: PLR0913 -- optional knobs for deterministic QuotaStat
     window_hours: float = 20.0,
     max_cost_usd: float = 10.0,
     warning_threshold: float = 0.8,
-    progress_bar_style: QuotaProgressBarStyle = "line",
     usage_footer_note: str = "",
     window_active: bool = True,
     used_cost_usd: float = 4.2,
@@ -54,7 +65,7 @@ def _make_status(  # noqa: PLR0913 -- optional knobs for deterministic QuotaStat
     reset_at: datetime | None = None,
     exceeded: bool = False,
 ) -> QuotaStatus:
-    """Builds a deterministic `QuotaStatus` fixture for embed unit tests."""
+    """Builds a deterministic `QuotaStatus` fixture for `/usage` unit tests."""
     return QuotaStatus(
         user_id=42,
         enabled=enabled,
@@ -62,7 +73,6 @@ def _make_status(  # noqa: PLR0913 -- optional knobs for deterministic QuotaStat
         window_hours=window_hours,
         max_cost_usd=max_cost_usd,
         warning_threshold=warning_threshold,
-        progress_bar_style=progress_bar_style,
         usage_footer_note=usage_footer_note,
         notice="notice",
         window_active=window_active,
@@ -82,26 +92,32 @@ def _make_status(  # noqa: PLR0913 -- optional knobs for deterministic QuotaStat
     )
 
 
-def _field_map(embed: Embed) -> dict[str, str]:
-    """Maps embed field names to values for concise assertions."""
-    return {str(f.name): str(f.value) for f in embed.fields}
+def _all_container_text(container: Container) -> str:
+    """Concatenates all `TextDisplay` contents inside `container` for leakage assertions."""
+    texts: list[str] = []
+    for item in container.components:
+        if isinstance(item, TextDisplay):
+            texts.append(item.content)
+        elif isinstance(item, Section):
+            texts.extend(sub.content for sub in item.components if isinstance(sub, TextDisplay))
+    return "\n".join(texts)
 
 
-def _all_embed_text(embed: Embed) -> str:
-    """Concatenates all visible text of `embed` for leakage checks."""
-    parts = [
-        str(embed.title or ""),
-        str(embed.description or ""),
-        str(embed.author.name or ""),
-        str(embed.footer.text or ""),
-    ]
-    for field in embed.fields:
-        parts.extend((str(field.name or ""), str(field.value or "")))
-    return "\n".join(parts)
+def _pixel_rgb(png_bytes: bytes, x: int, y: int) -> tuple[int, int, int]:
+    """Reads the RGB tuple at `(x, y)` from rendered PNG bytes."""
+    with Image.open(fp=BytesIO(png_bytes)) as img:
+        pixel = img.convert(mode="RGBA").getpixel(xy=(x, y))
+    assert isinstance(pixel, tuple)
+    return (int(pixel[0]), int(pixel[1]), int(pixel[2]))
 
 
-def test_format_compact_tokens_and_window_hours() -> None:
-    """Formats total token counts compactly and formats hour/minute durations cleanly."""
+def _close_rgb(actual: tuple[int, int, int], expected: tuple[int, int, int]) -> bool:
+    """Checks whether two RGB pixels match within LANCZOS resampling tolerance."""
+    return all(abs(a - b) <= 6 for a, b in zip(actual, expected, strict=True))
+
+
+def test_format_compact_tokens_window_hours_and_used_percent() -> None:
+    """Formats token totals, window labels, and clamped usage percentages cleanly."""
     assert format_compact_tokens(total_tokens=0) == "0"
     assert format_compact_tokens(total_tokens=842) == "842"
     assert format_compact_tokens(total_tokens=18_400) == "18.4k"
@@ -113,60 +129,140 @@ def test_format_compact_tokens_and_window_hours() -> None:
     assert format_window_hours(window_hours=1.5) == "1.5 小時"
     assert format_window_hours(window_hours=0.5) == "30 分鐘"
 
-
-def test_render_progress_bar_supports_line_and_blocks_styles() -> None:
-    """Renders 12-slot bars in both styles and avoids falsely showing 100% before exhaustion."""
-    assert render_progress_bar(used_ratio=0.42, style="line") == "━━━━━─────── 42%"
-    assert render_progress_bar(used_ratio=0.42, style="blocks") == "█████░░░░░░░ 42%"
-    assert render_progress_bar(used_ratio=0.0, style="line") == "──────────── 0%"
-    assert (
-        render_progress_bar(used_ratio=0.996, style="line", exceeded=False) == "━━━━━━━━━━━─ 99%"
-    )
-    assert (
-        render_progress_bar(used_ratio=1.2, style="blocks", exceeded=True) == "████████████ 100%"
-    )
+    assert used_percent(used_ratio=-0.2, exceeded=False) == 0
+    assert used_percent(used_ratio=0.0, exceeded=False) == 0
+    assert used_percent(used_ratio=0.42, exceeded=False) == 42
+    assert used_percent(used_ratio=0.996, exceeded=False) == 99
+    assert used_percent(used_ratio=1.2, exceeded=True) == 100
 
 
-def test_build_usage_embed_anchored_and_disabled_states_without_usd() -> None:
-    """Verifies disabled, anchored inactive, active normal, and active warning states."""
-    reset_at = datetime(2026, 12, 21, 6, 0, tzinfo=TAIWAN_TIMEZONE)
-    unix = int(reset_at.timestamp())
+def test_render_usage_progress_bar_png_dimensions_fill_and_colors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Renders crisp 600x60 RGBA PNGs with empty 0% track, accurate fills, and font fallbacks."""
+    track_rgb = (53, 55, 60)
+    green_rgb = (35, 165, 90)
+    amber_rgb = (240, 178, 50)
+    red_rgb = (218, 55, 60)
+    blue_rgb = (0, 168, 252)
+    mid_y = PROGRESS_BAR_HEIGHT // 2
 
-    # 1. Disabled / unlimited (footer note suppressed when disabled).
-    disabled = build_usage_embed(
+    # 0% renders a clean empty track with zero accent fill pixels.
+    zero_png = render_usage_progress_bar(used_ratio=0.0, fill_color=0x23A55A, exceeded=False)
+    assert zero_png.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(fp=BytesIO(zero_png)) as img:
+        assert img.size == (PROGRESS_BAR_WIDTH, PROGRESS_BAR_HEIGHT)
+        assert img.mode == "RGBA"
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=zero_png, x=30, y=mid_y), expected=track_rgb)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=zero_png, x=260, y=mid_y), expected=track_rgb)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=zero_png, x=480, y=mid_y), expected=track_rgb)
+
+    # 50% normal green fills left half and leaves right half empty track.
+    half_png = render_usage_progress_bar(used_ratio=0.5, fill_color=0x23A55A, exceeded=False)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=half_png, x=30, y=mid_y), expected=green_rgb)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=half_png, x=480, y=mid_y), expected=track_rgb)
+
+    # 85% warning amber fills past 80% and leaves far right as track.
+    warn_png = render_usage_progress_bar(used_ratio=0.85, fill_color=0xF0B232, exceeded=False)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=warn_png, x=30, y=mid_y), expected=amber_rgb)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=warn_png, x=400, y=mid_y), expected=amber_rgb)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=warn_png, x=480, y=mid_y), expected=track_rgb)
+
+    # 100% / exceeded red fills the entire track end-to-end.
+    full_png = render_usage_progress_bar(used_ratio=1.2, fill_color=0xDA373C, exceeded=True)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=full_png, x=30, y=mid_y), expected=red_rgb)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=full_png, x=480, y=mid_y), expected=red_rgb)
+
+    # Rolling blue fills left side with #00A8FC.
+    rolling_png = render_usage_progress_bar(used_ratio=0.35, fill_color=0x00A8FC, exceeded=False)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=rolling_png, x=30, y=mid_y), expected=blue_rgb)
+    assert _close_rgb(actual=_pixel_rgb(png_bytes=rolling_png, x=480, y=mid_y), expected=track_rgb)
+
+    # Fallback to Pillow default font when no system TrueType font paths exist on disk.
+    real_truetype = ImageFont.truetype
+
+    def _fail_path_truetype(
+        font: object = None, *args: object, **kwargs: object
+    ) -> ImageFont.FreeTypeFont:
+        if isinstance(font, str):
+            raise OSError("font missing")
+        return real_truetype(font, *args, **kwargs)  # ty: ignore[invalid-argument-type] -- pass-through to Pillow
+
+    _load_bold_font.cache_clear()
+    monkeypatch.setattr(ImageFont, "truetype", _fail_path_truetype)
+    try:
+        fallback_png = render_usage_progress_bar(
+            used_ratio=0.42, fill_color=0x23A55A, exceeded=False
+        )
+        assert fallback_png.startswith(b"\x89PNG\r\n\x1a\n")
+        with Image.open(fp=BytesIO(fallback_png)) as img:
+            assert img.size == (PROGRESS_BAR_WIDTH, PROGRESS_BAR_HEIGHT)
+    finally:
+        _load_bold_font.cache_clear()
+
+
+def test_build_usage_message_disabled_and_idle_states() -> None:
+    """Verifies disabled (gray, no PNG/footer) and idle 0% (green, empty track, avatar fallback)."""
+    # 1. Disabled / unlimited: gray accent, no PNG, no footer, Section with avatar thumbnail.
+    disabled, disabled_png = build_usage_message(
         status=_make_status(
             enabled=False, used_cost_usd=3.75, max_cost_usd=10.0, usage_footer_note="should hide"
         ),
         display_name="Wei",
         avatar_url="https://example.test/wei.png",
     )
-    assert disabled.color is not None
-    assert disabled.color.value == 0x949BA4
-    assert disabled.author.name == "Wei 的 AI 額度"
-    assert disabled.description == "目前沒有啟用 AI 用量上限"
-    assert _field_map(embed=disabled) == {"額度狀態": "無限制，盡情跟破貓聊吧"}
-    assert disabled.footer.text is None
-    assert "3.75" not in _all_embed_text(embed=disabled)
-    assert "$" not in _all_embed_text(embed=disabled)
+    assert disabled_png is None
+    assert disabled.accent_color == 0x949BA4
+    assert len(disabled.components) == 3
+    header = disabled.components[0]
+    assert isinstance(header, Section)
+    assert isinstance(header.accessory, Thumbnail)
+    assert header.accessory.media.url == "https://example.test/wei.png"
+    assert isinstance(header.components[0], TextDisplay)
+    assert header.components[0].content == "### Wei 的 AI 額度\n目前沒有啟用 AI 用量上限"
+    assert isinstance(disabled.components[1], Separator)
+    assert isinstance(disabled.components[2], TextDisplay)
+    assert disabled.components[2].content == "無限制，盡情跟破貓聊吧"
+    disabled_text = _all_container_text(container=disabled)
+    assert "should hide" not in disabled_text
+    assert "3.75" not in disabled_text
+    assert "$" not in disabled_text
 
-    # 2. Anchored inactive (0%).
-    inactive = build_usage_embed(
+    # 2. Idle 0% (anchored inactive): green accent (NOT blurple), empty track PNG, no avatar fallback.
+    idle, idle_png = build_usage_message(
         status=_make_status(
             window_active=False, used_cost_usd=0.0, input_tokens=0, output_tokens=0, reset_at=None
         ),
         display_name="Wei",
+        avatar_url=None,
     )
-    assert inactive.color is not None
-    assert inactive.color.value == 0x5865F2
-    assert "──────────── 0%" in str(inactive.description)
-    assert "已用 0% · 剩餘 100%" in str(inactive.description)
-    assert _field_map(embed=inactive) == {
-        "輪次狀態": "尚未開始，下次與破貓互動起算 20 小時",
-        "本輪消耗": "0 tokens",
-    }
+    assert idle_png is not None
+    assert idle.accent_color == 0x23A55A
+    assert len(idle.components) == 4
+    assert isinstance(idle.components[0], TextDisplay)
+    assert idle.components[0].content == "### Wei 的 AI 額度\n已用 0% · 剩餘 100%"
+    gallery = idle.components[1]
+    assert isinstance(gallery, MediaGallery)
+    assert gallery.items[0].media.url == f"attachment://{USAGE_BAR_FILENAME}"
+    assert isinstance(idle.components[2], Separator)
+    details = idle.components[3]
+    assert isinstance(details, TextDisplay)
+    assert details.content == (
+        "**輪次狀態:** 尚未開始，下次與破貓互動起算 20 小時\n**本輪消耗:** 0 tokens · 20 小時起始計時"
+    )
+    assert _close_rgb(
+        actual=_pixel_rgb(png_bytes=idle_png, x=30, y=PROGRESS_BAR_HEIGHT // 2),
+        expected=(53, 55, 60),
+    )
 
-    # 3. Anchored active normal (< warning_threshold).
-    normal = build_usage_embed(
+
+def test_build_usage_message_active_ok_and_warning_states_without_usd() -> None:
+    """Verifies anchored active normal (green) and warning (amber + footer) without USD figures."""
+    reset_at = datetime(2026, 12, 21, 6, 0, tzinfo=TAIWAN_TIMEZONE)
+    unix = int(reset_at.timestamp())
+
+    # 3. Anchored active normal (< warning_threshold): green accent, pure total tokens, no USD.
+    normal, normal_png = build_usage_message(
         status=_make_status(
             used_cost_usd=4.2,
             max_cost_usd=10.0,
@@ -175,51 +271,53 @@ def test_build_usage_embed_anchored_and_disabled_states_without_usd() -> None:
             reset_at=reset_at,
         ),
         display_name="Wei",
+        avatar_url="https://example.test/wei.png",
     )
-    assert normal.color is not None
-    assert normal.color.value == 0x23A55A
-    assert "━━━━━─────── 42%" in str(normal.description)
-    assert "已用 42% · 剩餘 58%" in str(normal.description)
-    assert "(快用完囉)" not in str(normal.description)
-    assert _field_map(embed=normal) == {
-        "重置時間": f"<t:{unix}:t> (<t:{unix}:R>)",
-        "計算方式": "20 小時起始計時",
-        "本輪消耗": "18.4k tokens",
-    }
-    assert "12,000" not in _all_embed_text(embed=normal)
-    assert "4.2" not in _all_embed_text(embed=normal)
-    assert "10.0" not in _all_embed_text(embed=normal)
+    assert normal_png is not None
+    assert normal.accent_color == 0x23A55A
+    assert len(normal.components) == 4
+    normal_text = _all_container_text(container=normal)
+    assert "### Wei 的 AI 額度\n已用 42% · 剩餘 58%" in normal_text
+    assert "(快用完囉)" not in normal_text
+    assert f"**重置時間:** <t:{unix}:t> (<t:{unix}:R>)" in normal_text
+    assert "**本輪消耗:** 18.4k tokens · 20 小時起始計時" in normal_text
+    assert "12,000" not in normal_text
+    assert "4.2" not in normal_text
+    assert "10.0" not in normal_text
 
-    # 4. Anchored active warning (>= warning_threshold, < 100%, blocks style + custom footer).
-    warning = build_usage_embed(
+    # 4. Anchored active warning (>= warning_threshold, < 100%, optional footer note).
+    warning, warning_png = build_usage_message(
         status=_make_status(
             used_cost_usd=8.5,
             max_cost_usd=10.0,
             warning_threshold=0.8,
-            progress_bar_style="blocks",
             usage_footer_note="  額度不夠用可找管理員調整  ",
             input_tokens=1_000_000,
             output_tokens=420_000,
             reset_at=reset_at,
         ),
         display_name="Wei",
+        avatar_url="https://example.test/wei.png",
     )
-    assert warning.color is not None
-    assert warning.color.value == 0xF0B232
-    assert "██████████░░ 85%" in str(warning.description)
-    assert "已用 85% · 剩餘 15% (快用完囉)" in str(warning.description)
-    assert _field_map(embed=warning)["本輪消耗"] == "1.42M tokens"
-    assert warning.footer.text == "額度不夠用可找管理員調整"
-    assert "8.5" not in _all_embed_text(embed=warning)
+    assert warning_png is not None
+    assert warning.accent_color == 0xF0B232
+    assert len(warning.components) == 6
+    assert isinstance(warning.components[4], Separator)
+    assert isinstance(warning.components[5], TextDisplay)
+    assert warning.components[5].content == "-# 額度不夠用可找管理員調整"
+    warning_text = _all_container_text(container=warning)
+    assert "已用 85% · 剩餘 15% (快用完囉)" in warning_text
+    assert "**本輪消耗:** 1.42M tokens · 20 小時起始計時" in warning_text
+    assert "8.5" not in warning_text
 
 
-def test_build_usage_embed_exhausted_and_rolling_states() -> None:
-    """Verifies exhausted (100%) and rolling active (populated and empty) states."""
+def test_build_usage_message_exhausted_and_rolling_states() -> None:
+    """Verifies exhausted (100%) and rolling active/empty states."""
     reset_at = datetime(2026, 12, 21, 6, 0, tzinfo=TAIWAN_TIMEZONE)
     unix = int(reset_at.timestamp())
 
     # 5. Exhausted (>= 100%, anchored or rolling).
-    exhausted = build_usage_embed(
+    exhausted, exhausted_png = build_usage_message(
         status=_make_status(
             window_mode="rolling",
             used_cost_usd=10.5,
@@ -228,19 +326,17 @@ def test_build_usage_embed_exhausted_and_rolling_states() -> None:
             reset_at=reset_at,
         ),
         display_name="Wei",
+        avatar_url="https://example.test/wei.png",
     )
-    assert exhausted.color is not None
-    assert exhausted.color.value == 0xDA373C
-    assert "━━━━━━━━━━━━ 100%" in str(exhausted.description)
-    assert "已用 100% · 本輪額度已用完" in str(exhausted.description)
-    assert _field_map(embed=exhausted) == {
-        "預計恢復": f"<t:{unix}:t> (<t:{unix}:R>)",
-        "計算方式": "過去 20 小時滾動累計",
-        "本輪消耗": "18.4k tokens",
-    }
+    assert exhausted_png is not None
+    assert exhausted.accent_color == 0xDA373C
+    exhausted_text = _all_container_text(container=exhausted)
+    assert "已用 100% · 本輪額度已用完" in exhausted_text
+    assert f"**預計恢復:** <t:{unix}:t> (<t:{unix}:R>)" in exhausted_text
+    assert "**本輪消耗:** 18.4k tokens · 過去 20 小時滾動累計" in exhausted_text
 
     # 6. Rolling active (< 100%, with and without turns).
-    rolling_active = build_usage_embed(
+    rolling_active, rolling_png = build_usage_message(
         status=_make_status(
             window_mode="rolling",
             used_cost_usd=2.5,
@@ -250,17 +346,16 @@ def test_build_usage_embed_exhausted_and_rolling_states() -> None:
             reset_at=reset_at,
         ),
         display_name="Wei",
+        avatar_url="https://example.test/wei.png",
     )
-    assert rolling_active.color is not None
-    assert rolling_active.color.value == 0x00A8FC
-    assert "已用 25% · 剩餘 75%" in str(rolling_active.description)
-    assert _field_map(embed=rolling_active) == {
-        "釋放預估": f"最早一筆將於 <t:{unix}:R> 開始釋放",
-        "計算方式": "過去 20 小時滾動累計",
-        "本輪消耗": "842 tokens",
-    }
+    assert rolling_png is not None
+    assert rolling_active.accent_color == 0x00A8FC
+    rolling_text = _all_container_text(container=rolling_active)
+    assert "已用 25% · 剩餘 75%" in rolling_text
+    assert f"**釋放預估:** 最早一筆將於 <t:{unix}:t> (<t:{unix}:R>) 開始釋放" in rolling_text
+    assert "**本輪消耗:** 842 tokens · 過去 20 小時滾動累計" in rolling_text
 
-    rolling_empty = build_usage_embed(
+    rolling_empty, rolling_empty_png = build_usage_message(
         status=_make_status(
             window_mode="rolling",
             window_active=False,
@@ -271,16 +366,85 @@ def test_build_usage_embed_exhausted_and_rolling_states() -> None:
             reset_at=None,
         ),
         display_name="Wei",
+        avatar_url="https://example.test/wei.png",
     )
-    assert rolling_empty.color is not None
-    assert rolling_empty.color.value == 0x00A8FC
-    assert _field_map(embed=rolling_empty)["釋放預估"] == "目前無累計消耗"
+    assert rolling_empty_png is not None
+    assert rolling_empty.accent_color == 0x00A8FC
+    assert "**釋放預估:** 目前無累計消耗" in _all_container_text(container=rolling_empty)
+
+
+def test_handle_message_parameters_serializes_components_v2_payload() -> None:
+    """`nextcord.webhook.async_.handle_message_parameters` accepts our V2 payload cleanly."""
+    reset_at = datetime(2026, 12, 21, 6, 0, tzinfo=TAIWAN_TIMEZONE)
+    container, png_bytes = build_usage_message(
+        status=_make_status(used_cost_usd=4.2, reset_at=reset_at, usage_footer_note="聯絡管理員"),
+        display_name="Wei",
+        avatar_url="https://example.test/wei.png",
+    )
+    assert png_bytes is not None
+    v2_flag = MessageFlags(is_components_v2=True)
+
+    enabled_params = handle_message_parameters(
+        components=[container],
+        flags=v2_flag,
+        file=File(fp=BytesIO(png_bytes), filename=USAGE_BAR_FILENAME),
+    )
+    assert enabled_params.payload is None
+    assert enabled_params.multipart is not None
+    assert len(enabled_params.multipart) == 2
+    payload_json = json.loads(enabled_params.multipart[0]["value"])
+    assert payload_json["flags"] == v2_flag.value
+    assert "content" not in payload_json
+    assert "embeds" not in payload_json
+    assert payload_json["attachments"][0]["filename"] == USAGE_BAR_FILENAME
+    assert payload_json["components"][0]["type"] == 17
+    assert payload_json["components"][0]["accent_color"] == 0x23A55A
+    gallery_dict = payload_json["components"][0]["components"][1]
+    assert gallery_dict["items"][0]["media"]["url"] == f"attachment://{USAGE_BAR_FILENAME}"
+    assert enabled_params.multipart[1]["filename"] == USAGE_BAR_FILENAME
+
+    disabled_container, disabled_png = build_usage_message(
+        status=_make_status(enabled=False), display_name="Wei", avatar_url=None
+    )
+    assert disabled_png is None
+    disabled_params = handle_message_parameters(components=[disabled_container], flags=v2_flag)
+    assert disabled_params.multipart == []
+    assert disabled_params.payload is not None
+    assert disabled_params.payload["flags"] == v2_flag.value
+    assert "content" not in disabled_params.payload
+    assert "embeds" not in disabled_params.payload
+    assert "attachments" not in disabled_params.payload
+    assert disabled_params.payload["components"][0]["type"] == 17
+
+
+async def test_usage_slash_command_disabled_sends_v2_without_file(
+    bot_config_isolated: Path,
+) -> None:
+    """`/usage` under disabled quota sends a public Components V2 container with no file or embed."""
+    _ = bot_config_isolated
+    cog = UsageCogs(bot=stub_bot())
+    ix = FakeInteraction(user=FakeUser(user_id=8800, display_name="Momo"), slash_command=True)
+    await UsageCogs.usage.callback(cog, as_interaction(fake=ix))
+
+    assert ix.response.deferred is True
+    assert ix.response.deferred_ephemeral is False
+    payload = ix.followup.sent[0]
+    assert payload.get("ephemeral", False) is False
+    for forbidden in ("embed", "embeds", "content", "view", "file"):
+        assert forbidden not in payload
+    flags = payload["flags"]
+    assert isinstance(flags, MessageFlags)
+    assert flags.is_components_v2 is True
+    components = payload["components"]
+    assert components is not None
+    assert isinstance(components[0], Container)
+    assert components[0].accent_color == 0x949BA4
 
 
 async def test_usage_slash_command_is_public_read_only_and_uses_live_config(
     bot_config_isolated: Path,
 ) -> None:
-    """`/usage` responds publicly with a static embed, reads live DB/config, and writes no anchor."""
+    """`/usage` hot-reloads config, stays read-only on idle, and attaches a live progress PNG."""
     user_id = 8801
     _write_toml(
         path=bot_config_isolated,
@@ -290,30 +454,35 @@ async def test_usage_slash_command_is_public_read_only_and_uses_live_config(
             "window_hours = 20.0\n"
             'window_mode = "anchored"\n'
             "max_cost_usd = 10.0\n"
-            'progress_bar_style = "blocks"\n'
             'usage_footer_note = "有需要請聯絡管理員"\n'
         ),
     )
 
     cog = UsageCogs(bot=stub_bot())
-    # Before any AI turn, `/usage` must show inactive 0% and NEVER create a `user_quota_window` row.
+    # Before any AI turn, `/usage` shows green idle 0% + PNG and NEVER creates a window row.
     ix_inactive = FakeInteraction(
         user=FakeUser(user_id=user_id, display_name="Momo"), slash_command=True
     )
     await UsageCogs.usage.callback(cog, as_interaction(fake=ix_inactive))
-    assert ix_inactive.response.deferred is True
-    assert ix_inactive.response.deferred_ephemeral is False
-    assert len(ix_inactive.followup.sent) == 1
     payload = ix_inactive.followup.sent[0]
     assert payload.get("ephemeral", False) is False
-    assert "view" not in payload
-    embed = payload["embed"]
-    assert isinstance(embed, Embed)
-    assert embed.author.name == "Momo 的 AI 額度"
-    assert embed.color is not None
-    assert embed.color.value == 0x5865F2
-    assert "░░░░░░░░░░░░ 0%" in str(embed.description)
-    assert embed.footer.text == "有需要請聯絡管理員"
+    for forbidden in ("embed", "embeds", "content", "view"):
+        assert forbidden not in payload
+    flags = payload["flags"]
+    assert isinstance(flags, MessageFlags)
+    assert flags.is_components_v2 is True
+    components = payload["components"]
+    assert components is not None
+    container = components[0]
+    assert isinstance(container, Container)
+    assert container.accent_color == 0x23A55A
+    inactive_text = _all_container_text(container=container)
+    assert "### Momo 的 AI 額度\n已用 0% · 剩餘 100%" in inactive_text
+    assert "-# 有需要請聯絡管理員" in inactive_text
+    bar_file = payload["file"]
+    assert isinstance(bar_file, File)
+    assert bar_file.filename == USAGE_BAR_FILENAME
+    assert bar_file.fp.read().startswith(b"\x89PNG\r\n\x1a\n")
 
     async with open_reply_session() as session:
         assert await session.get(UserQuotaWindowRow, user_id) is None
@@ -347,13 +516,19 @@ async def test_usage_slash_command_is_public_read_only_and_uses_live_config(
         user=FakeUser(user_id=user_id, display_name="Momo"), slash_command=True
     )
     await UsageCogs.usage.callback(cog, as_interaction(fake=ix_active))
-    active_embed = ix_active.followup.sent[0]["embed"]
-    assert isinstance(active_embed, Embed)
-    assert active_embed.color is not None
-    assert active_embed.color.value == 0x23A55A
-    assert "█████░░░░░░░ 42%" in str(active_embed.description)
-    assert _field_map(embed=active_embed)["本輪消耗"] == "18.4k tokens"
-    assert "4.2" not in _all_embed_text(embed=active_embed)
+    active_payload = ix_active.followup.sent[0]
+    active_components = active_payload["components"]
+    assert active_components is not None
+    active_container = active_components[0]
+    assert isinstance(active_container, Container)
+    assert active_container.accent_color == 0x23A55A
+    active_text = _all_container_text(container=active_container)
+    assert "已用 42% · 剩餘 58%" in active_text
+    assert "**本輪消耗:** 18.4k tokens · 20 小時起始計時" in active_text
+    assert "4.2" not in active_text
+    active_file = active_payload["file"]
+    assert isinstance(active_file, File)
+    assert active_file.filename == USAGE_BAR_FILENAME
 
 
 def test_usage_setup_registers_cog(monkeypatch: pytest.MonkeyPatch) -> None:

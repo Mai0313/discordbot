@@ -111,8 +111,6 @@ window_mode = "anchored"
 max_cost_usd = 10.0
 # Fraction of max_cost_usd in [0.0, 1.0] at which QA replies append a near-limit footer (0.0 disables the footer).
 warning_threshold = 0.8
-# Progress bar style used by `/usage` ("line" for `━━━━──` or "blocks" for `████░░`).
-progress_bar_style = "line"
 # Optional short footer note shown in `/usage` (e.g., operator contact hint in ./data/config.toml).
 usage_footer_note = ""
 # Notice shown when a user reaches their quota (`{remaining}`, `{reset_at}`, and `{used_pct}` are substituted safely without raw USD amounts).
@@ -128,7 +126,6 @@ notice = """
 # window_mode = "anchored"
 # max_cost_usd = 25.0
 # warning_threshold = 0.8
-# progress_bar_style = "line"
 # usage_footer_note = ""
 # notice = "..."
 

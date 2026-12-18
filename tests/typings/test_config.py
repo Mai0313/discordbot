@@ -608,7 +608,6 @@ def test_quota_config_defaults_all_field_per_user_overrides_and_validation(tmp_p
     assert default_quota.window_mode == "anchored"
     assert default_quota.max_cost_usd == 10.0
     assert default_quota.warning_threshold == 0.8
-    assert default_quota.progress_bar_style == "line"
     assert default_quota.usage_footer_note == ""
     assert default_quota.notice == DEFAULT_QUOTA_NOTICE
     assert default_quota.users == {}
@@ -619,7 +618,6 @@ def test_quota_config_defaults_all_field_per_user_overrides_and_validation(tmp_p
     assert inherited.window_mode == "anchored"
     assert inherited.max_cost_usd == 10.0
     assert inherited.warning_threshold == 0.8
-    assert inherited.progress_bar_style == "line"
     assert inherited.usage_footer_note == ""
     assert inherited.notice == DEFAULT_QUOTA_NOTICE
 
@@ -632,7 +630,6 @@ def test_quota_config_defaults_all_field_per_user_overrides_and_validation(tmp_p
             'window_mode = "rolling"\n'
             "max_cost_usd = 5.0\n"
             "warning_threshold = 0.75\n"
-            'progress_bar_style = "blocks"\n'
             'usage_footer_note = "  Contact admin for more  "\n'
             'notice = """\n'
             "Global quota hit {remaining}\n"
@@ -643,7 +640,6 @@ def test_quota_config_defaults_all_field_per_user_overrides_and_validation(tmp_p
             'window_mode = "anchored"\n'
             "max_cost_usd = 100.0\n"
             "warning_threshold = 0.0\n"
-            'progress_bar_style = "line"\n'
             'usage_footer_note = ""\n'
             'notice = "Owner custom {reset_at} ({used_pct})"\n\n'
             '[global.reply.quota.users."222222222222222222"]\n'
@@ -662,7 +658,6 @@ def test_quota_config_defaults_all_field_per_user_overrides_and_validation(tmp_p
     assert full_policy.window_mode == "anchored"
     assert full_policy.max_cost_usd == 100.0
     assert full_policy.warning_threshold == 0.0
-    assert full_policy.progress_bar_style == "line"
     assert full_policy.usage_footer_note == ""
     assert full_policy.notice == "Owner custom {reset_at} ({used_pct})"
 
@@ -672,7 +667,6 @@ def test_quota_config_defaults_all_field_per_user_overrides_and_validation(tmp_p
     assert partial_policy.window_mode == "rolling"
     assert partial_policy.max_cost_usd == 25.0
     assert partial_policy.warning_threshold == 0.75
-    assert partial_policy.progress_bar_style == "blocks"
     assert partial_policy.usage_footer_note == "Contact admin for more"
     assert partial_policy.notice == "Global quota hit {remaining}"
 
@@ -693,7 +687,6 @@ def test_quota_config_defaults_all_field_per_user_overrides_and_validation(tmp_p
         {"warning_threshold": 1.01},
         {"warning_threshold": True},
         {"warning_threshold": float("nan")},
-        {"progress_bar_style": "dots"},
         {"usage_footer_note": "line1\nline2"},
         {"notice": "   \n  "},
         {"unknown_key": 1},
@@ -714,7 +707,6 @@ def test_quota_config_defaults_all_field_per_user_overrides_and_validation(tmp_p
         {"max_cost_usd": -5.0},
         {"warning_threshold": 1.5},
         {"warning_threshold": False},
-        {"progress_bar_style": "bar"},
         {"usage_footer_note": "a\nb"},
         {"notice": "  "},
         {"extra_key": True},

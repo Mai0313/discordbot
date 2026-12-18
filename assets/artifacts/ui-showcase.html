@@ -664,6 +664,95 @@ body {
   font-family: var(--f-mono);
 }
 
+/* ── Discord Components V2 Container ───────────────────────── */
+.dc-v2-container {
+  background: var(--dc-embed);
+  border: 1px solid var(--dc-embed-border);
+  border-left: 4px solid var(--v2-accent, #23A55A);
+  border-radius: 8px;
+  padding: 14px 16px;
+  max-width: 520px;
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dc-v2-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+.dc-v2-heading {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--dc-strong);
+  margin: 0 0 2px;
+}
+.dc-v2-headline {
+  font-size: 13.5px;
+  color: var(--dc-text);
+  line-height: 1.45;
+}
+.dc-v2-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #5865F2, #1ABC9C);
+  color: #fff;
+  font-weight: 700;
+  font-size: 18px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.dc-v2-bar-card {
+  background: #1E1F22;
+  border: 1px solid #383A40;
+  border-radius: 10px;
+  padding: 11px 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 46px;
+  align-items: center;
+  gap: 12px;
+}
+.dc-v2-bar-track {
+  height: 11px;
+  border-radius: 999px;
+  background: #35373C;
+  overflow: hidden;
+}
+.dc-v2-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--bar-color, #23A55A);
+}
+.dc-v2-bar-pct {
+  text-align: right;
+  font-family: var(--f-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: #F2F3F5;
+  font-variant-numeric: tabular-nums;
+}
+.dc-v2-sep {
+  height: 1px;
+  background: var(--dc-pill-border);
+  opacity: 0.7;
+}
+.dc-v2-details {
+  font-size: 13px;
+  color: var(--dc-text);
+  line-height: 1.55;
+}
+.dc-v2-details strong {
+  color: var(--dc-strong);
+}
+.dc-v2-footer {
+  font-size: 12px;
+  color: var(--dc-muted);
+}
+
 /* ── Reactions, Components, Attachments, Modals ────────────── */
 .dc-reactions {
   display: flex;
@@ -2197,13 +2286,13 @@ Bob    -10K</div>
     </section>
 
     <!-- ═══════════════════════════════════════════════════ 09 -->
-    <section id="s9" class="section" data-keywords="usage quota limit progress bar anchored rolling warning exhausted token">
+    <section id="s9" class="section" data-keywords="usage quota limit progress bar components v2 container anchored rolling warning exhausted token">
       <div class="section-head">
         <span class="section-num">09</span>
         <h3>AI 額度查詢 /usage</h3>
         <span class="section-src">cogs/usage/ · utils/ai_quota.py</span>
       </div>
-      <p class="section-desc">公開且僅查詢發起者本人的純靜態 Embed（無重新整理按鈕，不顯示任何美金金額）。支援 <code>line</code>（<code>━─</code>）與 <code>blocks</code>（<code>█░</code>）兩種 12 格進度條樣式，以及選填頁尾提示 <code>usage_footer_note</code>。</p>
+      <p class="section-desc">公開且僅查詢發起者本人的 Discord Components V2 <code>Container</code> 卡片（<code>is_components_v2=True</code>，無重新整理按鈕，不顯示任何美金金額）。啟用時由 Pillow 即時繪製 600×60 圓角進度條 PNG（<code>attachment://usage_bar.png</code>）並嵌入 <code>MediaGallery</code>，可透過 <code>usage_footer_note</code> 附加選填頁尾備註。</p>
 
       <div class="tab-bar" data-tabs="s9">
         <button class="tab-btn active" data-target="s9-active">起始計時（正常 / 預警）</button>
@@ -2215,22 +2304,27 @@ Bob    -10K</div>
       <div id="s9-active" class="tab-panel active">
         <div class="stage-grid">
           <div class="stage">
-            <div class="stage-label"><span>起始計時 · 正常（line 樣式）</span><span class="badge-tag">#23A55A</span></div>
+            <div class="stage-label"><span>起始計時 · 正常（Components V2 + PNG 進度條）</span><span class="badge-tag">#23A55A</span></div>
             <div class="dc-msg">
               <div class="dc-avatar">破</div>
               <div class="dc-msg-body">
                 <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:20</span></div>
-                <div class="dc-embeds">
-                  <div class="dc-embed" style="--embed-color:#23A55A">
-                    <div class="dc-embed-main">
-                      <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
-                      <div class="dc-embed-desc"><span class="dc-code">━━━━━─────── 42%</span><br>已用 42% · 剩餘 58%</div>
-                      <div class="dc-fields">
-                        <div class="dc-field inline-3"><div class="dc-field-name">重置時間</div><div class="dc-field-val">明天 10:20 (20 小時後)</div></div>
-                        <div class="dc-field inline-3"><div class="dc-field-name">計算方式</div><div class="dc-field-val">20 小時起始計時</div></div>
-                        <div class="dc-field inline-3"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">18.4k tokens</div></div>
-                      </div>
+                <div class="dc-v2-container" style="--v2-accent:#23A55A">
+                  <div class="dc-v2-section">
+                    <div>
+                      <div class="dc-v2-heading">Wei 的 AI 額度</div>
+                      <div class="dc-v2-headline">已用 42% · 剩餘 58%</div>
                     </div>
+                    <div class="dc-v2-thumb">W</div>
+                  </div>
+                  <div class="dc-v2-bar-card">
+                    <div class="dc-v2-bar-track"><div class="dc-v2-bar-fill" style="width:42%;--bar-color:#23A55A"></div></div>
+                    <div class="dc-v2-bar-pct">42%</div>
+                  </div>
+                  <div class="dc-v2-sep"></div>
+                  <div class="dc-v2-details">
+                    <strong>重置時間:</strong> 明天 10:20 (20 小時後)<br>
+                    <strong>本輪消耗:</strong> 18.4k tokens · 20 小時起始計時
                   </div>
                 </div>
               </div>
@@ -2238,24 +2332,30 @@ Bob    -10K</div>
           </div>
 
           <div class="stage">
-            <div class="stage-label"><span>起始計時 · 預警 ≥ 80%（blocks 樣式 + 頁尾提示）</span><span class="badge-tag">#F0B232</span></div>
+            <div class="stage-label"><span>起始計時 · 預警 ≥ 80%（含選填頁尾備註）</span><span class="badge-tag">#F0B232</span></div>
             <div class="dc-msg">
               <div class="dc-avatar">破</div>
               <div class="dc-msg-body">
                 <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:22</span></div>
-                <div class="dc-embeds">
-                  <div class="dc-embed" style="--embed-color:#F0B232">
-                    <div class="dc-embed-main">
-                      <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
-                      <div class="dc-embed-desc"><span class="dc-code">██████████░░ 85%</span><br>已用 85% · 剩餘 15% (快用完囉)</div>
-                      <div class="dc-fields">
-                        <div class="dc-field inline-3"><div class="dc-field-name">重置時間</div><div class="dc-field-val">明天 06:00 (15 小時後)</div></div>
-                        <div class="dc-field inline-3"><div class="dc-field-name">計算方式</div><div class="dc-field-val">20 小時起始計時</div></div>
-                        <div class="dc-field inline-3"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">1.42M tokens</div></div>
-                      </div>
-                      <div class="dc-embed-footer">額度不夠用時可私訊管理員申請調整</div>
+                <div class="dc-v2-container" style="--v2-accent:#F0B232">
+                  <div class="dc-v2-section">
+                    <div>
+                      <div class="dc-v2-heading">Wei 的 AI 額度</div>
+                      <div class="dc-v2-headline">已用 85% · 剩餘 15% (快用完囉)</div>
                     </div>
+                    <div class="dc-v2-thumb">W</div>
                   </div>
+                  <div class="dc-v2-bar-card">
+                    <div class="dc-v2-bar-track"><div class="dc-v2-bar-fill" style="width:85%;--bar-color:#F0B232"></div></div>
+                    <div class="dc-v2-bar-pct">85%</div>
+                  </div>
+                  <div class="dc-v2-sep"></div>
+                  <div class="dc-v2-details">
+                    <strong>重置時間:</strong> 明天 06:00 (15 小時後)<br>
+                    <strong>本輪消耗:</strong> 1.42M tokens · 20 小時起始計時
+                  </div>
+                  <div class="dc-v2-sep"></div>
+                  <div class="dc-v2-footer">額度不夠用時可私訊管理員申請調整</div>
                 </div>
               </div>
             </div>
@@ -2270,17 +2370,22 @@ Bob    -10K</div>
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:25</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#DA373C">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
-                    <div class="dc-embed-desc"><span class="dc-code">━━━━━━━━━━━━ 100%</span><br>已用 100% · 本輪額度已用完</div>
-                    <div class="dc-fields">
-                      <div class="dc-field inline-3"><div class="dc-field-name">預計恢復</div><div class="dc-field-val">明天 02:10 (11 小時後)</div></div>
-                      <div class="dc-field inline-3"><div class="dc-field-name">計算方式</div><div class="dc-field-val">20 小時起始計時</div></div>
-                      <div class="dc-field inline-3"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">1.85M tokens</div></div>
-                    </div>
+              <div class="dc-v2-container" style="--v2-accent:#DA373C">
+                <div class="dc-v2-section">
+                  <div>
+                    <div class="dc-v2-heading">Wei 的 AI 額度</div>
+                    <div class="dc-v2-headline">已用 100% · 本輪額度已用完</div>
                   </div>
+                  <div class="dc-v2-thumb">W</div>
+                </div>
+                <div class="dc-v2-bar-card">
+                  <div class="dc-v2-bar-track"><div class="dc-v2-bar-fill" style="width:100%;--bar-color:#DA373C"></div></div>
+                  <div class="dc-v2-bar-pct">100%</div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-details">
+                  <strong>預計恢復:</strong> 明天 02:10 (11 小時後)<br>
+                  <strong>本輪消耗:</strong> 1.85M tokens · 20 小時起始計時
                 </div>
               </div>
             </div>
@@ -2295,17 +2400,22 @@ Bob    -10K</div>
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:28</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#00A8FC">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
-                    <div class="dc-embed-desc"><span class="dc-code">━━━━━─────── 42%</span><br>已用 42% · 剩餘 58%</div>
-                    <div class="dc-fields">
-                      <div class="dc-field"><div class="dc-field-name">釋放預估</div><div class="dc-field-val">最早一筆將於 3 小時後 開始釋放</div></div>
-                      <div class="dc-field inline-2"><div class="dc-field-name">計算方式</div><div class="dc-field-val">過去 20 小時滾動累計</div></div>
-                      <div class="dc-field inline-2"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">842 tokens</div></div>
-                    </div>
+              <div class="dc-v2-container" style="--v2-accent:#00A8FC">
+                <div class="dc-v2-section">
+                  <div>
+                    <div class="dc-v2-heading">Wei 的 AI 額度</div>
+                    <div class="dc-v2-headline">已用 42% · 剩餘 58%</div>
                   </div>
+                  <div class="dc-v2-thumb">W</div>
+                </div>
+                <div class="dc-v2-bar-card">
+                  <div class="dc-v2-bar-track"><div class="dc-v2-bar-fill" style="width:42%;--bar-color:#00A8FC"></div></div>
+                  <div class="dc-v2-bar-pct">42%</div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-details">
+                  <strong>釋放預估:</strong> 最早一筆將於 17:28 (3 小時後) 開始釋放<br>
+                  <strong>本輪消耗:</strong> 842 tokens · 過去 20 小時滾動累計
                 </div>
               </div>
             </div>
@@ -2316,21 +2426,27 @@ Bob    -10K</div>
       <div id="s9-idle" class="tab-panel">
         <div class="stage-grid">
           <div class="stage">
-            <div class="stage-label"><span>起始計時 · 尚未開始</span><span class="badge-tag">#5865F2</span></div>
+            <div class="stage-label"><span>起始計時 · 尚未開始（0% 空軌）</span><span class="badge-tag">#23A55A</span></div>
             <div class="dc-msg">
               <div class="dc-avatar">破</div>
               <div class="dc-msg-body">
                 <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:30</span></div>
-                <div class="dc-embeds">
-                  <div class="dc-embed" style="--embed-color:#5865F2">
-                    <div class="dc-embed-main">
-                      <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
-                      <div class="dc-embed-desc"><span class="dc-code">──────────── 0%</span><br>已用 0% · 剩餘 100%</div>
-                      <div class="dc-fields">
-                        <div class="dc-field"><div class="dc-field-name">輪次狀態</div><div class="dc-field-val">尚未開始，下次與破貓互動起算 20 小時</div></div>
-                        <div class="dc-field inline-2"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">0 tokens</div></div>
-                      </div>
+                <div class="dc-v2-container" style="--v2-accent:#23A55A">
+                  <div class="dc-v2-section">
+                    <div>
+                      <div class="dc-v2-heading">Wei 的 AI 額度</div>
+                      <div class="dc-v2-headline">已用 0% · 剩餘 100%</div>
                     </div>
+                    <div class="dc-v2-thumb">W</div>
+                  </div>
+                  <div class="dc-v2-bar-card">
+                    <div class="dc-v2-bar-track"></div>
+                    <div class="dc-v2-bar-pct">0%</div>
+                  </div>
+                  <div class="dc-v2-sep"></div>
+                  <div class="dc-v2-details">
+                    <strong>輪次狀態:</strong> 尚未開始，下次與破貓互動起算 20 小時<br>
+                    <strong>本輪消耗:</strong> 0 tokens · 20 小時起始計時
                   </div>
                 </div>
               </div>
@@ -2338,21 +2454,21 @@ Bob    -10K</div>
           </div>
 
           <div class="stage">
-            <div class="stage-label"><span>未啟用 / 無限制</span><span class="badge-tag">#949BA4</span></div>
+            <div class="stage-label"><span>未啟用 / 無限制（無進度條與頁尾）</span><span class="badge-tag">#949BA4</span></div>
             <div class="dc-msg">
               <div class="dc-avatar">破</div>
               <div class="dc-msg-body">
                 <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:31</span></div>
-                <div class="dc-embeds">
-                  <div class="dc-embed" style="--embed-color:#949BA4">
-                    <div class="dc-embed-main">
-                      <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
-                      <div class="dc-embed-desc">目前沒有啟用 AI 用量上限</div>
-                      <div class="dc-fields">
-                        <div class="dc-field"><div class="dc-field-name">額度狀態</div><div class="dc-field-val">無限制，盡情跟破貓聊吧</div></div>
-                      </div>
+                <div class="dc-v2-container" style="--v2-accent:#949BA4">
+                  <div class="dc-v2-section">
+                    <div>
+                      <div class="dc-v2-heading">Wei 的 AI 額度</div>
+                      <div class="dc-v2-headline">目前沒有啟用 AI 用量上限</div>
                     </div>
+                    <div class="dc-v2-thumb">W</div>
                   </div>
+                  <div class="dc-v2-sep"></div>
+                  <div class="dc-v2-details">無限制，盡情跟破貓聊吧</div>
                 </div>
               </div>
             </div>

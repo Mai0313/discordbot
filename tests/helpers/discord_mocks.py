@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from nextcord import File, Embed, Attachment, AllowedMentions
     from nextcord.ui import View
     from nextcord.ext import commands
+    from nextcord.components import Component
 
 # The id every stub bot answers to, so a test mentions it as `<@999>`.
 BOT_USER_ID = 999
@@ -41,6 +42,8 @@ class DiscordPayload(TypedDict, total=False):
     file: File
     files: list[File]
     view: View | None
+    components: list[Component] | None
+    flags: MessageFlags | None
     wait: bool
     ephemeral: bool
     suppress: bool

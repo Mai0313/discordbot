@@ -1173,7 +1173,6 @@ footer.end{
         <tr><td class="m">quota.window_mode</td><td>視窗模式：<code>anchored</code>（預設，從閒置或過期後的第一次 AI 回合起算，記錄於 <code>user_quota_window</code>）或 <code>rolling</code>（回溯 <code>window_hours</code> 小時內累計）</td><td>否</td></tr>
         <tr><td class="m">quota.max_cost_usd</td><td>單一視窗內允許的最大 AI 消費上限（正浮點數，預設 <code>10.0</code> 美元，彙總 <code>reply_turn</code> 與 <code>research</code> 費用；不對外顯示美元金額）</td><td>否</td></tr>
         <tr><td class="m">quota.warning_threshold</td><td>QA 回合結束後觸發頁尾提醒小字的額度比例門檻（<code>[0.0, 1.0]</code>，預設 <code>0.8</code>；<code>0.0</code> 關閉提醒）</td><td>否</td></tr>
-        <tr><td class="m">quota.progress_bar_style</td><td>額度進度條樣式（<code>line</code> 或 <code>blocks</code>，預設 <code>line</code>）</td><td>否</td></tr>
         <tr><td class="m">quota.usage_footer_note</td><td>額度面板選填單行頁尾備註（預設空字串，可在 <code>./data/config.toml</code> 自訂聯絡提示）</td><td>否</td></tr>
         <tr><td class="m">quota.notice</td><td>額度用盡時回覆的提示模板（支援 <code>{remaining}</code>、<code>{reset_at}</code>、<code>{used_pct}</code>，永不顯示美元金額）；在封鎖與冷卻之後檢查，絕不計入冷卻累犯階梯或自動封鎖</td><td>否</td></tr>
       </tbody>
