@@ -1,16 +1,19 @@
 """Gemini Interactions API answer path for QA turns watching a YouTube video.
 
 Translates OpenAI Responses input into Interactions steps with the YouTube `VideoContentParam`
-appended, calls Gemini directly via `genai.Client`, and adapts Interactions SSE events into the
+appended, calls Gemini directly via `genai.Client`, re-attaches to the same interaction when its
+stream ends before the interaction settles, and adapts Interactions SSE events into the
 `ResponseStreamEvent` shapes `ResponseStreamer._consume` reads.
 """
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, Protocol, cast
+import asyncio
 from collections.abc import Sequence, AsyncIterator
 
 from google import genai
 import logfire
+from pydantic import Field, BaseModel
 from google.genai.errors import APIError
 from openai.types.responses import ResponseStreamEvent
 from google.genai.interactions import (
@@ -37,6 +40,11 @@ from openai.types.responses.response_input_param import ResponseInputParam, Easy
 from openai.types.responses.response_input_content_param import ResponseInputContentParam
 
 from discordbot.typings.models import ANSWER_TOOL_NAMES, AnswerToolName
+from discordbot.typings.timeouts import (
+    YOUTUBE_ANSWER_MAX_REATTACHES,
+    YOUTUBE_ANSWER_REATTACH_TIMEOUT_SECONDS,
+)
+from discordbot.utils.llm_errors import llm_status_code, is_retryable_llm_error
 from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
 
 if TYPE_CHECKING:
@@ -264,6 +272,113 @@ async def _record_tool_use(
         yield event
 
 
+# Pause before each re-attach to an answer whose stream ended early.
+STREAM_REATTACH_DELAY_SECONDS = 2.0
+
+
+class _StreamCursor(BaseModel):
+    """Where an answer's event stream has got to, so a re-attach can pick it up from there."""
+
+    interaction_id: str = Field(
+        default="", description="Latest `interaction.created` id; empty until one arrives."
+    )
+    last_event_id: str = Field(
+        default="", description="Resume token of the latest event that carried one."
+    )
+    settled: bool = Field(
+        default=False,
+        description=(
+            "Whether the latest event ends the interaction. Only the latest counts: the SDK's "
+            "automatic continuation follows a `requires_continuation` completion with the next "
+            "hop on the same stream."
+        ),
+    )
+
+    @property
+    def resumable(self) -> bool:
+        """Returns whether the stream stopped short of a settled interaction it can re-attach to."""
+        return not self.settled and bool(self.interaction_id) and bool(self.last_event_id)
+
+    def observe(self, event: InteractionSSEEvent) -> None:
+        """Records `event`'s interaction id, resume token and whether it settles the interaction."""
+        if event.event_type == "interaction.created":
+            self.interaction_id = getattr(event.interaction, "id", None) or self.interaction_id
+        self.last_event_id = getattr(event, "event_id", None) or self.last_event_id
+        # `interaction.status_update` statuses after which the interaction produces nothing more.
+        settled_statuses = {"completed", "failed", "cancelled", "incomplete", "budget_exceeded"}
+        self.settled = event.event_type in ("interaction.completed", "error") or (
+            event.event_type == "interaction.status_update" and event.status in settled_statuses
+        )
+
+
+async def _reattaching(
+    client: genai.Client, stream: "AsyncIterator[InteractionSSEEvent]", message_id: int
+) -> "AsyncIterator[InteractionSSEEvent]":
+    """Yields `stream`, then the same interaction's later events if `stream` ends before it settles.
+
+    A clean end short of a settled interaction re-attaches with `interactions.get` from the last
+    event received instead of leaving the answer cut off. A failure raised by `stream` itself
+    propagates unchanged. Re-attaching gives up, ending the stream so the answer fails as cut off,
+    when the API refuses it outright (the interaction is gone) or after
+    `YOUTUBE_ANSWER_MAX_REATTACHES` consecutive re-attaches deliver nothing.
+
+    Args:
+        client (genai.Client): Direct-to-Google Gemini client the interaction runs on.
+        stream (AsyncIterator[InteractionSSEEvent]): The answer's `interactions.create` stream.
+        message_id (int): Discord id of the message being answered, for the re-attach records.
+    """
+    cursor = _StreamCursor()
+    async for event in stream:
+        cursor.observe(event=event)
+        yield event
+    idle_reattaches = 0
+    while cursor.resumable:
+        if idle_reattaches == YOUTUBE_ANSWER_MAX_REATTACHES:
+            logfire.warn(
+                "gen_reply answer stream re-attach gave up",
+                message_id=message_id,
+                interaction_id=cursor.interaction_id,
+                idle_reattaches=idle_reattaches,
+            )
+            return
+        logfire.warn(
+            "gen_reply answer stream ended early; re-attaching",
+            message_id=message_id,
+            interaction_id=cursor.interaction_id,
+            idle_reattaches=idle_reattaches,
+        )
+        await asyncio.sleep(STREAM_REATTACH_DELAY_SECONDS)
+        progressed = False
+        try:
+            async with asyncio.timeout(delay=YOUTUBE_ANSWER_REATTACH_TIMEOUT_SECONDS):
+                responses = await client.aio.interactions.get(
+                    id=cursor.interaction_id, stream=True, last_event_id=cursor.last_event_id
+                )
+            async for event in cast("AsyncIterator[InteractionSSEEvent]", responses):
+                progressed = True
+                cursor.observe(event=event)
+                yield event
+        except Exception as exc:
+            # Broad: the SDK surfaces a dropped or hung stream in many types; only a refusal is final.
+            if llm_status_code(exc=exc) is not None and not is_retryable_llm_error(exc=exc):
+                logfire.warn(
+                    "gen_reply answer stream re-attach refused",
+                    message_id=message_id,
+                    interaction_id=cursor.interaction_id,
+                    error_type=type(exc).__name__,
+                    _exc_info=exc,
+                )
+                return
+            logfire.warn(
+                "gen_reply answer stream re-attach failed",
+                message_id=message_id,
+                interaction_id=cursor.interaction_id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+        idle_reattaches = 0 if progressed else idle_reattaches + 1
+
+
 async def adapt_interactions_stream(
     stream: "AsyncIterator[InteractionSSEEvent]",
 ) -> AsyncIterator[ResponseStreamEvent]:
@@ -353,12 +468,14 @@ async def create_interactions_answer_stream(  # noqa: PLR0913 -- the request inp
     steps: list[StepParam],
     effort: ReasoningEffort,
     tool_use: AnswerToolUse,
+    message_id: int,
     selected_tools: Sequence[AnswerToolName] | None = None,
 ) -> AsyncIterator[ResponseStreamEvent]:
     """Yields adapted `ResponseStreamEvent` items for a YouTube-aware QA answer on the Gemini Interactions API.
 
     Calls Gemini directly with the selected `url_context` / `google_search` grounding tools (or
-    no `tools` field when none are selected) and `effort` mapped to `thinking_level`.
+    no `tools` field when none are selected) and `effort` mapped to `thinking_level`, and
+    re-attaches to the interaction if its stream ends before it settles.
 
     Args:
         client (genai.Client): Direct-to-Google Gemini client.
@@ -367,6 +484,7 @@ async def create_interactions_answer_stream(  # noqa: PLR0913 -- the request inp
         steps (list[StepParam]): Translated conversation and YouTube input steps.
         effort (ReasoningEffort): Reasoning effort grade (`"low"`, `"medium"` or `"high"`).
         tool_use (AnswerToolUse): The streamer's record of the answer's tool use.
+        message_id (int): Discord id of the message being answered.
         selected_tools (Sequence[AnswerToolName] | None): Triage-selected built-in answer tools,
             or None to attach both `url_fetch` and `web_search`.
     """
@@ -393,7 +511,11 @@ async def create_interactions_answer_stream(  # noqa: PLR0913 -- the request inp
             stream=True,
         )
     # Overload still returns Interaction | AsyncStream even with stream=True.
-    stream = cast("AsyncIterator[InteractionSSEEvent]", responses)
+    stream = _reattaching(
+        client=client,
+        stream=cast("AsyncIterator[InteractionSSEEvent]", responses),
+        message_id=message_id,
+    )
     async for event in adapt_interactions_stream(
         stream=_record_tool_use(stream=stream, tool_use=tool_use)
     ):
