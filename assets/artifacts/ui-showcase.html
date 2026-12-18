@@ -1529,25 +1529,23 @@ body {
 
       <div id="s4-panel" class="tab-panel active">
         <div class="stage">
-          <div class="stage-label"><span>ServerSettingsView · 可點擊下方按鈕實際切換開啟 / 關閉與恢復預設</span><span class="badge-tag">Ephemeral · 180s</span></div>
+          <div class="stage-label"><span>ServerSettingsView · Components V2 (Container + 5× Section 右側開關)</span><span class="badge-tag">Ephemeral · 180s</span></div>
           <div class="dc-msg ephemeral">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:35</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#5865F2">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">⚙️ 伺服器設定 — 連結自動展開</div>
-                    <div class="dc-embed-desc" id="settings-embed-lines"></div>
-                    <div class="dc-embed-footer">破貓測試群 · 點擊下方按鈕即時切換 · 未自訂項目會跟著預設設定走</div>
-                  </div>
+              <div class="dc-v2-container" style="--v2-accent:#5865F2">
+                <div>
+                  <div class="dc-v2-heading">⚙️ 伺服器設定 · 連結自動展開</div>
+                  <div class="dc-v2-footer" id="settings-v2-subtitle">破貓測試群 · 已自訂 1 項 · 未自訂項目跟隨全域預設</div>
                 </div>
-              </div>
-              <div class="dc-rows">
-                <div class="dc-row" id="settings-toggle-row"></div>
+                <div class="dc-v2-sep"></div>
+                <div id="settings-v2-sections" style="display:flex;flex-direction:column;gap:8px"></div>
+                <div class="dc-v2-sep"></div>
                 <div class="dc-row">
-                  <button class="dc-btn secondary" type="button" id="settings-reset-btn">↺ 恢復預設</button>
+                  <button class="dc-btn secondary" type="button" id="settings-reset-btn">↺ 全部恢復預設</button>
                 </div>
+                <div class="dc-v2-footer">點擊右側按鈕即時切換設定</div>
               </div>
               <div class="dc-ephemeral-note">👁️ 只有你看得到這些訊息 · 關閉訊息</div>
             </div>
@@ -1557,18 +1555,14 @@ body {
 
       <div id="s4-no-perm" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>非管理員執行 /settings 或按鈕重驗權限失敗</span><span class="badge-tag">#ED4245</span></div>
+          <div class="stage-label"><span>非管理員執行 /settings 或按鈕重驗權限失敗</span><span class="badge-tag">#ED4245 · V2</span></div>
           <div class="dc-msg ephemeral">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:36</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#ED4245">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">權限不足</div>
-                    <div class="dc-embed-desc">只有伺服器管理員（Administrator）才能修改這個伺服器的設定。</div>
-                  </div>
-                </div>
+              <div class="dc-v2-container" style="--v2-accent:#ED4245">
+                <div class="dc-v2-heading">權限不足</div>
+                <div class="dc-v2-details">只有伺服器管理員（Administrator）才能修改這個伺服器的設定。</div>
               </div>
               <div class="dc-ephemeral-note">👁️ 只有你看得到這些訊息 · 關閉訊息</div>
             </div>
@@ -1579,18 +1573,14 @@ body {
       <div id="s4-dm" class="tab-panel">
         <div class="stage-grid">
           <div class="stage">
-            <div class="stage-label"><span>私訊觸發 /settings</span><span class="badge-tag">#FEE75C</span></div>
+            <div class="stage-label"><span>私訊觸發 /settings</span><span class="badge-tag">#FEE75C · V2</span></div>
             <div class="dc-msg ephemeral">
               <div class="dc-avatar">破</div>
               <div class="dc-msg-body">
                 <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:36</span></div>
-                <div class="dc-embeds">
-                  <div class="dc-embed" style="--embed-color:#FEE75C">
-                    <div class="dc-embed-main">
-                      <div class="dc-embed-title">⚙️ 伺服器設定 — 連結自動展開</div>
-                      <div class="dc-embed-desc"><span class="dc-code">/settings</span> 只適用於伺服器，私訊對話一律使用預設設定。</div>
-                    </div>
-                  </div>
+                <div class="dc-v2-container" style="--v2-accent:#FEE75C">
+                  <div class="dc-v2-heading">⚙️ 伺服器設定 · 連結自動展開</div>
+                  <div class="dc-v2-details"><span class="dc-code">/settings</span> 只適用於伺服器，私訊對話一律使用預設設定。</div>
                 </div>
                 <div class="dc-ephemeral-note">👁️ 只有你看得到這些訊息</div>
               </div>
@@ -1598,18 +1588,14 @@ body {
           </div>
 
           <div class="stage">
-            <div class="stage-label"><span>User-installed 未加入伺服器</span><span class="badge-tag">#FEE75C</span></div>
+            <div class="stage-label"><span>User-installed 未加入伺服器</span><span class="badge-tag">#FEE75C · V2</span></div>
             <div class="dc-msg ephemeral">
               <div class="dc-avatar">破</div>
               <div class="dc-msg-body">
                 <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:36</span></div>
-                <div class="dc-embeds">
-                  <div class="dc-embed" style="--embed-color:#FEE75C">
-                    <div class="dc-embed-main">
-                      <div class="dc-embed-title">⚙️ 伺服器設定 — 連結自動展開</div>
-                      <div class="dc-embed-desc">我沒有被加進這個伺服器，這個指令只能在我所在的伺服器裡使用。</div>
-                    </div>
-                  </div>
+                <div class="dc-v2-container" style="--v2-accent:#FEE75C">
+                  <div class="dc-v2-heading">⚙️ 伺服器設定 · 連結自動展開</div>
+                  <div class="dc-v2-details">我沒有被加進這個伺服器，這個指令只能在我所在的伺服器裡使用。</div>
                 </div>
                 <div class="dc-ephemeral-note">👁️ 只有你看得到這些訊息</div>
               </div>
@@ -2230,17 +2216,25 @@ Bob    -10K</div>
 
       <div class="stage-grid">
         <div class="stage">
-          <div class="stage-label"><span>/download_video 交付</span><span class="badge-tag">cogs/video/cog.py</span></div>
+          <div class="stage-label"><span>/download_video 交付 (Components V2)</span><span class="badge-tag">cogs/video/cog.py</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:55</span></div>
-              <div class="dc-text"><span class="dc-subtext">影片大小 6.2 MB · <a class="dc-link" href="#s8">原始連結</a></span></div>
-              <div class="dc-attach">
-                <div class="dc-attach-icon">🎬</div>
-                <div>
-                  <div class="dc-attach-name">video_clip.mp4</div>
-                  <div class="dc-attach-size">6.2 MB</div>
+              <div class="dc-v2-container" style="--v2-accent:#5865F2">
+                <div class="dc-v2-section">
+                  <div>
+                    <div class="dc-v2-heading">🎬 影片下載完成</div>
+                    <div class="dc-v2-footer">畫質 High (1080p) · 檔案大小 6.2 MB</div>
+                  </div>
+                  <a class="dc-btn secondary" href="#s8">↗ 原始連結</a>
+                </div>
+                <div class="dc-attach">
+                  <div class="dc-attach-icon">🎬</div>
+                  <div>
+                    <div class="dc-attach-name">video_clip.mp4</div>
+                    <div class="dc-attach-size">6.2 MB · MediaGallery / FileDisplay</div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2248,21 +2242,21 @@ Bob    -10K</div>
         </div>
 
         <div class="stage">
-          <div class="stage-label"><span>/ping 延遲測試</span><span class="badge-tag">#57F287</span></div>
+          <div class="stage-label"><span>/ping 延遲測試 (Components V2)</span><span class="badge-tag">#57F287</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:56</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#57F287">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">🏓 Pong!</div>
-                    <div class="dc-fields">
-                      <div class="dc-field"><div class="dc-field-name">Bot Latency</div><div class="dc-field-val"><span class="dc-code">34.2ms</span></div></div>
-                    </div>
-                    <div class="dc-embed-footer">Requested by Wei · 今天 03:56</div>
+              <div class="dc-v2-container" style="--v2-accent:#57F287">
+                <div class="dc-v2-section">
+                  <div>
+                    <div class="dc-v2-heading">🏓 Pong!</div>
+                    <div class="dc-v2-details">Gateway 延遲 <span class="dc-code" id="ping-gw-ms">34.2ms</span>　·　API 往返 <span class="dc-code" id="ping-api-ms">58.4ms</span></div>
                   </div>
+                  <button class="dc-btn secondary" type="button" id="ping-retest-btn">🔄 重測</button>
                 </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-footer">Requested by Wei</div>
               </div>
             </div>
           </div>
@@ -2668,49 +2662,60 @@ Bob    -10K</div>
     fbBtns.innerHTML = "";
   });
 
-  // Section 04: Interactive /settings panel
+  // Section 04: Interactive /settings V2 panel
   const platforms = [
-    { key: "twitter", label: "Twitter / X", btn: "Twitter", emoji: "🐦", def: true },
-    { key: "threads", label: "Threads", btn: "Threads", emoji: "🧵", def: true },
-    { key: "facebook", label: "Facebook", btn: "Facebook", emoji: "📘", def: true },
-    { key: "instagram", label: "Instagram", btn: "Instagram", emoji: "📷", def: true },
-    { key: "douyin", label: "Douyin", btn: "Douyin", emoji: "🎵", def: true }
+    { key: "twitter", label: "Twitter / X", emoji: "🐦", def: true },
+    { key: "threads", label: "Threads", emoji: "🧵", def: true },
+    { key: "facebook", label: "Facebook", emoji: "📘", def: true },
+    { key: "instagram", label: "Instagram", emoji: "📷", def: true },
+    { key: "douyin", label: "Douyin", emoji: "🎵", def: true }
   ];
   const overrides = { twitter: false };
-  const settingsLines = document.getElementById("settings-embed-lines");
-  const settingsRow = document.getElementById("settings-toggle-row");
+  const settingsSubtitle = document.getElementById("settings-v2-subtitle");
+  const settingsSections = document.getElementById("settings-v2-sections");
   const settingsReset = document.getElementById("settings-reset-btn");
 
   function renderSettings() {
-    settingsLines.innerHTML = platforms.map((p) => {
-      const hasOvr = Object.prototype.hasOwnProperty.call(overrides, p.key);
-      const eff = hasOvr ? overrides[p.key] : p.def;
-      return p.emoji + " <strong>" + p.label + "</strong> — " + (eff ? "開啟" : "關閉") + "（" + (hasOvr ? "已自訂" : "預設") + "）";
-    }).join("<br>");
-
-    settingsRow.innerHTML = "";
+    const count = Object.keys(overrides).length;
+    settingsSubtitle.textContent = "破貓測試群 · " + (count ? "已自訂 " + count + " 項" : "全部使用預設") + " · 未自訂項目跟隨全域預設";
+    settingsSections.innerHTML = "";
     platforms.forEach((p) => {
       const hasOvr = Object.prototype.hasOwnProperty.call(overrides, p.key);
       const eff = hasOvr ? overrides[p.key] : p.def;
+      const sec = document.createElement("div");
+      sec.className = "dc-v2-section";
+      const info = document.createElement("div");
+      info.innerHTML = "<div>" + p.emoji + " <strong>" + p.label + "</strong></div><div class=\"dc-v2-footer\">" + (eff ? "開啟" : "關閉") + " · " + (hasOvr ? "已自訂" : "預設") + "</div>";
       const b = document.createElement("button");
       b.type = "button";
       b.className = "dc-btn " + (eff ? "success" : "secondary");
-      b.textContent = p.emoji + " " + p.btn;
+      b.textContent = eff ? "● 開啟" : "○ 關閉";
       b.addEventListener("click", () => {
         const next = !eff;
         if (next === p.def) delete overrides[p.key];
         else overrides[p.key] = next;
         renderSettings();
       });
-      settingsRow.appendChild(b);
+      sec.appendChild(info);
+      sec.appendChild(b);
+      settingsSections.appendChild(sec);
     });
-    settingsReset.disabled = Object.keys(overrides).length === 0;
+    settingsReset.disabled = count === 0;
   }
   settingsReset.addEventListener("click", () => {
     Object.keys(overrides).forEach((k) => delete overrides[k]);
     renderSettings();
   });
   renderSettings();
+
+  // Section 08: Interactive /ping V2 retest
+  const pingRetestBtn = document.getElementById("ping-retest-btn");
+  if (pingRetestBtn) {
+    pingRetestBtn.addEventListener("click", () => {
+      document.getElementById("ping-gw-ms").textContent = (24 + Math.random() * 25).toFixed(1) + "ms";
+      document.getElementById("ping-api-ms").textContent = (40 + Math.random() * 40).toFixed(1) + "ms";
+    });
+  }
 
   // Section 05: Memory pagination & clear demo
   const memPages = [

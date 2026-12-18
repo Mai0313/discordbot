@@ -1,12 +1,22 @@
-"""Ephemeral embed builders and interactive toggle view for `/settings`."""
+"""Ephemeral Components V2 builders and interactive toggle view for `/settings`."""
 
-from typing import Final
+from typing import Any, Final, cast
 import contextlib
 
 import logfire
-from nextcord import Embed, ButtonStyle, Interaction, HTTPException
+from nextcord import ButtonStyle, Interaction, HTTPException
 from nextcord.ui import Button
 from nextcord.ext import commands
+from nextcord.components import Button as V2Button
+from nextcord.components import (
+    Section,
+    ActionRow,
+    Component,
+    Container,
+    Separator,
+    TextDisplay,
+    SeparatorSpacingSize,
+)
 
 from discordbot.typings.colors import DISCORD_RED, NEUTRAL_BLUE, DISCORD_YELLOW
 from discordbot.typings.config import AutoExpandPlatform, load_bot_config
@@ -21,18 +31,10 @@ from discordbot.utils.server_settings import (
 
 SETTINGS_VIEW_TIMEOUT_SECONDS = 180
 
-SETTINGS_TITLE: Final[str] = "⚙️ 伺服器設定 — 連結自動展開"
+SETTINGS_TITLE: Final[str] = "⚙️ 伺服器設定 · 連結自動展開"
 
 _PLATFORM_LABELS: Final[dict[AutoExpandPlatform, str]] = {
     "twitter": "Twitter / X",
-    "threads": "Threads",
-    "facebook": "Facebook",
-    "instagram": "Instagram",
-    "douyin": "Douyin",
-}
-
-_BUTTON_LABELS: Final[dict[AutoExpandPlatform, str]] = {
-    "twitter": "Twitter",
     "threads": "Threads",
     "facebook": "Facebook",
     "instagram": "Instagram",
@@ -45,55 +47,36 @@ def _platform_emoji(platform: AutoExpandPlatform) -> str:
     return str(getattr(load_bot_config().global_config.emojis, platform))
 
 
-def build_settings_embed(guild_name: str, state: GuildAutoExpandState) -> Embed:
-    """Returns the ephemeral embed summarizing a guild's link auto-expansion switches.
+def build_refusal_container(
+    title: str, description: str, is_permission_error: bool = False
+) -> Container:
+    """Returns an ephemeral refusal container for `/settings` context or permission checks.
 
     Args:
-        guild_name (str): Display name of the guild being configured.
-        state (GuildAutoExpandState): Effective defaults and overrides for the guild.
-    """
-    lines: list[str] = []
-    for platform in AUTO_EXPAND_PLATFORMS:
-        emoji = _platform_emoji(platform=platform)
-        label = _PLATFORM_LABELS[platform]
-        enabled = state.effective(platform=platform)
-        status = "開啟" if enabled else "關閉"
-        source = "已自訂" if state.is_overridden(platform=platform) else "預設"
-        lines.append(f"{emoji} **{label}** — {status}（{source}）")
-    embed = Embed(title=SETTINGS_TITLE, description="\n".join(lines), color=NEUTRAL_BLUE)
-    footer = "點擊下方按鈕即時切換 · 未自訂項目會跟著預設設定走"
-    if guild_name:
-        footer = f"{guild_name} · {footer}"
-    embed.set_footer(text=footer)
-    return embed
-
-
-def build_refusal_embed(title: str, description: str, is_permission_error: bool = False) -> Embed:
-    """Returns an ephemeral refusal embed for `/settings` context or permission checks.
-
-    Args:
-        title (str): Embed heading.
+        title (str): Heading line inside the container.
         description (str): Reason the command or button action was refused.
         is_permission_error (bool): Uses red for permission refusals and yellow for context checks.
     """
-    return Embed(
-        title=title,
-        description=description,
-        color=DISCORD_RED if is_permission_error else DISCORD_YELLOW,
+    return Container(
+        accent_color=DISCORD_RED if is_permission_error else DISCORD_YELLOW,
+        components=[TextDisplay(content=f"### {title}\n{description}")],
     )
 
 
-def build_error_embed(description: str) -> Embed:
-    """Returns an ephemeral red error embed when reading or saving settings fails.
+def build_error_container(description: str) -> Container:
+    """Returns an ephemeral red error container when reading or saving settings fails.
 
     Args:
         description (str): User-facing failure message.
     """
-    return Embed(title=SETTINGS_TITLE, description=description, color=DISCORD_RED)
+    return Container(
+        accent_color=DISCORD_RED,
+        components=[TextDisplay(content=f"### {SETTINGS_TITLE}\n{description}")],
+    )
 
 
 class _PlatformToggleButton(Button["ServerSettingsView"]):
-    """Toggle button for one platform's auto-expansion setting."""
+    """Dispatch target for one platform's V2 Section accessory toggle button."""
 
     def __init__(self, platform: AutoExpandPlatform, enabled: bool) -> None:
         """Initializes the toggle button for `platform`.
@@ -103,8 +86,7 @@ class _PlatformToggleButton(Button["ServerSettingsView"]):
             enabled (bool): Current effective enabled state.
         """
         super().__init__(
-            label=_BUTTON_LABELS[platform],
-            emoji=_platform_emoji(platform=platform),
+            label="● 開啟" if enabled else "○ 關閉",
             style=ButtonStyle.success if enabled else ButtonStyle.secondary,
             row=0,
         )
@@ -118,7 +100,7 @@ class _PlatformToggleButton(Button["ServerSettingsView"]):
 
 
 class _ResetDefaultsButton(Button["ServerSettingsView"]):
-    """Button clearing every auto-expand override for the guild."""
+    """Dispatch target for the reset-all-defaults button."""
 
     def __init__(self, has_overrides: bool) -> None:
         """Initializes the reset button, disabled when every setting already matches defaults.
@@ -126,8 +108,9 @@ class _ResetDefaultsButton(Button["ServerSettingsView"]):
         Args:
             has_overrides (bool): Whether at least one override is stored for the guild.
         """
+        # Keep `↺` in `label` rather than `emoji`: Discord rejects non-emoji Unicode symbols there.
         super().__init__(
-            label="↺ 恢復預設", style=ButtonStyle.secondary, disabled=not has_overrides, row=1
+            label="↺ 全部恢復預設", style=ButtonStyle.secondary, disabled=not has_overrides, row=1
         )
 
     async def callback(self, interaction: Interaction[commands.Bot]) -> None:
@@ -138,11 +121,11 @@ class _ResetDefaultsButton(Button["ServerSettingsView"]):
 
 
 class ServerSettingsView(LoggedView):
-    """Ephemeral toggle panel for per-server link auto-expansion overrides.
+    """Ephemeral Components V2 toggle panel for per-server link auto-expansion overrides.
 
     Attributes:
         guild_id (int): Discord guild id controlled by this view.
-        guild_name (str): Guild display name shown in the embed footer.
+        guild_name (str): Guild display name shown in the panel subtitle.
         state (GuildAutoExpandState): Latest known defaults and overrides for the guild.
     """
 
@@ -171,6 +154,60 @@ class ServerSettingsView(LoggedView):
         self._reset_button = _ResetDefaultsButton(has_overrides=state.override_count() > 0)
         self.add_item(item=self._reset_button)
 
+    def build_container(self) -> Container:
+        """Builds the Components V2 `Container` reflecting `self.state` and button states."""
+        override_count = self.state.override_count()
+        subtitle_parts: list[str] = []
+        if self.guild_name:
+            subtitle_parts.append(self.guild_name)
+        subtitle_parts.append(f"已自訂 {override_count} 項" if override_count else "全部使用預設")
+        subtitle_parts.append("未自訂項目跟隨全域預設")
+
+        items: list[Component] = [
+            TextDisplay(content=f"### {SETTINGS_TITLE}\n-# {' · '.join(subtitle_parts)}"),
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+        ]
+        for platform in AUTO_EXPAND_PLATFORMS:
+            emoji = _platform_emoji(platform=platform)
+            label = _PLATFORM_LABELS[platform]
+            enabled = self.state.effective(platform=platform)
+            status = "開啟" if enabled else "關閉"
+            source = "已自訂" if self.state.is_overridden(platform=platform) else "預設"
+            ui_button = self._platform_buttons[platform]
+            items.append(
+                Section(
+                    accessory=V2Button(
+                        style=ui_button.style,
+                        label=ui_button.label or ("● 開啟" if enabled else "○ 關閉"),
+                        custom_id=ui_button.custom_id,
+                        disabled=ui_button.disabled,
+                    ),
+                    components=[
+                        TextDisplay(content=f"{emoji} **{label}**\n-# {status} · {source}")
+                    ],
+                )
+            )
+
+        items.extend([
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+            ActionRow(
+                components=[
+                    V2Button(
+                        style=self._reset_button.style,
+                        label=self._reset_button.label or "↺ 全部恢復預設",
+                        custom_id=self._reset_button.custom_id,
+                        disabled=self._reset_button.disabled,
+                    )
+                ]
+            ),
+            TextDisplay(content="-# 點擊右側按鈕即時切換設定"),
+        ])
+        return Container(accent_color=NEUTRAL_BLUE, components=items)
+
+    def to_components(self) -> list[dict[str, Any]]:  # ty: ignore[incompatible-method-override] -- V2 Container payload replaces ActionRowPayload
+        """Serializes this view as its Components V2 `Container` payload."""
+        return [cast("dict[str, Any]", self.build_container().to_dict())]
+
     def bind_origin(self, interaction: Interaction[commands.Bot]) -> None:
         """Records the newest interaction handle used by `on_timeout` to disable buttons.
 
@@ -180,10 +217,11 @@ class ServerSettingsView(LoggedView):
         self._origin = interaction
 
     def _sync_buttons(self) -> None:
-        """Updates button colors and reset availability to match `self.state`."""
+        """Updates button styles, labels, and reset availability to match `self.state`."""
         for platform, button in self._platform_buttons.items():
             enabled = self.state.effective(platform=platform)
             button.style = ButtonStyle.success if enabled else ButtonStyle.secondary
+            button.label = "● 開啟" if enabled else "○ 關閉"
         self._reset_button.disabled = self.state.override_count() == 0
 
     async def _require_admin(self, interaction: Interaction[commands.Bot]) -> bool:
@@ -191,11 +229,13 @@ class ServerSettingsView(LoggedView):
         if interaction.guild_id == self.guild_id and interaction.permissions.administrator:
             return True
         await interaction.response.send_message(
-            embed=build_refusal_embed(
-                title="權限不足",
-                description="只有伺服器管理員（Administrator）才能修改這個伺服器的設定。",
-                is_permission_error=True,
-            ),
+            components=[
+                build_refusal_container(
+                    title="權限不足",
+                    description="只有伺服器管理員（Administrator）才能修改這個伺服器的設定。",
+                    is_permission_error=True,
+                )
+            ],
             ephemeral=True,
         )
         return False
@@ -203,7 +243,7 @@ class ServerSettingsView(LoggedView):
     async def handle_toggle(
         self, interaction: Interaction[commands.Bot], platform: AutoExpandPlatform
     ) -> None:
-        """Persists a single platform toggle and refreshes the panel.
+        """Persists a single platform toggle and refreshes the V2 panel.
 
         Args:
             interaction (Interaction[commands.Bot]): Discord button interaction.
@@ -233,18 +273,18 @@ class ServerSettingsView(LoggedView):
                     _exc_info=exc,
                 )
                 with contextlib.suppress(HTTPException):
-                    await interaction.followup.send(
-                        embed=build_error_embed(description="更新伺服器設定失敗，請稍後再試。"),
+                    await interaction.followup.send(  # ty: ignore[no-matching-overload] -- nextcord 3.2.0 Webhook.send overloads omit components
+                        components=[
+                            build_error_container(description="更新伺服器設定失敗，請稍後再試。")
+                        ],
                         ephemeral=True,
                     )
                 return
             self._sync_buttons()
-            await interaction.edit_original_message(
-                embed=build_settings_embed(guild_name=self.guild_name, state=self.state), view=self
-            )
+            await interaction.edit_original_message(components=[self.build_container()], view=self)
 
     async def handle_reset(self, interaction: Interaction[commands.Bot]) -> None:
-        """Clears every auto-expand override for this guild and refreshes the panel.
+        """Clears every auto-expand override for this guild and refreshes the V2 panel.
 
         Args:
             interaction (Interaction[commands.Bot]): Discord button interaction.
@@ -268,15 +308,15 @@ class ServerSettingsView(LoggedView):
                     _exc_info=exc,
                 )
                 with contextlib.suppress(HTTPException):
-                    await interaction.followup.send(
-                        embed=build_error_embed(description="恢復預設設定失敗，請稍後再試。"),
+                    await interaction.followup.send(  # ty: ignore[no-matching-overload] -- nextcord 3.2.0 Webhook.send overloads omit components
+                        components=[
+                            build_error_container(description="恢復預設設定失敗，請稍後再試。")
+                        ],
                         ephemeral=True,
                     )
                 return
             self._sync_buttons()
-            await interaction.edit_original_message(
-                embed=build_settings_embed(guild_name=self.guild_name, state=self.state), view=self
-            )
+            await interaction.edit_original_message(components=[self.build_container()], view=self)
 
     async def on_timeout(self) -> None:
         """Disables every button once the panel goes idle, ignoring cleanup errors."""
@@ -289,4 +329,6 @@ class ServerSettingsView(LoggedView):
                     child.disabled = True
             # Broad on purpose: inert cleanup when the ephemeral panel may already be dismissed.
             with contextlib.suppress(Exception):
-                await self._origin.edit_original_message(view=self)
+                await self._origin.edit_original_message(
+                    components=[self.build_container()], view=self
+                )

@@ -8,10 +8,20 @@ import threading
 
 import pytest
 import nextcord
+from nextcord.components import Button as V2Button
+from nextcord.components import (
+    Section,
+    ActionRow,
+    Container,
+    FileDisplay,
+    TextDisplay,
+    MediaGallery,
+)
 
 from discordbot.cogs.video import cog as video
 from discordbot.typings.video import VideoQuality
 from discordbot.cogs.video.cog import QUALITY_CHOICES, VideoCogs, douyin_failure_message
+from discordbot.typings.colors import DISCORD_RED, NEUTRAL_BLUE
 from discordbot.services.platforms.ytdlp import DownloadResult, VideoDownloader
 from discordbot.services.platforms.douyin import (
     DouyinError,
@@ -32,6 +42,44 @@ if TYPE_CHECKING:
 
 _DOUYIN_VIDEO_URL = "https://www.douyin.com/video/7664447317017136422"
 _DOUYIN_NOTE_URL = "https://www.douyin.com/note/7159955455492541733"
+
+
+def _last_container(interaction: FakeInteraction) -> Container:
+    """Extracts the sole `Container` from the final edit on `interaction`."""
+    payload = cast("dict[str, Any]", interaction.edits[-1])
+    assert "content" not in payload
+    components = payload.get("components")
+    assert isinstance(components, list)
+    assert len(components) == 1
+    assert isinstance(components[0], Container)
+    return components[0]
+
+
+def _collect_text(container: Container) -> str:
+    """Joins every `TextDisplay.content` inside `container` (including nested `Section`s)."""
+    parts: list[str] = []
+    for comp in container.components:
+        if isinstance(comp, TextDisplay):
+            parts.append(comp.content)
+        elif isinstance(comp, Section):
+            for child in comp.components:
+                if isinstance(child, TextDisplay):
+                    parts.append(child.content)
+    return "\n".join(parts)
+
+
+def _link_urls(container: Container) -> list[str]:
+    """Collects every Link Button URL inside `container`'s `Section`s and `ActionRow`s."""
+    urls: list[str] = []
+    for comp in container.components:
+        if isinstance(comp, Section) and isinstance(comp.accessory, V2Button):
+            if isinstance(comp.accessory.url, str):
+                urls.append(comp.accessory.url)
+        elif isinstance(comp, ActionRow):
+            for child in comp.components:
+                if isinstance(child, V2Button) and isinstance(child.url, str):
+                    urls.append(child.url)
+    return urls
 
 
 def test_every_quality_preset_is_answered_everywhere() -> None:
@@ -127,7 +175,7 @@ async def test_download_video_extracts_a_url_from_share_text(
 async def test_video_deliver_and_download_branches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verifies video delivery, oversize URL fallback, hosting-off, and download error branches."""
+    """Verifies V2 video delivery, oversize URL fallback, hosting-off, and download error branches."""
     serve_dir = tmp_path / "serve"
     serve_dir.mkdir()
     small = tmp_path / "small.mp4"
@@ -135,19 +183,23 @@ async def test_video_deliver_and_download_branches(
     big = tmp_path / "big.mp4"
     big.write_bytes(data=b"0" * 300)
 
-    # Fits: attached natively, under its size and source lines.
+    # Fits: attached natively in a V2 Container with MediaGallery and source link button.
     cog, _ = _install(monkeypatch=monkeypatch, outcome=DownloadResult(filenames=[small]))
     interaction = FakeInteraction()
     await VideoCogs.download_video.callback(
         cog, interaction, url="https://source.test/video", quality="best"
     )
-    content = interaction.edits[-1]["content"]
-    assert "0.3MB" in content
-    assert "<https://source.test/video>" in content
+    container = _last_container(interaction=interaction)
+    assert container.accent_color == NEUTRAL_BLUE
+    assert "0.3 MB" in _collect_text(container=container)
+    assert _link_urls(container=container) == ["https://source.test/video"]
+    galleries = [c for c in container.components if isinstance(c, MediaGallery)]
+    assert len(galleries) == 1
+    assert galleries[0].items[0].media.url == "attachment://small.mp4"
     assert interaction.edits[-1]["file"].filename == "small.mp4"
     assert interaction.followup.sent == []
 
-    # Too big for native upload + hosting on: post the URL, no 480p retry, no attachment.
+    # Too big for native upload + hosting on: hosted link button inside V2 Container, no attachment.
     cog, downloader = _install(monkeypatch=monkeypatch, outcome=DownloadResult(filenames=[big]))
     cog.media_delivery = hosting_planner(serve_dir=serve_dir)
     host_interaction = FakeInteraction(filesize_limit=200)
@@ -156,15 +208,15 @@ async def test_video_deliver_and_download_branches(
     )
     assert [call["quality"] for call in downloader.calls] == ["best"]
     assert [call["max_items"] for call in downloader.calls] == [video.DISCORD_ATTACHMENT_LIMIT]
-    host_content = host_interaction.edits[-1]["content"]
-    assert any(line.startswith("https://media.test/") for line in host_content.splitlines())
-    # The source link is omitted so the hosted URL is the only link and Discord inline-plays it.
-    assert "https://x.test" not in host_content
+    host_container = _last_container(interaction=host_interaction)
+    host_urls = _link_urls(container=host_container)
+    assert len(host_urls) == 1
+    assert host_urls[0].startswith("https://media.test/")
+    assert "https://x.test" not in host_urls
     assert "file" not in host_interaction.edits[-1]
     assert host_interaction.followup.sent == []
 
-    # Too big + hosting off: fall back to the "file too large" message, which names the file's
-    # size and the limit it exceeds as two different numbers.
+    # Too big + hosting off: red V2 Container naming the file's size and the limit it exceeds.
     big2 = tmp_path / "big2.mp4"
     big2.write_bytes(data=b"0" * (3 * 1024 * 1024))
     cog, _ = _install(monkeypatch=monkeypatch, outcome=DownloadResult(filenames=[big2]))
@@ -172,9 +224,11 @@ async def test_video_deliver_and_download_branches(
     await VideoCogs.download_video.callback(
         cog, fail_interaction, url="https://x.test", quality="best"
     )
-    fail_content = fail_interaction.edits[-1]["content"]
-    assert "3.0MB" in fail_content
-    assert "2MB" in fail_content
+    fail_container = _last_container(interaction=fail_interaction)
+    assert fail_container.accent_color == DISCORD_RED
+    fail_text = _collect_text(container=fail_container)
+    assert "3.0MB" in fail_text
+    assert "2MB" in fail_text
 
     cog, _ = _install(monkeypatch=monkeypatch, outcome=RuntimeError("download failed"))
     warnings = capture_logs(monkeypatch=monkeypatch, level="warn")
@@ -182,7 +236,9 @@ async def test_video_deliver_and_download_branches(
     await VideoCogs.download_video.callback(
         cog, error_interaction, url="https://x.test", quality="best"
     )
-    assert error_interaction.edits[-1]["content"] == video._DOWNLOAD_FAILED
+    err_container = _last_container(interaction=error_interaction)
+    assert err_container.accent_color == DISCORD_RED
+    assert _collect_text(container=err_container) == video._DOWNLOAD_FAILED
     assert [message for message, _ in warnings] == ["Video download failed"]
 
 
@@ -242,7 +298,8 @@ async def test_a_refused_attach_is_logged_as_a_delivery_failure(
         cog, as_interaction(fake=interaction), url="https://x.test", quality="best"
     )
 
-    assert interaction.edits[-1]["content"] == video._DOWNLOAD_FAILED
+    err_container = _last_container(interaction=interaction)
+    assert _collect_text(container=err_container) == video._DOWNLOAD_FAILED
     assert [(message, fields["url"], fields["error_type"]) for message, fields in warnings] == [
         ("Video delivery failed", "https://x.test", "HTTPException")
     ]
@@ -286,7 +343,9 @@ async def test_download_video_gives_up_on_a_stalling_host(monkeypatch: pytest.Mo
         cog, as_interaction(fake=interaction), url="https://x.test", quality="best"
     )
 
-    assert interaction.edits[-1]["content"] == video._DOWNLOAD_FAILED
+    assert (
+        _collect_text(container=_last_container(interaction=interaction)) == video._DOWNLOAD_FAILED
+    )
     # Any failure prints that same line, so what proves the BOUND fired is which way the worker
     # ended: aborted on the signal rather than running its stall out.
     assert downloader.aborted is True
@@ -316,6 +375,8 @@ async def test_cog_routes_douyin_away_from_ytdlp(
     # The gallery cap is applied at download time, not after.
     assert stub.calls[0]["max_images"] == video.DISCORD_ATTACHMENT_LIMIT
     assert [file.filename for file in interaction.edits[-1]["files"]] == ["clip.mp4"]
+    container = _last_container(interaction=interaction)
+    assert any(isinstance(c, MediaGallery) for c in container.components)
 
 
 async def test_cog_states_how_many_gallery_images_were_omitted(
@@ -336,20 +397,20 @@ async def test_cog_states_how_many_gallery_images_were_omitted(
 
     await VideoCogs.download_video.callback(cog, interaction, url=_DOUYIN_NOTE_URL, quality="best")
 
-    content = interaction.edits[-1]["content"]
+    container = _last_container(interaction=interaction)
+    text = _collect_text(container=container)
     # Bounded on both sides: the post id in the source link carries "45" as well.
-    assert re.search(pattern=r"(?<!\d)45(?!\d)", string=content)
+    assert re.search(pattern=r"(?<!\d)45(?!\d)", string=text)
     assert len(interaction.edits[-1]["files"]) == 3
+    galleries = [c for c in container.components if isinstance(c, MediaGallery)]
+    assert len(galleries) == 1
+    assert len(galleries[0].items) == 3
 
 
 async def test_cog_keeps_every_url_when_a_whole_gallery_is_hosted(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A gallery hosted in full must post every URL, not just the first one.
-
-    The bare-URL reply exists so a lone oversize video renders an inline player; sending a gallery
-    down that path would silently discard every image past the first, plus the omitted-count note.
-    """
+    """A gallery hosted in full puts every hosted URL into link buttons inside the Container."""
     serve_dir = tmp_path / "serve"
     serve_dir.mkdir()
     images = []
@@ -367,10 +428,10 @@ async def test_cog_keeps_every_url_when_a_whole_gallery_is_hosted(
 
     await VideoCogs.download_video.callback(cog, interaction, url=_DOUYIN_NOTE_URL, quality="best")
 
-    content = interaction.edits[-1]["content"]
-    hosted = [line for line in content.splitlines() if line.startswith("https://media.test/")]
+    container = _last_container(interaction=interaction)
+    hosted = [u for u in _link_urls(container=container) if u.startswith("https://media.test/")]
     assert len(hosted) == len(images)
-    assert video._DOWNLOAD_FAILED not in content
+    assert video._DOWNLOAD_FAILED not in _collect_text(container=container)
 
 
 def test_each_douyin_failure_gets_its_own_wording() -> None:
@@ -419,17 +480,19 @@ async def test_cog_answers_a_failed_douyin_download_instead_of_hanging(
         cog, interaction, url=_DOUYIN_VIDEO_URL, quality="best"
     )
 
-    assert interaction.edits[-1]["content"] == douyin_failure_message(error=error)
+    assert _collect_text(container=_last_container(interaction=interaction)) == (
+        douyin_failure_message(error=error)
+    )
 
 
 async def test_cog_posts_the_hosted_url_when_the_clip_is_oversize(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """An oversize clip is delivered as a hosted URL, the fallback the README advertises.
+    """An oversize clip is delivered via a hosted-URL link button inside the V2 Container.
 
     Uses a real hosting service because the bugs this guards against only appear once hosting
     actually moves the source file out of the download folder: the URL discarded, or the size
-    read off the moved file and quoted as 0.0MB. The clip is big enough that a zero shows.
+    read off the moved file and quoted as 0.0 MB. The clip is big enough that a zero shows.
     """
     serve_dir = tmp_path / "serve"
     serve_dir.mkdir()
@@ -446,12 +509,13 @@ async def test_cog_posts_the_hosted_url_when_the_clip_is_oversize(
         cog, interaction, url=_DOUYIN_VIDEO_URL, quality="best"
     )
 
-    content = interaction.edits[-1]["content"]
-    # Asserted per line rather than as a substring: the URL has to start its own line for Discord
-    # to render it, so an anywhere-in-the-body match would accept a message Discord would not link.
-    assert any(line.startswith("https://media.test/") for line in content.splitlines())
-    assert "0.3MB" in content.splitlines()[0]
-    assert video._DOWNLOAD_FAILED not in content
+    container = _last_container(interaction=interaction)
+    urls = _link_urls(container=container)
+    assert len(urls) == 1
+    assert urls[0].startswith("https://media.test/")
+    text = _collect_text(container=container)
+    assert "0.3 MB" in text
+    assert video._DOWNLOAD_FAILED not in text
     # The file really was hosted, so discarding the URL would have lost a completed upload.
     assert list(serve_dir.glob("*.mp4"))
 
@@ -459,7 +523,7 @@ async def test_cog_posts_the_hosted_url_when_the_clip_is_oversize(
 async def test_multi_video_download_attaches_every_fitting_clip(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A multi-video post attaches every downloaded clip in order with their combined size."""
+    """A multi-video post attaches every downloaded clip in order via `FileDisplay`."""
     clips = []
     for index in range(3):
         clip = tmp_path / f"clip_{index}.mp4"
@@ -481,9 +545,15 @@ async def test_multi_video_download_attaches_every_fitting_clip(
         "clip_1.mp4",
         "clip_2.mp4",
     ]
-    content = interaction.edits[-1]["content"]
-    assert "0.6MB" in content
-    assert "<https://x.com/user/status/123>" in content
+    container = _last_container(interaction=interaction)
+    assert "0.6 MB" in _collect_text(container=container)
+    assert _link_urls(container=container) == ["https://x.com/user/status/123"]
+    file_displays = [c for c in container.components if isinstance(c, FileDisplay)]
+    assert [fd.file.url for fd in file_displays] == [
+        "attachment://clip_0.mp4",
+        "attachment://clip_1.mp4",
+        "attachment://clip_2.mp4",
+    ]
 
 
 async def test_multi_video_download_mixes_native_and_hosted_and_reports_omitted(
@@ -508,18 +578,19 @@ async def test_multi_video_download_mixes_native_and_hosted_and_reports_omitted(
     )
 
     assert [file.filename for file in interaction.edits[-1]["files"]] == ["small.mp4"]
-    content = interaction.edits[-1]["content"]
+    container = _last_container(interaction=interaction)
+    text = _collect_text(container=container)
     # Combined size is read before hosting unlinks `oversize.mp4`.
-    assert "3.2MB" in content.splitlines()[0]
-    assert re.search(pattern=r"(?<!\d)3(?!\d)", string=content)
-    hosted = [line for line in content.splitlines() if line.startswith("https://media.test/")]
+    assert "3.2 MB" in text
+    assert re.search(pattern=r"(?<!\d)3(?!\d)", string=text)
+    hosted = [u for u in _link_urls(container=container) if u.startswith("https://media.test/")]
     assert len(hosted) == 1
 
 
 async def test_multi_video_download_keeps_every_hosted_url_when_none_attach(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """When every clip in a multi-video download is hosted, every URL is posted without `files`."""
+    """When every clip in a multi-video download is hosted, every URL becomes a link button."""
     serve_dir = tmp_path / "serve"
     serve_dir.mkdir()
     clips = []
@@ -538,15 +609,15 @@ async def test_multi_video_download_keeps_every_hosted_url_when_none_attach(
 
     assert "files" not in interaction.edits[-1]
     assert "file" not in interaction.edits[-1]
-    content = interaction.edits[-1]["content"]
-    hosted = [line for line in content.splitlines() if line.startswith("https://media.test/")]
+    container = _last_container(interaction=interaction)
+    hosted = [u for u in _link_urls(container=container) if u.startswith("https://media.test/")]
     assert len(hosted) == 3
 
 
 async def test_multi_video_download_reports_dropped_and_clamped_items(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Dropped oversize items and clamped overflow items both surface notices in the reply."""
+    """Dropped oversize items and clamped overflow items both surface notices in the V2 card."""
     clips = []
     for index in range(video.DISCORD_ATTACHMENT_LIMIT + 1):
         clip = tmp_path / f"fit_{index}.mp4"
@@ -566,9 +637,9 @@ async def test_multi_video_download_reports_dropped_and_clamped_items(
     )
 
     assert len(interaction.edits[-1]["files"]) == video.DISCORD_ATTACHMENT_LIMIT
-    content = interaction.edits[-1]["content"]
-    assert "已省略 1 個檔案" in content
-    assert "有 1 個檔案傳送失敗" in content
+    text = _collect_text(container=_last_container(interaction=interaction))
+    assert "已省略 1 個檔案" in text
+    assert "有 1 個檔案傳送失敗" in text
     assert [message for message, _ in warnings] == ["Video download dropped some media"]
 
 
@@ -589,6 +660,8 @@ async def test_multi_video_download_refuses_when_all_clips_are_oversize_with_hos
         cog, interaction, url="https://x.com/user/status/888", quality="best"
     )
 
-    content = interaction.edits[-1]["content"]
-    assert "4.0MB" in content
-    assert "1MB" in content
+    container = _last_container(interaction=interaction)
+    assert container.accent_color == DISCORD_RED
+    text = _collect_text(container=container)
+    assert "4.0MB" in text
+    assert "1MB" in text
