@@ -1,7 +1,20 @@
 """Tests for the reply slot a link expansion claims before it has anything to show."""
 
+import io
+import json
+
 import pytest
-from nextcord import Embed, Message
+from nextcord import File, Message, ButtonStyle
+from nextcord.http import HTTPClient
+from nextcord.components import Button as V2Button
+from nextcord.components import (
+    Section,
+    Container,
+    TextDisplay,
+    MediaGallery,
+    UnfurledMedia,
+    MediaGalleryItem,
+)
 
 from discordbot.typings.emojis import LinkSourceName
 from discordbot.utils.timezone import database_now
@@ -9,6 +22,7 @@ from discordbot.cogs.parse_threads.cog import ThreadsCogs
 from discordbot.utils.expansion_placeholder import (
     EXPANSION_FAILED_EMOJI,
     EXPANSION_WORKING_EMOJI,
+    StaticV2View,
     ExpansionPlaceholder,
     _load_pending,
     send_expansion_placeholder,
@@ -41,32 +55,82 @@ async def _placeholder() -> tuple[FakeDiscordMessage, ExpansionPlaceholder]:
 
 
 async def test_the_placeholder_replies_to_the_message_carrying_the_link() -> None:
-    """It has to be a reply, or it is just another message somewhere below the link."""
+    """It has to be a Components V2 reply so the final V2 card can edit it in place."""
     source, placeholder = await _placeholder()
 
-    assert source.replies[0]["content"] == _TEXT
-    assert source.replies[0]["mention_author"] is False
+    reply = source.replies[0]
+    assert "content" not in reply
+    assert "embeds" not in reply
+    flags = reply["flags"]
+    assert flags is not None
+    assert flags.is_components_v2 is True
+    view = reply["view"]
+    assert isinstance(view, StaticV2View)
+    assert len(view.v2_components) == 1
+    assert isinstance(view.v2_components[0], TextDisplay)
+    assert view.v2_components[0].content == _TEXT
+    assert reply["mention_author"] is False
     assert placeholder.message is source.reply_messages[0]
 
 
-async def test_an_expansion_with_no_text_clears_the_placeholder_with_an_empty_string() -> None:
-    """None would leave the placeholder line sitting above the card it was replaced by.
-
-    An expansion always carries a file — its media, or the embed spacer — so the edit goes out
-    as multipart, and nextcord drops a None content out of that body instead of clearing it.
-    """
+async def test_an_expansion_edits_the_placeholder_with_v2_components_only() -> None:
+    """Delivery edits the V2 placeholder via `StaticV2View` without passing legacy `content` or `embeds`."""
     source, placeholder = await _placeholder()
 
-    await placeholder.deliver(embeds=[Embed(description="the card")])
+    await placeholder.deliver(components=[TextDisplay(content="the card")])
 
-    assert source.reply_messages[0].edits[0]["content"] == ""
+    edit = source.reply_messages[0].edits[0]
+    assert "content" not in edit
+    assert "embeds" not in edit
+    assert "files" not in edit
+    view = edit["view"]
+    assert isinstance(view, StaticV2View)
+    assert [c.to_dict() for c in view.v2_components] == [TextDisplay(content="the card").to_dict()]
+
+
+async def test_v2_gallery_and_attachments_serialize_cleanly_through_nextcord_multipart() -> None:
+    """Verifies `StaticV2View` with `MediaGallery` (`attachment://` image + video) serializes via nextcord."""
+    view = StaticV2View(
+        components=[
+            TextDisplay(content="🐦 **@alice**\nhello"),
+            MediaGallery(
+                items=[
+                    MediaGalleryItem(media=UnfurledMedia(url="attachment://card_image_0.jpg")),
+                    MediaGalleryItem(media=UnfurledMedia(url="attachment://video_0.mp4")),
+                ]
+            ),
+            Container(accent_color=None, components=[TextDisplay(content="💬 **@bob**\nquoted")]),
+            Section(
+                components=[TextDisplay(content="-# ♥ 1")],
+                accessory=V2Button(
+                    style=ButtonStyle.link, label="在 X 開啟 ↗", url="https://x.com/alice/status/1"
+                ),
+            ),
+        ]
+    )
+    files = [
+        File(fp=io.BytesIO(b"img"), filename="card_image_0.jpg"),
+        File(fp=io.BytesIO(b"vid"), filename="video_0.mp4"),
+    ]
+    http = object.__new__(HTTPClient)
+    form = http.get_message_multipart_form(
+        payload={"components": view.to_components()}, files=files
+    )
+    payload_json = json.loads(form[-1]["value"])
+
+    assert [entry["filename"] for entry in payload_json["attachments"]] == [
+        "card_image_0.jpg",
+        "video_0.mp4",
+    ]
+    assert payload_json["components"][1]["type"] == 12
+    assert payload_json["components"][2]["accent_color"] is None
 
 
 async def test_a_delivered_placeholder_is_never_taken_back() -> None:
     """`discard` runs unconditionally in a `finally`, so delivery has to disarm it."""
     source, placeholder = await _placeholder()
 
-    await placeholder.deliver(embeds=[Embed(description="the card")])
+    await placeholder.deliver(components=[TextDisplay(content="the card")])
     await placeholder.discard()
 
     assert source.reply_messages[0].deleted is False
@@ -220,7 +284,7 @@ class _RecordingExpand:
         """Records what it was handed, then delivers or returns as a real `_expand` does."""
         self.calls.append({"message": message, "url": url, "current_emoji": current_emoji})
         if self.deliver:
-            await placeholder.deliver(embeds=[Embed(description="the card")])
+            await placeholder.deliver(components=[TextDisplay(content="the card")])
 
 
 async def _interrupted() -> tuple[FakeDiscordMessage, FakeDiscordMessage, _FakeChannel]:

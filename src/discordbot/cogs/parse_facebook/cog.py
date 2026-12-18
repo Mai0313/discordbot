@@ -1,4 +1,4 @@
-"""Expands public Facebook post URLs into Discord embeds via `ConversationExpansionCog`."""
+"""Expands public Facebook post URLs into Discord Components V2 cards via `ConversationExpansionCog`."""
 
 import asyncio
 from pathlib import Path
@@ -21,14 +21,15 @@ from discordbot.services.platforms.facebook import (
 
 
 class FacebookCogs(ConversationExpansionCog[FacebookOutput, FacebookConversation]):
-    """Expands Facebook post links into Discord embeds."""
+    """Expands Facebook post links into Discord Components V2 cards."""
 
     SOURCE = "facebook"
     PLATFORM = "Facebook"
     POST_LINK = FACEBOOK_POST_LINK
     PLACEHOLDER_TEXT = "-# 正在讀取 Facebook 貼文⋯"
     READ_TIMEOUT_SECONDS = FACEBOOK_EXPAND_TIMEOUT_SECONDS
-    EMBED_COLOR = 0x1877F2
+    OPEN_LABEL = "在 Facebook 開啟 ↗"
+    FALLBACK_FOOTER = "Facebook"
     DOWNLOAD_VIDEOS = True
     downloader_factory = FacebookDownloader
     video_downloader_factory: Callable[..., VideoDownloader] = VideoDownloader

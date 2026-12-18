@@ -8,14 +8,22 @@ a reader sees when the post cannot be read.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 import asyncio
 from pathlib import Path
 from datetime import UTC, datetime
 
+from nextcord.components import Component, Container
+
 from discordbot.cogs.parse_threads import cog as parse_threads
-from discordbot.utils.expansion_cog import VIDEO_HINT, omitted_images_note
-from discordbot.utils.discord_embeds import embed_text_length
+from discordbot.utils.expansion_cog import (
+    VIDEO_HINT,
+    DISCORD_V2_TEXT_LIMIT,
+    DISCORD_V2_COMPONENT_LIMIT,
+    v2_text_length,
+    v2_component_count,
+    omitted_images_note,
+)
 from discordbot.cogs.parse_threads.cog import ThreadsCogs
 from discordbot.services.platforms.threads import ThreadsOutput
 from discordbot.utils.expansion_placeholder import (
@@ -30,8 +38,14 @@ from tests.helpers.link_sources import (
     THREADS_STUB_COMMENT_TEXT,
     ThreadsDownloaderStub,
     guild_message,
+    component_texts,
     hosting_planner,
+    nested_containers,
     serve_card_images,
+    component_media_urls,
+    component_thumbnails,
+    expansion_components,
+    component_link_buttons,
 )
 from tests.helpers.discord_mocks import (
     FakeDiscordMessage,
@@ -43,7 +57,6 @@ from tests.helpers.logfire_capture import capture_logs
 
 if TYPE_CHECKING:
     import pytest
-    from nextcord import Embed
 
 _URL = "https://www.threads.net/@alice/post/abc"
 
@@ -59,7 +72,7 @@ def _wire_threads(cog: ThreadsCogs, downloader: ThreadsDownloaderStub) -> Thread
     return downloader
 
 
-def _thread_output(  # noqa: PLR0913 -- one knob per ThreadsOutput field the embeds render
+def _thread_output(  # noqa: PLR0913 -- one knob per ThreadsOutput field the V2 card renders
     text: str = "hello",
     image_urls: list[str] | None = None,
     video_paths: list[Path] | None = None,
@@ -89,7 +102,7 @@ def _thread_output(  # noqa: PLR0913 -- one knob per ThreadsOutput field the emb
 
 
 def _long_threads_chain() -> list[ThreadsOutput]:
-    """Builds the measured worst-case chain that crosses the message-wide embed limit."""
+    """Builds a worst-case chain that crosses the 4,000-char message-wide V2 limit."""
     chain: list[ThreadsOutput] = []
     for index in range(10):
         prefix = f"post-{index}-"
@@ -107,8 +120,8 @@ def _long_threads_chain() -> list[ThreadsOutput]:
     return chain
 
 
-async def test_threads_cog_builds_embeds_and_handles_messages(tmp_path: Path) -> None:
-    """Verifies Threads embed building, and that a delivered expansion carries its files."""
+async def test_threads_cog_builds_components_and_handles_messages(tmp_path: Path) -> None:
+    """Verifies Threads V2 card building, and that a delivered expansion carries its files."""
     cog = _cog()
     video_file = tmp_path / "clip.mp4"
     video_file.write_bytes(data=b"123")
@@ -117,11 +130,16 @@ async def test_threads_cog_builds_embeds_and_handles_messages(tmp_path: Path) ->
     target = _thread_output(
         image_urls=["https://example.test/1.png", "https://example.test/2.png"]
     )
-    embeds = cog._build_embeds(results=[parent, target])
-    assert len(embeds) == 3
-    first_description = embeds[0].description
-    assert first_description is not None
-    assert VIDEO_HINT.format(url=parent.url) in first_description
+    components = cog._build_components(results=[parent, target])
+    assert components is not None
+    assert not isinstance(components[0], Container)
+    texts = component_texts(components=components)
+    assert VIDEO_HINT.format(url=parent.url) in texts[0]
+    assert component_media_urls(components=components) == [
+        "https://example.test/1.png",
+        "https://example.test/2.png",
+    ]
+    assert ("在 Threads 開啟 ↗", target.url) in component_link_buttons(components=components)
 
     no_match = FakeDiscordMessage(content="hello")
     await cog.on_message(message=as_message(fake=no_match))
@@ -137,30 +155,21 @@ async def test_threads_cog_builds_embeds_and_handles_messages(tmp_path: Path) ->
     await cog.on_message(message=as_message(fake=success_message))
     assert success_message.suppressed
     delivered = expansion_payload(message=success_message)
-    # By name: the embed spacer rides as a file too, so a bare non-empty check would pass a card
-    # that lost its clip.
-    assert "clip.mp4" in [file.filename for file in delivered["files"]]
+    delivered_components = expansion_components(message=success_message)
+    assert [file.filename for file in delivered["files"]] == ["clip.mp4"]
+    assert component_media_urls(components=delivered_components) == ["attachment://clip.mp4"]
     assert success_message.reactions[-1] == EXPANSION_DONE_EMOJI
-    # The parse carries the comments too, but the expansion shows the chain only: the 10-embed
-    # cap belongs to the linked post, and a comment would push its own images out.
+    # The parse carries the comments too, but the expansion shows the chain only.
     assert all(
-        THREADS_STUB_COMMENT_TEXT not in (embed.description or "") for embed in delivered["embeds"]
+        THREADS_STUB_COMMENT_TEXT not in text
+        for text in component_texts(components=delivered_components)
     )
 
 
 async def test_threads_cog_takes_the_scratch_dir_of_a_walk_it_gave_up_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A timed-out expansion leaves nothing behind, without waiting for the walk.
-
-    The `requests` calls under `parse` are per-read only, so a slow-drip CDN can hold one paste
-    open indefinitely; the bound is what stops it. `asyncio.to_thread` cannot cancel the walk,
-    so it is the scratch directory going away that both deletes what it wrote and fails its next
-    write.
-
-    The mark is the retryable one rather than the cross, which is the shared vocabulary every
-    expansion cog answers with: the post is fine and the same link works later.
-    """
+    """A timed-out expansion leaves nothing behind, without waiting for the walk."""
     monkeypatch.setattr(target=parse_threads, name="THREADS_EXPAND_TIMEOUT_SECONDS", value=0.05)
     cog = _cog()
     downloader = _wire_threads(
@@ -173,8 +182,6 @@ async def test_threads_cog_takes_the_scratch_dir_of_a_walk_it_gave_up_on(
     assert message.reactions[-1] == EXPANSION_RETRY_LATER_EMOJI
     scratch = Path(downloader.output_folders[0])
     assert not await asyncio.to_thread(scratch.exists)
-    # The abandoned walk runs on past the give-up and writes where it was told to; what it
-    # produces has to be gone with the directory rather than stranded in the system temp dir.
     assert await asyncio.to_thread(downloader.finished.wait, 5.0)
     wrote = downloader.wrote
     assert wrote is not None
@@ -182,61 +189,73 @@ async def test_threads_cog_takes_the_scratch_dir_of_a_walk_it_gave_up_on(
     assert not await asyncio.to_thread(scratch.exists)
 
 
-async def test_threads_cog_trims_long_chain_to_the_message_wide_embed_limit() -> None:
-    """Far ancestors are removed before a total over 6000 can make Discord reject the reply."""
+async def test_threads_cog_trims_long_chain_to_the_message_wide_v2_limit() -> None:
+    """Far ancestors are removed before a total over 4,000 can make Discord reject the reply."""
     cog = _cog()
+    chain = _long_threads_chain()
 
-    embeds = cog._build_embeds(results=_long_threads_chain())
+    components = cog._build_components(results=chain)
+    assert components is not None
+    full_text = "\n".join(component_texts(components=components))
 
-    assert sum(embed_text_length(embed=embed) for embed in embeds) <= 6000
-    authors = [cast("str", embed.author.name) for embed in embeds if embed.author]
-    assert authors[-1].startswith("user-9-")
-    assert any(author.startswith("user-8-") for author in authors)
-    assert not any(author.startswith("user-0-") for author in authors)
-    # What was left behind is stated on the target's own card rather than in a follow-up reply.
-    target_embed = next(embed for embed in embeds if authors[-1] == (embed.author.name or ""))
-    omitted = len(_long_threads_chain()) - len(authors)
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
+    assert "user-9-" in full_text
+    assert "user-8-" in full_text
+    assert "user-0-" not in full_text
+    shown = sum(1 for post in chain if post.author_name in full_text)
+    omitted = len(chain) - shown
     (note,) = parse_threads._remainder_notes(omitted_posts=omitted, omitted_images=0)
-    assert note in cast("str", target_embed.footer.text)
+    assert note in component_texts(components=components)[-1]
 
 
 async def test_threads_cog_keeps_the_target_quote_and_nearest_ancestor() -> None:
-    """The quote shares the target's card, so it costs the farthest ancestor, not the nearest."""
+    """Target + quoted post take priority, so the farthest ancestor yields while parent stays."""
     cog = _cog()
     root = _thread_output(text="root-" + "r" * 1095, author_name="root")
     parent = _thread_output(text="parent-" + "p" * 1093, author_name="parent")
-    target = _thread_output(text="target-" + "t" * 2193, author_name="target")
+    target = _thread_output(text="target-" + "t" * 1193, author_name="target")
     target.quoted = _thread_output(
-        text="quoted-" + "q" * 2193,
+        text="quoted-" + "q" * 1193,
         author_name="quoted",
         image_urls=["https://example.test/quoted-1.png", "https://example.test/quoted-2.png"],
     )
 
-    embeds = cog._build_embeds(results=[root, parent, target])
+    components = cog._build_components(results=[root, parent, target])
+    assert components is not None
+    full_text = "\n".join(component_texts(components=components))
 
-    assert sum(embed_text_length(embed=embed) for embed in embeds) <= 6000
-    assert [embed.author.name for embed in embeds if embed.author] == ["parent", "target"]
-    assert "quoted-" in cast("str", embeds[1].description)
-    assert [embed.image.url for embed in embeds[2:]] == target.quoted.image_urls
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert "@parent" in full_text
+    assert "@target" in full_text
+    assert "@root" not in full_text
+    containers = nested_containers(components=components)
+    assert len(containers) == 1
+    assert containers[0].accent_color is None
+    assert "quoted-" in "\n".join(component_texts(components=containers))
+    assert component_media_urls(components=containers) == target.quoted.image_urls
 
 
 async def test_threads_cog_drops_an_over_budget_post_with_its_gallery() -> None:
-    """An ancestor that cannot fit does not leave its image-only embeds detached from their text."""
+    """An ancestor that cannot fit does not leave its gallery detached from its text."""
     cog = _cog()
     root = _thread_output(
-        text="r" * 3000,
+        text="r" * 2000,
         author_name="root",
         image_urls=[f"https://example.test/root-{index}.png" for index in range(4)],
     )
-    target = _thread_output(text="t" * 3500, author_name="target")
+    target = _thread_output(text="t" * 2500, author_name="target")
 
-    embeds = cog._build_embeds(results=[root, target])
+    components = cog._build_components(results=[root, target])
+    assert components is not None
+    full_text = "\n".join(component_texts(components=components))
 
-    assert sum(embed_text_length(embed=embed) for embed in embeds) <= 6000
-    assert [embed.author.name for embed in embeds if embed.author] == ["target"]
-    assert all(not embed.image for embed in embeds)
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert "@target" in full_text
+    assert "@root" not in full_text
+    assert component_media_urls(components=components) == []
     (note,) = parse_threads._remainder_notes(omitted_posts=1, omitted_images=0)
-    assert note in cast("str", embeds[-1].footer.text)
+    assert note in component_texts(components=components)[-1]
 
 
 async def test_threads_cog_counts_astral_emoji_as_utf16_units() -> None:
@@ -244,53 +263,46 @@ async def test_threads_cog_counts_astral_emoji_as_utf16_units() -> None:
     cog = _cog()
     chain = [_thread_output(text="😀" * 500, author_name=f"user-{index}") for index in range(10)]
 
-    embeds = cog._build_embeds(results=chain)
+    components = cog._build_components(results=chain)
+    assert components is not None
+    full_text = "\n".join(component_texts(components=components))
 
-    assert len(embeds) < len(chain)
-    assert sum(embed_text_length(embed=embed) for embed in embeds) <= 6000
-    assert [embed.author.name for embed in embeds if embed.author] == [
-        "user-5",
-        "user-6",
-        "user-7",
-        "user-8",
-        "user-9",
-    ]
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    kept = [f"user-{index}" for index in range(10) if f"@user-{index}" in full_text]
+    assert kept == ["user-7", "user-8", "user-9"]
 
 
 async def test_threads_cog_delivers_a_trimmed_chain_in_one_message() -> None:
-    """An overflow is one card that says what it left out, never a second reply.
-
-    A follow-up reply lands wherever the channel has got to, several messages below the
-    embeds it describes, which is exactly what the placeholder exists to prevent.
-    """
+    """An overflow is one card that says what it left out, never a second reply."""
     cog = _cog()
-    _wire_threads(cog=cog, downloader=ThreadsDownloaderStub(results=_long_threads_chain()))
+    chain = _long_threads_chain()
+    _wire_threads(cog=cog, downloader=ThreadsDownloaderStub(results=chain))
     message = guild_message(content=_URL)
 
     await cog.on_message(message=as_message(fake=message))
 
-    assert len(message.replies) == 1  # the placeholder the card was edited onto, and nothing else
-    embeds = expansion_payload(message=message)["embeds"]
-    assert sum(embed_text_length(embed=embed) for embed in embeds) <= 6000
-    shown = sum(1 for embed in embeds if embed.author)
-    (note,) = parse_threads._remainder_notes(
-        omitted_posts=len(_long_threads_chain()) - shown, omitted_images=0
-    )
-    assert note in cast("str", embeds[-1].footer.text)
+    assert len(message.replies) == 1
+    components = expansion_components(message=message)
+    full_text = "\n".join(component_texts(components=components))
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    shown = sum(1 for post in chain if post.author_name in full_text)
+    (note,) = parse_threads._remainder_notes(omitted_posts=len(chain) - shown, omitted_images=0)
+    assert note in component_texts(components=components)[-1]
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
 
 
-async def test_threads_cog_states_the_images_the_embed_cap_left_behind() -> None:
-    """Ten slots is the whole budget, so a bigger carousel is trimmed and counted."""
+async def test_threads_cog_states_the_images_the_gallery_cap_left_behind() -> None:
+    """Ten gallery items is the target budget, so a bigger carousel is trimmed and counted."""
     cog = _cog()
     target = _thread_output(
         image_urls=[f"https://example.test/image-{index}.png" for index in range(15)]
     )
 
-    embeds = cog._build_embeds(results=[target])
+    components = cog._build_components(results=[target])
+    assert components is not None
 
-    assert len(embeds) == 10
-    assert omitted_images_note(count=5) in cast("str", embeds[0].footer.text)
+    assert len(component_media_urls(components=components)) == 10
+    assert omitted_images_note(count=5) in component_texts(components=components)[-1]
 
 
 async def test_threads_cog_logs_a_failed_step_with_its_own_cause(
@@ -304,11 +316,16 @@ async def test_threads_cog_logs_a_failed_step_with_its_own_cause(
     message = guild_message(content=_URL)
     errors = capture_logs(monkeypatch, level="error")
 
-    def exploding_plan(results: list[ThreadsOutput]) -> list[Embed]:
-        del results
-        raise RuntimeError("the embed plan blew up")
+    def exploding_plan(
+        results: list[ThreadsOutput],
+        native_media: object = (),
+        hosted_urls: object = (),
+        notices: object = (),
+    ) -> list[Component] | None:
+        del results, native_media, hosted_urls, notices
+        raise RuntimeError("the component plan blew up")
 
-    cog._build_embeds = exploding_plan
+    monkeypatch.setattr(target=cog, name="_build_components", value=exploding_plan)
     await cog.on_message(message=as_message(fake=message))
 
     assert placeholder_withdrawn(message=message)
@@ -320,10 +337,7 @@ async def test_threads_cog_logs_a_failed_step_with_its_own_cause(
 
 
 async def test_threads_cog_shows_the_post_a_quote_post_quotes() -> None:
-    """The quoted post is a blockquote above the quote post's own words, as Threads shows them.
-
-    Each line is quoted on its own: `>>>` would swallow the quoting post's text as well.
-    """
+    """The target's quoted post renders in a borderless Container below the main post and media."""
     cog = _cog()
     quoted = _thread_output(
         text="the original\nargument",
@@ -333,25 +347,22 @@ async def test_threads_cog_shows_the_post_a_quote_post_quotes() -> None:
     target = _thread_output(text="這根本是胡說", image_urls=["https://example.test/1.png"])
     target.quoted = quoted
 
-    embeds = cog._build_embeds(results=[target])
+    components = cog._build_components(results=[target])
+    assert components is not None
+    texts = component_texts(components=components)
+    assert "這根本是胡說" in texts[0]
 
-    assert len(embeds) == 1
-    assert embeds[0].description == (
-        f"> [@bob]({quoted.url})\n"
-        "> the original\n"
-        "> argument\n"
-        # Its clip is never downloaded, so it is linked from inside the quote.
-        f"> {VIDEO_HINT.strip().format(url=quoted.url)}\n\n"
-        "這根本是胡說"
-    )
+    containers = nested_containers(components=components)
+    assert len(containers) == 1
+    assert containers[0].accent_color is None
+    quoted_text = "\n".join(component_texts(components=containers))
+    assert f"💬 **@bob** · [原文]({quoted.url})" in quoted_text
+    assert "the original\nargument" in quoted_text
+    assert VIDEO_HINT.strip().format(url=quoted.url) in quoted_text
 
 
 async def test_threads_cog_keeps_the_commentary_beside_a_quoted_gallery() -> None:
-    """The shape that motivated this: one line over someone else's ten-image carousel.
-
-    Letting the gallery compete freely for the 10-embed cap drops the commentary that owns the
-    message, which would leave the reader the same fragment showing the quoted post exists to fix.
-    """
+    """A ten-image quoted carousel fits cleanly inside its borderless Container alongside commentary."""
     cog = _cog()
     quoted = _thread_output(
         text="the subject",
@@ -361,19 +372,18 @@ async def test_threads_cog_keeps_the_commentary_beside_a_quoted_gallery() -> Non
     target = _thread_output(text="一句話評論")
     target.quoted = quoted
 
-    embeds = cog._build_embeds(results=[target])
+    components = cog._build_components(results=[target])
+    assert components is not None
+    assert "一句話評論" in component_texts(components=components)[0]
 
-    assert len(embeds) == 10
-    assert embeds[0].description == f"> [@bob]({quoted.url})\n> the subject\n\n一句話評論"
-    # The quoted images follow under the quoted post's URL, off the chain's greyscale.
-    assert embeds[1].colour == parse_threads._QUOTED_POST_COLOR
-    assert [embed.url for embed in embeds[1:]] == [quoted.url] * 9
-    # Nine of the quoted post's ten images fit; the tenth loses to the commentary, not the reverse.
-    assert [embed.image.url for embed in embeds[1:]] == quoted.image_urls[:9]
+    containers = nested_containers(components=components)
+    assert len(containers) == 1
+    assert containers[0].accent_color is None
+    assert component_media_urls(components=containers) == quoted.image_urls
 
 
-async def test_threads_cog_links_the_quoted_images_the_target_left_no_room_for() -> None:
-    """A target whose own carousel fills the card still says its quote had images, and where."""
+async def test_threads_cog_renders_both_target_and_quoted_galleries() -> None:
+    """With MediaGallery, a target with ten images still shows the quoted post's images too."""
     cog = _cog()
     quoted = _thread_output(
         text="the subject", author_name="bob", image_urls=["https://example.test/q.png"]
@@ -383,52 +393,32 @@ async def test_threads_cog_links_the_quoted_images_the_target_left_no_room_for()
     )
     target.quoted = quoted
 
-    embeds = cog._build_embeds(results=[target])
-
-    assert len(embeds) == 10
-    assert all(embed.url == target.url for embed in embeds)
-    assert f"> 🖼️ [1 張圖片]({quoted.url})" in cast("str", embeds[0].description)
+    components = cog._build_components(results=[target])
+    assert components is not None
+    assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
+    assert component_media_urls(components=components) == [
+        *target.image_urls,
+        "https://example.test/q.png",
+    ]
 
 
 async def test_threads_cog_notes_a_quoted_post_that_is_gone() -> None:
-    """A gone quoted post has nothing to show, so a quote line says so where it would have been."""
+    """A gone quoted post renders its tombstone notice inside a borderless Container."""
     cog = _cog()
     target = _thread_output(text="回應一下")
     target.quoted_unavailable = True
 
-    embeds = cog._build_embeds(results=[target])
-
-    assert len(embeds) == 1
-    assert embeds[0].description == f"{parse_threads._QUOTED_UNAVAILABLE_LINE}\n\n回應一下"
-
-
-async def test_threads_cog_gives_the_targets_quoted_images_before_an_ancestors() -> None:
-    """The quoted gallery is about the linked post, so an ancestor's carousel yields to it."""
-    cog = _cog()
-    ancestor = _thread_output(
-        text="ancestor",
-        author_name="root",
-        image_urls=[f"https://example.test/{index}.png" for index in range(10)],
-    )
-    target = _thread_output(text="commentary")
-    target.quoted = _thread_output(
-        text="the post being argued with",
-        author_name="bob",
-        image_urls=[f"https://example.test/bob-{index}.png" for index in range(3)],
-    )
-
-    embeds = cog._build_embeds(results=[ancestor, target])
-
-    assert len(embeds) == 10
-    assert sum(1 for embed in embeds if embed.url == ancestor.url and embed.image) == 6
-    assert sum(1 for embed in embeds if embed.url == target.quoted.url) == 3
+    components = cog._build_components(results=[target])
+    assert components is not None
+    assert "回應一下" in component_texts(components=components)[0]
+    containers = nested_containers(components=components)
+    assert len(containers) == 1
+    assert containers[0].accent_color is None
+    assert component_texts(components=containers) == [parse_threads._QUOTED_UNAVAILABLE_LINE]
 
 
 async def test_threads_cog_quotes_inside_an_ancestor_too() -> None:
-    """An ancestor's quote is a blockquote in its own card, its images one link rather than embeds.
-
-    Without it, an ancestor that is a quote post reads as an answer to nothing.
-    """
+    """An ancestor's quote stays a compact blockquote in its own block, with its images linked."""
     cog = _cog()
     quoted = _thread_output(
         text="Hatred is a core value of fandom.",
@@ -440,27 +430,22 @@ async def test_threads_cog_quotes_inside_an_ancestor_too() -> None:
     parent = _thread_output(text="parent commentary", author_name="parent")
     parent.quoted_unavailable = True
 
-    embeds = cog._build_embeds(results=[root, parent, _thread_output(text="target")])
+    components = cog._build_components(results=[root, parent, _thread_output(text="target")])
+    assert components is not None
+    texts = component_texts(components=components)
 
-    assert len(embeds) == 3
-    assert embeds[0].description == (
-        f"> [@bob]({quoted.url})\n"
-        "> Hatred is a core value of fandom.\n"
-        f"> 🖼️ [3 張圖片]({quoted.url})\n"
-        f"> {VIDEO_HINT.strip().format(url=quoted.url)}\n\n"
-        "Bro go start a family"
-    )
-    assert all(not embed.image for embed in embeds)
-    assert embeds[1].description == (
-        f"{parse_threads._QUOTED_UNAVAILABLE_LINE}\n\nparent commentary"
-    )
+    assert f"> [@bob]({quoted.url})" in texts[0]
+    assert "> Hatred is a core value of fandom." in texts[0]
+    assert f"> 🖼️ [3 張圖片]({quoted.url})" in texts[0]
+    assert f"> {VIDEO_HINT.strip().format(url=quoted.url)}" in texts[0]
+    assert "Bro go start a family" in texts[0]
+    assert component_media_urls(components=components) == []
+    assert parse_threads._QUOTED_UNAVAILABLE_LINE in texts[1]
+    assert "parent commentary" in texts[1]
 
 
-async def test_threads_cog_refuses_a_quote_post_over_the_description_limit() -> None:
-    """The quote and the quoting post share one description, so the 4096 limit counts both.
-
-    The user-visible outcome of that overflow is the ⚠️ skip, never the ❌ a 400 would give.
-    """
+async def test_threads_cog_refuses_a_quote_post_over_the_v2_text_limit() -> None:
+    """Target + quoted post share one 4,000-char V2 ceiling; overflow earns the ⚠️ skip."""
     cog = _cog()
     target = _thread_output(text="t" * 2100)
     target.quoted = _thread_output(text="q" * 2100, author_name="bob")
@@ -474,15 +459,13 @@ async def test_threads_cog_refuses_a_quote_post_over_the_description_limit() -> 
 
 
 async def test_threads_cog_hosts_oversized_video(tmp_path: Path) -> None:
-    """A Threads video too big to attach is hosted as a URL instead of a ⚠️ refusal."""
+    """A Threads video too big to attach is hosted as a watch Link Button instead of a ⚠️ refusal."""
     cog = _cog()
     (tmp_path / "serve").mkdir()  # pre-existing host mount; the bot never creates the serve dir
     cog.media_delivery = hosting_planner(serve_dir=tmp_path / "serve")
     video_file = tmp_path / "clip.mp4"
     video_file.write_bytes(data=b"123")
 
-    # The 1 MiB envelope margin alone overshoots this ceiling, so no combined body ever fits
-    # and even a 3-byte video is peeled out to a hosted URL.
     message = guild_message(content=_URL, filesize_limit=4)
     _wire_threads(
         cog=cog,
@@ -493,9 +476,11 @@ async def test_threads_cog_hosts_oversized_video(tmp_path: Path) -> None:
 
     await cog.on_message(message=as_message(fake=message))
 
-    # The video was hosted (its URL rides the reply content) and moved out of the temp dir.
-    content = expansion_payload(message=message).get("content") or ""
-    assert any(line.startswith("https://media.test/") for line in content.splitlines())
+    buttons = component_link_buttons(components=expansion_components(message=message))
+    assert any(
+        label == "🎬 觀看影片 ↗" and url.startswith("https://media.test/")
+        for label, url in buttons
+    )
     assert not video_file.exists()
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
 
@@ -503,15 +488,13 @@ async def test_threads_cog_hosts_oversized_video(tmp_path: Path) -> None:
 async def test_threads_cog_mixes_native_and_hosted_videos(tmp_path: Path) -> None:
     """A post with one small and one oversize video attaches the small and links only the big one."""
     cog = _cog()
-    (tmp_path / "serve").mkdir()  # pre-existing host mount; the bot never creates the serve dir
+    (tmp_path / "serve").mkdir()
     cog.media_delivery = hosting_planner(serve_dir=tmp_path / "serve")
     small = tmp_path / "small.mp4"
     small.write_bytes(data=b"0" * 100)
     big = tmp_path / "big.mp4"
     big.write_bytes(data=b"0" * (2 * 1024 * 1024))
 
-    # The ceiling clears the small clip plus the 1 MiB envelope margin but not the 2 MiB clip,
-    # so only the big one is peeled to a hosted URL while the small one attaches natively.
     message = guild_message(content=_URL, filesize_limit=1024 * 1024 + 200)
     _wire_threads(
         cog=cog,
@@ -523,12 +506,17 @@ async def test_threads_cog_mixes_native_and_hosted_videos(tmp_path: Path) -> Non
     await cog.on_message(message=as_message(fake=message))
 
     delivered = expansion_payload(message=message)
-    content = delivered.get("content") or ""
-    hosted = [line for line in content.splitlines() if line.startswith("https://media.test/")]
-    assert len(hosted) == 1  # only the oversize clip was linked
-    assert big.exists() is False  # the big clip was moved into the serve dir
-    assert small.exists() is True  # the small clip stayed on disk to attach natively
+    components = expansion_components(message=message)
+    hosted = [
+        url
+        for _label, url in component_link_buttons(components=components)
+        if url.startswith("https://media.test/")
+    ]
+    assert len(hosted) == 1
+    assert big.exists() is False
+    assert small.exists() is True
     assert "small.mp4" in [file.filename for file in delivered["files"]]
+    assert "attachment://small.mp4" in component_media_urls(components=components)
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
 
 
@@ -538,7 +526,7 @@ async def test_threads_cog_refuses_oversized_video_when_hosting_off(tmp_path: Pa
     video_file = tmp_path / "clip.mp4"
     video_file.write_bytes(data=b"123")
 
-    message = guild_message(content=_URL, filesize_limit=4)  # tiny ceiling -> video oversize
+    message = guild_message(content=_URL, filesize_limit=4)
     _wire_threads(
         cog=cog,
         downloader=ThreadsDownloaderStub(
@@ -548,21 +536,16 @@ async def test_threads_cog_refuses_oversized_video_when_hosting_off(tmp_path: Pa
 
     await cog.on_message(message=as_message(fake=message))
 
-    # No host available + oversize -> whole-post ⚠️ refusal, no reply, and the file is left in place.
     assert message.reactions[-1] == EXPANSION_UNREADABLE_EMOJI
     assert placeholder_withdrawn(message=message)
     assert video_file.exists() is True
 
 
 async def test_threads_cog_delivers_the_clips_one_message_can_attach(tmp_path: Path) -> None:
-    """A post with more clips than one message attaches shows the first ten and counts the rest.
-
-    The clip past the cap was never offered to the host, so it is not a hosting failure: not a
-    ⚠️ refusal, and not a hosted link.
-    """
+    """A post with more clips than one message attaches shows the first ten and counts the rest."""
     cog = _cog()
     serve = tmp_path / "serve"
-    serve.mkdir()  # pre-existing host mount; the bot never creates the serve dir
+    serve.mkdir()
     cog.media_delivery = hosting_planner(serve_dir=serve)
     clips = [tmp_path / f"clip{index}.mp4" for index in range(11)]
     for clip in clips:
@@ -576,46 +559,47 @@ async def test_threads_cog_delivers_the_clips_one_message_can_attach(tmp_path: P
 
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
     delivered = expansion_payload(message=message)
+    components = expansion_components(message=message)
     assert [file.filename for file in delivered["files"]] == [clip.name for clip in clips[:10]]
-    content = delivered["content"]
-    assert content is not None
-    assert "1" in re.findall(r"\d+", content)
-    assert "https://" not in content
+    notice_texts = [text for text in component_texts(components=components) if "已省略" in text]
+    assert len(notice_texts) == 1
+    assert "1" in re.findall(r"\d+", notice_texts[0])
+    assert all(
+        not url.startswith("https://media.test/")
+        for _label, url in component_link_buttons(components=components)
+    )
     assert list(serve.iterdir()) == []
 
 
-async def test_threads_cog_sends_no_author_icon_for_an_author_without_a_picture() -> None:
-    """An author Threads serves without a picture gets no icon, rather than an empty icon URL."""
+async def test_threads_cog_sends_no_author_thumbnail_when_picture_is_missing() -> None:
+    """3B rule: a target author without a picture gets plain TextDisplay with no Thumbnail."""
     cog = _cog()
-    parent = _thread_output(text="parent", author_name="parent")
-    target = _thread_output(text="target", author_name="target")
-    target.author_icon_url = ""
-    _wire_threads(cog=cog, downloader=ThreadsDownloaderStub(results=[parent, target]))
-    message = guild_message(content=_URL)
-
-    await cog.on_message(message=as_message(fake=message))
-
-    authors = [embed.to_dict()["author"] for embed in expansion_payload(message=message)["embeds"]]
-    assert [author.get("icon_url") for author in authors] == [
-        "https://example.test/avatar.png",
-        None,
+    with_icon = guild_message(content=_URL)
+    _wire_threads(
+        cog=cog, downloader=ThreadsDownloaderStub(results=[_thread_output(text="has icon")])
+    )
+    await cog.on_message(message=as_message(fake=with_icon))
+    assert component_thumbnails(components=expansion_components(message=with_icon)) == [
+        "https://example.test/avatar.png"
     ]
+
+    without_icon_target = _thread_output(text="no icon")
+    without_icon_target.author_icon_url = ""
+    without_icon = guild_message(content=_URL)
+    _wire_threads(cog=cog, downloader=ThreadsDownloaderStub(results=[without_icon_target]))
+    await cog.on_message(message=as_message(fake=without_icon))
+    assert component_thumbnails(components=expansion_components(message=without_icon)) == []
 
 
 async def test_threads_card_images_take_only_the_room_the_video_leaves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The images are fitted after the target's clip, so they never cost the card its video.
-
-    Fitted against the whole ceiling instead, both would ride beside the clip and the combined
-    body would overshoot what Discord accepts.
-    """
+    """The images are fitted after the target's clip, so they never cost the card its video."""
     serve_card_images(monkeypatch=monkeypatch, size=40)
     cog = _cog()
     video_file = tmp_path / "clip.mp4"
     video_file.write_bytes(data=b"0" * 100)
     images = ["https://example.test/1.png", "https://example.test/2.png"]
-    # Room for the clip, the 1 MiB envelope margin and one 40-byte image, but not two.
     message = guild_message(content=_URL, filesize_limit=1024 * 1024 + 100 + 60)
     _wire_threads(
         cog=cog,
@@ -628,18 +612,18 @@ async def test_threads_card_images_take_only_the_room_the_video_leaves(
 
     delivered = expansion_payload(message=message)
     assert "clip.mp4" in [file.filename for file in delivered["files"]]
-    shown = [embed.image.url for embed in delivered["embeds"] if embed.image.url]
+    shown = [
+        url
+        for url in component_media_urls(components=expansion_components(message=message))
+        if url != "attachment://clip.mp4"
+    ]
     assert sorted(url.startswith("attachment://") for url in shown) == [False, True]
 
 
 async def test_threads_card_past_the_attachment_cap_leaves_the_root_linked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With the clip taking one of Discord's ten attachments, the image left linked is the root's.
-
-    The card lists the chain root first, so fitting images in that order would leave the linked
-    post's own image as the one Discord may fail to fetch.
-    """
+    """With the clip taking one of Discord's ten attachments, the image left linked is the root's."""
     serve_card_images(monkeypatch=monkeypatch)
     cog = _cog()
     video_file = tmp_path / "clip.mp4"
@@ -660,10 +644,14 @@ async def test_threads_card_past_the_attachment_cap_leaves_the_root_linked(
 
     await cog.on_message(message=as_message(fake=message))
 
-    embeds = expansion_payload(message=message)["embeds"]
-    assert len(embeds) == 10
-    assert embeds[0].image.url == "https://example.test/0.png"
-    assert all((embed.image.url or "").startswith("attachment://") for embed in embeds[1:])
+    media_urls = [
+        url
+        for url in component_media_urls(components=expansion_components(message=message))
+        if url != "attachment://clip.mp4"
+    ]
+    assert len(media_urls) == 10
+    assert media_urls[0] == "https://example.test/0.png"
+    assert all(url.startswith("attachment://") for url in media_urls[1:])
 
 
 async def test_threads_cog_honors_attach_files_permission_for_videos(
@@ -698,7 +686,7 @@ async def test_threads_cog_honors_attach_files_permission_for_videos(
     denied_on = guild_message(content=_URL)
     await cog_on.on_message(message=as_message(fake=denied_on))
     delivered = expansion_payload(message=denied_on)
-    content = delivered.get("content") or ""
-    assert any(line.startswith("https://media.test/") for line in content.splitlines())
+    buttons = component_link_buttons(components=expansion_components(message=denied_on))
+    assert any(url.startswith("https://media.test/") for _label, url in buttons)
     assert "clip_on.mp4" not in [file.filename for file in delivered.get("files", [])]
     assert denied_on.reactions[-1] == EXPANSION_DONE_EMOJI

@@ -17,9 +17,18 @@ import contextlib
 from collections.abc import Callable, Sequence, Awaitable
 
 import pytest
-from nextcord import Embed
 import requests
 from nextcord.ext import commands
+from nextcord.components import Button as V2Button
+from nextcord.components import (
+    Section,
+    ActionRow,
+    Component,
+    Container,
+    Thumbnail,
+    TextDisplay,
+    MediaGallery,
+)
 
 from discordbot.utils import scratch_dir
 from discordbot.typings.media import LoadedMedia
@@ -38,6 +47,7 @@ from discordbot.services.platforms.douyin import DouyinDownload, DouyinMetadata
 from discordbot.services.platforms.threads import ThreadsOutput, ThreadsConversation
 from discordbot.services.platforms.twitter import TwitterOutput, TwitterConversation
 from discordbot.services.platforms.facebook import FacebookOutput, FacebookConversation
+from discordbot.utils.expansion_placeholder import StaticV2View
 from discordbot.services.platforms.instagram import InstagramOutput, InstagramConversation
 from discordbot.services.platforms.page_json import FetchedPage
 
@@ -166,9 +176,72 @@ def stub_conversation_cog[CogT: commands.Cog](
     return cog, stub
 
 
-def expansion_embeds(message: FakeDiscordMessage) -> list[Embed]:
-    """The embeds an expansion cog delivered onto its placeholder."""
-    return list(expansion_payload(message=message)["embeds"])
+def expansion_components(message: FakeDiscordMessage) -> list[Component]:
+    """Returns the top-level Components V2 items an expansion cog delivered onto its placeholder."""
+    reply = message.replies[0]
+    flags = reply.get("flags")
+    assert flags is not None
+    assert flags.is_components_v2 is True
+    payload = expansion_payload(message=message)
+    assert "embeds" not in payload
+    assert "content" not in payload
+    view = payload["view"]
+    assert isinstance(view, StaticV2View)
+    return list(view.v2_components)
+
+
+def component_texts(components: Sequence[Component]) -> list[str]:
+    """Returns every `TextDisplay.content` in reading order across `components`."""
+    texts: list[str] = []
+    for component in components:
+        if isinstance(component, TextDisplay):
+            texts.append(component.content)
+        elif isinstance(component, (Section, Container)):
+            texts.extend(component_texts(components=component.components))
+    return texts
+
+
+def component_media_urls(components: Sequence[Component]) -> list[str]:
+    """Returns every `MediaGalleryItem.media.url` in reading order across `components`."""
+    urls: list[str] = []
+    for component in components:
+        if isinstance(component, MediaGallery):
+            urls.extend(item.media.url for item in component.items)
+        elif isinstance(component, Container):
+            urls.extend(component_media_urls(components=component.components))
+    return urls
+
+
+def component_thumbnails(components: Sequence[Component]) -> list[str]:
+    """Returns every `Section` `Thumbnail.media.url` in reading order across `components`."""
+    urls: list[str] = []
+    for component in components:
+        if isinstance(component, Section) and isinstance(component.accessory, Thumbnail):
+            urls.append(component.accessory.media.url)
+        elif isinstance(component, Container):
+            urls.extend(component_thumbnails(components=component.components))
+    return urls
+
+
+def component_link_buttons(components: Sequence[Component]) -> list[tuple[str, str]]:
+    """Returns `(label, url)` pairs for every link `Button` in `Section` accessories and `ActionRow`s."""
+    buttons: list[tuple[str, str]] = []
+    for component in components:
+        if isinstance(component, Section) and isinstance(component.accessory, V2Button):
+            if component.accessory.url:
+                buttons.append((component.accessory.label or "", component.accessory.url))
+        elif isinstance(component, ActionRow):
+            for child in component.components:
+                if isinstance(child, V2Button) and child.url:
+                    buttons.append((child.label or "", child.url))
+        elif isinstance(component, Container):
+            buttons.extend(component_link_buttons(components=component.components))
+    return buttons
+
+
+def nested_containers(components: Sequence[Component]) -> list[Container]:
+    """Returns every top-level nested `Container` (quoted posts or highlighted comments)."""
+    return [component for component in components if isinstance(component, Container)]
 
 
 def guild_message(content: str, filesize_limit: int = 25 * 1024 * 1024) -> FakeDiscordMessage:

@@ -14,9 +14,15 @@ from collections.abc import Callable
 
 import pytest
 from yt_dlp.utils import DownloadError
+from nextcord.components import Container
 
-from discordbot.utils.expansion_cog import VIDEO_HINT, omitted_videos_note
-from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME
+from discordbot.utils.expansion_cog import (
+    DISCORD_V2_TEXT_LIMIT,
+    DISCORD_V2_COMPONENT_LIMIT,
+    v2_text_length,
+    v2_component_count,
+    omitted_videos_note,
+)
 from discordbot.utils.file_downloads import DownloadTooLargeError
 from discordbot.cogs.parse_facebook.cog import FacebookCogs
 from discordbot.services.platforms.ytdlp import DownloadResult, DownloadStoppedError
@@ -29,21 +35,21 @@ from tests.helpers.link_sources import (
     expand,
     facebook_post,
     guild_message,
-    expansion_embeds,
+    component_texts,
+    nested_containers,
+    component_media_urls,
+    expansion_components,
     stub_conversation_cog,
+    component_link_buttons,
 )
 from tests.helpers.discord_mocks import FakeDiscordMessage, expansion_payload
 from tests.helpers.logfire_capture import capture_logs, capture_levels
 
 
 def _media_uploads(message: FakeDiscordMessage) -> dict[str, bytes]:
-    """Non-spacer attached files delivered on `message`, keyed by filename."""
+    """Attached files delivered on `message`, keyed by filename."""
     payload = expansion_payload(message=message)
-    return {
-        str(file.filename): file.fp.read()
-        for file in payload.get("files", [])
-        if str(file.filename) != DEFAULT_EMBED_SPACER_FILENAME
-    }
+    return {str(file.filename): file.fp.read() for file in payload.get("files", [])}
 
 
 def _stub_video_downloads(
@@ -92,15 +98,19 @@ def _stub_video_downloads(
 
 
 async def test_a_pasted_link_is_expanded_into_a_card() -> None:
-    """The ordinary case: one post embed carrying the body, the author and the counters."""
+    """The ordinary case: frameless 3B V2 card carrying the body, the author, and the open button."""
     message, stub = await expand(cog_type=FacebookCogs, outcome=facebook_post())
 
     assert stub.seen == [FACEBOOK_URL]
     assert message.suppressed
-    embeds = expansion_embeds(message=message)
-    assert embeds[0].description == "post body"
-    assert embeds[0].author.name == "Somebody"
-    assert embeds[0].url == FACEBOOK_URL
+    components = expansion_components(message=message)
+    assert not isinstance(components[0], Container)
+    texts = component_texts(components=components)
+    assert "**Somebody**" in texts[0]
+    assert "post body" in texts[0]
+    assert ("在 Facebook 開啟 ↗", FACEBOOK_URL) in component_link_buttons(components=components)
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
 
 
@@ -108,9 +118,8 @@ async def test_the_footer_names_the_group_and_the_counters() -> None:
     """The group is the part a reader cannot get from the post itself, so it leads."""
     message, _ = await expand(cog_type=FacebookCogs, outcome=facebook_post())
 
-    footer = expansion_embeds(message=message)[0].footer.text
-    assert footer is not None
-    assert footer.startswith("Some Group")
+    footer = component_texts(components=expansion_components(message=message))[-1]
+    assert footer.startswith("-# Some Group")
     assert "1,017" in footer
     assert "40" in footer
     assert "37" in footer
@@ -120,10 +129,10 @@ async def test_a_page_post_leaves_the_group_out_of_the_footer() -> None:
     """A page post has no group, and the line must not carry a hole where one would go."""
     message, _ = await expand(cog_type=FacebookCogs, outcome=facebook_post(group_name=""))
 
-    footer = expansion_embeds(message=message)[0].footer.text
-    assert footer is not None
-    assert footer == footer.lstrip(" ·")
-    assert "1,017" in footer
+    footer = component_texts(components=expansion_components(message=message))[-1]
+    stats = footer.removeprefix("-# ")
+    assert stats == stats.lstrip(" ·")
+    assert "1,017" in stats
 
 
 @pytest.mark.parametrize(
@@ -141,23 +150,24 @@ async def test_a_page_post_leaves_the_group_out_of_the_footer() -> None:
 async def test_the_comment_link_names_the_comment_on_the_post_url(
     post_url: str, expected: str
 ) -> None:
-    """The comment card links to the post's URL naming the comment, whatever query it carries.
-
-    Its author line is the commenter's name as parsed, with nothing added.
-    """
+    """The selected comment renders in a borderless Container linking to the exact comment URL."""
     comment = FacebookOutput(comment_id="222", text="linked", author_name="C")
     message, _ = await expand(
         cog_type=FacebookCogs,
         outcome=facebook_post(url=post_url, comments=[comment], selected_comment_id="222"),
     )
 
-    comment_embed = expansion_embeds(message=message)[-1]
-    assert comment_embed.author.name == "C"
-    assert comment_embed.url == expected
+    containers = nested_containers(components=expansion_components(message=message))
+    assert len(containers) == 1
+    assert containers[0].accent_color is None
+    comment_text = "\n".join(component_texts(components=containers))
+    assert "💬 **C**" in comment_text
+    assert f"[查看留言]({expected})" in comment_text
+    assert "linked" in comment_text
 
 
 async def test_an_album_counts_the_videos_nothing_linked() -> None:
-    """Only the first video gets a hint, so the rest would go unmentioned."""
+    """Only the first undelivered video gets a link button, so the rest are counted in the footer."""
     message, _ = await expand(
         cog_type=FacebookCogs,
         outcome=facebook_post(
@@ -165,8 +175,11 @@ async def test_an_album_counts_the_videos_nothing_linked() -> None:
         ),
     )
 
-    footer = expansion_embeds(message=message)[0].footer.text
-    assert footer is not None
+    components = expansion_components(message=message)
+    assert ("🎬 觀看影片 ↗", "https://www.facebook.com/watch/?v=0") in component_link_buttons(
+        components=components
+    )
+    footer = component_texts(components=components)[-1]
     assert "2" in re.findall(r"\d[\d,]*", footer)
 
 
@@ -182,11 +195,11 @@ async def test_a_video_post_downloads_attaches_and_cleans_up(
     )
 
     uploads = _media_uploads(message=message)
+    components = expansion_components(message=message)
     assert list(uploads.keys()) == ["video_0.mp4"]
     assert uploads["video_0.mp4"] == clip.encode()
-    assert VIDEO_HINT.partition("{url}")[0] not in (
-        expansion_embeds(message=message)[0].description or ""
-    )
+    assert component_media_urls(components=components) == ["attachment://video_0.mp4"]
+    assert all(url != clip for _label, url in component_link_buttons(components=components))
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
 
     assert len(calls) == 1
@@ -205,7 +218,7 @@ async def test_a_video_post_downloads_attaches_and_cleans_up(
 async def test_an_oversize_video_falls_back_to_link_and_logs_info(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`DownloadTooLargeError` degrades to `VIDEO_HINT` at `info` with no traceback."""
+    """`DownloadTooLargeError` degrades to a watch-video Link Button at `info` with no traceback."""
     clip = "https://www.facebook.com/attn/videos/999/"
     _stub_video_downloads(
         monkeypatch=monkeypatch, outcomes={clip: DownloadTooLargeError("exceeds cap")}
@@ -216,8 +229,9 @@ async def test_an_oversize_video_falls_back_to_link_and_logs_info(
         cog_type=FacebookCogs, outcome=facebook_post(image_urls=[], video_urls=[clip])
     )
 
+    components = expansion_components(message=message)
     assert _media_uploads(message=message) == {}
-    assert VIDEO_HINT.format(url=clip) in (expansion_embeds(message=message)[0].description or "")
+    assert ("🎬 觀看影片 ↗", clip) in component_link_buttons(components=components)
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
     assert any(
         level == "info" and "byte cap" in msg and "_exc_info" not in fields
@@ -226,10 +240,29 @@ async def test_an_oversize_video_falls_back_to_link_and_logs_info(
     assert not any(level in {"warn", "error"} for level, _, _ in records)
 
 
+async def test_an_oversize_video_with_a_long_url_overflows_from_link_button_to_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A signed video URL past Discord's 512-char button URL limit degrades to a markdown link."""
+    clip = "https://video.fbcdn.net/v/" + "a" * 520 + ".mp4"
+    _stub_video_downloads(
+        monkeypatch=monkeypatch, outcomes={clip: DownloadTooLargeError("exceeds cap")}
+    )
+
+    message, _ = await expand(
+        cog_type=FacebookCogs, outcome=facebook_post(image_urls=[], video_urls=[clip])
+    )
+
+    components = expansion_components(message=message)
+    assert all(len(url) <= 512 for _label, url in component_link_buttons(components=components))
+    assert any(clip in text for text in component_texts(components=components))
+    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+
+
 async def test_a_ytdlp_download_error_falls_back_to_link_without_refusing_post(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A yt-dlp `DownloadError` logs a warning with traceback and keeps the card with `VIDEO_HINT`."""
+    """A yt-dlp `DownloadError` logs a warning with traceback and keeps the card with a watch button."""
     clip = "https://www.facebook.com/attn/videos/404/"
     _stub_video_downloads(
         monkeypatch=monkeypatch, outcomes={clip: DownloadError("video unavailable")}
@@ -240,8 +273,9 @@ async def test_a_ytdlp_download_error_falls_back_to_link_without_refusing_post(
         cog_type=FacebookCogs, outcome=facebook_post(image_urls=[], video_urls=[clip])
     )
 
+    components = expansion_components(message=message)
     assert _media_uploads(message=message) == {}
-    assert VIDEO_HINT.format(url=clip) in (expansion_embeds(message=message)[0].description or "")
+    assert ("🎬 觀看影片 ↗", clip) in component_link_buttons(components=components)
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
     assert any(
         fields.get("error_type") == "DownloadError" and "_exc_info" in fields
@@ -252,7 +286,7 @@ async def test_a_ytdlp_download_error_falls_back_to_link_without_refusing_post(
 async def test_partial_multi_video_failure_links_exact_undelivered_clip_when_first_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When clip 0 fails and clip 1 attaches as `video_1.mp4`, `VIDEO_HINT` targets clip 0."""
+    """When clip 0 fails and clip 1 attaches as `video_1.mp4`, the watch button targets clip 0."""
     clips = [
         "https://www.facebook.com/attn/videos/10/",
         "https://www.facebook.com/attn/videos/20/",
@@ -266,19 +300,21 @@ async def test_partial_multi_video_failure_links_exact_undelivered_clip_when_fir
     )
 
     uploads = _media_uploads(message=message)
-    embed = expansion_embeds(message=message)[0]
-    description = embed.description or ""
+    components = expansion_components(message=message)
+    buttons = component_link_buttons(components=components)
+    full_text = "\n".join(component_texts(components=components))
     assert list(uploads.keys()) == ["video_1.mp4"]
     assert uploads["video_1.mp4"] == clips[1].encode()
-    assert VIDEO_HINT.format(url=clips[0]) in description
-    assert clips[1] not in description
-    assert "部影片" not in (embed.footer.text or "")
+    assert component_media_urls(components=components) == ["attachment://video_1.mp4"]
+    assert ("🎬 觀看影片 ↗", clips[0]) in buttons
+    assert all(url != clips[1] for _label, url in buttons)
+    assert "部影片" not in full_text
 
 
 async def test_partial_multi_video_failure_links_first_undelivered_and_counts_rest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When clip 0 attaches and clips 1 and 2 fail, `VIDEO_HINT` targets clip 1 and footer counts 1 more."""
+    """When clip 0 attaches and clips 1 and 2 fail, the watch button targets clip 1 and footer counts 1 more."""
     clips = [
         "https://www.facebook.com/attn/videos/100/",
         "https://www.facebook.com/attn/videos/200/",
@@ -297,19 +333,20 @@ async def test_partial_multi_video_failure_links_first_undelivered_and_counts_re
     )
 
     uploads = _media_uploads(message=message)
-    embed = expansion_embeds(message=message)[0]
-    description = embed.description or ""
+    components = expansion_components(message=message)
+    buttons = component_link_buttons(components=components)
+    full_text = "\n".join(component_texts(components=components))
     assert list(uploads.keys()) == ["video_0.mp4"]
     assert uploads["video_0.mp4"] == clips[0].encode()
-    assert VIDEO_HINT.format(url=clips[1]) in description
-    assert clips[0] not in description
-    assert omitted_videos_note(count=1) in (embed.footer.text or "")
+    assert ("🎬 觀看影片 ↗", clips[1]) in buttons
+    assert all(url != clips[0] for _label, url in buttons)
+    assert omitted_videos_note(count=1) in full_text
 
 
 async def test_video_download_timeout_propagates_cancellation_and_signals_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When `VIDEO_DOWNLOAD_TIMEOUT_SECONDS` fires, cancellation sets `stop_signal` and degrades to link."""
+    """When `VIDEO_DOWNLOAD_TIMEOUT_SECONDS` fires, cancellation sets `stop_signal` and degrades to button."""
     clip = "https://www.facebook.com/attn/videos/777/"
     stopped = threading.Event()
 
@@ -333,7 +370,9 @@ async def test_video_download_timeout_propagates_cancellation_and_signals_stop(
 
     assert stopped.is_set()
     assert _media_uploads(message=message) == {}
-    assert VIDEO_HINT.format(url=clip) in (expansion_embeds(message=message)[0].description or "")
+    assert ("🎬 觀看影片 ↗", clip) in component_link_buttons(
+        components=expansion_components(message=message)
+    )
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
     assert any("timed out" in msg for msg, _ in warns)
 
@@ -353,8 +392,8 @@ async def test_direct_timeout_error_propagates_out_of_video_download_loop(
     )
 
     assert _media_uploads(message=message) == {}
-    assert VIDEO_HINT.format(url=clips[0]) in (
-        expansion_embeds(message=message)[0].description or ""
+    assert ("🎬 觀看影片 ↗", clips[0]) in component_link_buttons(
+        components=expansion_components(message=message)
     )
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
     assert any("timed out" in msg for msg, _ in warns)
@@ -388,6 +427,10 @@ async def test_multi_clip_facebook_videos_download_in_parallel(
 
     uploads = _media_uploads(message=message)
     assert uploads == {"video_0.mp4": clips[0].encode(), "video_1.mp4": clips[1].encode()}
+    assert component_media_urls(components=expansion_components(message=message)) == [
+        "attachment://video_0.mp4",
+        "attachment://video_1.mp4",
+    ]
 
 
 async def test_multi_clip_timeout_lets_slow_sibling_finish_stop_join_before_cleanup(
@@ -434,6 +477,6 @@ async def test_multi_clip_timeout_lets_slow_sibling_finish_stop_join_before_clea
     assert slow_joined.is_set()
     assert slow_dir_existed_on_exit
     assert _media_uploads(message=message) == {}
-    assert VIDEO_HINT.format(url=clips[0]) in (
-        expansion_embeds(message=message)[0].description or ""
+    assert ("🎬 觀看影片 ↗", clips[0]) in component_link_buttons(
+        components=expansion_components(message=message)
     )

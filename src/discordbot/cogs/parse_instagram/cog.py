@@ -1,4 +1,4 @@
-"""Expands public Instagram post URLs into Discord embeds via `ConversationExpansionCog`."""
+"""Expands public Instagram post URLs into Discord Components V2 cards via `ConversationExpansionCog`."""
 
 from nextcord.ext import commands
 
@@ -13,14 +13,15 @@ from discordbot.services.platforms.instagram import (
 
 
 class InstagramCogs(ConversationExpansionCog[InstagramOutput, InstagramConversation]):
-    """Expands Instagram post links into Discord embeds."""
+    """Expands Instagram post links into Discord Components V2 cards."""
 
     SOURCE = "instagram"
     PLATFORM = "Instagram"
     POST_LINK = INSTAGRAM_POST_LINK
     PLACEHOLDER_TEXT = "-# 正在讀取 Instagram 貼文⋯"
     READ_TIMEOUT_SECONDS = INSTAGRAM_EXPAND_TIMEOUT_SECONDS
-    EMBED_COLOR = 0xE4405F
+    OPEN_LABEL = "在 Instagram 開啟 ↗"
+    FALLBACK_FOOTER = "Instagram"
     DOWNLOAD_VIDEOS = True
     downloader_factory = InstagramDownloader
 

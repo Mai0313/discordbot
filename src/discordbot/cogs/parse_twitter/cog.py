@@ -1,34 +1,40 @@
-"""Expands Twitter (x.com) post URLs into Discord embeds via `ConversationExpansionCog`.
+"""Expands Twitter (x.com) post URLs into Discord Components V2 cards via `ConversationExpansionCog`.
 
-Renders the ancestor chain, target post (stills and downloaded videos, falling back to video
-poster and link on failure), and quoted post; skips replies (left to `gen_reply`) and flags
-truncated note tweets when FxTwitter is unavailable.
+Renders the ancestor chain, frameless target post with top-right author avatar (stills and
+downloaded videos in `MediaGallery`, falling back to video poster and link button on failure),
+and borderless quoted-post `Container`; skips replies (left to `gen_reply`) and flags truncated
+note tweets when FxTwitter is unavailable.
 """
 
 from functools import partial
+from collections.abc import Sequence
 
-from nextcord import Color, Embed
 from nextcord.ext import commands
+from nextcord.components import Component, Separator, TextDisplay, SeparatorSpacingSize
 
+from discordbot.typings.emojis import LINK_SOURCE_EMOJIS
 from discordbot.typings.timeouts import TWITTER_EXPAND_TIMEOUT_SECONDS
 from discordbot.utils.expansion_cog import (
     VIDEO_HINT,
     TRUNCATION_NOTICE,
-    CONTEXT_CARD_COLOR,
     POST_CARD_MAX_IMAGES,
+    DISCORD_V2_TEXT_LIMIT,
+    DISCORD_V2_COMPONENT_LIMIT,
     ConversationExpansionCog,
-    post_card_embeds,
+    v2_text_length,
+    build_bottom_bar,
+    is_valid_http_url,
+    format_post_header,
     omitted_posts_note,
-    context_card_budget,
+    v2_component_count,
     omitted_videos_note,
+    build_post_top_block,
+    build_media_galleries,
+    build_link_button_rows,
+    build_nested_container,
 )
-from discordbot.utils.discord_embeds import (
-    DISCORD_EMBED_COUNT_LIMIT,
-    DISCORD_EMBED_TOTAL_LIMIT,
-    DISCORD_EMBED_DESCRIPTION_LIMIT,
-    utf16_length,
-    clip_to_utf16_limit,
-)
+from discordbot.utils.discord_embeds import utf16_length, clip_to_utf16_limit
+from discordbot.utils.media_delivery import MediaItem
 from discordbot.services.platforms.twitter import (
     TWITTER_POST_LINK,
     TwitterOutput,
@@ -36,26 +42,29 @@ from discordbot.services.platforms.twitter import (
     TwitterConversation,
 )
 
-# Per-context-card text reserve, capped so the target post keeps at least 1,200 chars.
-_CONTEXT_RESERVE = 1200
-_CONTEXT_RESERVE_CAP = DISCORD_EMBED_TOTAL_LIMIT - 1200
+# Per-context-card text reserve, capped so the target post keeps at least 1,200 UTF-16 units.
+_CONTEXT_RESERVE = 600
+_CONTEXT_RESERVE_CAP = DISCORD_V2_TEXT_LIMIT - 1600
+_MIN_ANCESTOR_BUDGET = 260
+_REMAINDER_RESERVE = 64
 
 # Appended when `is_truncated` is set because syndication cuts bodies with no ellipsis.
 _TRUNCATED_NOTICE = "\n\n-# ⋯這則貼文較長，Twitter 只提供開頭"
-_PARENT_HEADER = "↩️ **回覆的貼文**"
+_PARENT_PREFIX = "↩️ 回覆"
+_THREAD_PREFIX = "🧵"
 _QUOTED_HEADER = "💬 **引用的貼文**"
 
 
 class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
-    """Expands Twitter links into Discord embeds."""
+    """Expands Twitter links into Discord Components V2 cards."""
 
     SOURCE = "twitter"
     PLATFORM = "Twitter"
     POST_LINK = TWITTER_POST_LINK
     PLACEHOLDER_TEXT = "-# 正在讀取 Twitter 貼文⋯"
     READ_TIMEOUT_SECONDS = TWITTER_EXPAND_TIMEOUT_SECONDS
-    # Twitter blue rather than X black so the left embed bar stays visible on dark theme.
-    EMBED_COLOR = 0x1DA1F2
+    OPEN_LABEL = "在 X 開啟 ↗"
+    FALLBACK_FOOTER = "Twitter / X"
     DOWNLOAD_VIDEOS = True
     # Skipping the replies spares a short first post that quotes nothing the FxTwitter request.
     # `staticmethod` because a `partial` on a class turns into a method from Python 3.14 on.
@@ -71,41 +80,159 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
         parts.extend(self._omitted_media_notes(post=post, shown_images=shown_images))
         return " · ".join(parts)
 
-    def _context_embed(
-        self, post: TwitterOutput, header: str, budget: int, show_media: bool
-    ) -> Embed:
-        """Returns a grey context embed for an ancestor or quoted post, using its own URL."""
-        image = (
-            next((url for url in (*post.image_urls, *post.video_poster_urls) if url), "")
-            if show_media
-            else ""
-        )
-        hint = (
-            VIDEO_HINT.format(url=self._video_link(post=post))
-            if show_media and post.video_urls
-            else ""
-        )
-        lead = f"{header}\n" if header else ""
-        # Cap description to 4096 minus lead/hint (`context_card_budget` slack covers author only).
-        spent = utf16_length(value=lead) + utf16_length(value=hint)
-        limit = min(max(budget - spent, 0), DISCORD_EMBED_DESCRIPTION_LIMIT - spent)
-        body = clip_to_utf16_limit(text=post.text, limit=limit, notice=TRUNCATION_NOTICE)
-        embed = Embed(
-            description=f"{lead}{body}{hint}".strip() or None,
-            url=post.url,
-            color=Color(value=CONTEXT_CARD_COLOR),
-        )
-        if image:
-            embed.set_image(url=image)
+    def _ancestor_blocks(
+        self, post: TwitterOutput, is_parent: bool, budget: int, allow_media: bool
+    ) -> list[Component]:
+        """Builds concise V2 components for one ancestor post in the thread."""
         author = self._author_label(post=post)
-        if author:
-            embed.set_author(name=author, url=post.url, icon_url=post.author_icon_url or None)
-        return embed
+        prefix = _PARENT_PREFIX if is_parent else _THREAD_PREFIX
+        head_parts = [f"-# {prefix} **{author}**" if author else f"-# {prefix}"]
+        if post.url and is_valid_http_url(url=post.url):
+            head_parts.append(f"[原文]({post.url})")
+        header = " · ".join(head_parts)
 
-    def _build_embeds(
-        self, conversation: TwitterConversation, undelivered_video_indices: list[int] | None = None
-    ) -> list[Embed]:
-        """Returns embeds for the ancestor thread, target post (with images), and quoted post."""
+        hint = VIDEO_HINT.format(url=self._video_link(post=post)) if post.video_urls else ""
+        overhead = utf16_length(value=header) + utf16_length(value=hint) + 1
+        body = clip_to_utf16_limit(
+            text=post.text, limit=max(budget - overhead, 0), notice=TRUNCATION_NOTICE
+        )
+        text = "\n".join(part for part in (header, f"{body}{hint}".strip()) if part)
+        blocks: list[Component] = [TextDisplay(content=text)]
+        if allow_media:
+            image = next((url for url in (*post.image_urls, *post.video_poster_urls) if url), "")
+            if image:
+                blocks.extend(build_media_galleries(media_urls=[image]))
+        blocks.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        return blocks
+
+    def _quoted_container(
+        self, post: TwitterOutput, budget: int, allow_media: bool
+    ) -> Component | None:
+        """Builds a borderless `Container(accent_color=None)` for the quoted tweet within `budget`."""
+        author = self._author_label(post=post)
+        head_parts = [f"💬 **{author}**" if author else _QUOTED_HEADER]
+        if post.url and is_valid_http_url(url=post.url):
+            head_parts.append(f"[原文]({post.url})")
+        header = " · ".join(head_parts)
+        header_len = utf16_length(value=header)
+        if header_len > budget:
+            return None
+
+        body = clip_to_utf16_limit(
+            text=post.text, limit=max(budget - header_len - 1, 0), notice=TRUNCATION_NOTICE
+        )
+        media_urls = post.image_urls[:POST_CARD_MAX_IMAGES] if allow_media else []
+        return build_nested_container(header=header, body=body, media_urls=media_urls)
+
+    def _fit_ancestors(
+        self, ancestors: list[TwitterOutput], component_room: int, text_budget: int
+    ) -> tuple[list[Component], int]:
+        """Builds the nearest contiguous ancestors fitting within both component and UTF-16 budgets."""
+        if not ancestors or component_room < 2 or text_budget <= 0:
+            return [], len(ancestors)
+
+        # Cap candidate count by component slots first so per-ancestor text sharing is realistic.
+        candidates: list[tuple[TwitterOutput, bool]] = []
+        remaining_comps = component_room
+        for ancestor in reversed(ancestors):
+            has_media = bool(
+                next(
+                    (url for url in (*ancestor.image_urls, *ancestor.video_poster_urls) if url), ""
+                )
+            )
+            needed = 3 if has_media else 2
+            if needed <= remaining_comps:
+                candidates.append((ancestor, has_media))
+                remaining_comps -= needed
+            elif remaining_comps >= 2:
+                candidates.append((ancestor, False))
+                remaining_comps -= 2
+            else:
+                break
+
+        per_slot = max(text_budget // max(len(candidates), 1), _MIN_ANCESTOR_BUDGET)
+        remaining_text = text_budget
+        built: list[list[Component]] = []
+        for idx, (ancestor, allow_media) in enumerate(candidates):
+            blocks = self._ancestor_blocks(
+                post=ancestor,
+                is_parent=idx == 0,
+                budget=min(remaining_text, per_slot),
+                allow_media=allow_media,
+            )
+            block_text = v2_text_length(components=blocks)
+            if block_text > remaining_text:
+                break
+            built.append(blocks)
+            remaining_text -= block_text
+
+        built.reverse()
+        return [block for group in built for block in group], len(ancestors) - len(built)
+
+    def _build_bottom(
+        self, post: TwitterOutput, shown_images: int, missing_videos: int, omitted_posts: int
+    ) -> Component:
+        """Builds the unified 3B bottom bar with counters and remainder notes."""
+        footer_parts = [
+            part
+            for part in (
+                self._footer_text(post=post, shown_images=shown_images),
+                omitted_videos_note(count=missing_videos - 1) if missing_videos > 1 else "",
+                omitted_posts_note(count=omitted_posts) if omitted_posts else "",
+            )
+            if part
+        ]
+        return build_bottom_bar(
+            stats=" · ".join(footer_parts),
+            open_label=self.OPEN_LABEL,
+            post_url=post.url,
+            fallback_label=self.FALLBACK_FOOTER,
+        )
+
+    def _target_media_and_notices(
+        self,
+        post: TwitterOutput,
+        native_media: Sequence[MediaItem],
+        hosted_urls: Sequence[str],
+        notices: Sequence[str],
+        first_missing: int | None,
+    ) -> tuple[Sequence[Component], Sequence[Component], TextDisplay | None, int]:
+        """Builds target `MediaGallery` blocks, video Link Button rows, and optional notice block."""
+        video_urls = [
+            *hosted_urls,
+            *(
+                [self._video_link(post=post, index=first_missing)]
+                if first_missing is not None
+                else []
+            ),
+        ]
+        video_rows, overflow_video_lines = build_link_button_rows(
+            urls=video_urls, single_label="🎬 觀看影片 ↗", numbered_prefix="🎬 觀看影片"
+        )
+        shown = post.image_urls[:POST_CARD_MAX_IMAGES]
+        # Fall back to the first undelivered clip's poster frame when there are no stills.
+        poster = (
+            post.video_poster_urls[first_missing]
+            if first_missing is not None and first_missing < len(post.video_poster_urls)
+            else ""
+        )
+        images = shown or ([poster] if poster else [])
+        galleries = build_media_galleries(
+            media_urls=[*images, *(f"attachment://{item.filename}" for item in native_media)]
+        )
+        all_notices = [*notices, *overflow_video_lines]
+        notice_component = TextDisplay(content="\n".join(all_notices)) if all_notices else None
+        return galleries, video_rows, notice_component, len(shown)
+
+    def _build_components(
+        self,
+        conversation: TwitterConversation,
+        native_media: Sequence[MediaItem] = (),
+        hosted_urls: Sequence[str] = (),
+        notices: Sequence[str] = (),
+        undelivered_video_indices: list[int] | None = None,
+    ) -> list[Component]:
+        """Builds the 3B frameless card with ancestor thread, target post, media, and quote."""
         post = conversation.target
         if post is None:
             return []
@@ -115,63 +242,109 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
             if undelivered_video_indices is None
             else undelivered_video_indices
         )
-        first_missing = missing_videos[0] if missing_videos else None
-        hint = (
-            VIDEO_HINT.format(url=self._video_link(post=post, index=first_missing))
-            if first_missing is not None
-            else ""
-        )
-        truncated = _TRUNCATED_NOTICE if post.is_truncated else ""
-        shown = post.image_urls[:POST_CARD_MAX_IMAGES]
-        # Fall back to the first undelivered clip's poster frame when there are no stills.
-        poster = (
-            post.video_poster_urls[first_missing]
-            if first_missing is not None and first_missing < len(post.video_poster_urls)
-            else ""
-        )
-        images = shown or ([poster] if poster else [])
-        room = DISCORD_EMBED_COUNT_LIMIT - max(len(images), 1) - bool(post.quoted)
-        ancestors = conversation.chain[:-1][-room:]
-        omitted = len(conversation.chain) - 1 - len(ancestors)
-        context_count = len(ancestors) + bool(post.quoted)
-        footer_parts = [
-            part
-            for part in (
-                self._footer_text(post=post, shown_images=len(shown)),
-                omitted_videos_note(count=len(missing_videos) - 1)
-                if len(missing_videos) > 1
-                else "",
-                omitted_posts_note(count=omitted) if omitted else "",
+        target_galleries, video_rows, notice_component, shown_count = (
+            self._target_media_and_notices(
+                post=post,
+                native_media=native_media,
+                hosted_urls=hosted_urls,
+                notices=notices,
+                first_missing=missing_videos[0] if missing_videos else None,
             )
-            if part
-        ]
-        embeds = post_card_embeds(
-            post=post,
-            color=self.EMBED_COLOR,
-            author=self._author_label(post=post),
-            footer=" · ".join(footer_parts),
-            images=images,
-            suffix=truncated + hint,
-            reserve=min(_CONTEXT_RESERVE * context_count, _CONTEXT_RESERVE_CAP),
         )
 
-        budget = context_card_budget(card=embeds[0]) // max(context_count, 1)
-        thread = [
-            self._context_embed(
-                post=ancestor,
-                header=_PARENT_HEADER if index == len(ancestors) - 1 else "",
-                budget=budget,
-                show_media=True,
-            )
-            for index, ancestor in enumerate(ancestors)
-        ]
-        if post.quoted is not None:
-            embeds.append(
-                self._context_embed(
-                    post=post.quoted, header=_QUOTED_HEADER, budget=budget, show_media=False
+        quoted = post.quoted
+        quoted_has_media = bool(quoted and quoted.image_urls)
+        quoted_slots = (3 if quoted_has_media else 2) if quoted is not None else 0
+        base_components = (
+            (3 if post.author_icon_url and is_valid_http_url(url=post.author_icon_url) else 1)
+            + len(target_galleries)
+            + (1 if notice_component is not None else 0)
+            + (3 if post.url else 1)
+            + v2_component_count(components=video_rows)
+        )
+        if base_components + quoted_slots > DISCORD_V2_COMPONENT_LIMIT and quoted_has_media:
+            quoted_has_media, quoted_slots = False, 2
+
+        ancestors = conversation.chain[:-1]
+        remainder_reserve = _REMAINDER_RESERVE if ancestors else 0
+        bottom_bar = self._build_bottom(
+            post=post,
+            shown_images=shown_count,
+            missing_videos=len(missing_videos),
+            omitted_posts=0,
+        )
+        header = format_post_header(
+            platform_emoji=LINK_SOURCE_EMOJIS[self.SOURCE],
+            author=self._author_label(post=post),
+            taken_at=post.taken_at,
+        )
+        truncated = _TRUNCATED_NOTICE if post.is_truncated else ""
+        notice_len = v2_text_length(components=[notice_component]) if notice_component else 0
+        bottom_len = v2_text_length(components=[bottom_bar])
+        remaining = max(
+            DISCORD_V2_TEXT_LIMIT
+            - utf16_length(value=header)
+            - utf16_length(value=truncated)
+            - bottom_len
+            - notice_len
+            - remainder_reserve,
+            0,
+        )
+        context_count = len(ancestors) + (1 if quoted is not None else 0)
+        reserve = min(_CONTEXT_RESERVE * context_count, _CONTEXT_RESERVE_CAP)
+        top_block = build_post_top_block(
+            header=header,
+            body=(
+                clip_to_utf16_limit(
+                    text=post.text, limit=max(remaining - reserve - 1, 0), notice=TRUNCATION_NOTICE
                 )
+                + truncated
+            ),
+            author_icon_url=post.author_icon_url,
+        )
+
+        target_text_used = v2_text_length(components=[top_block])
+        non_context_text = target_text_used + bottom_len + notice_len
+        context_budget = max(DISCORD_V2_TEXT_LIMIT - non_context_text - remainder_reserve, 0)
+        quoted_reserve = min(_CONTEXT_RESERVE, context_budget // 2) if quoted is not None else 0
+        components, omitted = self._fit_ancestors(
+            ancestors=ancestors,
+            component_room=max(DISCORD_V2_COMPONENT_LIMIT - base_components - quoted_slots, 0),
+            text_budget=max(context_budget - quoted_reserve, 0),
+        )
+        components.extend((top_block, *target_galleries))
+
+        if quoted is not None:
+            # Give the quoted post whatever UTF-16 budget the ancestors left unused.
+            spent_so_far = (
+                non_context_text
+                + (remainder_reserve if omitted else 0)
+                + v2_text_length(components=components)
+                - target_text_used
             )
-        return [*thread, *embeds]
+            quoted_block = self._quoted_container(
+                post=quoted,
+                budget=max(DISCORD_V2_TEXT_LIMIT - spent_so_far, 0),
+                allow_media=quoted_has_media,
+            )
+            if quoted_block is not None:
+                components.append(quoted_block)
+        if notice_component is not None:
+            components.append(notice_component)
+        if omitted > 0:
+            updated_bottom = self._build_bottom(
+                post=post,
+                shown_images=shown_count,
+                missing_videos=len(missing_videos),
+                omitted_posts=omitted,
+            )
+            if (
+                v2_text_length(components=components) + v2_text_length(components=[updated_bottom])
+                <= DISCORD_V2_TEXT_LIMIT
+            ):
+                bottom_bar = updated_bottom
+        components.extend((bottom_bar, *video_rows))
+        return components
 
 
 def setup(bot: commands.Bot) -> None:

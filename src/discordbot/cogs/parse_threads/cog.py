@@ -1,31 +1,37 @@
-"""Expands Threads post URLs into Discord embeds and media."""
+"""Expands Threads post URLs into Discord Components V2 cards and media."""
 
 import asyncio
 import contextlib
+from collections.abc import Sequence
 
 import logfire
-from nextcord import Color, Embed, Message
+from nextcord import Message
 from nextcord.ext import commands
+from nextcord.components import Component, Container, Separator, TextDisplay, SeparatorSpacingSize
 
+from discordbot.typings.emojis import LINK_SOURCE_EMOJIS
 from discordbot.typings.timeouts import THREADS_EXPAND_TIMEOUT_SECONDS
 from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.utils.expansion_cog import (
     VIDEO_HINT,
+    POST_CARD_MAX_IMAGES,
+    DISCORD_V2_TEXT_LIMIT,
+    DISCORD_V2_COMPONENT_LIMIT,
     ExpansionCog,
     ExpansionDelivery,
-    with_gallery,
+    v2_text_length,
+    build_bottom_bar,
+    is_valid_http_url,
+    format_post_header,
     omitted_posts_note,
+    v2_component_count,
     omitted_images_note,
+    build_post_top_block,
+    build_media_galleries,
+    build_link_button_rows,
+    build_nested_container,
 )
-from discordbot.utils.discord_embeds import (
-    DISCORD_ATTACHMENT_LIMIT,
-    DISCORD_EMBED_COUNT_LIMIT,
-    DISCORD_EMBED_TOTAL_LIMIT,
-    DISCORD_EMBED_DESCRIPTION_LIMIT,
-    utf16_length,
-    embed_text_length,
-    target_allows_file_uploads,
-)
+from discordbot.utils.discord_embeds import DISCORD_ATTACHMENT_LIMIT, target_allows_file_uploads
 from discordbot.utils.media_delivery import (
     MEDIA_ENVELOPE_MARGIN,
     MediaItem,
@@ -39,45 +45,18 @@ from discordbot.services.platforms.threads import (
     ThreadsConversation,
 )
 
-# Off the greyscale chain gradient (`0x40`-`0xC0`) so the quoted post's images read as out-of-chain.
-_QUOTED_POST_COLOR = Color.blurple()
-
 # Stands in for the quote block; tombstones lack username/shortcode and deletion-vs-privacy info.
-_QUOTED_UNAVAILABLE_LINE = "> 🔗 *引用的貼文目前無法瀏覽(可能已刪除或改為私人)*"
+_QUOTED_UNAVAILABLE_LINE = "-# 🔗 引用的貼文目前無法瀏覽(可能已刪除或改為私人)"
+_OPEN_LABEL = "在 Threads 開啟 ↗"
+_FALLBACK_FOOTER = "Threads"
+_QUOTED_HEADER = "💬 **引用的貼文**"
 
-# UTF-16 budget reserved for remainder footer notes appended after slot allocation.
+# UTF-16 budget reserved for omitted-post footer notes appended after ancestor selection.
 _REMAINDER_RESERVE = 64
 
 
-def _allocate_embed_slots(
-    image_counts: list[int], priority: list[int], text_posts: list[int]
-) -> list[int]:
-    """Allocates Discord's ten embed slots in relevance order.
-
-    `priority[0]` (the target) always keeps its card; images then go out in `priority` order, and
-    each of `text_posts` still without a slot gets its card. An index outside `text_posts` is an
-    image-only gallery, which needs no slot for text.
-    """
-    slots = [0] * len(image_counts)
-    slots[priority[0]] = 1
-    budget = DISCORD_EMBED_COUNT_LIMIT - 1
-
-    for index in priority:
-        take = min(max(image_counts[index] - slots[index], 0), budget)
-        slots[index] += take
-        budget -= take
-
-    for index in text_posts:
-        if budget <= 0:
-            break
-        if slots[index] == 0:
-            slots[index] = 1
-            budget -= 1
-    return slots
-
-
 def _remainder_notes(omitted_posts: int, omitted_images: int) -> list[str]:
-    """Returns footer notes counting posts and target images that did not fit the ten embed slots."""
+    """Returns footer notes counting posts and target images that did not fit the V2 card."""
     notes = []
     if omitted_images > 0:
         notes.append(omitted_images_note(count=omitted_images))
@@ -87,7 +66,7 @@ def _remainder_notes(omitted_posts: int, omitted_images: int) -> list[str]:
 
 
 class ThreadsCogs(ExpansionCog[ThreadsConversation]):
-    """Expands Threads links into Discord embeds and media attachments.
+    """Expands Threads links into Discord Components V2 cards and media attachments.
 
     Attributes:
         downloader_factory: Per-invocation downloader constructor, one per scratch directory.
@@ -132,7 +111,7 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
     async def build_delivery(
         self, message: Message, url: str, parsed: ThreadsConversation
     ) -> ExpansionDelivery | None:
-        """Returns the expansion embeds and media files, or `None` when nothing can be delivered.
+        """Returns the expansion V2 components and media files, or `None` when undeliverable.
 
         Args:
             message (Message): The message carrying the link.
@@ -148,18 +127,6 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
         target = results[-1]
         if target.quoted_unavailable:
             logfire.info("A Threads post quotes a post Threads no longer serves", url=url)
-        embeds = self._build_embeds(results=results)
-        # Check rendered descriptions (with suffixes) against Discord's 4096-char limit.
-        longest_text = max(
-            (utf16_length(value=embed.description or "") for embed in embeds), default=0
-        )
-        if longest_text > DISCORD_EMBED_DESCRIPTION_LIMIT:
-            logfire.info(
-                "Threads post exceeds the embed description limit; skipping expansion",
-                url=url,
-                text_length=longest_text,
-            )
-            return None
 
         upload_limit = (
             upload_limit_for(guild=message.guild)
@@ -180,170 +147,219 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
             )
             return None
 
-        lines: list[str] = []
+        notices: list[str] = []
         if plan.clamped_items:
-            lines.append(
+            notices.append(
                 f"-# 已省略 {len(plan.clamped_items)} 部影片 (Discord 單則訊息最多 "
                 f"{DISCORD_ATTACHMENT_LIMIT} 個附件)"
             )
-        lines.extend(plan.hosted_urls)
-        return ExpansionDelivery(
-            content="\n".join(lines) if lines else None, embeds=embeds, media=plan.native
+
+        components = self._build_components(
+            results=results,
+            native_media=plan.native,
+            hosted_urls=plan.hosted_urls,
+            notices=notices,
+        )
+        if components is None:
+            logfire.info(
+                "Threads post exceeds the Components V2 limit; skipping expansion", url=url
+            )
+            return None
+
+        return ExpansionDelivery(components=components, media=plan.native)
+
+    @staticmethod
+    def _author_handle(output: ThreadsOutput) -> str:
+        """Formats a Threads handle with a leading `@` when present."""
+        return f"@{output.author_name}" if output.author_name else ""
+
+    @classmethod
+    def _build_quoted_container(cls, output: ThreadsOutput, show_images: bool) -> Container | None:
+        """Builds a borderless `Container(accent_color=None)` for `output`'s quoted post, if any."""
+        quoted = output.quoted
+        if quoted is None:
+            if output.quoted_unavailable:
+                return Container(
+                    accent_color=None, components=[TextDisplay(content=_QUOTED_UNAVAILABLE_LINE)]
+                )
+            return None
+
+        handle = cls._author_handle(output=quoted)
+        head_parts = [f"💬 **{handle}**" if handle else _QUOTED_HEADER]
+        if quoted.url and is_valid_http_url(url=quoted.url):
+            head_parts.append(f"[原文]({quoted.url})")
+        header = " · ".join(head_parts)
+
+        body_parts = [quoted.text] if quoted.text else []
+        if quoted.url and quoted.image_urls and not show_images:
+            body_parts.append(f"🖼️ [{len(quoted.image_urls)} 張圖片]({quoted.url})")
+        if quoted.url and quoted.video_urls:
+            body_parts.append(VIDEO_HINT.strip().format(url=quoted.url))
+
+        quoted_images = quoted.image_urls[:POST_CARD_MAX_IMAGES] if show_images else []
+        return build_nested_container(
+            header=header, body="\n".join(body_parts), media_urls=quoted_images
         )
 
-    @staticmethod
-    def _gradient_color(index: int, total: int) -> Color:
-        """Returns a greyscale shade from root (lightest) to leaf (darkest), or default solo."""
-        if total <= 1:
-            return Color.default()
-        # Stay inside [0x40, 0xC0]; default/black is reserved for solo posts.
-        light = 0xC0
-        dark = 0x40
-        shade = round(light + (dark - light) * index / (total - 1))
-        return Color.from_rgb(r=shade, g=shade, b=shade)
-
-    @staticmethod
-    def _quote_block(output: ThreadsOutput, quoted_images_shown: int) -> str:
-        """Returns the blockquote standing for the post `output` quotes, or "" when it quotes none.
-
-        Every line carries its own `> `: Discord's `>>>` would swallow the quoting post's text too.
-        Quoted images are linked from the block only when no embed of the card shows them.
-        """
+    @classmethod
+    def _ancestor_quote_lines(cls, output: ThreadsOutput) -> str:
+        """Formats an ancestor's own quote inline as a compact blockquote."""
         quoted = output.quoted
         if quoted is None:
             return _QUOTED_UNAVAILABLE_LINE if output.quoted_unavailable else ""
         lines: list[str] = []
-        if quoted.url:
-            lines.append(f"[@{quoted.author_name}]({quoted.url})")
-        elif quoted.author_name:
-            lines.append(f"@{quoted.author_name}")
+        handle = cls._author_handle(output=quoted)
+        if quoted.url and handle:
+            lines.append(f"[{handle}]({quoted.url})")
+        elif handle:
+            lines.append(handle)
         lines.extend(quoted.text.splitlines())
-        if quoted.url and quoted.image_urls and quoted_images_shown == 0:
+        if quoted.url and quoted.image_urls:
             lines.append(f"🖼️ [{len(quoted.image_urls)} 張圖片]({quoted.url})")
-        # Quoted videos are never downloaded, so they are linked.
         if quoted.url and quoted.video_urls:
             lines.append(VIDEO_HINT.strip().format(url=quoted.url))
         return "\n".join(f"> {line}" for line in lines)
 
-    def _build_post_embed(
-        self, output: ThreadsOutput, color: Color, quoted_images_shown: int
-    ) -> Embed:
-        """Builds an embed for a single Threads post, the post it quotes shown above its text."""
-        quote = self._quote_block(output=output, quoted_images_shown=quoted_images_shown)
-        description = "\n\n".join(part for part in (quote, output.text) if part)
-        embed = Embed(
-            description=description, url=output.url, color=color, timestamp=output.taken_at
-        )
-        if output.author_name:
-            embed.set_author(
-                name=output.author_name, url=output.url, icon_url=output.author_icon_url or None
-            )
-        embed.set_footer(text=output.counters_line())
-        return embed
+    @classmethod
+    def _build_ancestor_blocks(
+        cls, output: ThreadsOutput, is_parent: bool, allow_media: bool
+    ) -> list[Component]:
+        """Builds concise V2 components for one ancestor post in the Threads chain."""
+        handle = cls._author_handle(output=output)
+        prefix = "↩️ 回覆" if is_parent else "🧵"
+        head_parts = [f"-# {prefix} **{handle}**" if handle else f"-# {prefix}"]
+        if output.url and is_valid_http_url(url=output.url):
+            head_parts.append(f"[原文]({output.url})")
+        header = " · ".join(head_parts)
 
-    def _build_post_embeds(
+        quote_block = cls._ancestor_quote_lines(output=output)
+        body = "\n\n".join(part for part in (quote_block, output.text) if part)
+        if output.video_urls and output.url:
+            body = f"{body}{VIDEO_HINT.format(url=output.url)}"
+
+        text = "\n".join(part for part in (header, body) if part)
+        blocks: list[Component] = [TextDisplay(content=text)]
+        if allow_media and output.image_urls:
+            blocks.extend(
+                build_media_galleries(media_urls=output.image_urls[:POST_CARD_MAX_IMAGES])
+            )
+        blocks.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        return blocks
+
+    @classmethod
+    def _build_bottom(
+        cls, target: ThreadsOutput, omitted_posts: int, omitted_images: int
+    ) -> Component:
+        """Builds the unified 3B bottom bar with counters and remainder notes."""
+        notes = _remainder_notes(omitted_posts=omitted_posts, omitted_images=omitted_images)
+        parts = [part for part in (target.counters_line(), *notes) if part]
+        return build_bottom_bar(
+            stats=" · ".join(parts),
+            open_label=_OPEN_LABEL,
+            post_url=target.url,
+            fallback_label=_FALLBACK_FOOTER,
+        )
+
+    @classmethod
+    def _fit_ancestors(
+        cls, ancestors: list[ThreadsOutput], text_budget: int, comp_budget: int
+    ) -> tuple[list[Component], int]:
+        """Selects the nearest contiguous ancestors fitting within remaining text and component budgets."""
+        selected: list[tuple[int, list[Component]]] = []
+        for index in reversed(range(len(ancestors))):
+            ancestor = ancestors[index]
+            is_parent = index == len(ancestors) - 1
+            blocks = cls._build_ancestor_blocks(
+                output=ancestor, is_parent=is_parent, allow_media=True
+            )
+            block_comps = v2_component_count(components=blocks)
+            if block_comps > comp_budget and ancestor.image_urls:
+                blocks = cls._build_ancestor_blocks(
+                    output=ancestor, is_parent=is_parent, allow_media=False
+                )
+                block_comps = v2_component_count(components=blocks)
+            block_text = v2_text_length(components=blocks)
+            if block_comps > comp_budget or block_text > text_budget:
+                break
+            selected.append((index, blocks))
+            comp_budget -= block_comps
+            text_budget -= block_text
+
+        selected.sort(key=lambda pair: pair[0])
+        components = [block for _index, blocks in selected for block in blocks]
+        return components, len(ancestors) - len(selected)
+
+    def _build_components(
         self,
-        output: ThreadsOutput,
-        color: Color,
-        image_count: int,
-        is_target: bool,
-        quoted_images_shown: int = 0,
-    ) -> list[Embed]:
-        """Builds the main embed plus gallery embeds for one post, showing `image_count` images.
+        results: list[ThreadsOutput],
+        native_media: Sequence[MediaItem] = (),
+        hosted_urls: Sequence[str] = (),
+        notices: Sequence[str] = (),
+    ) -> list[Component] | None:
+        """Builds Components V2 blocks for `[root, ..., parent, target]`, or `None` if target exceeds limits."""
+        target = results[-1]
+        ancestors = results[:-1]
 
-        `quoted_images_shown` of the quoted post's images ride after the post's own gallery, as
-        image-only embeds under the quoted post's URL.
-        """
-        main_embed = self._build_post_embed(
-            output=output, color=color, quoted_images_shown=quoted_images_shown
+        shown_images = target.image_urls[:POST_CARD_MAX_IMAGES]
+        omitted_images = max(len(target.image_urls) - len(shown_images), 0)
+        target_galleries = build_media_galleries(
+            media_urls=[*shown_images, *(f"attachment://{item.filename}" for item in native_media)]
         )
-        embeds = with_gallery(card=main_embed, images=output.image_urls[:image_count])
-        # Ancestor videos are not downloaded; add a link hint so embeds stay non-empty.
-        if not is_target and output.video_urls and output.url:
-            hint = VIDEO_HINT.format(url=output.url)
-            main_embed.description = (main_embed.description or "") + hint
-        if output.quoted is not None and quoted_images_shown > 0:
-            gallery = Embed(url=output.quoted.url, color=_QUOTED_POST_COLOR)
-            embeds.extend(
-                with_gallery(card=gallery, images=output.quoted.image_urls[:quoted_images_shown])
-            )
-        return embeds
+        hosted_rows, overflow_lines = build_link_button_rows(
+            urls=hosted_urls, single_label="🎬 觀看影片 ↗", numbered_prefix="🎬 觀看影片"
+        )
+        all_notices = [*notices, *overflow_lines]
+        notice_component = TextDisplay(content="\n".join(all_notices)) if all_notices else None
 
-    def _select_posts_within_text_limit(
-        self, posts: list[ThreadsOutput], priority: list[int]
-    ) -> set[int]:
-        """Selects complete posts within the message text budget; always keeps the target."""
-        selected: set[int] = set()
-        text_budget = DISCORD_EMBED_TOTAL_LIMIT - _REMAINDER_RESERVE
-        chain_depth = len(posts)
-        for index in priority:
-            # Measured with no quoted image shown, the longest the quote block gets.
-            main_embed = self._build_post_embeds(
-                output=posts[index],
-                color=self._gradient_color(index=index, total=chain_depth),
-                image_count=0,
-                is_target=index == chain_depth - 1,
-            )[0]
-            length = embed_text_length(embed=main_embed)
-            if index != chain_depth - 1 and length > text_budget:
-                continue
-            selected.add(index)
-            text_budget -= length
-        return selected
-
-    def _build_embeds(self, results: list[ThreadsOutput]) -> list[Embed]:
-        """Builds at most ten embeds for the ordered reply chain `[root, ..., direct_parent, target]`."""
-        # Keep at most 10 newest posts; prioritize target, its quoted images, then nearest ancestors.
-        trimmed = 0
-        if len(results) > DISCORD_EMBED_COUNT_LIMIT:
-            trimmed = len(results) - DISCORD_EMBED_COUNT_LIMIT
-            results = results[-DISCORD_EMBED_COUNT_LIMIT:]
-        chain_depth = len(results)
-        target_index = chain_depth - 1
-
-        # Allocation order (target, nearest ancestors) differs from emission order (root first).
-        priority = [target_index, *reversed(range(target_index))]
-        selected = self._select_posts_within_text_limit(posts=results, priority=priority)
-        text_posts = [index for index in priority if index in selected]
-
-        # The target's quoted images get an image-only gallery, allocated after the target's own.
-        quoted = results[-1].quoted
-        quoted_index = chain_depth
-        image_counts = [len(output.image_urls) for output in results]
-        image_counts.append(len(quoted.image_urls) if quoted is not None else 0)
-        slots = _allocate_embed_slots(
-            image_counts=image_counts,
-            priority=[target_index, quoted_index, *text_posts[1:]],
-            text_posts=text_posts,
+        target_header = format_post_header(
+            platform_emoji=LINK_SOURCE_EMOJIS[self.SOURCE],
+            author=self._author_handle(output=target),
+            taken_at=target.taken_at,
+        )
+        top_block = build_post_top_block(
+            header=target_header, body=target.text, author_icon_url=target.author_icon_url
+        )
+        quoted_container = self._build_quoted_container(output=target, show_images=True)
+        bottom_bar = self._build_bottom(
+            target=target, omitted_posts=0, omitted_images=omitted_images
         )
 
-        embeds: list[Embed] = []
-        target_embed: Embed | None = None
-        for index, output in enumerate(results):
-            if slots[index] == 0:
-                continue
-            is_target = index == target_index
-            built = self._build_post_embeds(
-                output=output,
-                color=self._gradient_color(index=index, total=chain_depth),
-                image_count=min(slots[index], len(output.image_urls)),
-                is_target=is_target,
-                quoted_images_shown=slots[quoted_index] if is_target else 0,
-            )
-            if is_target:
-                target_embed = built[0]
-            embeds.extend(built)
+        target_blocks: list[Component] = [top_block, *target_galleries]
+        if quoted_container is not None:
+            target_blocks.append(quoted_container)
+        if notice_component is not None:
+            target_blocks.append(notice_component)
+        target_blocks.extend((bottom_bar, *hosted_rows))
 
-        # Count only omitted posts and omitted target images (ancestor images are best-effort).
-        if target_embed is not None:
-            notes = _remainder_notes(
-                omitted_posts=trimmed + sum(1 for slot in slots[:chain_depth] if slot == 0),
-                omitted_images=len(results[target_index].image_urls) - slots[target_index],
+        target_text_len = v2_text_length(components=target_blocks)
+        target_comp_count = v2_component_count(components=target_blocks)
+        if (
+            target_text_len > DISCORD_V2_TEXT_LIMIT
+            or target_comp_count > DISCORD_V2_COMPONENT_LIMIT
+        ):
+            return None
+
+        # Prioritize nearest ancestors within remaining UTF-16 and component budgets.
+        components, omitted_posts = self._fit_ancestors(
+            ancestors=ancestors,
+            text_budget=(
+                DISCORD_V2_TEXT_LIMIT - target_text_len - (_REMAINDER_RESERVE if ancestors else 0)
+            ),
+            comp_budget=DISCORD_V2_COMPONENT_LIMIT - target_comp_count,
+        )
+        if omitted_posts > 0:
+            updated_bottom = self._build_bottom(
+                target=target, omitted_posts=omitted_posts, omitted_images=omitted_images
             )
-            if notes:
-                carried = [part for part in (target_embed.footer.text, *notes) if part]
-                target_embed.set_footer(text=" | ".join(carried))
-        return embeds
+            extra_text = v2_text_length(components=[updated_bottom]) - v2_text_length(
+                components=[bottom_bar]
+            )
+            current_total = v2_text_length(components=components) + target_text_len
+            if current_total + extra_text <= DISCORD_V2_TEXT_LIMIT:
+                target_blocks[target_blocks.index(bottom_bar)] = updated_bottom
+
+        components.extend(target_blocks)
+        return components
 
 
 def setup(bot: commands.Bot) -> None:

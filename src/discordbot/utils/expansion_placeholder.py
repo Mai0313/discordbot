@@ -6,23 +6,36 @@ deleted on failure; rows left by a restart are resumed on `on_ready` via
 `resume_expansion_placeholders`.
 """
 
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, cast
 from datetime import datetime
+from collections.abc import Sequence
 
 import logfire
-from nextcord import File, Embed, Message, NotFound, Forbidden, HTTPException, AllowedMentions
+from nextcord import (
+    File,
+    Message,
+    NotFound,
+    Forbidden,
+    MessageFlags,
+    HTTPException,
+    AllowedMentions,
+)
 from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from sqlalchemy import Text, Index, Integer, DateTime, delete, select
 from nextcord.ext import commands
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
+from nextcord.components import Component, TextDisplay
 
 from discordbot.typings.emojis import DONE_EMOJI, FAILED_EMOJI, LinkSourceName
 from discordbot.utils.timezone import as_taipei as _as_taipei
 from discordbot.utils.timezone import database_now as _database_now
+from discordbot.utils.logged_ui import LoggedView
 from discordbot.utils.reactions import update_reaction
 from discordbot.utils.sqlite_config import open_reply_session
-from discordbot.utils.discord_embeds import embed_spacer_payload
 from discordbot.utils.discord_errors import is_reply_target_gone, report_discord_failure
+
+if TYPE_CHECKING:
+    from nextcord.types.components import ActionRow as ActionRowPayload
 
 # Shared auto-expansion reaction outcomes (independent of reply-turn marks):
 # WORKING: in progress; DONE: card delivered; RETRY_LATER: transient fetch/timeout failure;
@@ -153,6 +166,30 @@ async def _load_pending(
         return [PendingExpansion.model_validate(obj=row) for row in rows]
 
 
+class StaticV2View(LoggedView):
+    """Non-interactive Components V2 carrier for `Message.reply` and `Message.edit`.
+
+    `nextcord 3.2.0` serializes raw Components V2 payloads on message sends and edits through
+    `View.to_components`. Setting `timeout=None` and `prevent_update=False` keeps static social
+    cards out of nextcord's `ViewStore` while still satisfying `LoggedView` guards.
+    """
+
+    def __init__(self, components: Sequence[Component]) -> None:
+        """Initializes the carrier with top-level Components V2 items.
+
+        Args:
+            components (Sequence[Component]): Top-level V2 components to serialize.
+        """
+        super().__init__(timeout=None, prevent_update=False)
+        self.v2_components: tuple[Component, ...] = tuple(components)
+
+    def to_components(self) -> "list[ActionRowPayload]":
+        """Serializes held V2 components to Discord API payload dictionaries."""
+        # nextcord's base View signature narrows to ActionRowPayload even though Discord accepts
+        # any top-level ComponentPayload when MessageFlags.is_components_v2 is set.
+        return cast("list[ActionRowPayload]", [item.to_dict() for item in self.v2_components])
+
+
 class ExpansionPlaceholder(BaseModel):
     """A posted placeholder and whether the expansion has landed on it yet."""
 
@@ -170,26 +207,23 @@ class ExpansionPlaceholder(BaseModel):
     )
 
     async def deliver(
-        self, embeds: list[Embed], content: str | None = None, files: list[File] | None = None
+        self, components: Sequence[Component], files: list[File] | None = None
     ) -> None:
-        """Edits the finished expansion onto the placeholder and drops its pending row on success.
+        """Edits the finished V2 expansion onto the placeholder and drops its pending row on success.
 
         Propagates edit errors without clearing the pending row so a restart sweep can retry.
 
         Args:
-            embeds (list[Embed]): Finished expansion embeds.
-            content (str | None): Text under the embeds, or None to clear the placeholder line.
-            files (list[File] | None): Media attachments sent beside the embeds.
+            components (Sequence[Component]): Top-level Components V2 items for the card.
+            files (list[File] | None): Media attachments referenced by `attachment://` URLs.
         """
-        await self.message.edit(
-            # Multipart edits in nextcord drop content=None instead of clearing existing text.
-            content=content or "",
-            embeds=embeds,
-            allowed_mentions=AllowedMentions.none(),
-            **embed_spacer_payload(
-                embeds=embeds, is_edit=True, target=self.message, extra_files=files
-            ),
-        )
+        view = StaticV2View(components=components)
+        if files:
+            await self.message.edit(
+                view=view, files=files, allowed_mentions=AllowedMentions.none()
+            )
+        else:
+            await self.message.edit(view=view, allowed_mentions=AllowedMentions.none())
         self.delivered = True
         await _forget_pending(message_id=self.message.id)
 
@@ -229,7 +263,10 @@ async def send_expansion_placeholder(
     """
     try:
         placeholder = await message.reply(
-            content=text, mention_author=False, allowed_mentions=AllowedMentions.none()
+            view=StaticV2View(components=[TextDisplay(content=text)]),
+            flags=MessageFlags(is_components_v2=True),
+            mention_author=False,
+            allowed_mentions=AllowedMentions.none(),
         )
     except HTTPException as error:
         if not isinstance(error, Forbidden) and not is_reply_target_gone(error=error):

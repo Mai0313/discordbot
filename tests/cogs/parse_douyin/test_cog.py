@@ -8,12 +8,18 @@ from pathlib import Path
 import threading
 
 import pytest
+from nextcord.components import Container, TextDisplay
 
 from discordbot.cogs.parse_douyin import cog as parse_douyin
-from discordbot.utils.expansion_cog import TRUNCATION_NOTICE
-from discordbot.utils.discord_embeds import DISCORD_EMBED_DESCRIPTION_LIMIT, utf16_length
+from discordbot.utils.expansion_cog import (
+    TRUNCATION_NOTICE,
+    DISCORD_V2_TEXT_LIMIT,
+    DISCORD_V2_COMPONENT_LIMIT,
+    v2_text_length,
+    v2_component_count,
+)
 from discordbot.cogs.parse_douyin.cog import DouyinCogs
-from discordbot.services.platforms.douyin import DouyinMetadata
+from discordbot.services.platforms.douyin import DouyinDownload, DouyinMetadata
 from discordbot.utils.expansion_placeholder import (
     EXPANSION_DONE_EMOJI,
     EXPANSION_UNREADABLE_EMOJI,
@@ -25,16 +31,16 @@ from tests.helpers.link_sources import (
     StubDouyinOptions,
     StubDouyinDownloader,
     guild_message,
+    component_texts,
     hosting_planner,
+    component_media_urls,
+    component_thumbnails,
+    expansion_components,
     stub_douyin_downloads,
+    component_link_buttons,
     race_every_scratch_teardown,
 )
-from tests.helpers.discord_mocks import (
-    FakeDiscordMessage,
-    stub_bot,
-    expansion_payload,
-    placeholder_withdrawn,
-)
+from tests.helpers.discord_mocks import stub_bot, expansion_payload, placeholder_withdrawn
 
 _URL = "https://v.douyin.com/abc123"
 
@@ -47,15 +53,8 @@ def _cog(**canned: Unpack[StubDouyinOptions]) -> tuple[DouyinCogs, list[StubDouy
     return cog, made
 
 
-def _reply_body(message: FakeDiscordMessage) -> str:
-    """Returns the delivered text, failing loudly when nothing reached the placeholder."""
-    content = expansion_payload(message=message)["content"]
-    assert content is not None
-    return content
-
-
 async def test_a_pasted_link_is_expanded_with_its_caption() -> None:
-    """A plain paste attaches the clip, adds a caption card, and suppresses the raw preview."""
+    """A plain paste attaches the clip in a `MediaGallery`, renders frameless 3B V2 without avatar, and suppresses preview."""
     cog, made = _cog()
     message = guild_message(content=_URL)
 
@@ -63,11 +62,18 @@ async def test_a_pasted_link_is_expanded_with_its_caption() -> None:
 
     assert message.suppressed
     delivered = expansion_payload(message=message)
-    # By name: the caption card's embed spacer rides as a file too, so a bare non-empty check
-    # would pass a card that lost its clip.
-    assert "1.mp4" in [file.filename for file in delivered["files"]]
-    assert delivered["embeds"][0].description == "caption"
-    assert delivered["embeds"][0].author.name == "somebody"
+    components = expansion_components(message=message)
+    assert not isinstance(components[0], Container)
+    assert isinstance(components[0], TextDisplay)
+    assert component_thumbnails(components=components) == []
+    assert [file.filename for file in delivered["files"]] == ["1.mp4"]
+    assert component_media_urls(components=components) == ["attachment://1.mp4"]
+    texts = component_texts(components=components)
+    assert "**somebody**" in texts[0]
+    assert "caption" in texts[0]
+    assert ("在抖音開啟 ↗", _URL) in component_link_buttons(components=components)
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
     # The scratch dir is per invocation and removed with its files once delivery finishes.
     assert not await asyncio.to_thread(Path(made[0].output_folder).exists)
@@ -85,7 +91,7 @@ async def test_a_message_without_a_link_is_ignored() -> None:
 
 
 async def test_an_oversize_clip_is_hosted_as_a_url(tmp_path: Path) -> None:
-    """Too big to attach means a hosted link, exactly as `/download_video` behaves."""
+    """Too big to attach means a hosted link button, exactly as `/download_video` behaves."""
     cog, _ = _cog()
     (tmp_path / "serve").mkdir()
     cog.media_delivery = hosting_planner(serve_dir=tmp_path / "serve")
@@ -95,8 +101,9 @@ async def test_an_oversize_clip_is_hosted_as_a_url(tmp_path: Path) -> None:
 
     await cog.on_message(message=as_message(fake=message))
 
-    content = _reply_body(message=message)
-    assert any(line.startswith("https://media.test/") for line in content.splitlines())
+    components = expansion_components(message=message)
+    buttons = component_link_buttons(components=components)
+    assert any(url.startswith("https://media.test/") for _label, url in buttons)
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
 
 
@@ -111,8 +118,15 @@ async def test_a_capped_gallery_reports_what_it_left_out() -> None:
 
     await cog.on_message(message=as_message(fake=message))
 
-    # Twelve in the gallery, three attached.
-    assert "9" in re.findall(r"\d+", _reply_body(message=message))
+    components = expansion_components(message=message)
+    all_text = "\n".join(component_texts(components=components))
+    # Twelve in the gallery, three attached -> 9 omitted.
+    assert "9" in re.findall(r"\d+", all_text)
+    assert component_media_urls(components=components) == [
+        "attachment://1_0.jpg",
+        "attachment://1_1.jpg",
+        "attachment://1_2.jpg",
+    ]
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
 
 
@@ -219,20 +233,20 @@ async def test_douyin_hosts_or_refuses_when_channel_denies_file_uploads(
     denied_on = guild_message(content=_URL)
     await cog_on.on_message(message=as_message(fake=denied_on))
     delivered = expansion_payload(message=denied_on)
-    assert any(
-        line.startswith("https://media.test/")
-        for line in _reply_body(message=denied_on).splitlines()
-    )
+    buttons = component_link_buttons(components=expansion_components(message=denied_on))
+    assert any(url.startswith("https://media.test/") for _label, url in buttons)
     assert "1.mp4" not in [file.filename for file in delivered.get("files", [])]
     assert denied_on.reactions[-1] == EXPANSION_DONE_EMOJI
 
 
-def test_douyin_embed_clips_oversize_caption() -> None:
-    """Captions over Discord's 4096 UTF-16 limit clip with `TRUNCATION_NOTICE` instead of 400ing."""
+def test_douyin_components_clip_oversize_caption() -> None:
+    """Captions over Discord's 4,000 UTF-16 Components V2 limit clip with `TRUNCATION_NOTICE`."""
     post = DouyinMetadata(aweme_id="1", title="字" * 5000, author_name="author")
+    download = DouyinDownload(filenames=[Path("1.mp4")], is_photo=False)
 
-    embed = DouyinCogs._build_embed(post=post, url=_URL)
+    components = DouyinCogs._build_components(
+        post=post, download=download, url=_URL, total_mb=1.2, native=[], hosted_urls=[], notices=[]
+    )
 
-    assert embed.description is not None
-    assert utf16_length(value=embed.description) <= DISCORD_EMBED_DESCRIPTION_LIMIT
-    assert embed.description.endswith(TRUNCATION_NOTICE)
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert component_texts(components=components)[0].endswith(TRUNCATION_NOTICE)

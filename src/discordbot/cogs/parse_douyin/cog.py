@@ -1,4 +1,4 @@
-"""Expands Douyin post URLs into Discord embeds and media attachments.
+"""Expands Douyin post URLs into Discord Components V2 cards and media attachments.
 
 Lifecycle and reactions live in `utils/expansion_cog.py`; this cog provides Douyin reading
 (throttled by `services/platforms/douyin.py`) and card/media delivery.
@@ -6,22 +6,40 @@ Lifecycle and reactions live in `utils/expansion_cog.py`; this cog provides Douy
 
 import asyncio
 import contextlib
+from collections.abc import Sequence
 
 import logfire
-from nextcord import Embed, Message
+from nextcord import Message
 from pydantic import Field, BaseModel
 from nextcord.ext import commands
+from nextcord.components import Component, TextDisplay
 
+from discordbot.typings.emojis import LINK_SOURCE_EMOJIS
 from discordbot.typings.timeouts import DOUYIN_EXPAND_TIMEOUT_SECONDS
 from discordbot.utils.scratch_dir import scratch_directory
-from discordbot.utils.expansion_cog import TRUNCATION_NOTICE, ExpansionCog, ExpansionDelivery
+from discordbot.utils.expansion_cog import (
+    TRUNCATION_NOTICE,
+    DISCORD_V2_TEXT_LIMIT,
+    ExpansionCog,
+    ExpansionDelivery,
+    v2_text_length,
+    build_bottom_bar,
+    format_post_header,
+    build_post_top_block,
+    build_media_galleries,
+    build_link_button_rows,
+)
 from discordbot.utils.discord_embeds import (
     DISCORD_ATTACHMENT_LIMIT,
-    DISCORD_EMBED_DESCRIPTION_LIMIT,
+    utf16_length,
     clip_to_utf16_limit,
     target_allows_file_uploads,
 )
-from discordbot.utils.media_delivery import upload_limit_for, build_media_delivery_planner
+from discordbot.utils.media_delivery import (
+    MediaItem,
+    upload_limit_for,
+    build_media_delivery_planner,
+)
 from discordbot.utils.douyin_delivery import plan_douyin_delivery, douyin_delivery_lines
 from discordbot.services.platforms.douyin import (
     DOUYIN_POST_LINK,
@@ -32,8 +50,8 @@ from discordbot.services.platforms.douyin import (
     douyin_fetch_semaphore,
 )
 
-# Douyin's brand red; kept out of `typings/colors.py`, which holds Discord's semantic palette.
-_EMBED_COLOR = 0xFE2C55
+_OPEN_LABEL = "在抖音開啟 ↗"
+_FALLBACK_FOOTER = "抖音"
 
 
 class DouyinPost(BaseModel):
@@ -137,22 +155,76 @@ class DouyinCogs(ExpansionCog[DouyinPost]):
             url=url,
             dropped_event="Douyin expansion dropped some media",
         )
-        return ExpansionDelivery(
-            content="\n".join(lines) if lines else None,
-            embeds=[self._build_embed(post=parsed.metadata, url=url)],
-            media=plan.native,
+        hosted_set = set(plan.hosted_urls)
+        notices = [line for line in lines if line not in hosted_set]
+        components = self._build_components(
+            post=parsed.metadata,
+            download=parsed.download,
+            url=url,
+            total_mb=delivery.total_mb,
+            native=plan.native,
+            hosted_urls=plan.hosted_urls,
+            notices=notices,
+        )
+        return ExpansionDelivery(components=components, media=plan.native)
+
+    @classmethod
+    def _build_components(  # noqa: PLR0913 -- post metadata, media plan, hosted links, and notices
+        cls,
+        post: DouyinMetadata,
+        download: DouyinDownload,
+        url: str,
+        total_mb: float,
+        native: Sequence[MediaItem],
+        hosted_urls: Sequence[str],
+        notices: Sequence[str],
+    ) -> list[Component]:
+        """Builds the 3B frameless Components V2 card for a Douyin clip or photo gallery."""
+        if download.is_photo:
+            count = len(download.filenames)
+            stats = (
+                f"圖文 · {count} 張 · {total_mb:.1f} MB" if total_mb > 0 else f"圖文 · {count} 張"
+            )
+        else:
+            stats = f"影片 · {total_mb:.1f} MB" if total_mb > 0 else _FALLBACK_FOOTER
+
+        bottom_bar = build_bottom_bar(
+            stats=stats, open_label=_OPEN_LABEL, post_url=url, fallback_label=_FALLBACK_FOOTER
+        )
+        single_label = "↗ 開啟外部檔案" if download.is_photo else "🎬 觀看影片 ↗"
+        numbered_prefix = "↗ 開啟外部檔案" if download.is_photo else "🎬 觀看影片"
+        hosted_rows, overflow_lines = build_link_button_rows(
+            urls=hosted_urls, single_label=single_label, numbered_prefix=numbered_prefix
+        )
+        all_notices = [*notices, *overflow_lines]
+        notice_component = TextDisplay(content="\n".join(all_notices)) if all_notices else None
+
+        header = format_post_header(
+            platform_emoji=LINK_SOURCE_EMOJIS[cls.SOURCE], author=post.author_name
+        )
+        fixed_text = (
+            utf16_length(value=header)
+            + v2_text_length(components=[bottom_bar])
+            + (
+                v2_text_length(components=[notice_component])
+                if notice_component is not None
+                else 0
+            )
+        )
+        caption_limit = max(DISCORD_V2_TEXT_LIMIT - fixed_text - 1, 0)
+        caption = clip_to_utf16_limit(
+            text=post.title, limit=caption_limit, notice=TRUNCATION_NOTICE
         )
 
-    @staticmethod
-    def _build_embed(post: DouyinMetadata, url: str) -> Embed:
-        """Builds the caption card that accompanies the expanded media."""
-        description = clip_to_utf16_limit(
-            text=post.title, limit=DISCORD_EMBED_DESCRIPTION_LIMIT, notice=TRUNCATION_NOTICE
+        components: list[Component] = [build_post_top_block(header=header, body=caption)]
+        components.extend(
+            build_media_galleries(media_urls=[f"attachment://{item.filename}" for item in native])
         )
-        embed = Embed(description=description, url=url, color=_EMBED_COLOR)
-        if post.author_name:
-            embed.set_author(name=post.author_name, url=url)
-        return embed
+        if notice_component is not None:
+            components.append(notice_component)
+        components.append(bottom_bar)
+        components.extend(hosted_rows)
+        return components
 
 
 def setup(bot: commands.Bot) -> None:
