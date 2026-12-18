@@ -55,6 +55,7 @@ for name in list(os.environ):
 
 from discordbot.utils.lru import BoundedLRU  # noqa: E402 -- `.env` must be off first
 from discordbot.utils.ai_ban import reset_ban_notice_cooldown, reset_button_spam_tracker  # noqa: E402 -- `.env` must be off first
+from discordbot.utils.ai_quota import reset_quota_notice_cooldown  # noqa: E402 -- `.env` must be off first
 from discordbot.utils.model_pricing import _LoadedTable  # noqa: E402 -- `.env` must be off first
 from discordbot.services.memory.git_history import memory_git  # noqa: E402 -- `.env` must be off first
 
@@ -261,6 +262,7 @@ def bot_config_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     monkeypatch.delenv(name="DISCORDBOT_LOCAL_CONFIG_DISABLED", raising=False)
     monkeypatch.setattr("discordbot.typings.config.LOCAL_CONFIG_PATH", local_config)
     monkeypatch.setattr("discordbot.typings.config._cached_bot_config", None)
+    monkeypatch.setattr("discordbot.typings.config._cached_bot_config_signature", None)
     return local_config
 
 
@@ -270,6 +272,14 @@ def ban_notice_cooldown_reset() -> Iterator[None]:
     reset_ban_notice_cooldown()
     yield
     reset_ban_notice_cooldown()
+
+
+@pytest.fixture(autouse=True)
+def quota_notice_cooldown_reset() -> Iterator[None]:
+    """Starts and ends each test with an empty public quota-notice cooldown table."""
+    reset_quota_notice_cooldown()
+    yield
+    reset_quota_notice_cooldown()
 
 
 @pytest.fixture(autouse=True)

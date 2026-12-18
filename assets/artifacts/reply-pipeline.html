@@ -628,6 +628,11 @@ footer.end{
             <li><span class="a">是（同頻道 5 分鐘內已提醒過）→</span> <span class="out no">靜音忽略</span>，避免被洗版</li>
           </ul>
         </li>
+        <li><span class="q">發話者的每使用者 AI 消費額度（<code>[global.reply.quota]</code>）已用完嗎？</span>
+          <ul>
+            <li><span class="a">是（熱重載讀取 <code>./data/config.toml</code>，依 <code>anchored</code> 視窗 <code>user_quota_window</code> 或 <code>rolling</code> 視窗彙總 <code>reply_turn</code> 與 <code>research</code> 費用；不計入冷卻累犯階梯）→</span> 以獨立的每 <code>(channel_id, user_id)</code> 5 分鐘防洗版視窗回覆 <code>quota.notice</code>（僅顯示剩餘／重置時間與比例，不暴露美元金額）並寫入 <code>access_denial</code>（<code>restriction="quota"</code>）；重抽按鈕、<code>/deep_research</code> 與記憶寫入指令回覆僅本人可見提示，排程與內嵌深度研究則靜默跳過；QA 回合寫入費用後若達 <code>warning_threshold</code>（預設 80%）會在頁尾附加提醒小字</li>
+          </ul>
+        </li>
         <li><span class="q">這個頻道正在被深度研究佔用嗎？</span>
           <ul><li><span class="a">是 →</span> <span class="out no">跳過</span>，研究討論串在報告落地前是它自己的工作區；報告一落地就解除</li></ul>
         </li>
@@ -1146,7 +1151,7 @@ footer.end{
   <!-- ══════════════════════════════════════════════ 14 -->
   <section id="s14">
     <div class="s-head"><span class="s-num">14</span><h2>總開關與封鎖設定</h2></div>
-    <p class="lede">直連 Google 的功能（音樂、內嵌影片、YouTube 觀看、深度研究）只以是否設定 <code>GEMINI_API_KEY</code> 為閘，不再各自留開關；下列營運開關與拒絕提示模板定義於 <code>src/discordbot/config.toml</code> 的 <code>[global.reply]</code>（冷卻相關設定集中在子表 <code>[global.reply.cooldown]</code>，下表以 <code>cooldown.</code> 前綴標示），所有模型與 QA 候選池則定義於 <code>[global.models]</code>（皆可在 <code>./data/config.toml</code> 覆寫，修改後重啟即生效）。全站封鎖（<code>ban</code>）與 AI 冷卻（<code>cooldown</code>）改由 <code>reply.db</code> 的 <code>user_restriction</code> 資料表管理，透過 <code>uv run manage-ban</code>（支援 <code>--kind ban|cooldown</code>）增刪查詢，不需重啟即生效。</p>
+    <p class="lede">直連 Google 的功能（音樂、內嵌影片、YouTube 觀看、深度研究）只以是否設定 <code>GEMINI_API_KEY</code> 為閘，不再各自留開關；下列營運開關與拒絕提示模板定義於 <code>src/discordbot/config.toml</code> 的 <code>[global.reply]</code>（冷卻與額度設定集中在 <code>[global.reply.cooldown]</code> 與 <code>[global.reply.quota]</code>，下表以 <code>cooldown.</code>／<code>quota.</code> 前綴標示），所有模型與 QA 候選池則定義於 <code>[global.models]</code>。<code>./data/config.toml</code> 支援熱重載（偵測檔案存在與 <code>mtime</code>／大小變更自動重讀，解析或驗證失敗時保留上一份有效設定並記錄警告），每使用者額度設定即改即生效。全站封鎖（<code>ban</code>）與 AI 冷卻（<code>cooldown</code>）改由 <code>reply.db</code> 的 <code>user_restriction</code> 資料表管理，透過 <code>uv run manage-ban</code>（支援 <code>--kind ban|cooldown</code>）增刪查詢，不需重啟即生效。</p>
 
     <div class="tw"><table>
       <thead><tr><th>設定（<code>[global.reply]</code>）</th><th>作用與關閉／啟用後的行為</th><th>需要直連金鑰</th></tr></thead>
@@ -1163,6 +1168,14 @@ footer.end{
         <tr><td class="m">cooldown.durations_seconds</td><td>視窗內第 1 次、第 2 次…模型觸發冷卻的秒數階梯（非空正整數清單，預設 <code>[600, 86400]</code>）</td><td>否</td></tr>
         <tr><td class="m">cooldown.auto_ban_after_ladder</td><td>開啟時（預設）走完階梯後的下一次（第 <code>len(durations_seconds) + 1</code> 次）改為寫入 <code>kind=ban</code>、<code>source=ai</code> 的永久全站封鎖並以 ⛔ 小字附在回覆尾端；關閉時之後的累犯一律停在最後一格</td><td>否</td></tr>
         <tr><td class="m">cooldown.notice</td><td>處於 AI 冷卻（暫時或永久）中的帳號收到的提示模板（支援多行 TOML 字串，自動代入 <code>{reason}</code> 與 <code>{remaining}</code> 並省略空佔位行）。僅阻擋 AI 成本功能，不影響一般斜線指令、遊戲、經濟或連結展開；公開提醒共用每 <code>(channel_id, user_id)</code> 5 分鐘防洗版視窗，回饋與重抽按鈕一律僅本人可見</td><td>否</td></tr>
+        <tr><td class="m">quota.enabled</td><td>是否啟用每使用者 AI 消費額度（預設 <code>false</code>，於 <code>./data/config.toml</code> 啟用；可在 <code>[global.reply.quota.users.&lt;user_id&gt;]</code> 針對個別使用者覆寫全部額度欄位，不硬寫擁有者豁免）</td><td>否</td></tr>
+        <tr><td class="m">quota.window_hours</td><td>額度視窗長度（正浮點數，預設 <code>20.0</code> 小時）</td><td>否</td></tr>
+        <tr><td class="m">quota.window_mode</td><td>視窗模式：<code>anchored</code>（預設，從閒置或過期後的第一次 AI 回合起算，記錄於 <code>user_quota_window</code>）或 <code>rolling</code>（回溯 <code>window_hours</code> 小時內累計）</td><td>否</td></tr>
+        <tr><td class="m">quota.max_cost_usd</td><td>單一視窗內允許的最大 AI 消費上限（正浮點數，預設 <code>10.0</code> 美元，彙總 <code>reply_turn</code> 與 <code>research</code> 費用；不對外顯示美元金額）</td><td>否</td></tr>
+        <tr><td class="m">quota.warning_threshold</td><td>QA 回合結束後觸發頁尾提醒小字的額度比例門檻（<code>[0.0, 1.0]</code>，預設 <code>0.8</code>；<code>0.0</code> 關閉提醒）</td><td>否</td></tr>
+        <tr><td class="m">quota.progress_bar_style</td><td>額度進度條樣式（<code>line</code> 或 <code>blocks</code>，預設 <code>line</code>）</td><td>否</td></tr>
+        <tr><td class="m">quota.usage_footer_note</td><td>額度面板選填單行頁尾備註（預設空字串，可在 <code>./data/config.toml</code> 自訂聯絡提示）</td><td>否</td></tr>
+        <tr><td class="m">quota.notice</td><td>額度用盡時回覆的提示模板（支援 <code>{remaining}</code>、<code>{reset_at}</code>、<code>{used_pct}</code>，永不顯示美元金額）；在封鎖與冷卻之後檢查，絕不計入冷卻累犯階梯或自動封鎖</td><td>否</td></tr>
       </tbody>
     </table></div>
   </section>

@@ -100,6 +100,38 @@ notice = """
 -# 還剩 {remaining}
 """
 
+[global.reply.quota]
+# Per-user AI spend quota across reply turns and deep research; off by default until opted in via ./data/config.toml.
+enabled = false
+# Window length in hours (> 0).
+window_hours = 20.0
+# "anchored" starts the window on the user's first AI turn after inactivity or expiry; "rolling" sums spend over the last window_hours.
+window_mode = "anchored"
+# Maximum AI spend in USD allowed per window (> 0).
+max_cost_usd = 10.0
+# Fraction of max_cost_usd in [0.0, 1.0] at which QA replies append a near-limit footer (0.0 disables the footer).
+warning_threshold = 0.8
+# Progress bar style used by `/usage` ("line" for `━━━━──` or "blocks" for `████░░`).
+progress_bar_style = "line"
+# Optional short footer note shown in `/usage` (e.g., operator contact hint in ./data/config.toml).
+usage_footer_note = ""
+# Notice shown when a user reaches their quota (`{remaining}`, `{reset_at}`, and `{used_pct}` are substituted safely without raw USD amounts).
+notice = """
+你這輪的 AI 額度用完了 休息一下再來
+
+-# 距離重置還剩 {remaining}
+"""
+# Optional per-user quota overrides keyed by Discord user ID (omitted fields inherit above):
+# [global.reply.quota.users.123456789012345678]
+# enabled = true
+# window_hours = 20.0
+# window_mode = "anchored"
+# max_cost_usd = 25.0
+# warning_threshold = 0.8
+# progress_bar_style = "line"
+# usage_footer_note = ""
+# notice = "..."
+
 [global.models]
 # Media, TTS, and deep-research model identifiers (no reasoning effort).
 image = "gemini-nano-banana-3"

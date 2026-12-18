@@ -34,6 +34,7 @@ from discordbot.utils.ai_ban import (
     persist_button_spam_cooldown,
 )
 from discordbot.typings.models import SlowModelSettings
+from discordbot.utils.ai_quota import check_ai_quota_denial
 from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.llm_errors import extract_friendly_error
 from discordbot.utils.reply_users import extract_reply_user_identity
@@ -153,11 +154,16 @@ class ReplyRegenerator(BaseModel):
         await interaction.response.defer(ephemeral=True, with_message=True)
         try:
             denial = await check_ai_access_denial(user_id=interaction.user.id, config=self.config)
+            if denial is None:
+                denial = await check_ai_quota_denial(user_id=interaction.user.id)
             if denial is not None:
+                log_event = {
+                    "ban": "gen_reply regen blocked banned user",
+                    "cooldown": "gen_reply regen blocked cooled-down user",
+                    "quota": "gen_reply regen blocked quota-exceeded user",
+                }[denial.kind]
                 logfire.info(
-                    "gen_reply regen blocked banned user"
-                    if denial.kind == "ban"
-                    else "gen_reply regen blocked cooled-down user",
+                    log_event,
                     restriction=denial.kind,
                     remaining_seconds=denial.remaining_seconds,
                     user_id=interaction.user.id,

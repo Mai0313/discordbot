@@ -339,6 +339,10 @@ class ResponseStreamer(BaseModel):
     _schedule_note: str = PrivateAttr(default="")
     # Active AI cooldown/auto-ban footnote on reply, stripped from returned text like _schedule_note.
     _cooldown_note: str = PrivateAttr(default="")
+    # Active near-limit AI quota warning line rendered after `_usage_footer` so USAGE_FOOTER_RE strips it.
+    _quota_note: str = PrivateAttr(default="")
+    # Final chunk content before `_quota_note`, used to append quota warnings on chunked replies.
+    _last_chunk_content: str = PrivateAttr(default="")
     # Active inline-media failure notice lines, stripped from returned text like _memory_note.
     _hint_line: str = PrivateAttr(default="")
     # True if reply was deleted mid-stream, suppressing inline-media attachment and notices.
@@ -498,6 +502,7 @@ class ResponseStreamer(BaseModel):
             )
             self.reply_messages.append(previous)
         self.last_reply = previous
+        self._last_chunk_content = follow_up_chunks[-1] if follow_up_chunks else parent_content
 
     def _on_reasoning_delta(self, delta: str) -> None:
         """Accumulates one reasoning-summary delta, logging the first one's latency."""
@@ -755,15 +760,17 @@ class ResponseStreamer(BaseModel):
         schedule_note: str | None = None,
         cooldown_note: str | None = None,
         memory_note: str | None = None,
+        quota_note: str | None = None,
         include_added_lines: bool = True,
         include_footer: bool = True,
     ) -> str:
-        """Renders reply text from `_body_text`, hosted links, hint, schedule/cooldown/memory notes, and footer."""
+        """Renders reply text from `_body_text`, hosted links, hint, schedule/cooldown/memory notes, footer, and quota warning."""
         hosted = self._hosted_block if hosted_block is None else hosted_block
         hint = self._hint_line if hint_line is None else hint_line
         schedule = self._schedule_note if schedule_note is None else schedule_note
         cooldown = self._cooldown_note if cooldown_note is None else cooldown_note
         memory = self._memory_note if memory_note is None else memory_note
+        quota = self._quota_note if quota_note is None else quota_note
         text = self._body_text
         if hosted:
             text = f"{text}\n{hosted}"
@@ -778,6 +785,8 @@ class ResponseStreamer(BaseModel):
                 text = f"{text}\n{memory}"
         if include_footer:
             text = f"{text}{self._usage_footer}"
+            if include_added_lines and quota:
+                text = f"{text}\n{quota}"
         return text
 
     def final_answer_text(self) -> str:
@@ -869,6 +878,52 @@ class ResponseStreamer(BaseModel):
             failure="Failed to write the cooldown note onto the reply",
         ):
             self._cooldown_note = line
+
+    async def set_quota_note(self, line: str) -> None:
+        """Appends a near-limit AI quota warning subtext line after `_usage_footer`.
+
+        No-ops when no delivered reply or usage footer exists, when `line` matches the active note,
+        or when appending it would exceed `DISCORD_MESSAGE_LIMIT`.
+
+        Args:
+            line (str): Formatted Discord subtext warning line starting with `-# `.
+        """
+        if (
+            self.last_reply is None
+            or not self._usage_footer
+            or not line
+            or line == self._quota_note
+        ):
+            return
+        if self.last_reply is self.reply:
+            updated = self._render_reply_content(quota_note=line)
+            if len(updated) > DISCORD_MESSAGE_LIMIT:
+                return
+            if await self._edit_reply_text(
+                reply=self.reply,
+                content=updated,
+                failure="Failed to write the quota warning onto the reply",
+            ):
+                self._quota_note = line
+            return
+        updated = f"{self._last_chunk_content}\n{line}"
+        if len(updated) > DISCORD_MESSAGE_LIMIT:
+            return
+        try:
+            await self.last_reply.edit(content=updated, allowed_mentions=AllowedMentions.none())
+        except Exception as exc:
+            # Broad: reply may be deleted; footnote edits never surface failures.
+            report_discord_failure(
+                error=exc,
+                not_found_message="Failed to write the quota warning onto the reply",
+                not_found_level="warn",
+                not_found_exc_info=True,
+                forbidden_message="Failed to write the quota warning onto the reply",
+                other_message="Failed to write the quota warning onto the reply",
+                message_id=self.message.id,
+            )
+            return
+        self._quota_note = line
 
     async def _edit_reply_text(self, reply: Message, content: str, failure: str) -> bool:
         """Edits `reply` to `content` best-effort, updating `stored_content` if it lands."""
@@ -976,6 +1031,8 @@ class ResponseStreamer(BaseModel):
         self._memory_note = ""
         self._schedule_note = ""
         self._cooldown_note = ""
+        self._quota_note = ""
+        self._last_chunk_content = ""
         self._hint_line = ""
         self._answer_seconds = 0.0
 

@@ -26,7 +26,8 @@ from nextcord.utils import time_snowflake
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.utils.ai_ban import check_ai_access_denial
+from discordbot.utils.ai_ban import AIAccessDenial, record_access_denial, check_ai_access_denial
+from discordbot.utils.ai_quota import check_ai_quota_denial
 from discordbot.utils.timezone import as_taipei, database_now
 from discordbot.utils.asyncio_locks import LoopLocalRegistry, spawn_tracked
 from discordbot.utils.discord_errors import report_discord_failure
@@ -359,6 +360,53 @@ class TaskScheduler(BaseModel):
             )
             return None
 
+    async def _handle_due_task_denial(
+        self, task: ScheduledTask, denial: AIAccessDenial, now: datetime
+    ) -> None:
+        """Stops or advances a denied scheduled task and records quota denials in `reply.db`."""
+        if denial.kind == "ban" or isinstance(task.spec, OnceSchedule):
+            await stop_schedule_by_system(
+                task_id=task.id, status="stopped", updated_at=now, engine=self.engine
+            )
+            logfire.info(
+                "gen_reply scheduled task stopped due to active AI restriction",
+                task_id=task.id,
+                user_id=task.user_id,
+                restriction=denial.kind,
+            )
+        else:
+            next_future = compute_next_run(spec=task.spec, after=now)
+            next_status: ScheduleStatus = "active" if next_future is not None else "completed"
+            await update_schedule_after_fire(
+                task_id=task.id,
+                status=next_status,
+                next_run_at=next_future,
+                last_run_at=None,
+                run_count=task.run_count,
+                updated_at=now,
+                engine=self.engine,
+            )
+            logfire.info(
+                "gen_reply recurring scheduled task skipped due to active AI restriction",
+                task_id=task.id,
+                user_id=task.user_id,
+                restriction=denial.kind,
+                next_run_at=(
+                    next_future.isoformat(timespec="seconds") if next_future is not None else None
+                ),
+            )
+        if denial.kind == "quota":
+            await record_access_denial(
+                restriction=denial.kind,
+                surface="scheduled",
+                user_id=task.user_id,
+                guild_id=task.guild_id,
+                channel_id=task.channel_id,
+                content=task.prompt,
+                notice_sent="suppressed",
+                remaining_seconds=denial.remaining_seconds,
+            )
+
     async def _process_due_task(self, task: ScheduledTask, now: datetime) -> None:
         """Applies staleness, research-thread, ban, permission, and claim checks before firing."""
         due_at = task.next_run_at or now
@@ -386,39 +434,10 @@ class TaskScheduler(BaseModel):
             return
 
         denial = await check_ai_access_denial(user_id=task.user_id, config=self.config)
+        if denial is None:
+            denial = await check_ai_quota_denial(user_id=task.user_id, now=now)
         if denial is not None:
-            if denial.kind == "ban" or isinstance(task.spec, OnceSchedule):
-                await stop_schedule_by_system(
-                    task_id=task.id, status="stopped", updated_at=now, engine=self.engine
-                )
-                logfire.info(
-                    "gen_reply scheduled task stopped due to active AI restriction",
-                    task_id=task.id,
-                    user_id=task.user_id,
-                    restriction=denial.kind,
-                )
-            else:
-                next_future = compute_next_run(spec=task.spec, after=now)
-                next_status: ScheduleStatus = "active" if next_future is not None else "completed"
-                await update_schedule_after_fire(
-                    task_id=task.id,
-                    status=next_status,
-                    next_run_at=next_future,
-                    last_run_at=None,
-                    run_count=task.run_count,
-                    updated_at=now,
-                    engine=self.engine,
-                )
-                logfire.info(
-                    "gen_reply recurring scheduled task skipped due to active cooldown",
-                    task_id=task.id,
-                    user_id=task.user_id,
-                    next_run_at=(
-                        next_future.isoformat(timespec="seconds")
-                        if next_future is not None
-                        else None
-                    ),
-                )
+            await self._handle_due_task_denial(task=task, denial=denial, now=now)
             return
 
         resolved = await self._resolve_target(task=task, now=now)

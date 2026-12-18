@@ -1,7 +1,9 @@
 """Tests for TOML bot configuration loading, deep-merging, strict validation, and LLMConfig wiring."""
 
+import os
 from typing import get_args
 from pathlib import Path
+import tomllib
 
 import pytest
 from pydantic import ValidationError
@@ -10,11 +12,14 @@ from logfire._internal.constants import LEVEL_NUMBERS
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.config import (
     DEFAULT_CONFIG_PATH,
+    DEFAULT_QUOTA_NOTICE,
     BotConfig,
+    QuotaConfig,
     LoggingConfig,
     CooldownConfig,
     SlowModelsConfig,
     SlowUserOverrideConfig,
+    QuotaUserOverrideConfig,
     load_bot_config,
     clear_bot_config_cache,
 )
@@ -593,3 +598,203 @@ def test_slow_user_overrides_deep_merge_partial_inheritance_and_python_key_valid
     for bad_users in ({0: {}}, {-7: {}}, {True: {}}, {False: {}}, {1.5: {}}, {123: {}, "123": {}}):
         with pytest.raises(ValidationError):
             SlowModelsConfig.model_validate(obj={"users": bad_users})
+
+
+def test_quota_config_defaults_all_field_per_user_overrides_and_validation(tmp_path: Path) -> None:
+    """`[global.reply.quota]` exposes defaults, full per-user overrides, and strict validation."""
+    default_quota = load_bot_config().global_config.reply.quota
+    assert default_quota.enabled is False
+    assert default_quota.window_hours == 20.0
+    assert default_quota.window_mode == "anchored"
+    assert default_quota.max_cost_usd == 10.0
+    assert default_quota.warning_threshold == 0.8
+    assert default_quota.progress_bar_style == "line"
+    assert default_quota.usage_footer_note == ""
+    assert default_quota.notice == DEFAULT_QUOTA_NOTICE
+    assert default_quota.users == {}
+
+    inherited = default_quota.for_user(user_id=999)
+    assert inherited.enabled is False
+    assert inherited.window_hours == 20.0
+    assert inherited.window_mode == "anchored"
+    assert inherited.max_cost_usd == 10.0
+    assert inherited.warning_threshold == 0.8
+    assert inherited.progress_bar_style == "line"
+    assert inherited.usage_footer_note == ""
+    assert inherited.notice == DEFAULT_QUOTA_NOTICE
+
+    override = tmp_path / "quota_overrides.toml"
+    override.write_text(
+        data=(
+            "[global.reply.quota]\n"
+            "enabled = true\n"
+            "window_hours = 12.5\n"
+            'window_mode = "rolling"\n'
+            "max_cost_usd = 5.0\n"
+            "warning_threshold = 0.75\n"
+            'progress_bar_style = "blocks"\n'
+            'usage_footer_note = "  Contact admin for more  "\n'
+            'notice = """\n'
+            "Global quota hit {remaining}\n"
+            '"""\n\n'
+            "[global.reply.quota.users.1010833712956592200]\n"
+            "enabled = false\n"
+            "window_hours = 48.0\n"
+            'window_mode = "anchored"\n'
+            "max_cost_usd = 100.0\n"
+            "warning_threshold = 0.0\n"
+            'progress_bar_style = "line"\n'
+            'usage_footer_note = ""\n'
+            'notice = "Owner custom {reset_at} ({used_pct})"\n\n'
+            '[global.reply.quota.users."222222222222222222"]\n'
+            "max_cost_usd = 25.0\n"
+        ),
+        encoding="utf-8",
+    )
+
+    quota = load_bot_config(local_path=override).global_config.reply.quota
+    assert quota.usage_footer_note == "Contact admin for more"
+    assert quota.notice == "Global quota hit {remaining}"
+
+    full_policy = quota.for_user(user_id=1010833712956592200)
+    assert full_policy.enabled is False
+    assert full_policy.window_hours == 48.0
+    assert full_policy.window_mode == "anchored"
+    assert full_policy.max_cost_usd == 100.0
+    assert full_policy.warning_threshold == 0.0
+    assert full_policy.progress_bar_style == "line"
+    assert full_policy.usage_footer_note == ""
+    assert full_policy.notice == "Owner custom {reset_at} ({used_pct})"
+
+    partial_policy = quota.for_user(user_id=222222222222222222)
+    assert partial_policy.enabled is True
+    assert partial_policy.window_hours == 12.5
+    assert partial_policy.window_mode == "rolling"
+    assert partial_policy.max_cost_usd == 25.0
+    assert partial_policy.warning_threshold == 0.75
+    assert partial_policy.progress_bar_style == "blocks"
+    assert partial_policy.usage_footer_note == "Contact admin for more"
+    assert partial_policy.notice == "Global quota hit {remaining}"
+
+    for bad_kwargs in (
+        {"enabled": "yes"},
+        {"enabled": 1},
+        {"window_hours": 0},
+        {"window_hours": -2.0},
+        {"window_hours": True},
+        {"window_hours": float("nan")},
+        {"window_hours": float("inf")},
+        {"window_mode": "sliding"},
+        {"max_cost_usd": 0.0},
+        {"max_cost_usd": -1.0},
+        {"max_cost_usd": False},
+        {"max_cost_usd": float("inf")},
+        {"warning_threshold": -0.1},
+        {"warning_threshold": 1.01},
+        {"warning_threshold": True},
+        {"warning_threshold": float("nan")},
+        {"progress_bar_style": "dots"},
+        {"usage_footer_note": "line1\nline2"},
+        {"notice": "   \n  "},
+        {"unknown_key": 1},
+        {"users": {0: {}}},
+        {"users": {-1: {}}},
+        {"users": {True: {}}},
+        {"users": {"0123": {}}},
+        {"users": {123: {}, "123": {}}},
+    ):
+        with pytest.raises(ValidationError):
+            QuotaConfig.model_validate(obj=bad_kwargs)
+
+    for bad_user_override in (
+        {"enabled": 1},
+        {"window_hours": 0.0},
+        {"window_hours": True},
+        {"window_mode": "fixed"},
+        {"max_cost_usd": -5.0},
+        {"warning_threshold": 1.5},
+        {"warning_threshold": False},
+        {"progress_bar_style": "bar"},
+        {"usage_footer_note": "a\nb"},
+        {"notice": "  "},
+        {"extra_key": True},
+    ):
+        with pytest.raises(ValidationError):
+            QuotaUserOverrideConfig.model_validate(obj=bad_user_override)
+
+
+def test_load_bot_config_hot_reloads_and_preserves_last_good_config_on_error(
+    bot_config_isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`load_bot_config()` hot-reloads on disk edits and keeps last good config on malformed edits."""
+    first = load_bot_config()
+    assert first.global_config.reply.quota.enabled is False
+
+    # Creating `./data/config.toml` triggers a hot-reload without clearing the cache.
+    bot_config_isolated.write_text(
+        data="[global.reply.quota]\nenabled = true\nmax_cost_usd = 12.5\n", encoding="utf-8"
+    )
+    second = load_bot_config()
+    assert second.global_config.reply.quota.enabled is True
+    assert second.global_config.reply.quota.max_cost_usd == 12.5
+    # Unchanged file returns the exact cached instance.
+    assert load_bot_config() is second
+
+    # Updating the file with a bumped mtime/content hot-reloads new values.
+    bot_config_isolated.write_text(
+        data="[global.reply.quota]\nenabled = true\nmax_cost_usd = 25.0\n", encoding="utf-8"
+    )
+    st = bot_config_isolated.stat()
+    os.utime(path=bot_config_isolated, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    third = load_bot_config()
+    assert third.global_config.reply.quota.max_cost_usd == 25.0
+
+    # Malformed TOML while a valid config is cached warns and keeps serving `third`.
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "discordbot.typings.config.logfire.warn",
+        lambda message, **_kwargs: warnings.append(message),
+    )
+    bot_config_isolated.write_text(data="[global.reply.quota\nbroken =", encoding="utf-8")
+    st = bot_config_isolated.stat()
+    os.utime(path=bot_config_isolated, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+    after_bad_toml = load_bot_config()
+    assert after_bad_toml is third
+    assert len(warnings) == 1
+    # Re-reading the same broken file does not spam warnings until the file changes again.
+    assert load_bot_config() is third
+    assert len(warnings) == 1
+
+    # Validation errors on hot-reload also keep serving the last good config.
+    bot_config_isolated.write_text(
+        data="[global.reply.quota]\nmax_cost_usd = -5.0\n", encoding="utf-8"
+    )
+    st = bot_config_isolated.stat()
+    os.utime(path=bot_config_isolated, ns=(st.st_atime_ns, st.st_mtime_ns + 3_000_000))
+    assert load_bot_config() is third
+    assert len(warnings) == 2
+
+    # Fixing the file recovers and hot-reloads the new valid config.
+    bot_config_isolated.write_text(
+        data="[global.reply.quota]\nenabled = true\nmax_cost_usd = 30.0\n", encoding="utf-8"
+    )
+    st = bot_config_isolated.stat()
+    os.utime(path=bot_config_isolated, ns=(st.st_atime_ns, st.st_mtime_ns + 4_000_000))
+    recovered = load_bot_config()
+    assert recovered.global_config.reply.quota.max_cost_usd == 30.0
+
+    # Removing the local override file reverts to packaged defaults.
+    bot_config_isolated.unlink()
+    reverted = load_bot_config()
+    assert reverted.global_config.reply.quota.enabled is False
+
+    # Initial load (cache cleared) still raises on malformed TOML instead of swallowing startup errors.
+    bot_config_isolated.write_text(data="[global.reply.quota\nbroken =", encoding="utf-8")
+    clear_bot_config_cache()
+    with pytest.raises(tomllib.TOMLDecodeError):
+        load_bot_config()
+
+    # Setting `DISCORDBOT_LOCAL_CONFIG_DISABLED=1` ignores the local file completely.
+    monkeypatch.setenv(name="DISCORDBOT_LOCAL_CONFIG_DISABLED", value="1")
+    disabled_local = load_bot_config()
+    assert disabled_local.global_config.reply.quota.enabled is False

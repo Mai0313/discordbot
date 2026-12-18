@@ -33,6 +33,7 @@ from discordbot.utils.ai_ban import (
     format_remaining_cooldown,
     resolve_ai_cooldown_seconds,
 )
+from discordbot.typings.config import load_bot_config
 from discordbot.typings.memory import MemoryWriteSummary
 from discordbot.typings.models import (
     ModelSettings,
@@ -40,6 +41,7 @@ from discordbot.typings.models import (
     SlowModelSettings,
     clamp_slow_effort,
 )
+from discordbot.utils.ai_quota import get_user_quota_status, format_quota_warning_footer
 from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.llm_transcript import (
@@ -1208,8 +1210,7 @@ class AnswerTurn(BaseModel):
                 yt_url=yt_url if use_interactions else None,
                 selected_tools=resolved_tools,
             )
-        await self._sync_extra_reply_chunk_ids(streamer=streamer)
-        await self._sync_inline_media_cost(streamer=streamer)
+        await self._sync_post_stream_reply(streamer=streamer)
         if schedules_offered:
             await self._apply_schedule_markers(streamer=streamer)
         if cooldown_offered:
@@ -1231,6 +1232,34 @@ class AnswerTurn(BaseModel):
                 context=context, full_reply=full_reply, streamer=streamer
             )
         return streamer.last_reply.id if streamer.last_reply is not None else None
+
+    async def _sync_post_stream_reply(self, streamer: ResponseStreamer) -> None:
+        """Persists extra chunk IDs and inline-media cost, then applies any quota warning footer."""
+        await self._sync_extra_reply_chunk_ids(streamer=streamer)
+        await self._sync_inline_media_cost(streamer=streamer)
+        await self._apply_quota_warning_footer(streamer=streamer)
+
+    async def _apply_quota_warning_footer(self, streamer: ResponseStreamer) -> None:
+        """Appends a near-limit AI quota warning line after QA and inline-media cost is saved."""
+        user_id = self.message.author.id
+        policy = load_bot_config().global_config.reply.quota.for_user(user_id=user_id)
+        if not policy.enabled or policy.warning_threshold <= 0.0:
+            return
+        try:
+            status = await get_user_quota_status(user_id=user_id)
+        except Exception as exc:
+            # Broad on purpose: best-effort quota warning must never fail a delivered reply.
+            logfire.warn(
+                "Failed to compute post-turn AI quota warning footer",
+                message_id=self.message.id,
+                user_id=user_id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            return
+        warning_line = format_quota_warning_footer(status=status)
+        if warning_line is not None:
+            await streamer.set_quota_note(line=warning_line)
 
     async def _apply_schedule_markers(self, streamer: ResponseStreamer) -> None:
         """Persists inline schedule markers after QA finalization and writes the `⏰` status footer."""

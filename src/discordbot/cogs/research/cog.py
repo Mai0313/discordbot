@@ -41,6 +41,10 @@ from discordbot.cogs.research import database as db
 from discordbot.typings.colors import DISCORD_RED
 from discordbot.typings.emojis import RESEARCH_EMOJI
 from discordbot.typings.models import RuntimeModelCatalog
+from discordbot.utils.ai_quota import (
+    ensure_anchored_window_started,
+    reject_quota_exceeded_slash_interaction,
+)
 from discordbot.utils.timezone import database_now
 from discordbot.utils.reactions import update_reaction
 from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
@@ -263,6 +267,13 @@ class ResearchCogs(commands.Cog):
             content=topic,
         ):
             return
+        if await reject_quota_exceeded_slash_interaction(
+            interaction=interaction,
+            log_event="deep_research blocked quota-exceeded user",
+            surface="deep_research",
+            content=topic,
+        ):
+            return
         if not self.config.gemini_key_configured:
             await interaction.response.send_message(content="深度研究目前停用中", ephemeral=True)
             return
@@ -386,6 +397,8 @@ class ResearchCogs(commands.Cog):
                 return ("forbidden" if isinstance(exc, Forbidden) else "error"), None
             agent = self.runtime_models.antigravity_model.name
             owner_identity = extract_reply_user_identity(user=owner) if owner is not None else None
+            # Anchor before inserting the session so `research.created_at >= window_started_at`.
+            await ensure_anchored_window_started(user_id=owner_id)
             try:
                 await db.insert_session(
                     thread_id=thread.id,

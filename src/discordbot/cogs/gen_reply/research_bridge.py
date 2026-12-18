@@ -8,6 +8,9 @@ import logfire
 from nextcord import Message
 from nextcord.ext import commands
 
+from discordbot.utils.ai_ban import record_access_denial
+from discordbot.utils.ai_quota import check_ai_quota_denial
+from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.research_access import research_access_denial
 
 
@@ -53,6 +56,35 @@ async def maybe_launch_research(
     """
     launcher = getattr(_research_cog(bot=bot), "launch", None)
     if launcher is None:
+        return
+    denial = await check_ai_quota_denial(user_id=message.author.id)
+    if denial is not None:
+        logfire.info(
+            "inline deep research skipped due to exceeded AI quota",
+            restriction=denial.kind,
+            remaining_seconds=denial.remaining_seconds,
+            user_id=message.author.id,
+            user_name=message.author.name,
+            message_id=message.id,
+            channel_id=message.channel.id,
+            guild_id=message.guild.id if message.guild else None,
+        )
+        author_identity = extract_reply_user_identity(user=message.author)
+        await record_access_denial(
+            restriction=denial.kind,
+            surface="deep_research",
+            user_id=message.author.id,
+            user_name=message.author.name,
+            user_display_name=message.author.display_name,
+            user_global_name=author_identity.global_name,
+            user_avatar_url=author_identity.avatar_url,
+            guild_id=message.guild.id if message.guild else None,
+            channel_id=message.channel.id,
+            source_message_id=message.id,
+            content=brief,
+            notice_sent="suppressed",
+            remaining_seconds=denial.remaining_seconds,
+        )
         return
     # Broad: best-effort launch must never break a delivered reply; ResearchCogs.launch handles
     # expected outcomes internally.

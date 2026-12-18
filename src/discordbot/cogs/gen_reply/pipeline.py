@@ -21,6 +21,7 @@ from discordbot.typings.models import (
     RecallRouteClassification,
     clamp_slow_effort,
 )
+from discordbot.utils.ai_quota import ensure_anchored_window_started
 from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.usage_log import UsageRecorder
 from discordbot.typings.timeouts import LINK_CONTEXT_GRACE_SECONDS
@@ -412,6 +413,7 @@ class ReplyPipeline(BaseModel):
         try:
             with logfire.span("gen_reply pipeline", message_id=message.id) as pipeline_span:
                 pipeline_started = time.monotonic()
+                await ensure_anchored_window_started(user_id=message.author.id)
                 self.reactions.advance(emoji=ROUTING_EMOJI)
                 # Upload attachments and build context speculatively in parallel with routing.
                 parts_task = asyncio.create_task(coro=context_builder.render_parts())
