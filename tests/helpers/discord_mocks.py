@@ -59,6 +59,7 @@ class OriginalEditPayload(TypedDict, total=False):
     embed: Embed
     embeds: list[Embed]
     view: View | None
+    components: list[Component] | None
     file: File
     files: list[File]
     allowed_mentions: AllowedMentions

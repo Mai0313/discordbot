@@ -14,11 +14,28 @@ from functools import cached_property
 from openai import AsyncOpenAI, OpenAIError
 import logfire
 import nextcord
-from nextcord import Embed, Locale, Message, Forbidden, Interaction, HTTPException
+from nextcord import (
+    Locale,
+    Message,
+    Forbidden,
+    ButtonStyle,
+    Interaction,
+    MessageFlags,
+    HTTPException,
+)
 from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from nextcord.abc import Messageable
 from nextcord.ext import commands
 from nextcord.utils import utcnow
+from nextcord.components import Button as ComponentButton
+from nextcord.components import (
+    Section,
+    Component,
+    Container,
+    Separator,
+    TextDisplay,
+    SeparatorSpacingSize,
+)
 from openai.types.responses.response_input_param import EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
@@ -34,19 +51,20 @@ from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
 from discordbot.typings.timeouts import INTERACTION_DELIVERY_MARGIN_SECONDS
 from discordbot.utils.llm_errors import extract_friendly_error
 from discordbot.cogs.memory.views import (
-    MEMORY_EMBED_COLOR,
+    MEMORY_ACCENT_COLOR,
     MEMORY_PAGE_MAX_CHARS,
+    V2_MESSAGE_TEXT_LIMIT,
     MemoryPagesView,
     MemoryClearConfirmView,
     compartment_label,
-    paginate_on_lines,
-    build_memory_embed,
+    paginate_sections,
     memory_footer_text,
-    build_clear_confirm_embed,
+    build_memory_page_container,
+    build_memory_notice_container,
 )
 from discordbot.utils.asyncio_locks import LoopLocalRegistry, spawn_tracked
 from discordbot.utils.sqlite_config import ensure_database_upgraded
-from discordbot.utils.discord_embeds import DISCORD_EMBED_DESCRIPTION_LIMIT, clip_to_utf16_limit
+from discordbot.utils.discord_embeds import clip_to_utf16_limit
 from discordbot.utils.llm_transcript import render_author_identity, render_server_identity
 from discordbot.services.memory.store import (
     DM_COMPARTMENT,
@@ -84,6 +102,9 @@ from discordbot.services.memory.consolidation import consolidate_if_needed
 _SERVER_MEMORY_TITLE = "🧠 我對這個伺服器的記憶"
 _REGEN_TITLE = "🔄 記憶重建"
 _CATCHUP_TITLE = "📚 跟上進度"
+_CATCHUP_DONE_TITLE = "📚 已跟上頻道進度"
+_CATCHUP_RESULT_TITLES = (_CATCHUP_TITLE, _CATCHUP_DONE_TITLE)
+_CATCHUP_CHECKPOINT_BUTTON_LABEL = "↗ 檢查點訊息"
 
 # Colors marking completed catchup checkpoints; red (error) and blue (running) do not count.
 _CATCHUP_CHECKPOINT_COLORS = (DISCORD_GREEN, DISCORD_YELLOW)
@@ -250,10 +271,12 @@ class MemoryCogs(commands.Cog):
                 if interaction.guild_id is not None
                 else "這個指令只能在伺服器裡使用。"
             )
-            embed = Embed(
-                title=_SERVER_MEMORY_TITLE, description=description, color=DISCORD_YELLOW
+            container = build_memory_notice_container(
+                title=_SERVER_MEMORY_TITLE, description=description, accent_color=DISCORD_YELLOW
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.response.send_message(
+                components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
+            )
             return
         scope = server_scope(server_id=interaction.guild.id)
         await self._show_memory(
@@ -286,7 +309,7 @@ class MemoryCogs(commands.Cog):
         if sections:
             await self._send_memory_pages(
                 interaction=interaction,
-                text="\n\n".join(sections),
+                sections=sections,
                 footer_text=memory_footer_text(pending_count=pending_count),
                 title=title,
             )
@@ -295,8 +318,12 @@ class MemoryCogs(commands.Cog):
         description = (
             pending_template.format(count=pending_count) if pending_count else empty_description
         )
-        embed = Embed(title=title, description=description, color=MEMORY_EMBED_COLOR)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        container = build_memory_notice_container(
+            title=title, description=description, accent_color=MEMORY_ACCENT_COLOR
+        )
+        await interaction.response.send_message(
+            components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
+        )
 
     def _memory_sections(self, scope: str, dm_tone_text: str = "") -> list[str]:
         """Returns display sections for `scope` (bare for server, labelled per compartment)."""
@@ -328,22 +355,30 @@ class MemoryCogs(commands.Cog):
         return sections
 
     async def _send_memory_pages(
-        self, interaction: Interaction[commands.Bot], text: str, footer_text: str, title: str
+        self,
+        interaction: Interaction[commands.Bot],
+        sections: list[str],
+        footer_text: str,
+        title: str,
     ) -> None:
-        """Sends paginated memory pages, attaching the pager only when needed."""
-        pages = paginate_on_lines(text=text, limit=MEMORY_PAGE_MAX_CHARS)
-        embed = build_memory_embed(
-            page_text=pages[0],
-            page_index=0,
-            page_count=len(pages),
-            footer_text=footer_text,
-            title=title,
-        )
+        """Sends paginated V2 memory cards, attaching the pager view only when needed."""
+        pages = paginate_sections(sections=sections, limit=MEMORY_PAGE_MAX_CHARS)
         if len(pages) == 1:
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            container = build_memory_page_container(
+                page_blocks=pages[0],
+                page_index=0,
+                page_count=1,
+                footer_text=footer_text,
+                title=title,
+            )
+            await interaction.response.send_message(
+                components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
+            )
             return
         view = MemoryPagesView(pages=pages, footer_text=footer_text, title=title)
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await interaction.response.send_message(
+            view=view, flags=MessageFlags(is_components_v2=True), ephemeral=True
+        )
         view.bind_origin(interaction=interaction)
 
     @memory_server.subcommand(
@@ -358,9 +393,9 @@ class MemoryCogs(commands.Cog):
     async def memory_server_catchup(self, interaction: Interaction[commands.Bot]) -> None:
         """Reads the channel since the last catchup and folds it into the server's memory.
 
-        Every refusal is ephemeral. A run posts a public start message and replaces it with a
-        public result whose title links to the newest message read, marking where the next catchup
-        in that channel stops reading.
+        Every refusal is ephemeral. A run posts a public start card and replaces it with a
+        public result card whose checkpoint link points to the newest message read, marking where
+        the next catchup in that channel stops reading.
 
         Args:
             interaction (Interaction[commands.Bot]): Discord command interaction.
@@ -412,13 +447,15 @@ class MemoryCogs(commands.Cog):
         except OpenAIError as exc:
             # OpenAI SDK raises if no API key is configured.
             logfire.info("memory catchup needs the proxy key; none is configured", scope=scope)
-            embed = Embed(
+            container = build_memory_notice_container(
                 title=_CATCHUP_TITLE,
                 description=f"```\n{extract_friendly_error(exc=exc)}\n```",
-                color=DISCORD_RED,
+                accent_color=DISCORD_RED,
+                footer_text=type(exc).__name__,
             )
-            embed.set_footer(text=type(exc).__name__)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.response.send_message(
+                components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
+            )
             return
         # Claim before the first await to prevent concurrent races; released on any early exit.
         start_catchup_cooldown(scope=scope)
@@ -448,12 +485,14 @@ class MemoryCogs(commands.Cog):
             if history.since_checkpoint
             else f"讀了這個頻道最近的 {count} 則對話"
         )
-        start = Embed(
+        start = build_memory_notice_container(
             title=_CATCHUP_TITLE,
             description=f"{intro}，正在查看近期對話計入小本本⋯",
-            color=MEMORY_EMBED_COLOR,
+            accent_color=MEMORY_ACCENT_COLOR,
         )
-        await interaction.response.send_message(embed=start)
+        await interaction.response.send_message(
+            components=[start], flags=MessageFlags(is_components_v2=True)
+        )
         if interaction.user is not None:
             await ensure_anchored_window_started(user_id=interaction.user.id)
         if interaction.guild_id is not None:
@@ -463,6 +502,7 @@ class MemoryCogs(commands.Cog):
                     interaction=interaction,
                     messages=history.messages,
                     intro=intro,
+                    since_checkpoint=history.since_checkpoint,
                     read_until=history.read_until,
                     writer=writer,
                 )
@@ -473,11 +513,12 @@ class MemoryCogs(commands.Cog):
             )
         return True
 
-    async def _run_catchup(
+    async def _run_catchup(  # noqa: PLR0913 -- catchup history metadata plus writer handle
         self,
         interaction: Interaction[commands.Bot],
         messages: list[Message],
         intro: str,
+        since_checkpoint: bool,
         read_until: str,
         writer: MemoryWriterAI,
     ) -> None:
@@ -523,6 +564,8 @@ class MemoryCogs(commands.Cog):
             interaction=interaction,
             result=_catchup_result(
                 intro=intro,
+                message_count=len(messages),
+                since_checkpoint=since_checkpoint,
                 observations=observations,
                 invoker=user.display_name,
                 read_until=read_until,
@@ -537,8 +580,12 @@ class MemoryCogs(commands.Cog):
 
     async def _refuse_catchup(self, interaction: Interaction[commands.Bot], text: str) -> None:
         """Tells only the caller why no catchup runs."""
-        embed = Embed(title=_CATCHUP_TITLE, description=text, color=DISCORD_YELLOW)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        container = build_memory_notice_container(
+            title=_CATCHUP_TITLE, description=text, accent_color=DISCORD_YELLOW
+        )
+        await interaction.response.send_message(
+            components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
+        )
 
     @memory.subcommand(
         name="regenerate",
@@ -572,21 +619,25 @@ class MemoryCogs(commands.Cog):
             return
         scope = user_scope(user_id=interaction.user.id)
         if regeneration_on_cooldown(scope=scope):
-            embed = Embed(
+            container = build_memory_notice_container(
                 title=_REGEN_TITLE,
                 description="記憶重建剛執行過，請稍後再試。",
-                color=DISCORD_YELLOW,
+                accent_color=DISCORD_YELLOW,
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.response.send_message(
+                components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
+            )
             return
         if not regeneration_has_evidence(scope=scope):
             # Fail fast when no evidence exists rather than scheduling a silent no-op.
-            embed = Embed(
+            container = build_memory_notice_container(
                 title=_REGEN_TITLE,
                 description="目前還沒有足夠的觀察記錄可以重建記憶，多跟我聊聊吧。",
-                color=DISCORD_YELLOW,
+                accent_color=DISCORD_YELLOW,
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.response.send_message(
+                components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
+            )
             return
         try:
             writer = self.memory_writer
@@ -595,13 +646,15 @@ class MemoryCogs(commands.Cog):
             logfire.info(
                 "memory regeneration needs the proxy key; none is configured", scope=scope
             )
-            embed = Embed(
+            container = build_memory_notice_container(
                 title=_REGEN_TITLE,
                 description=f"```\n{extract_friendly_error(exc=exc)}\n```",
-                color=DISCORD_RED,
+                accent_color=DISCORD_RED,
+                footer_text=type(exc).__name__,
             )
-            embed.set_footer(text=type(exc).__name__)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.response.send_message(
+                components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
+            )
             return
         # Dispatch in the background because rebuilds exceed Discord's interaction ack window.
         scheduled = schedule_memory_regeneration(
@@ -620,8 +673,12 @@ class MemoryCogs(commands.Cog):
         else:
             description = "記憶正在重建中，完成後可以用 `/memory show` 查看。"
             color = DISCORD_YELLOW
-        embed = Embed(title=_REGEN_TITLE, description=description, color=color)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        container = build_memory_notice_container(
+            title=_REGEN_TITLE, description=description, accent_color=color
+        )
+        await interaction.response.send_message(
+            components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
+        )
 
     @memory.subcommand(
         name="clear",
@@ -643,7 +700,7 @@ class MemoryCogs(commands.Cog):
         # Wipe is irreversible and covers undisplayed tiers; delegate execution to the view.
         view = MemoryClearConfirmView(scope=user_scope(user_id=interaction.user.id))
         await interaction.response.send_message(
-            embed=build_clear_confirm_embed(), view=view, ephemeral=True
+            view=view, flags=MessageFlags(is_components_v2=True), ephemeral=True
         )
         view.bind_origin(interaction=interaction)
 
@@ -727,10 +784,52 @@ async def _read_since_checkpoint(
     )
 
 
+def _extract_checkpoint_id(url: str | None, fallback_id: int) -> int:
+    """Returns the trailing decimal message id in `url`, falling back to `fallback_id`."""
+    tail = (url or "").rsplit("/", 1)[-1]
+    return int(tail) if tail.isdecimal() else fallback_id
+
+
+def _has_catchup_heading(content: str) -> bool:
+    """Returns whether `content` opens with a catchup result heading."""
+    first_line = content.splitlines()[0].strip() if content else ""
+    return any(first_line == f"### {title}" for title in _CATCHUP_RESULT_TITLES)
+
+
+def _v2_catchup_boundary(component: Component, message_id: int) -> int | None:
+    """Returns the checkpoint message id from a V2 catchup result `Container`, or None."""
+    if not isinstance(component, Container):
+        return None
+    if component.accent_color not in _CATCHUP_CHECKPOINT_COLORS:
+        return None
+    has_heading = False
+    checkpoint_url: str | None = None
+    for child in component.components:
+        if isinstance(child, Section):
+            for text_child in child.components:
+                if isinstance(text_child, TextDisplay) and _has_catchup_heading(
+                    content=text_child.content
+                ):
+                    has_heading = True
+            accessory = child.accessory
+            if (
+                isinstance(accessory, ComponentButton)
+                and accessory.style is ButtonStyle.link
+                and accessory.url
+            ):
+                checkpoint_url = accessory.url
+        elif isinstance(child, TextDisplay) and _has_catchup_heading(content=child.content):
+            has_heading = True
+    if not has_heading:
+        return None
+    return _extract_checkpoint_id(url=checkpoint_url, fallback_id=message_id)
+
+
 def _catchup_boundary(message: Message, bot: commands.Bot) -> int | None:
-    """Returns the checkpoint message id from a finished catchup result embed, or None."""
+    """Returns the checkpoint message id from a finished catchup embed or V2 card, or None."""
     if bot.user is None or message.author.id != bot.user.id:
         return None
+    # Live channel history still holds pre-V2 catchup embeds; keep reading both formats.
     for embed in message.embeds:
         if (
             embed.title != _CATCHUP_TITLE
@@ -738,8 +837,11 @@ def _catchup_boundary(message: Message, bot: commands.Bot) -> int | None:
             or embed.colour.value not in _CATCHUP_CHECKPOINT_COLORS
         ):
             continue
-        tail = (embed.url or "").rsplit("/", 1)[-1]
-        return int(tail) if tail.isdecimal() else message.id
+        return _extract_checkpoint_id(url=embed.url, fallback_id=message.id)
+    for component in getattr(message, "components", ()):
+        boundary = _v2_catchup_boundary(component=component, message_id=message.id)
+        if boundary is not None:
+            return boundary
     return None
 
 
@@ -753,44 +855,74 @@ def _catchup_input(message: Message) -> EasyInputMessageParam:
     return EasyInputMessageParam(role="user", content=f"{identity}: {message.content.strip()}")
 
 
-def _catchup_result(
-    intro: str, observations: tuple[MemoryObservation, ...] | None, invoker: str, read_until: str
-) -> Embed:
-    """Builds the public result embed linked to `read_until` as the next catchup's checkpoint."""
-    footer = f"由 {invoker} 發起"
-    if observations is None:
-        embed = Embed(
-            title=_CATCHUP_TITLE,
-            description=f"{intro}，但整理時出錯，這次沒有記下什麼。請稍後再試。",
-            color=DISCORD_RED,
-        )
-    elif not observations:
-        embed = Embed(
-            title=_CATCHUP_TITLE,
-            description=f"{intro}。你們聊這什麼屌 廢話一堆",
-            color=DISCORD_YELLOW,
-        )
-    else:
-        recorded = "\n".join(f"- {observation.summary_zh}" for observation in observations)
-        embed = Embed(
-            title=_CATCHUP_TITLE,
-            description=clip_to_utf16_limit(
-                text=f"{intro}，✏️ 已記入小本本：\n{recorded}",
-                limit=DISCORD_EMBED_DESCRIPTION_LIMIT,
-                notice="\n⋯ 太長了，其餘的用 `/memory server show` 查看",
+def _catchup_header(title: str, subtitle: str, read_until: str) -> Component:
+    """Builds the catchup header `Section` with its checkpoint Link Button when `read_until` exists."""
+    header_display = TextDisplay(content=f"### {title}\n-# {subtitle}")
+    if read_until:
+        return Section(
+            accessory=ComponentButton.as_link(
+                url=read_until, label=_CATCHUP_CHECKPOINT_BUTTON_LABEL
             ),
-            color=DISCORD_GREEN,
+            components=[header_display],
         )
-        footer = f"{footer} · 記下的內容會在背景併入伺服器記憶，過程中可能被合併或捨棄"
-    embed.url = read_until
-    embed.set_footer(text=footer)
-    return embed
+    return header_display
 
 
-async def _post_catchup_result(interaction: Interaction[commands.Bot], result: Embed) -> None:
+def _catchup_result(  # noqa: PLR0913 -- catchup summary copy plus checkpoint metadata
+    intro: str,
+    message_count: int,
+    since_checkpoint: bool,
+    observations: tuple[MemoryObservation, ...] | None,
+    invoker: str,
+    read_until: str,
+) -> Container:
+    """Builds the public V2 result container linking to `read_until` as the next checkpoint."""
+    footer_text = f"-# 由 {invoker} 發起"
+    if observations is None:
+        accent_color = DISCORD_RED
+        title = _CATCHUP_TITLE
+        subtitle = intro
+        body_text = "整理時出錯，這次沒有記下什麼。請稍後再試。"
+    elif not observations:
+        accent_color = DISCORD_YELLOW
+        title = _CATCHUP_TITLE
+        subtitle = intro
+        body_text = "你們聊這什麼屌 廢話一堆"
+    else:
+        accent_color = DISCORD_GREEN
+        title = _CATCHUP_DONE_TITLE
+        subtitle = (
+            f"讀取 {message_count} 則新對話 · 已記入小本本"
+            if since_checkpoint
+            else f"讀取最近 {message_count} 則對話 · 已記入小本本"
+        )
+        footer_text = f"{footer_text} · 記下的內容會在背景併入伺服器記憶，過程中可能被合併或捨棄"
+        header_chars = len(f"### {title}\n-# {subtitle}")
+        notes_budget = max(1, V2_MESSAGE_TEXT_LIMIT - header_chars - len(footer_text))
+        recorded = "\n".join(f"- {observation.summary_zh}" for observation in observations)
+        body_text = clip_to_utf16_limit(
+            text=recorded,
+            limit=notes_budget,
+            notice="\n⋯ 太長了，其餘的用 `/memory server show` 查看",
+        )
+    return Container(
+        accent_color=accent_color,
+        components=[
+            _catchup_header(title=title, subtitle=subtitle, read_until=read_until),
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+            TextDisplay(content=body_text),
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+            TextDisplay(content=footer_text),
+        ],
+    )
+
+
+async def _post_catchup_result(interaction: Interaction[commands.Bot], result: Container) -> None:
     """Posts `result` via followup before deleting the start message so both are never lost."""
     try:
-        await interaction.followup.send(embed=result)
+        await interaction.followup.send(  # ty: ignore[no-matching-overload] -- nextcord 3.2.0 Webhook.send overloads omit components
+            components=[result], flags=MessageFlags(is_components_v2=True)
+        )
     except HTTPException as exc:
         logfire.warn(
             "Could not post a memory catchup's result",

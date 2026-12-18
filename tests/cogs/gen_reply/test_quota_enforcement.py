@@ -7,8 +7,8 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from nextcord import Embed
 from sqlalchemy import select
+from nextcord.components import Container
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import (
@@ -20,6 +20,7 @@ from discordbot.utils.ai_ban import (
 from discordbot.utils.ai_quota import UserQuotaWindowRow, ensure_anchored_window_started
 from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
 from discordbot.cogs.memory.cog import MemoryCogs
+from discordbot.cogs.memory.views import MemoryClearConfirmView
 from discordbot.cogs.research.cog import ResearchCogs
 from discordbot.utils.model_pricing import ModelPriceEntry, _LoadedTable
 from discordbot.utils.sqlite_config import open_reply_session
@@ -364,11 +365,18 @@ async def test_memory_ai_commands_block_quota_while_show_and_clear_stay_allowed(
     # Read-only `show` and `clear` remain allowed.
     show_ix = FakeInteraction(user=FakeUser(user_id=user_id))
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=show_ix))
-    assert isinstance(show_ix.response.sent[-1]["embed"], Embed)
+    show_sent = show_ix.response.sent[-1]
+    assert show_sent["flags"] is not None
+    assert show_sent["flags"].is_components_v2 is True
+    assert show_sent["components"] is not None
+    assert isinstance(show_sent["components"][0], Container)
 
     clear_ix = FakeInteraction(user=FakeUser(user_id=user_id))
     await MemoryCogs.memory_clear.callback(cog, as_interaction(fake=clear_ix))
-    assert isinstance(clear_ix.response.sent[-1]["embed"], Embed)
+    clear_sent = clear_ix.response.sent[-1]
+    assert clear_sent["flags"] is not None
+    assert clear_sent["flags"].is_components_v2 is True
+    assert isinstance(clear_sent["view"], MemoryClearConfirmView)
 
     async with open_reply_session() as session:
         denials = (

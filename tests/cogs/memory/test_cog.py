@@ -11,19 +11,27 @@ import subprocess
 import pytest
 from nextcord import Embed
 from sqlalchemy import select
+from nextcord.components import Button as ComponentButton
+from nextcord.components import (
+    Section,
+    Component,
+    Container,
+    Separator,
+    TextDisplay,
+    resolve_component,
+)
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
-from discordbot.typings.colors import DISCORD_GREEN
+from discordbot.typings.colors import DISCORD_RED, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.typings.config import CooldownConfig
 from discordbot.cogs.memory.cog import MemoryCogs, _catchup_boundary
 from discordbot.services.memory import pipeline, regeneration, consolidation
 from discordbot.cogs.memory.views import (
-    MEMORY_PAGE_MAX_CHARS,
+    V2_MESSAGE_TEXT_LIMIT,
     MemoryPagesView,
     MemoryClearConfirmView,
     compartment_label,
-    build_memory_embed,
     memory_footer_text,
 )
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
@@ -50,7 +58,7 @@ from tests.helpers.user_memory import (
     _memory_text,
     _stored_fact,
 )
-from tests.helpers.discord_mocks import FakeUser, FakeInteraction, stub_bot
+from tests.helpers.discord_mocks import FakeUser, DiscordPayload, FakeInteraction, stub_bot
 from tests.helpers.server_memory import GUILD_ID, SERVER_SCOPE, _server_fact
 
 
@@ -59,28 +67,66 @@ def _interaction() -> FakeInteraction:
     return FakeInteraction(user=FakeUser(user_id=USER_ID))
 
 
+def _v2_container(payload: DiscordPayload) -> Container:
+    """Asserts a Components V2 response payload with no legacy `content`/`embed` and returns its container."""
+    assert "content" not in payload
+    assert "embed" not in payload
+    assert "embeds" not in payload
+    flags = payload.get("flags")
+    assert flags is not None
+    assert flags.is_components_v2 is True
+    components = payload.get("components")
+    if components is not None:
+        assert len(components) == 1
+        container = components[0]
+        assert isinstance(container, Container)
+        return container
+    view = payload.get("view")
+    assert isinstance(view, (MemoryPagesView, MemoryClearConfirmView))
+    return view.build_container()
+
+
+def _container_texts(container: Container) -> list[str]:
+    """Returns all `TextDisplay.content` strings inside `container` in order."""
+    texts: list[str] = []
+    for child in container.components:
+        if isinstance(child, TextDisplay):
+            texts.append(child.content)
+        elif isinstance(child, Section):
+            texts.extend(
+                text_child.content
+                for text_child in child.components
+                if isinstance(text_child, TextDisplay)
+            )
+    return texts
+
+
+def _body_texts(container: Container) -> list[str]:
+    """Returns the body `TextDisplay` contents of a memory page (excluding header and footer)."""
+    texts = _container_texts(container=container)
+    return texts[1:-1] if len(texts) >= 3 else texts[1:]
+
+
 async def test_memory_show_displays_stored_memory() -> None:
     """The owner's view leads each compartment with who can see it, then its facts."""
     write_fact(scope=USER_SCOPE, fact=_stored_fact(section="profile", text="愛開玩笑"))
     cog = make_memory_cog()
     interaction = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=interaction))
-    assert interaction.response.sent[-1]["ephemeral"] is True
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    description = embed.description or ""
-    assert "愛開玩笑" in description
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    container = _v2_container(payload=sent)
+    body = "\n\n".join(_body_texts(container=container))
+    assert "愛開玩笑" in body
     # Provenance is the directory now, so showing it is free and tells the owner exactly
     # where each thing they told the bot can come back up.
-    assert description.startswith(
-        f"# {compartment_label(compartment=GLOBAL_COMPARTMENT, bot=cog.bot)}"
-    )
-    # A memory that fits one embed keeps the original no-view behavior.
-    assert "view" not in interaction.response.sent[-1]
+    assert body.startswith(f"# {compartment_label(compartment=GLOBAL_COMPARTMENT, bot=cog.bot)}")
+    # A memory that fits one page keeps the original no-view behavior.
+    assert "view" not in sent
 
 
 async def test_memory_show_separates_a_guild_compartment_from_the_shared_one() -> None:
-    """A fact locked to one server is shown under its own heading, never merged into global."""
+    """A fact locked to one server is shown in its own block separated by a `Separator`."""
     write_fact(scope=USER_SCOPE, fact=_stored_fact(text="全域事實"))
     write_fact(
         scope=USER_SCOPE,
@@ -89,13 +135,17 @@ async def test_memory_show_separates_a_guild_compartment_from_the_shared_one() -
     cog = make_memory_cog()
     interaction = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=interaction))
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    description = embed.description or ""
+    container = _v2_container(payload=interaction.response.sent[-1])
+    bodies = _body_texts(container=container)
     shared = f"# {compartment_label(compartment=GLOBAL_COMPARTMENT, bot=cog.bot)}"
     guild = f"# {compartment_label(compartment=_GUILD_222, bot=cog.bot)}"
-    assert description.index(shared) < description.index(guild)
-    assert description.index("全域事實") < description.index(guild)
+    assert len(bodies) == 2
+    assert bodies[0].startswith(shared)
+    assert "全域事實" in bodies[0]
+    assert bodies[1].startswith(guild)
+    assert "本群事實" in bodies[1]
+    # Header divider + inter-compartment divider + footer divider = 3 separators.
+    assert sum(isinstance(child, Separator) for child in container.components) == 3
 
 
 async def test_memory_show_paginates_oversized_memory() -> None:
@@ -112,33 +162,28 @@ async def test_memory_show_paginates_oversized_memory() -> None:
     view = sent["view"]
     assert isinstance(view, MemoryPagesView)
     assert len(view.pages) > 1
-    embed = sent["embed"]
-    assert isinstance(embed, Embed)
-    assert len(embed.description or "") <= MEMORY_PAGE_MAX_CHARS
-    assert (embed.description or "").startswith(
+    container = _v2_container(payload=sent)
+    texts = _container_texts(container=container)
+    assert sum(len(text) for text in texts) <= V2_MESSAGE_TEXT_LIMIT
+    assert texts[1].startswith(
         f"# {compartment_label(compartment=GLOBAL_COMPARTMENT, bot=cog.bot)}"
     )
-    first_page = build_memory_embed(
-        page_text="",
-        page_index=0,
-        page_count=len(view.pages),
-        footer_text=memory_footer_text(pending_count=0),
-        title="",
-    )
-    assert embed.footer.text == first_page.footer.text
+    assert f"第 1 / {len(view.pages)} 頁" in texts[0]
+    assert texts[-1] == f"-# {memory_footer_text(pending_count=0)}"
 
 
 async def test_memory_show_handles_empty_memory() -> None:
     cog = make_memory_cog()
     interaction = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=interaction))
-    assert interaction.response.sent[-1]["ephemeral"] is True
-    assert "view" not in interaction.response.sent[-1]
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    assert embed.description
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    assert "view" not in sent
+    container = _v2_container(payload=sent)
+    texts = _container_texts(container=container)
+    assert len(texts) >= 2
     # A placeholder, not a compartment rendered empty.
-    assert not embed.description.startswith("#")
+    assert not texts[1].startswith("#")
 
 
 def _record_schedules(
@@ -163,7 +208,7 @@ async def test_memory_regenerate_command_schedules_in_background(
     monkeypatch.setattr(type(cog), "memory_writer", property(lambda _self: writer_sentinel))
     # Evidence must exist or the command short-circuits before scheduling.
     append_detail(scope=USER_SCOPE, text=DETAIL_EVIDENCE)
-    descriptions: list[str | None] = []
+    descriptions: list[str] = []
     for scheduled in (True, False):
         calls = _record_schedules(monkeypatch=monkeypatch, scheduled=scheduled)
         interaction = _interaction()
@@ -173,10 +218,11 @@ async def test_memory_regenerate_command_schedules_in_background(
         # neither defers nor uses a followup.
         assert interaction.response.deferred is False
         assert interaction.followup.sent == []
-        assert interaction.response.sent[-1]["ephemeral"] is True
-        embed = interaction.response.sent[-1]["embed"]
-        assert isinstance(embed, Embed)
-        descriptions.append(embed.description)
+        sent = interaction.response.sent[-1]
+        assert sent["ephemeral"] is True
+        container = _v2_container(payload=sent)
+        assert container.accent_color == (DISCORD_GREEN if scheduled else DISCORD_YELLOW)
+        descriptions.append(_container_texts(container=container)[1])
         assert calls["scope"] == USER_SCOPE
         assert calls["writer"] is writer_sentinel
         assert calls["identity"] == f"Alice (alice) [id: {USER_ID}]"
@@ -218,10 +264,11 @@ async def test_memory_regenerate_without_a_proxy_key_answers_the_command(
     await MemoryCogs.memory_regenerate.callback(cog, as_interaction(fake=interaction))
 
     assert calls == {}
-    assert interaction.response.sent[-1]["ephemeral"] is True
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    assert embed.footer.text == "OpenAIError"
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    container = _v2_container(payload=sent)
+    assert container.accent_color == DISCORD_RED
+    assert _container_texts(container=container)[-1] == "-# OpenAIError"
 
 
 async def test_memory_regenerate_command_reports_no_evidence(
@@ -239,8 +286,9 @@ async def test_memory_regenerate_command_reports_no_evidence(
     # and the user is told there is nothing to rebuild yet.
     assert calls == {}
     assert interaction.response.deferred is False
-    assert interaction.response.sent[-1]["ephemeral"] is True
-    assert isinstance(interaction.response.sent[-1]["embed"], Embed)
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    assert _v2_container(payload=sent).accent_color == DISCORD_YELLOW
 
 
 async def test_memory_regenerate_command_blocked_by_cooldown(
@@ -259,8 +307,9 @@ async def test_memory_regenerate_command_blocked_by_cooldown(
     assert calls == {}
     assert interaction.response.deferred is False
     assert interaction.followup.sent == []
-    assert interaction.response.sent[-1]["ephemeral"] is True
-    assert isinstance(interaction.response.sent[-1]["embed"], Embed)
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    assert _v2_container(payload=sent).accent_color == DISCORD_YELLOW
 
 
 async def test_memory_show_reports_pending_observations_before_first_consolidation() -> None:
@@ -269,15 +318,15 @@ async def test_memory_show_reports_pending_observations_before_first_consolidati
     cog = make_memory_cog()
     interaction = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=interaction))
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    assert "3" in (embed.description or "")
+    pending_text = _container_texts(
+        container=_v2_container(payload=interaction.response.sent[-1])
+    )[1]
+    assert "3" in pending_text
     # Not the reply a scope with nothing staged gets.
     empty = FakeInteraction(user=FakeUser(user_id=USER_ID + 1))
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=empty))
-    empty_embed = empty.response.sent[-1]["embed"]
-    assert isinstance(empty_embed, Embed)
-    assert embed.description != empty_embed.description
+    empty_text = _container_texts(container=_v2_container(payload=empty.response.sent[-1]))[1]
+    assert pending_text != empty_text
 
 
 async def test_memory_show_counts_pending_observations_in_the_footer() -> None:
@@ -287,10 +336,10 @@ async def test_memory_show_counts_pending_observations_in_the_footer() -> None:
     cog = make_memory_cog()
     interaction = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=interaction))
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    assert "愛開玩笑" in (embed.description or "")
-    assert embed.footer.text == memory_footer_text(pending_count=1)
+    container = _v2_container(payload=interaction.response.sent[-1])
+    texts = _container_texts(container=container)
+    assert any("愛開玩笑" in text for text in texts[1:-1])
+    assert texts[-1] == f"-# {memory_footer_text(pending_count=1)}"
 
 
 async def test_memory_show_leads_with_the_tone_note() -> None:
@@ -301,9 +350,8 @@ async def test_memory_show_leads_with_the_tone_note() -> None:
     cog = make_memory_cog()
     interaction = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=interaction))
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    assert (embed.description or "").startswith("## 語氣偏好")
+    container = _v2_container(payload=interaction.response.sent[-1])
+    assert _body_texts(container=container)[0].startswith("## 語氣偏好")
 
 
 async def test_memory_show_displays_dm_tone_under_dm_heading_without_duplication() -> None:
@@ -315,8 +363,8 @@ async def test_memory_show_displays_dm_tone_under_dm_heading_without_duplication
     cog = make_memory_cog()
     only_dm = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=only_dm))
-    only_desc = (only_dm.response.sent[-1]["embed"].description) or ""
-    assert only_desc == f"{dm_heading}\n## 語氣偏好\n* 私訊親暱稱呼"
+    only_bodies = _body_texts(container=_v2_container(payload=only_dm.response.sent[-1]))
+    assert only_bodies == [f"{dm_heading}\n## 語氣偏好\n* 私訊親暱稱呼"]
 
     # Case 2: `dm/` directory exists on disk with only an expired recent fact -> single DM heading.
     write_fact(
@@ -332,7 +380,9 @@ async def test_memory_show_displays_dm_tone_under_dm_heading_without_duplication
     )
     expired_dm = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=expired_dm))
-    expired_desc = (expired_dm.response.sent[-1]["embed"].description) or ""
+    expired_desc = "\n\n".join(
+        _body_texts(container=_v2_container(payload=expired_dm.response.sent[-1]))
+    )
     assert expired_desc.count(dm_heading) == 1
     assert "私訊親暱稱呼" in expired_desc
     assert "過期私訊近況" not in expired_desc
@@ -345,11 +395,12 @@ async def test_memory_show_displays_dm_tone_under_dm_heading_without_duplication
     )
     both = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=both))
-    both_desc = (both.response.sent[-1]["embed"].description) or ""
-    assert both_desc.startswith("## 語氣偏好\n* 回答簡短")
-    assert both_desc.count(dm_heading) == 1
-    assert f"{dm_heading}\n## 語氣偏好\n* 私訊親暱稱呼\n\n" in both_desc
-    assert "私訊生活事實" in both_desc
+    both_bodies = _body_texts(container=_v2_container(payload=both.response.sent[-1]))
+    assert both_bodies[0] == "## 語氣偏好\n* 回答簡短"
+    assert len(both_bodies) == 2
+    assert both_bodies[1].count(dm_heading) == 1
+    assert f"{dm_heading}\n## 語氣偏好\n* 私訊親暱稱呼\n\n" in both_bodies[1]
+    assert "私訊生活事實" in both_bodies[1]
 
 
 async def test_memory_clear_command_only_opens_the_confirmation() -> None:
@@ -359,13 +410,18 @@ async def test_memory_clear_command_only_opens_the_confirmation() -> None:
 
     await MemoryCogs.memory_clear.callback(cog, as_interaction(fake=interaction))
 
-    assert interaction.response.sent[-1]["ephemeral"] is True
-    view = interaction.response.sent[-1]["view"]
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    container = _v2_container(payload=sent)
+    assert container.accent_color == DISCORD_RED
+    view = sent["view"]
     assert isinstance(view, MemoryClearConfirmView)
     assert view.scope == USER_SCOPE
     # Bound, or an abandoned one-click wipe prompt would never go inert.
     await view.on_timeout()
-    assert interaction.edits[-1]["view"] is view
+    edited_components = interaction.edits[-1]["components"]
+    assert edited_components is not None
+    assert isinstance(edited_components[0], Container)
     # The command itself must never delete: that is the confirm button's job.
     assert "舊記憶" in _memory_text()
 
@@ -379,21 +435,22 @@ async def test_memory_server_show_displays_stored_memory() -> None:
     cog = make_memory_cog()
     interaction = FakeInteraction(guild_id=GUILD_ID)
     await MemoryCogs.memory_server_show.callback(cog, as_interaction(fake=interaction))
-    assert interaction.response.sent[-1]["ephemeral"] is True
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    assert "楓之谷" in (embed.description or "")
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    body = "\n\n".join(_body_texts(container=_v2_container(payload=sent)))
+    assert "楓之谷" in body
 
 
 async def test_memory_server_show_handles_empty_memory() -> None:
-    """A guild the bot has never consolidated gets a placeholder, not an empty embed."""
+    """A guild the bot has never consolidated gets a placeholder, not an empty container."""
     cog = make_memory_cog()
     interaction = FakeInteraction(guild_id=GUILD_ID)
     await MemoryCogs.memory_server_show.callback(cog, as_interaction(fake=interaction))
-    assert interaction.response.sent[-1]["ephemeral"] is True
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    assert embed.description
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    texts = _container_texts(container=_v2_container(payload=sent))
+    assert len(texts) >= 2
+    assert texts[1]
 
 
 async def test_memory_server_show_blocks_dms() -> None:
@@ -403,7 +460,7 @@ async def test_memory_server_show_blocks_dms() -> None:
     await MemoryCogs.memory_server_show.callback(cog, as_interaction(fake=interaction))
     [sent] = interaction.response.sent
     assert sent["ephemeral"] is True
-    assert isinstance(sent["embed"], Embed)
+    assert _v2_container(payload=sent).accent_color == DISCORD_YELLOW
 
 
 async def test_memory_server_show_refuses_a_server_the_bot_is_not_in() -> None:
@@ -413,10 +470,11 @@ async def test_memory_server_show_refuses_a_server_the_bot_is_not_in() -> None:
     interaction = FakeInteraction(guild_id=GUILD_ID)
     interaction.guild = None
     await MemoryCogs.memory_server_show.callback(cog, as_interaction(fake=interaction))
-    assert interaction.response.sent[-1]["ephemeral"] is True
-    embed = interaction.response.sent[-1]["embed"]
-    assert isinstance(embed, Embed)
-    assert "楓之谷" not in (embed.description or "")
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    container = _v2_container(payload=sent)
+    assert container.accent_color == DISCORD_YELLOW
+    assert "楓之谷" not in "\n".join(_container_texts(container=container))
 
 
 def test_memory_writer_tracks_bot_user_id_dynamically(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -441,6 +499,73 @@ def test_catchup_boundary_rejects_non_decimal_unicode_digits() -> None:
     message = SimpleNamespace(id=12345, author=SimpleNamespace(id=999), embeds=[embed])
     bot = stub_bot()
     assert _catchup_boundary(message=as_message(fake=message), bot=bot) == 12345
+
+
+def test_catchup_boundary_reads_v2_checkpoints_and_ignores_unrelated_cards() -> None:
+    """Reads V2 green/yellow catchup cards via round-tripped Link Buttons, skipping red and other cogs."""
+    bot = stub_bot()
+    green_v2: Component = resolve_component(
+        Container(
+            accent_color=DISCORD_GREEN,
+            components=[
+                Section(
+                    accessory=ComponentButton.as_link(
+                        url="https://discord.com/channels/1/2/7777", label="↗ 檢查點訊息"
+                    ),
+                    components=[TextDisplay(content="### 📚 已跟上頻道進度\n-# 讀取 5 則新對話")],
+                )
+            ],
+        ).to_dict()
+    )
+    yellow_v2: Component = resolve_component(
+        Container(
+            accent_color=DISCORD_YELLOW,
+            components=[
+                Section(
+                    accessory=ComponentButton.as_link(
+                        url="https://discord.com/channels/1/2/²", label="↗ 檢查點訊息"
+                    ),
+                    components=[TextDisplay(content="### 📚 跟上進度\n-# 讀了最近 2 則對話")],
+                )
+            ],
+        ).to_dict()
+    )
+    red_v2: Component = resolve_component(
+        Container(
+            accent_color=DISCORD_RED,
+            components=[
+                Section(
+                    accessory=ComponentButton.as_link(
+                        url="https://discord.com/channels/1/2/8888", label="↗ 檢查點訊息"
+                    ),
+                    components=[TextDisplay(content="### 📚 跟上進度\n-# 整理失敗")],
+                )
+            ],
+        ).to_dict()
+    )
+    unrelated_green: Component = resolve_component(
+        Container(
+            accent_color=DISCORD_GREEN,
+            components=[
+                Section(
+                    accessory=ComponentButton.as_link(
+                        url="https://discord.com/channels/1/2/9999", label="查看"
+                    ),
+                    components=[TextDisplay(content="### Alice 的 AI 額度\n已用 10%")],
+                )
+            ],
+        ).to_dict()
+    )
+
+    def _msg(comp: Component, message_id: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=message_id, author=SimpleNamespace(id=999), embeds=[], components=[comp]
+        )
+
+    assert _catchup_boundary(message=as_message(fake=_msg(green_v2, 500)), bot=bot) == 7777
+    assert _catchup_boundary(message=as_message(fake=_msg(yellow_v2, 501)), bot=bot) == 501
+    assert _catchup_boundary(message=as_message(fake=_msg(red_v2, 502)), bot=bot) is None
+    assert _catchup_boundary(message=as_message(fake=_msg(unrelated_green, 503)), bot=bot) is None
 
 
 def _init_git_repo(directory: Path) -> None:
@@ -580,7 +705,7 @@ async def test_memory_regenerate_blocks_banned_user_before_scheduling_with_anti_
     # Non-LLM read commands (`/memory show`) remain accessible to banned users.
     show = _interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=show))
-    assert isinstance(show.response.sent[-1]["embed"], Embed)
+    assert _v2_container(payload=show.response.sent[-1])
 
     async with open_reply_session() as session:
         denials = list(
