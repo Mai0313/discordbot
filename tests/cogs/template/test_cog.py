@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from nextcord import Embed
 
+from discordbot.utils.ai_ban import record_user_restriction
 from discordbot.cogs.template.cog import TemplateCogs
 
 from tests.helpers.casting import as_bot, as_message, make_forbidden, make_not_found
@@ -80,3 +81,22 @@ async def test_template_suppresses_not_found_trigger_reaction(
     await cog.on_message(message=as_message(fake=message))
 
     assert warns == []
+
+
+async def test_template_on_message_skips_banned_users_and_reacts_for_cooldown() -> None:
+    """Bot-banned users receive no keyword reactions; AI-only cooldown still gets reactions."""
+    await record_user_restriction(
+        target_user_id=7301, kind="ban", source="operator", reason="全站封鎖", expires_at=None
+    )
+    await record_user_restriction(
+        target_user_id=7302, kind="cooldown", source="operator", reason="只停 AI", expires_at=None
+    )
+
+    cog = TemplateCogs(bot=as_bot(fake=SimpleNamespace(latency=0.25)))
+    banned_msg = FakeDiscordMessage(author=FakeUser(user_id=7301, bot=False), content="可愛捏")
+    await cog.on_message(message=as_message(fake=banned_msg))
+    assert banned_msg.reactions == []
+
+    cooled_msg = FakeDiscordMessage(author=FakeUser(user_id=7302, bot=False), content="可愛捏")
+    await cog.on_message(message=as_message(fake=cooled_msg))
+    assert cooled_msg.reactions == ["↖️"]

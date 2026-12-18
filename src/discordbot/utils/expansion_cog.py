@@ -25,6 +25,7 @@ import requests
 from nextcord.ext import commands
 
 from discordbot.utils.urls import PostLink
+from discordbot.utils.ai_ban import check_bot_ban_denial, record_access_denial
 from discordbot.typings.media import LoadedMedia
 from discordbot.typings.config import AutoExpandPlatform, MediaHostingConfig
 from discordbot.typings.emojis import LINK_SOURCE_EMOJIS
@@ -43,6 +44,7 @@ from discordbot.utils.link_errors import (
     LinkUnavailableError,
     is_retryable_fetch_failure,
 )
+from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.utils.discord_embeds import (
@@ -530,6 +532,37 @@ class ExpansionCog[ParsedT](commands.Cog):
             previous=current_emoji,
         )
 
+    async def _is_banned_author(self, message: Message, guild_id: int | None, url: str) -> bool:
+        """Silently skips and audits link expansion when `message.author` has a bot-wide ban."""
+        denial = await check_bot_ban_denial(user_id=message.author.id)
+        if denial is None:
+            return False
+        logfire.info(
+            f"{self.PLATFORM} expansion skipped banned user",
+            user_id=message.author.id,
+            user_name=message.author.name,
+            channel_id=message.channel.id,
+            guild_id=guild_id,
+            url=url,
+        )
+        user_identity = extract_reply_user_identity(user=message.author)
+        await record_access_denial(
+            restriction=denial.kind,
+            surface="link_expand",
+            user_id=message.author.id,
+            user_name=message.author.name,
+            user_display_name=message.author.display_name,
+            user_global_name=user_identity.global_name,
+            user_avatar_url=user_identity.avatar_url,
+            guild_id=guild_id,
+            channel_id=message.channel.id,
+            source_message_id=message.id,
+            content=url,
+            notice_sent="suppressed",
+            remaining_seconds=denial.remaining_seconds,
+        )
+        return True
+
     @commands.Cog.listener()
     async def on_message(self, message: Message) -> None:
         """Expands the first non-hidden URL matched by `POST_LINK`.
@@ -555,7 +588,9 @@ class ExpansionCog[ParsedT](commands.Cog):
             return
 
         guild_id = message.guild.id if message.guild is not None else None
-        if not await is_auto_expand_enabled(guild_id=guild_id, platform=self.SOURCE):
+        if not await is_auto_expand_enabled(
+            guild_id=guild_id, platform=self.SOURCE
+        ) or await self._is_banned_author(message=message, guild_id=guild_id, url=url):
             return
 
         # None until a working reaction is added so _mark_failed only removes an existing mark.

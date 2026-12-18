@@ -598,7 +598,7 @@ def test_apply_anthropic_cache_control_marks_prefix_without_mutating_context() -
         guild_id=100,
         restriction_lines=[
             "Active AI restrictions for relevant participants:",
-            "- Bob (bob) [id: 400]: permanently banned from AI features (by operator, since 2026-12-02T14:30:00+08:00)",
+            "- Bob (bob) [id: 400]: permanently banned from the bot (by operator, since 2026-12-02T14:30:00+08:00)",
         ],
     )
     restricted_context = context.model_copy(update={"turn_context_block": restricted_turn_context})
@@ -996,7 +996,7 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
         guild_id=123,
         restriction_lines=[
             "Active AI restrictions for relevant participants:",
-            "- Bob (bob) [id: 400]: permanently banned from AI features (by operator, since 2026-12-02T14:30:00+08:00)",
+            "- Bob (bob) [id: 400]: permanently banned from the bot (by operator, since 2026-12-02T14:30:00+08:00)",
         ],
     )
     original_turn_context_text = cast("list[dict[str, str]]", turn_context["content"])[0]["text"]
@@ -1211,7 +1211,7 @@ async def test_cooldown_marker_auto_bans_on_strike_past_the_ladder() -> None:
     assert active.source == "ai"
     assert active.expires_at is None
     assert active.reason == "跳針"
-    assert "-# ⛔ 已達累犯上限（30 天內第 5 次），永久禁用 AI 功能\n" in content
+    assert "-# ⛔ 已達累犯上限（30 天內第 5 次），永久禁止使用機器人功能\n" in content
     assert "🧊" not in content
     rows = await list_user_restrictions(include_inactive=True)
     assert sum(1 for row in rows if row.target_user_id == 63 and row.kind == "cooldown") == 5

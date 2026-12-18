@@ -15,7 +15,9 @@ from collections.abc import Callable
 import pytest
 from nextcord import Embed
 import requests
+from sqlalchemy import select
 
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.utils.link_errors import LinkRetryableError
 from discordbot.utils.expansion_cog import (
     VIDEO_HINT,
@@ -27,6 +29,7 @@ from discordbot.utils.expansion_cog import (
     omitted_images_note,
     omitted_videos_note,
 )
+from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.utils.discord_embeds import (
     DISCORD_ATTACHMENT_LIMIT,
     DEFAULT_EMBED_SPACER_FILENAME,
@@ -64,6 +67,7 @@ from tests.helpers.link_sources import (
     stub_conversation_cog,
 )
 from tests.helpers.discord_mocks import (
+    FakeUser,
     DiscordPayload,
     FakeDiscordMessage,
     stub_bot,
@@ -900,3 +904,43 @@ async def test_failed_unreadable_deleted_or_undelivered_expansion_records_no_usa
     await cog.on_message(message=as_message(fake=failed_delivery_message))
 
     assert await usage_records() == []
+
+
+async def test_banned_user_link_expansion_is_silently_skipped_while_cooldown_still_expands() -> (
+    None
+):
+    """Bot-banned users get silent link-expansion skips + audit rows; AI cooldown does not block."""
+    await record_user_restriction(
+        target_user_id=7101, kind="ban", source="operator", reason="全站封鎖", expires_at=None
+    )
+    await record_user_restriction(
+        target_user_id=7102, kind="cooldown", source="operator", reason="只停 AI", expires_at=None
+    )
+
+    url = SAMPLE_POST_URLS["twitter"]
+    cog, reader = stub_conversation_cog(cog_type=TwitterCogs, outcome=twitter_post())
+
+    banned_msg = guild_message(content=url)
+    banned_msg.author = FakeUser(user_id=7101, name="banned", display_name="Banned")
+    await cog.on_message(message=as_message(fake=banned_msg))
+    assert banned_msg.replies == []
+    assert banned_msg.reactions == []
+    assert reader.seen == []
+
+    async with open_reply_session() as session:
+        denials = list((await session.execute(select(AccessDenialRow))).scalars())
+    assert len(denials) == 1
+    assert (
+        denials[0].user_id,
+        denials[0].restriction,
+        denials[0].surface,
+        denials[0].notice_sent,
+        denials[0].content,
+    ) == (7101, "ban", "link_expand", "suppressed", url)
+
+    cooled_msg = guild_message(content=url)
+    cooled_msg.author = FakeUser(user_id=7102, name="cooled", display_name="Cooled")
+    await cog.on_message(message=as_message(fake=cooled_msg))
+    assert reader.seen == [url]
+    assert len(cooled_msg.replies) == 1
+    assert EXPANSION_DONE_EMOJI in cooled_msg.reactions

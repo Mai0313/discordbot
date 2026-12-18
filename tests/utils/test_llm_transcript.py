@@ -90,7 +90,7 @@ def test_usage_footer_re_strips_restriction_notes_alone_and_below_schedule_notes
     footer = "\n\n-# model · ⬆ 1 ⬇ 2 · $0.00000000"
     for notes in (
         "\n-# 🧊 已套用 AI 冷靜 10 分",
-        "\n-# ⛔ 已達累犯上限（30 天內第 3 次），永久禁用 AI 功能",
+        "\n-# ⛔ 已達累犯上限（30 天內第 3 次），永久禁止使用機器人功能",
         "\n-# ⏰ 已建立排程 #1\n-# 🧊 已套用 AI 冷靜 1 天（30 天內第 2 次，累犯加重）\n-# ✏️ 記下了",
     ):
         assert USAGE_FOOTER_RE.sub("", f"{body}{notes}{footer}") == body

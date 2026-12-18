@@ -52,11 +52,11 @@ uv run usage-report [YYYY-MM]
 Inspect active and recent enforcement state first:
 
 ```bash
-uv run manage-ban list          # active bans and cooldowns
-uv run manage-ban list --all    # include expired and revoked history
+uv run manage-ban list [--kind ban|cooldown|all]          # active bans and/or cooldowns
+uv run manage-ban list --all [--kind ban|cooldown|all]    # include expired and revoked history
 ```
 
-- **Restrictions and denials**: query `user_restriction` (`kind` in `('ban', 'cooldown')`, `source` in `('operator', 'ai', 'button_spam')`, `reason`, `comment`, `expires_at`) and `access_denial` hit ranking by user and `surface` (`gateway`, `ask`, `deep_research`, `memory_regenerate`, `memory_catchup`, `feedback_button`, `regen_button`, `content`, `notice_sent`) to see whether AI or button-spam cooldowns are firing and whether restricted users keep hammering the bot.
+- **Restrictions and denials**: query `user_restriction` (`kind` in `('ban', 'cooldown')`, where `ban` is bot-wide and `cooldown` is AI-only, `source` in `('operator', 'ai', 'button_spam')`, `reason`, `comment`, `expires_at`) and `access_denial` hit ranking by user and `surface` (`gateway`, `slash_command`, `ui_component`, `modal_submit`, `link_expand`, `deep_research`, `memory_regenerate`, `memory_catchup`, `feedback_button`, `regen_button`, `content`, `notice_sent`) to see whether bans or AI/button-spam cooldowns are firing and whether restricted users keep hammering the bot.
 - **Channel reactions**: check `messages.db` for notable channel reactions or appeals from restricted users and their peers.
 
 ## 5. Abuse Screening and Watch List
@@ -70,8 +70,8 @@ uv run manage-ban list --all    # include expired and revoked history
 - **Stay read-only during monitoring**: never run `uv run manage-ban add` or `revoke` without an explicit request from the operator. When the operator approves an action, apply it via:
 
 ```bash
-uv run manage-ban add <user_id> --reason "<short public reason>" --comment "<internal audit memo>" [--days N | --hours N | --seconds N]
+uv run manage-ban add <user_id> [--kind ban|cooldown] --reason "<short public reason>" [--comment "<internal audit memo>"] [--days N | --hours N | --seconds N]
 uv run manage-ban revoke <user_id> [--kind ban|cooldown|all]
 ```
 
-Bans and revocations write directly to `reply.db` and take effect immediately without restarting the bot.
+Bans (`--kind ban`, default, bot-wide), AI cooldowns (`--kind cooldown`, AI-only, permanent when duration is omitted), and revocations write directly to `reply.db` and take effect immediately without restarting the bot.

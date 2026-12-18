@@ -4,6 +4,7 @@ import nextcord
 from nextcord import Embed, Locale, Message, Interaction
 from nextcord.ext import commands
 
+from discordbot.utils.ai_ban import check_bot_ban_denial
 from discordbot.typings.colors import DISCORD_GREEN
 from discordbot.utils.reactions import update_reaction
 from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
@@ -38,6 +39,8 @@ class TemplateCogs(commands.Cog):
         trigger_reactions = {"debug": "🤬", "可愛捏": "↖️", "可爱捏": "↖️"}
         emoji = trigger_reactions.get(message.content.lower())
         if emoji is None:
+            return
+        if await check_bot_ban_denial(user_id=message.author.id) is not None:
             return
         await update_reaction(message=message, bot_user=None, emoji=emoji)
 

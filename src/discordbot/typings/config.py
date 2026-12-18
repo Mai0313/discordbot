@@ -14,9 +14,11 @@ SlowEffortGrade = Literal["low", "medium", "high"]
 
 DEFAULT_CONFIG_PATH: Final[Path] = Path(__file__).resolve().parents[1] / "config.toml"
 LOCAL_CONFIG_PATH: Path = Path("./data/config.toml")
-DEFAULT_BANNED_USER_NOTICE: Final[str] = "好了啦下去 你已經被永久禁用 AI 功能\n\n-# 原因: {reason}"
+DEFAULT_BANNED_USER_NOTICE: Final[str] = (
+    "好了啦下去 你已經被永久禁止使用機器人功能\n\n-# 原因: {reason}"
+)
 DEFAULT_TEMP_BANNED_USER_NOTICE: Final[str] = (
-    "好了啦下去 你已被暫時禁用 AI 功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
+    "好了啦下去 你已被暫時禁止使用機器人功能\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
 )
 DEFAULT_COOLDOWN_NOTICE: Final[str] = (
     "下去冷靜冷靜 冷靜時間還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
@@ -311,7 +313,7 @@ def validate_positive_int_list(value: object) -> list[int]:
 
 
 class CooldownConfig(BaseModel):
-    """Temporary AI cooldown, strike ladder, and automatic ban settings loaded from `[global.reply.cooldown]`."""
+    """AI cooldown, strike ladder, and automatic bot-ban settings loaded from `[global.reply.cooldown]`."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -319,8 +321,8 @@ class CooldownConfig(BaseModel):
         default=True,
         description=(
             "Whether the QA prompt offers the `<cooldown>` marker and AI entry points enforce "
-            "active temporary cooldowns; when false `<cooldown>` tags are still stripped silently "
-            "without persisting or enforcing cooldowns."
+            "active AI cooldowns; when false `<cooldown>` tags are still stripped silently without "
+            "persisting or enforcing cooldowns."
         ),
     )
     button_spam_seconds: int = Field(
@@ -354,15 +356,15 @@ class CooldownConfig(BaseModel):
     auto_ban_after_ladder: bool = Field(
         default=True,
         description=(
-            "Whether the strike past the last ladder step becomes a permanent AI ban "
+            "Whether the strike past the last ladder step becomes a permanent bot ban "
             '(`kind="ban"`, `source="ai"`); when false every later strike repeats the last step.'
         ),
     )
     notice: str = Field(
         default=DEFAULT_COOLDOWN_NOTICE,
         description=(
-            "Notice sent to users under an active temporary AI cooldown (`{reason}` and "
-            "`{remaining}` are substituted at send time; outer whitespace is stripped)."
+            "Notice sent to users under an active AI cooldown (`{reason}` and `{remaining}` are "
+            "substituted when present; outer whitespace is stripped)."
         ),
     )
 
@@ -430,21 +432,22 @@ class ReplyGlobalConfig(BaseModel):
     banned_user_notice: str = Field(
         default=DEFAULT_BANNED_USER_NOTICE,
         description=(
-            "Notice sent to permanently banned users when AI entry points or feedback buttons "
-            "refuse them (`{reason}` is substituted when recorded; outer whitespace is stripped)."
+            "Notice sent to permanently banned users when bot commands, UI controls, or AI entry "
+            "points refuse them (`{reason}` is substituted when recorded; outer whitespace is "
+            "stripped)."
         ),
     )
     temp_banned_user_notice: str = Field(
         default=DEFAULT_TEMP_BANNED_USER_NOTICE,
         description=(
-            "Notice sent to temporarily banned users when AI entry points or feedback buttons "
-            "refuse them (`{reason}` and `{remaining}` are substituted at send time; outer "
+            "Notice sent to temporarily banned users when bot commands, UI controls, or AI entry "
+            "points refuse them (`{reason}` and `{remaining}` are substituted at send time; outer "
             "whitespace is stripped)."
         ),
     )
     cooldown: CooldownConfig = Field(
         default_factory=CooldownConfig,
-        description="Temporary AI cooldown, strike ladder, and automatic ban settings.",
+        description="AI cooldown, strike ladder, and automatic bot-ban settings.",
     )
 
     @field_validator("banned_user_notice", "temp_banned_user_notice")

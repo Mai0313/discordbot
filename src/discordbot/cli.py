@@ -12,16 +12,22 @@ from collections.abc import Collection
 import logfire
 from logfire import LogfireLoggingHandler
 import nextcord
-from nextcord import Game, User, Intents, Interaction, HTTPException
+from nextcord import Game, User, Intents, Interaction, HTTPException, InteractionType
 from nextcord.ext import commands
 from nextcord.errors import ApplicationError
 
 from discordbot import setup_logging
-from discordbot.utils.ai_ban import resolve_application_owner_id
+from discordbot.utils.ai_ban import (
+    check_bot_ban_denial,
+    extract_command_path,
+    reject_banned_interaction,
+    resolve_application_owner_id,
+)
 from discordbot.typings.config import DiscordConfig, load_bot_config
 from discordbot.utils.timezone import database_now
 from discordbot.utils.asyncio_locks import spawn_tracked
 from discordbot.utils.sqlite_config import ensure_database_upgraded
+from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.media_delivery import AttachmentLimitInteraction
 from discordbot.utils.message_cleanup import (
     delete_tracked_public_messages,
@@ -105,6 +111,44 @@ class DiscordBot(commands.Bot):
             cls (type[Interaction[Any]]): Interaction class to instantiate.
         """
         return cls(data=data, state=self._connection)
+
+    async def process_application_commands(self, interaction: Interaction[Any]) -> None:
+        """Blocks bot-banned users from all application commands and autocomplete before dispatch.
+
+        Slash and context-menu commands receive an ephemeral ban notice and an `access_denial`
+        audit row; autocomplete requests receive empty choices silently. AI-only `cooldown` rows
+        are intentionally ignored here so non-AI commands keep working.
+
+        Args:
+            interaction (Interaction[Any]): Incoming application-command or autocomplete
+                interaction.
+        """
+        if interaction.type is InteractionType.application_command:
+            command_name = extract_command_path(data=interaction.data) or None
+            if await reject_banned_interaction(
+                interaction=interaction,
+                surface="slash_command",
+                log_event="slash command blocked banned user",
+                source_message_id=interaction.id,
+                content=command_name,
+            ):
+                return
+        elif interaction.type is InteractionType.application_command_autocomplete:
+            user = interaction.user
+            if user is not None and await check_bot_ban_denial(user_id=user.id) is not None:
+                try:
+                    await interaction.response.send_autocomplete(choices=[])
+                except HTTPException as exc:
+                    report_discord_failure(
+                        error=exc,
+                        not_found_message="ban autocomplete interaction expired before empty reply",
+                        forbidden_message="missing permission to answer banned autocomplete",
+                        other_message="failed to answer banned autocomplete with empty choices",
+                        user_id=user.id,
+                        guild_id=interaction.guild_id,
+                    )
+                return
+        await super().process_application_commands(interaction)
 
     async def is_owner(self, user: User) -> bool:
         """Returns whether `user` is the single bot owner (or explicitly listed in `owner_ids`).

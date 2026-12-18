@@ -67,9 +67,10 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "",
         ),
         (
-            " Spam, disruption, or button abuse can trigger a temporary AI cooldown with a "
-            "cooldown notice; repeat offenses get longer cooldowns, and persistent repeat offenders "
-            "are banned automatically.",
+            " Spam, disruption, or button abuse can trigger an AI-only cooldown (timed or "
+            "permanent) with a cooldown notice while non-AI features remain available; repeat "
+            "AI cooldown offenses escalate and persistent repeat offenders are banned from the "
+            "bot automatically.",
             config.cooldown.enabled,
             "",
         ),

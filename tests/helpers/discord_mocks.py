@@ -16,7 +16,7 @@ from functools import partial
 from itertools import count
 from unittest.mock import MagicMock
 
-from nextcord import Permissions, TextChannel, MessageFlags
+from nextcord import Permissions, TextChannel, MessageFlags, InteractionType
 
 from tests.helpers.casting import as_bot, make_not_found
 
@@ -112,6 +112,7 @@ class FakeResponse:
         self.placeholder_pending = False
         self.sent: list[DiscordPayload] = []
         self.edited: list[DiscordPayload] = []
+        self.autocomplete_choices: list[object] = []
         self.modal_opened = False
         self.opened_modal: object | None = None
 
@@ -130,6 +131,10 @@ class FakeResponse:
         """Records an interaction response edit."""
         self.edited.append(kwargs)
 
+    async def send_autocomplete(self, choices: object) -> None:
+        """Records an autocomplete response."""
+        self.autocomplete_choices.append(choices)
+
     async def send_modal(self, modal: object) -> None:
         """Records that a modal was opened in response to the interaction."""
         self.modal_opened = True
@@ -137,7 +142,13 @@ class FakeResponse:
 
     def is_done(self) -> bool:
         """Returns whether the response was used, by any of the calls nextcord marks as one."""
-        return self.deferred or bool(self.sent) or bool(self.edited) or self.modal_opened
+        return (
+            self.deferred
+            or bool(self.sent)
+            or bool(self.edited)
+            or bool(self.autocomplete_choices)
+            or self.modal_opened
+        )
 
 
 class FakeFollowup:
@@ -359,6 +370,7 @@ class FakeInteraction:
         custom_id: str | None = None,
         slash_command: bool = False,
         interaction_id: int = 9001,
+        interaction_type: InteractionType = InteractionType.application_command,
     ) -> None:
         """Initializes user, origin, guild upload limit, response, followup, and edit records.
 
@@ -367,6 +379,7 @@ class FakeInteraction:
         `slash_command` gives a defer the placeholder only a slash command's posts.
         """
         self.id = interaction_id
+        self.type = interaction_type
         self.user = user or FakeUser()
         self.message = message
         self.channel = channel

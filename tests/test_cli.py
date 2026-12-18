@@ -18,19 +18,31 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 import asyncio
 import logging
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
 
 import pytest
 from logfire import LogfireLoggingHandler
+from nextcord import InteractionType
+from sqlalchemy import select
+from nextcord.ext import commands
 from nextcord.errors import ApplicationInvokeError
 
 from discordbot import cli
 from discordbot.cli import DiscordBot
+from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.utils.timezone import database_now
+from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.utils.media_delivery import upload_limit_for
 
-from tests.helpers.casting import as_bot, as_guild, as_discord_bot, make_invalid_webhook_token
+from tests.helpers.casting import (
+    as_bot,
+    as_guild,
+    as_discord_bot,
+    as_interaction,
+    make_invalid_webhook_token,
+)
 from tests.helpers.source_tree import PACKAGE, REPO_ROOT
 from tests.helpers.discord_mocks import FakeUser, FakeGuild, FakeInteraction, on_ready_bot
 from tests.helpers.logfire_capture import capture_logs
@@ -38,10 +50,8 @@ from tests.helpers.message_cleanup import record_scheduled_deletes
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from datetime import datetime
 
     from nextcord import User, Interaction
-    from nextcord.ext import commands
     from nextcord.errors import ApplicationError
 
 
@@ -623,3 +633,86 @@ def test_discord_bot_init_does_not_duplicate_logfire_handlers(
             if isinstance(handler, LogfireLoggingHandler)
         ]
         assert len(logfire_handlers) == 1
+
+
+async def test_process_application_commands_blocks_banned_users_and_allows_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Banned users are refused ephemerally on slash commands and get empty autocomplete; cooldown passes."""
+    forwarded: set[int] = set()
+
+    async def record_super(self: object, interaction: Interaction[Any]) -> None:
+        del self
+        forwarded.add(interaction.id)
+
+    monkeypatch.setattr(
+        target=commands.Bot, name="process_application_commands", value=record_super
+    )
+    bot = DiscordBot.__new__(DiscordBot)
+
+    await record_user_restriction(
+        target_user_id=5101, kind="ban", source="operator", reason="全站永久封鎖", expires_at=None
+    )
+    await record_user_restriction(
+        target_user_id=5102,
+        kind="ban",
+        source="operator",
+        reason="全站暫時封鎖",
+        expires_at=datetime.now(tz=UTC) + timedelta(hours=2),
+    )
+    await record_user_restriction(
+        target_user_id=5103, kind="cooldown", source="operator", reason="只停 AI", expires_at=None
+    )
+
+    # Permanent ban -> blocked ephemerally, never dispatched, audited.
+    perm_slash = FakeInteraction(user=FakeUser(user_id=5101, name="perm"), interaction_id=101)
+    perm_slash.type = InteractionType.application_command
+    perm_slash.data = cast("Any", {"name": "balance"})
+    await bot.process_application_commands(interaction=as_interaction(fake=perm_slash))
+    assert forwarded == set()
+    assert len(perm_slash.response.sent) == 1
+    assert perm_slash.response.sent[0]["ephemeral"] is True
+    assert "永久禁止使用機器人功能" in str(perm_slash.response.sent[0]["content"])
+    assert "全站永久封鎖" in str(perm_slash.response.sent[0]["content"])
+
+    # Temporary ban -> blocked ephemerally with remaining duration.
+    temp_slash = FakeInteraction(user=FakeUser(user_id=5102, name="temp"), interaction_id=102)
+    temp_slash.type = InteractionType.application_command
+    temp_slash.data = cast(
+        "Any", {"name": "memory", "options": [{"name": "show", "type": 1, "options": []}]}
+    )
+    await bot.process_application_commands(interaction=as_interaction(fake=temp_slash))
+    assert forwarded == set()
+    assert len(temp_slash.response.sent) == 1
+    assert temp_slash.response.sent[0]["ephemeral"] is True
+    assert "暫時禁止使用機器人功能" in str(temp_slash.response.sent[0]["content"])
+    assert "還剩" in str(temp_slash.response.sent[0]["content"])
+
+    # Banned autocomplete -> empty choices silently, not dispatched, no extra access_denial row.
+    banned_auto = FakeInteraction(user=FakeUser(user_id=5101, name="perm"), interaction_id=103)
+    banned_auto.type = InteractionType.application_command_autocomplete
+    await bot.process_application_commands(interaction=as_interaction(fake=banned_auto))
+    assert forwarded == set()
+    assert banned_auto.response.autocomplete_choices == [[]]
+    assert banned_auto.response.sent == []
+
+    # Permanent AI cooldown -> allowed through root dispatch for both slash and autocomplete.
+    cd_slash = FakeInteraction(user=FakeUser(user_id=5103, name="cd"), interaction_id=104)
+    cd_slash.type = InteractionType.application_command
+    cd_slash.data = cast("Any", {"name": "balance"})
+    await bot.process_application_commands(interaction=as_interaction(fake=cd_slash))
+    cd_auto = FakeInteraction(user=FakeUser(user_id=5103, name="cd"), interaction_id=105)
+    cd_auto.type = InteractionType.application_command_autocomplete
+    await bot.process_application_commands(interaction=as_interaction(fake=cd_auto))
+    assert forwarded == {104, 105}
+    assert cd_slash.response.sent == []
+    assert cd_auto.response.autocomplete_choices == []
+
+    async with open_reply_session() as session:
+        denials = list(
+            (await session.execute(select(AccessDenialRow).order_by(AccessDenialRow.id))).scalars()
+        )
+    assert [(row.user_id, row.surface, row.notice_sent, row.content) for row in denials] == [
+        (5101, "slash_command", "ephemeral", "balance"),
+        (5102, "slash_command", "ephemeral", "memory show"),
+    ]

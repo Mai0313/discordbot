@@ -10,6 +10,7 @@ import nextcord
 from nextcord import File, Locale, Member, Message, Interaction, SlashOption
 from nextcord.ext import commands
 
+from discordbot.utils.ai_ban import check_bot_ban_denial
 from discordbot.utils.avatars import guild_avatar_url
 from discordbot.typings.config import load_bot_config
 from discordbot.utils.timezone import database_now
@@ -167,6 +168,17 @@ class EconomyCogs(commands.Cog):
             name="reject-stale-loan-requests",
         )
 
+    def _restore_message_reward_slot(
+        self, user_id: int, reserved_at: float, previous: float | None
+    ) -> None:
+        """Restores `previous` if `reserved_at` is still the active cooldown slot for `user_id`."""
+        if self._message_reward_at.get(user_id) != reserved_at:
+            return
+        if previous is None:
+            self._message_reward_at.pop(user_id, None)
+        else:
+            self._message_reward_at[user_id] = previous
+
     @commands.Cog.listener()
     async def on_message(self, message: Message) -> None:
         """Awards the cooldown-gated message reward.
@@ -185,8 +197,13 @@ class EconomyCogs(commands.Cog):
         last_rewarded_at = self._message_reward_at.get(message.author.id)
         if last_rewarded_at is None or now - last_rewarded_at >= MESSAGE_REWARD_COOLDOWN_SECONDS:
             # Reserve the cooldown slot before awaiting to prevent double-credits on rapid
-            # messages; restored in the except block if crediting fails.
+            # messages; restored if the user is banned or crediting fails.
             self._message_reward_at[message.author.id] = now
+            if await check_bot_ban_denial(user_id=message.author.id) is not None:
+                self._restore_message_reward_slot(
+                    user_id=message.author.id, reserved_at=now, previous=last_rewarded_at
+                )
+                return
             guild = message.guild
             try:
                 avatar_url = await guild_avatar_url(user=message.author, guild=guild)
@@ -197,11 +214,9 @@ class EconomyCogs(commands.Cog):
                     amount=BASE_MESSAGE_REWARD_AMOUNT,
                 )
             except Exception as exc:
-                if self._message_reward_at.get(message.author.id) == now:
-                    if last_rewarded_at is None:
-                        self._message_reward_at.pop(message.author.id, None)
-                    else:
-                        self._message_reward_at[message.author.id] = last_rewarded_at
+                self._restore_message_reward_slot(
+                    user_id=message.author.id, reserved_at=now, previous=last_rewarded_at
+                )
                 # Broad on purpose: the reward is best-effort and must never raise out of
                 # the listener, so every failure mode (DB, avatar fetch) is swallowed.
                 logfire.warn(

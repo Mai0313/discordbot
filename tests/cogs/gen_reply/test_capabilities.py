@@ -79,7 +79,7 @@ def _added_words(before: str, after: str) -> list[str]:
         ({"feedback_enabled": False}, ("feedback buttons", "regenerate the answer"), False),
         (
             {"cooldown": CooldownConfig(enabled=False)},
-            ("temporary AI cooldown", "cooldown notice"),
+            ("AI-only cooldown", "cooldown notice"),
             False,
         ),
         (
@@ -132,7 +132,7 @@ def test_capabilities_block_keeps_operator_only_ban_lift_when_cooldown_disabled(
     )["content"]
     assert isinstance(content, str)
     assert "; only the operator can lift a ban." in content
-    assert "temporary AI cooldown" not in content
+    assert "AI-only cooldown" not in content
 
 
 def _media_sentence(content: str) -> str:

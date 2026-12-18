@@ -37,8 +37,10 @@ def _capture_console(monkeypatch: pytest.MonkeyPatch) -> StringIO:
         ["add", "123", "--reason", "   "],
         ["add", "123", "--reason", "spam", "--days", "0"],
         ["add", "123", "--reason", "spam", "--days", "1", "--hours", "2"],
+        ["add", "123", "--kind", "invalid", "--reason", "spam"],
         ["revoke", "0"],
         ["revoke", "123", "--kind", "invalid"],
+        ["list", "--kind", "invalid"],
     ],
 )
 def test_parse_args_rejects_invalid_inputs_and_conflicting_durations(bad_argv: list[str]) -> None:
@@ -229,3 +231,95 @@ async def test_manage_ban_list_renders_reply_user_profiles_safely(
         matching_lines = [line for line in output.splitlines() if str(uid) in line]
         assert len(matching_lines) == 1
         assert "│ - " in matching_lines[0] or "│ -│" in matching_lines[0]
+
+
+async def test_manage_ban_add_and_list_support_cooldown_timed_and_permanent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`add --kind cooldown` creates timed/permanent AI cooldowns and `list --kind` filters cleanly."""
+    buf = _capture_console(monkeypatch=monkeypatch)
+
+    await manage_ban_script._async_main(
+        args=manage_ban_script._parse_args(
+            argv=[
+                "add",
+                "3001",
+                "--kind",
+                "cooldown",
+                "--reason",
+                "12小時冷卻",
+                "--comment",
+                "ticket-1",
+                "--hours",
+                "12",
+            ]
+        )
+    )
+    out = buf.getvalue()
+    assert "Temporary cooldown recorded" in out
+    assert "kind: cooldown" in out
+    assert "12小時冷卻" in out
+
+    timed_cd = await get_active_restriction(user_id=3001)
+    assert timed_cd is not None
+    assert (timed_cd.kind, timed_cd.source, timed_cd.reason, timed_cd.comment) == (
+        "cooldown",
+        "operator",
+        "12小時冷卻",
+        "ticket-1",
+    )
+    assert timed_cd.expires_at is not None
+
+    # Adding a permanent cooldown supersedes the prior timed cooldown without creating a ban.
+    buf.seek(0)
+    buf.truncate(0)
+    await manage_ban_script._async_main(
+        args=manage_ban_script._parse_args(
+            argv=["add", "3001", "--kind", "cooldown", "--reason", "永久停用 AI"]
+        )
+    )
+    perm_out = buf.getvalue()
+    assert "Permanent cooldown recorded" in perm_out
+    assert "kind: cooldown" in perm_out
+    assert "permanent" in perm_out
+
+    perm_cd = await get_active_restriction(user_id=3001)
+    assert perm_cd is not None
+    assert (perm_cd.kind, perm_cd.expires_at, perm_cd.reason) == ("cooldown", None, "永久停用 AI")
+    assert await get_active_restriction(user_id=3001, include_cooldown=False) is None
+
+    # Add a ban for another user and verify `list --kind ban` vs `list --kind cooldown`.
+    await manage_ban_script._async_main(
+        args=manage_ban_script._parse_args(argv=["add", "3002", "--reason", "全站封鎖測試"])
+    )
+    buf.seek(0)
+    buf.truncate(0)
+    await manage_ban_script._async_main(
+        args=manage_ban_script._parse_args(argv=["list", "--kind", "cooldown"])
+    )
+    cd_table = buf.getvalue()
+    assert "Active User Restrictions (cooldown)" in cd_table
+    assert "3001" in cd_table
+    assert "3002" not in cd_table
+
+    buf.seek(0)
+    buf.truncate(0)
+    await manage_ban_script._async_main(
+        args=manage_ban_script._parse_args(argv=["list", "--kind", "ban"])
+    )
+    ban_table = buf.getvalue()
+    assert "Active User Restrictions (ban)" in ban_table
+    assert "3002" in ban_table
+    assert "3001" not in ban_table
+
+    # Revoking `--kind cooldown` clears 3001's permanent cooldown and leaves `list --kind cooldown` empty.
+    await manage_ban_script._async_main(
+        args=manage_ban_script._parse_args(argv=["revoke", "3001", "--kind", "cooldown"])
+    )
+    assert await get_active_restriction(user_id=3001) is None
+    buf.seek(0)
+    buf.truncate(0)
+    await manage_ban_script._async_main(
+        args=manage_ban_script._parse_args(argv=["list", "--kind", "cooldown"])
+    )
+    assert "No active restrictions (cooldown)." in buf.getvalue()
