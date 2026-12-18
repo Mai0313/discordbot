@@ -28,7 +28,7 @@ from discordbot.typings.context_budgets import (
     MAX_THREADS_REPLIES,
     MAX_THREADS_MEDIA_PARTS,
 )
-from discordbot.cogs.gen_reply.files_api import upload_as_input_file
+from discordbot.cogs.gen_reply.files_api import upload_reusable_input_file
 from discordbot.services.platforms.threads import (
     ThreadsOutput,
     ThreadsDownloader,
@@ -403,20 +403,33 @@ async def _upload_post_media(
     async def video_part(
         index: int, video_url: str, client: genai.Client
     ) -> ResponseInputFileParam | None:
-        """Downloads one clip to the caller's scratch dir and uploads it from disk."""
+        """Downloads one clip to the caller's scratch dir and uploads it from disk.
+
+        A clip uploaded for the same post earlier is reused without downloading it again.
+        """
         downloader = ThreadsDownloader(output_folder=download_dir)
         filename = f"{entry.filename_prefix}video_{index}.mp4"
-        path = await asyncio.to_thread(downloader.download_media, url=video_url, filename=filename)
+
+        async def fetch_clip() -> Path:
+            """Downloads the clip under this post's own filename."""
+            return await asyncio.to_thread(
+                downloader.download_media, url=video_url, filename=filename
+            )
+
         try:
-            return await upload_as_input_file(
+            part = await upload_reusable_input_file(
                 client=client,
-                source=path,
+                media_key=f"threads:{entry.post.url or video_url}:{index}",
+                fetch=fetch_clip,
                 mime_type="video/mp4",
-                filename=filename,
                 timeout_seconds=LINK_MEDIA_TIMEOUT_SECONDS,
             )
         finally:
-            await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+            await asyncio.to_thread((Path(download_dir) / filename).unlink, missing_ok=True)
+        if part is not None:
+            # A reused part keeps the name of the read that uploaded it, possibly another post's.
+            part["filename"] = filename
+        return part
 
     tasks: list[Coroutine[Any, Any, RenderedPart | None]] = []
     if image_renderer is not None:

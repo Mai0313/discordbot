@@ -12,6 +12,7 @@ from openai.types.responses import EasyInputMessageParam
 
 from discordbot.services.platforms import douyin as douyin_fetch
 from discordbot.typings.context_budgets import MAX_DOUYIN_INGEST_IMAGES
+from discordbot.cogs.gen_reply.files_api import upload_reusable_input_file
 from discordbot.services.platforms.douyin import (
     DouyinError,
     DouyinDownload,
@@ -33,8 +34,8 @@ from discordbot.cogs.gen_reply.link_sources.douyin import (
     build_douyin_context_messages,
 )
 
-from tests.helpers.casting import make_stub_gemini_client
-from tests.helpers.gen_reply import FakeGeminiFiles
+from tests.helpers.casting import as_client, make_stub_gemini_client
+from tests.helpers.gen_reply import FakeGeminiFiles, FakeGeminiClient, forget_reusable_uploads
 from tests.helpers.reply_fakes import _fake_uploader
 from tests.helpers.link_sources import (
     FakeUploads,
@@ -82,7 +83,7 @@ def _stub_douyin(
         value=stub_douyin_downloads(made=made, **canned),
     )
     resolved_uploads = uploads or FakeUploads()
-    monkeypatch.setattr(douyin_builder, "upload_as_input_file", resolved_uploads)
+    monkeypatch.setattr(douyin_builder, "upload_reusable_input_file", resolved_uploads)
     return resolved_uploads, made
 
 
@@ -141,6 +142,62 @@ async def test_the_clip_is_uploaded_and_referenced_by_files_uri(
     (call,) = made[-1].download_calls
     assert call["max_bytes"] == douyin_builder.FILES_API_MAX_BYTES
     assert call["quality"] == douyin_builder.AI_INGEST_QUALITY
+
+
+async def test_a_clip_asked_about_again_is_not_downloaded_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second ask about the same post reuses the first upload instead of fetching from Douyin.
+
+    The second ask comes through another form of the post's link, so what is reused is the post,
+    not the string the user pasted.
+    """
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    _, made = _stub_douyin(monkeypatch)
+    monkeypatch.setattr(douyin_builder, "upload_reusable_input_file", upload_reusable_input_file)
+    files = FakeGeminiFiles()
+
+    for url in (_URL, "https://www.douyin.com/video/777"):
+        blocks = await build_douyin_context_messages(
+            url=url,
+            image_renderer=None,
+            video_client=as_client(fake=FakeGeminiClient(files=files)),
+            deadline=link_build_deadline(),
+        )
+        media = [part for part in block_parts(blocks=blocks) if part["type"] == "input_file"]
+        assert [part["file_id"] for part in media] == ["https://files.test/777.mp4"]
+
+    assert sum(len(downloader.download_calls) for downloader in made) == 1
+    assert len(files.upload_calls) == 1
+
+
+async def test_another_post_is_never_answered_with_the_first_posts_clip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reuse is per post: a different post gets its own download and upload."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    files = FakeGeminiFiles()
+    file_ids: list[str] = []
+    for aweme_id in ("777", "888"):
+        _stub_douyin(
+            monkeypatch,
+            post=_post().model_copy(update={"aweme_id": aweme_id}),
+            files=[(f"{aweme_id}.mp4", b"media-bytes")],
+        )
+        monkeypatch.setattr(
+            douyin_builder, "upload_reusable_input_file", upload_reusable_input_file
+        )
+        blocks = await build_douyin_context_messages(
+            url=f"https://www.douyin.com/video/{aweme_id}",
+            image_renderer=None,
+            video_client=as_client(fake=FakeGeminiClient(files=files)),
+            deadline=link_build_deadline(),
+        )
+        file_ids += [
+            part["file_id"] for part in block_parts(blocks=blocks) if part["type"] == "input_file"
+        ]
+
+    assert file_ids == ["https://files.test/777.mp4", "https://files.test/888.mp4"]
 
 
 async def test_the_parsed_post_is_handed_to_the_download(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -425,7 +482,7 @@ async def test_the_fetch_bound_is_released_before_the_upload(
     monkeypatch.setattr(douyin_fetch, "DOUYIN_FETCH_CONCURRENCY", 1)
     _stub_douyin(monkeypatch)
     uploads = FirstUploadHeld()
-    monkeypatch.setattr(douyin_builder, "upload_as_input_file", uploads)
+    monkeypatch.setattr(douyin_builder, "upload_reusable_input_file", uploads)
     slow = asyncio.create_task(_build())
     try:
         await asyncio.wait_for(uploads.started.wait(), timeout=5.0)

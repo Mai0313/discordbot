@@ -14,6 +14,7 @@ from discordbot.typings.context_budgets import (
     MAX_THREADS_REPLIES,
     MAX_THREADS_MEDIA_PARTS,
 )
+from discordbot.cogs.gen_reply.files_api import upload_reusable_input_file
 from discordbot.cogs.gen_reply.attachment import gemini_file_api as attachment_gemini
 from discordbot.cogs.gen_reply.speculation import run_until_deadline
 from discordbot.services.platforms.threads import (
@@ -38,8 +39,8 @@ from discordbot.cogs.gen_reply.link_sources.threads import (
     build_threads_context_messages,
 )
 
-from tests.helpers.casting import make_stub_gemini_client
-from tests.helpers.gen_reply import FakeGeminiFiles
+from tests.helpers.casting import as_client, make_stub_gemini_client
+from tests.helpers.gen_reply import FakeGeminiFiles, FakeGeminiClient, forget_reusable_uploads
 from tests.helpers.reply_fakes import _fake_uploader
 from tests.helpers.link_sources import (
     FakeUploads,
@@ -126,7 +127,7 @@ def _stub_media(
         path.write_bytes(b"clip-bytes")
         return path
 
-    monkeypatch.setattr(target=threads_builder, name="upload_as_input_file", value=uploads)
+    monkeypatch.setattr(target=threads_builder, name="upload_reusable_input_file", value=uploads)
     monkeypatch.setattr(target=ThreadsDownloader, name="download_media", value=fake_download_media)
     return fetched
 
@@ -653,6 +654,79 @@ async def test_the_target_keeps_first_claim_on_the_media_budget(
     )
 
 
+async def test_a_clip_read_again_as_a_quoted_post_is_not_downloaded_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post's clip uploaded on one read is reused when the post comes back quoted on the next.
+
+    The reused part takes the quoted post's own filename, so it never collides with the target
+    clip's name in the same request.
+    """
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    files = FakeGeminiFiles()
+    reads = [
+        _quoted(videos=["https://cdn.test/quoted.mp4"]),
+        _post(
+            text="t",
+            videos=["https://cdn.test/target.mp4"],
+            quoted=_quoted(videos=["https://cdn.test/quoted.mp4"]),
+        ),
+    ]
+    fetched = _stub_media(monkeypatch, uploads=FakeUploads())
+    monkeypatch.setattr(threads_builder, "upload_reusable_input_file", upload_reusable_input_file)
+    filenames: list[list[str]] = []
+    for post in reads:
+        _stub_parse(monkeypatch, [post])
+        blocks = await build_threads_context_messages(
+            url=post.url,
+            image_renderer=None,
+            video_client=as_client(fake=FakeGeminiClient(files=files)),
+            deadline=link_build_deadline(),
+        )
+        parts = block_parts(blocks=blocks)
+        filenames.append(
+            sorted(part["filename"] for part in parts if part["type"] == "input_file")
+        )
+
+    assert filenames == [
+        ["threads_video_0.mp4"],
+        ["threads_quoted_video_0.mp4", "threads_video_0.mp4"],
+    ]
+    assert fetched == ["https://cdn.test/quoted.mp4", "https://cdn.test/target.mp4"]
+    assert [display_name for display_name, _ in files.upload_calls] == [
+        "threads_video_0.mp4",
+        "threads_video_0.mp4",
+    ]
+
+
+async def test_a_posts_second_clip_is_never_answered_with_its_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reuse is per clip, not per post: each of a post's clips is fetched and uploaded."""
+    forget_reusable_uploads(monkeypatch=monkeypatch)
+    _stub_parse(
+        monkeypatch, [_post(videos=["https://cdn.test/first.mp4", "https://cdn.test/second.mp4"])]
+    )
+    fetched = _stub_media(monkeypatch, uploads=FakeUploads())
+    monkeypatch.setattr(threads_builder, "upload_reusable_input_file", upload_reusable_input_file)
+
+    blocks = await build_threads_context_messages(
+        url=_URL,
+        image_renderer=None,
+        video_client=as_client(fake=FakeGeminiClient(files=FakeGeminiFiles())),
+        deadline=link_build_deadline(),
+    )
+
+    file_ids = [
+        part["file_id"] for part in block_parts(blocks=blocks) if part["type"] == "input_file"
+    ]
+    assert sorted(file_ids) == [
+        "https://files.test/threads_video_0.mp4",
+        "https://files.test/threads_video_1.mp4",
+    ]
+    assert sorted(fetched) == ["https://cdn.test/first.mp4", "https://cdn.test/second.mp4"]
+
+
 async def test_the_quoted_posts_clip_is_uploaded_under_its_own_filename(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -689,7 +763,7 @@ async def test_the_quoted_posts_clip_is_uploaded_under_its_own_filename(
             super().__init__()
             self.payloads: list[tuple[str, bytes]] = []
 
-        async def __call__(
+        async def upload(
             self,
             client: object,
             source: object,
@@ -701,7 +775,7 @@ async def test_the_quoted_posts_clip_is_uploaded_under_its_own_filename(
             # A local read of a temp file the test itself wrote, so blocking here is the point:
             # awaiting a thread would let the builder unlink it first.
             self.payloads.append((filename, Path(str(source)).read_bytes()))  # noqa: ASYNC240
-            return await super().__call__(
+            return await super().upload(
                 client=client,
                 source=source,
                 mime_type=mime_type,

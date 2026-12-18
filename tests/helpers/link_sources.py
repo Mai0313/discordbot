@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 import tempfile
 import threading
 import contextlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Sequence, Awaitable
 
 import pytest
 from nextcord import Embed
@@ -535,12 +535,34 @@ class FakeUploads:
     def __init__(self, fail: bool = False) -> None:
         """Initializes the upload record and whether every upload should fail."""
         self.calls: list[tuple[object, str, str]] = []
+        self.media_keys: list[str] = []
         self.fail = fail
 
     async def __call__(
+        self,
+        client: object,
+        media_key: str,
+        fetch: Callable[[], Awaitable[Path | None]],
+        mime_type: str,
+        timeout_seconds: float,
+    ) -> dict[str, str] | None:
+        """Stands in for `upload_reusable_input_file`, reusing nothing: every call fetches."""
+        self.media_keys.append(media_key)
+        source = await fetch()
+        if source is None:
+            return None
+        return await self.upload(
+            client=client,
+            source=source,
+            mime_type=mime_type,
+            filename=source.name,
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def upload(
         self, client: object, source: object, mime_type: str, filename: str, timeout_seconds: float
     ) -> dict[str, str] | None:
-        """Stands in for `upload_as_input_file`, returning a Files-API-shaped part."""
+        """Records the upload of a fetched clip, returning a Files-API-shaped part."""
         del client, timeout_seconds
         self.calls.append((source, mime_type, filename))
         if self.fail:
@@ -564,7 +586,7 @@ class FirstUploadHeld(FakeUploads):
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def __call__(
+    async def upload(
         self, client: object, source: object, mime_type: str, filename: str, timeout_seconds: float
     ) -> dict[str, str] | None:
         """Blocks inside the first upload until the test releases it."""
@@ -572,7 +594,7 @@ class FirstUploadHeld(FakeUploads):
         self.started.set()
         if first:
             await self.release.wait()
-        return await super().__call__(
+        return await super().upload(
             client=client,
             source=source,
             mime_type=mime_type,

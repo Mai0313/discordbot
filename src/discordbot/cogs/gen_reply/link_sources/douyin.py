@@ -7,6 +7,7 @@ notice distinguishing unavailable posts, WAF blocks, transfer errors, and generi
 
 from typing import TYPE_CHECKING, Any
 import asyncio
+from pathlib import Path
 
 from google import genai
 import logfire
@@ -17,7 +18,7 @@ from discordbot.typings.timeouts import LINK_MEDIA_TIMEOUT_SECONDS
 from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.utils.llm_transcript import marker_block
 from discordbot.typings.context_budgets import MAX_DOUYIN_INGEST_IMAGES
-from discordbot.cogs.gen_reply.files_api import FILES_API_MAX_BYTES, upload_as_input_file
+from discordbot.cogs.gen_reply.files_api import FILES_API_MAX_BYTES, upload_reusable_input_file
 from discordbot.services.platforms.douyin import (
     DouyinDownload,
     DouyinMetadata,
@@ -101,41 +102,36 @@ def _render_post_text(post: DouyinMetadata, url: str) -> str:
     return "\n".join(lines)
 
 
-async def _ingest_media(
-    url: str,
-    post: DouyinMetadata,
-    download: DouyinDownload,
-    image_renderer: AttachmentRenderer | None,
-    video_client: genai.Client | None,
+async def _download(url: str, post: DouyinMetadata, download_dir: str) -> DouyinDownload:
+    """Downloads the post's clip or capped gallery into `download_dir` under the Douyin bound."""
+    downloader = DouyinDownloader(output_folder=download_dir)
+    # Release semaphore before upload/render so remote round-trips do not block other links.
+    async with douyin_fetch_semaphore.get():
+        return await asyncio.to_thread(
+            downloader.download,
+            url=url,
+            post=post,
+            quality=AI_INGEST_QUALITY,
+            max_images=MAX_DOUYIN_INGEST_IMAGES,
+            max_bytes=FILES_API_MAX_BYTES,
+        )
+
+
+async def _render_photos(
+    url: str, post: DouyinMetadata, download: DouyinDownload, image_renderer: AttachmentRenderer
 ) -> list[RenderedPart]:
-    """Renders downloaded photo files or uploads a video clip, keeping parts that succeeded."""
+    """Renders downloaded photo files, keeping parts that succeeded."""
     tasks: list[Coroutine[Any, Any, RenderedPart | None]] = []
-    if download.is_photo:
-        if image_renderer is None:
-            return []
-        key_prefix = post.aweme_id or url.split("?", 1)[0]
-        for path in download.filenames:
-            tasks.append(
-                render_linked_image(
-                    source=path,
-                    filename=path.name,
-                    image_renderer=image_renderer,
-                    cache_key=f"douyin:{key_prefix}:{path.name}",
-                )
+    key_prefix = post.aweme_id or url.split("?", 1)[0]
+    for path in download.filenames:
+        tasks.append(
+            render_linked_image(
+                source=path,
+                filename=path.name,
+                image_renderer=image_renderer,
+                cache_key=f"douyin:{key_prefix}:{path.name}",
             )
-    else:
-        if video_client is None:
-            return []
-        for path in download.filenames:
-            tasks.append(
-                upload_as_input_file(
-                    client=video_client,
-                    source=path,
-                    mime_type="video/mp4",
-                    filename=path.name,
-                    timeout_seconds=LINK_MEDIA_TIMEOUT_SECONDS,
-                )
-            )
+        )
     return await gather_media_parts(
         tasks=tasks, warning="Douyin media ingestion failed for one item", url=url
     )
@@ -149,28 +145,34 @@ async def _fetch_and_ingest(
 ) -> list[RenderedPart]:
     """Downloads post media into a scratch dir and ingests it; returns `[]` past the size cap.
 
-    Raises on download errors so the caller degrades to caption-only.
+    A clip uploaded for this post earlier is reused without downloading it again. Raises on
+    download errors so the caller degrades to caption-only.
     """
     try:
         with scratch_directory(prefix="douyin-ai-") as download_dir:
-            downloader = DouyinDownloader(output_folder=download_dir)
-            # Release semaphore before upload/render so remote round-trips do not block other links.
-            async with douyin_fetch_semaphore.get():
-                download = await asyncio.to_thread(
-                    downloader.download,
-                    url=url,
-                    post=post,
-                    quality=AI_INGEST_QUALITY,
-                    max_images=MAX_DOUYIN_INGEST_IMAGES,
-                    max_bytes=FILES_API_MAX_BYTES,
+            if post.is_photo:
+                if image_renderer is None:
+                    return []
+                download = await _download(url=url, post=post, download_dir=download_dir)
+                return await _render_photos(
+                    url=url, post=post, download=download, image_renderer=image_renderer
                 )
-            return await _ingest_media(
-                url=url,
-                post=post,
-                download=download,
-                image_renderer=image_renderer,
-                video_client=video_client,
+            if video_client is None:
+                return []
+
+            async def fetch_clip() -> Path:
+                """Downloads the post's one clip."""
+                download = await _download(url=url, post=post, download_dir=download_dir)
+                return download.filenames[0]
+
+            part = await upload_reusable_input_file(
+                client=video_client,
+                media_key=f"douyin:{post.aweme_id}",
+                fetch=fetch_clip,
+                mime_type="video/mp4",
+                timeout_seconds=LINK_MEDIA_TIMEOUT_SECONDS,
             )
+            return [part] if part is not None else []
     except DouyinTooLargeError:
         logfire.warn(
             "Douyin clip exceeds the Files API ceiling; answering from the caption",
