@@ -26,6 +26,7 @@ from discordbot.cogs.games.database import fetch_recent_blackjack_rounds
 from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.utils.amount_parsing import parse_decimal_amount
 from discordbot.cogs.games.bot_player import kelly_bet, count_adjusted_edge
+from discordbot.cogs.games.card_emojis import all_card_emojis_loaded, sync_application_card_emojis
 from discordbot.cogs.games.dragon_gate import ANTE, GAME_ID
 from discordbot.cogs.games.history_text import build_blackjack_history_container
 from discordbot.cogs.games.interactions import (
@@ -62,6 +63,26 @@ class GamesCogs(commands.Cog):
         self.bot = bot
         self.rng = SystemRandom()
         self._blackjack_shoes = BlackjackShoeStore()
+        self._card_emojis_synced = False
+
+    @commands.Cog.listener("on_ready")
+    async def sync_card_emojis_on_ready(self) -> None:
+        """Caches and uploads missing playing-card Application Emojis once the bot is ready."""
+        if self._card_emojis_synced or all_card_emojis_loaded():
+            self._card_emojis_synced = True
+            return
+        try:
+            result = await sync_application_card_emojis(bot=self.bot)
+        # Broad on purpose: a Discord outage or rate limit during emoji sync must never abort boot.
+        except Exception as exc:
+            logfire.warn(
+                "Card Application Emoji startup sync failed; falling back to plain-text cards",
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            return
+        if result.failed == 0 and all_card_emojis_loaded():
+            self._card_emojis_synced = True
 
     async def _bot_blackjack_participant(
         self, guild: Guild | None, table_bet: int, channel_id: int

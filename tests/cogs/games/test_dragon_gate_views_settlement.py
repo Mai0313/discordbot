@@ -681,7 +681,11 @@ async def test_a_timeout_whose_refund_raises_for_one_seat_still_settles_the_tabl
     assert await get_jackpot_pool(game_id=GAME_ID) == pool_before - 20
     assert [fields["user_id"] for _, fields in errors] == [1]
     # Only Bob's seat shows a refund; Alice's never landed, so she keeps her winnings.
-    settlement_text = container_texts(container=payload_container(payload=message.edits[-1]))[1]
+    settlement_text = next(
+        text
+        for text in container_texts(container=payload_container(payload=message.edits[-1]))
+        if text.startswith("### 結算")
+    )
     assert settlement_text.count(amount_code(amount=20, compact=True)) == 1
 
 

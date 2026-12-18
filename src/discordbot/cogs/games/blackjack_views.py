@@ -10,7 +10,16 @@ import contextlib
 import logfire
 import nextcord
 from nextcord import Message, ButtonStyle, Interaction, SeparatorSpacingSize
-from nextcord.components import Section, ActionRow, Component, Container, Separator, TextDisplay
+from nextcord.components import (
+    Section,
+    ActionRow,
+    Component,
+    Container,
+    Separator,
+    Thumbnail,
+    TextDisplay,
+    UnfurledMedia,
+)
 
 from discordbot.typings.games import (
     Card,
@@ -31,6 +40,7 @@ from discordbot.cogs.games.blackjack import (
     InsuranceBetTooSmallError,
     InsuranceBeyondBalanceError,
     hand_value,
+    is_soft_total,
     max_round_loss,
     is_five_card_win,
     is_five_card_twenty_one,
@@ -40,6 +50,7 @@ from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.cogs.games.bot_player import choose_bot_action, bot_takes_insurance
 from discordbot.cogs.games.settlement import settle_blackjack_player
 from discordbot.utils.message_cleanup import edit_or_report
+from discordbot.cogs.games.card_emojis import render_card_row
 from discordbot.cogs.games.interactions import (
     DISCORD_V2_TEXT_TOTAL_LIMIT,
     GameView,
@@ -56,9 +67,7 @@ from discordbot.cogs.games.presentation import (
     BUST_RESULT_EMOJI,
     IN_PROGRESS_COLOR,
     NATURAL_RESULT_EMOJI,
-    SYSTEM_NARRATOR_NAME,
     LOBBY_PLAYERS_FIELD_EMOJI,
-    card_line,
     delta_color,
     render_hand,
     metadata_line,
@@ -86,24 +95,6 @@ PEEK_REVEAL_DELAY_SECONDS: Final[float] = 1.6
 BOT_TURN_EDIT_DELAY_SECONDS: Final[float] = 0.4
 
 
-def _hand_summary_line(cards: list[Card], suffix: str = "") -> str:
-    """Returns an H1 heading combining the hand and its total, e.g. `# 10♠  5♥ = 15`."""
-    if not cards:
-        return ""
-    return f"{card_line(cards_text=render_hand(cards=cards))} = {hand_value(cards=cards)}{suffix}"
-
-
-def _format_dealer_block(round_state: BlackjackRound, hide_hole: bool) -> str:
-    """Formats dealer cards for an in-progress or final table container."""
-    if hide_hole:
-        if not round_state.dealer:
-            return ""
-        if len(round_state.dealer) == 1:
-            return card_line(cards_text=str(round_state.dealer[0]))
-        return card_line(cards_text=render_hand(cards=round_state.dealer, hide_first=True))
-    return _hand_summary_line(cards=round_state.dealer)
-
-
 def _format_dealer_decision_path(steps: list[BlackjackDealerStep]) -> str:
     """Formats the dealer's decision steps into one compact line."""
     if not steps:
@@ -119,41 +110,73 @@ def _format_dealer_decision_path(steps: list[BlackjackDealerStep]) -> str:
     return "；".join(parts)
 
 
-def _hand_status_suffix(hand: BlackjackHandState, is_active: bool) -> str:  # noqa: PLR0911 -- ladder of mutually exclusive hand states; flattening hurts clarity
-    """Returns the inline status label appended to one sub-hand's total."""
-    if hand.surrendered:
-        return " 🏳️ 投降"
-    if hand.is_blackjack():
-        return f" {NATURAL_RESULT_EMOJI} BLACKJACK"
-    if hand.is_bust():
-        return f" {BUST_RESULT_EMOJI} 爆牌"
-    if is_five_card_twenty_one(cards=hand.cards):
-        return f" {NATURAL_RESULT_EMOJI} 過五關 21"
-    if is_five_card_win(cards=hand.cards):
-        return f" {WIN_RESULT_EMOJI} 過五關"
-    if hand.doubled and hand.finished:
-        return " ⚡ doubled"
-    if hand.finished:
-        return " ✋ stand"
-    if is_active:
-        return " ▶ 進行中"
-    return ""
-
-
-def _hand_metadata_text(hand: BlackjackHandState, participant: GameParticipant) -> str:
-    """Returns the small-text metadata for one sub-hand."""
-    parts: list[str] = [f"下注 {amount_code(amount=hand.bet, compact=True)}"]
+def _active_hand_subtext(hand: BlackjackHandState, player: BlackjackPlayerHand) -> str:
+    """Returns the small-text total, bet, and modifier line for the active spotlight hand."""
+    soft, total = is_soft_total(cards=hand.cards)
+    total_label = f"軟 {total}" if soft and total <= 21 else f"{total} 點"
+    parts: list[str] = [total_label, f"下注 {amount_code(amount=hand.bet, compact=True)}"]
     if hand.is_split_hand:
         parts.append("分牌 A" if hand.is_split_aces else "分牌")
     if hand.doubled:
         parts.append("加倍")
-    if participant.is_allin and not hand.is_split_hand and not hand.doubled:
+    if player.participant.is_allin and not hand.is_split_hand and not hand.doubled:
         parts.append("all-in")
+    if player.insurance_bet > 0:
+        parts.append(f"保險 {amount_code(amount=player.insurance_bet, compact=True)}")
     return " · ".join(parts)
 
 
-def _split_hand_header(index: int, total: int) -> str:
-    """Returns the heading line announcing one sub-hand of a split player."""
+def _collapsed_hand_summary(  # noqa: PLR0911 -- ladder of mutually exclusive hand states; flattening hurts clarity
+    hand: BlackjackHandState,
+) -> tuple[str, str]:
+    """Returns `(icon, status_label)` for one collapsed seat summary line."""
+    if hand.surrendered:
+        return "🏳️", "投降"
+    if hand.is_blackjack():
+        return NATURAL_RESULT_EMOJI, "Blackjack"
+    if hand.is_bust():
+        return BUST_RESULT_EMOJI, "爆牌"
+    if is_five_card_twenty_one(cards=hand.cards):
+        return NATURAL_RESULT_EMOJI, "過五關 21"
+    if is_five_card_win(cards=hand.cards):
+        return WIN_RESULT_EMOJI, "過五關"
+    if hand.doubled and hand.finished:
+        return "⚡", "doubled"
+    if hand.finished:
+        return "✋", "stand"
+    return "⏳", "待輪到"
+
+
+def _collapsed_seat_lines(
+    player: BlackjackPlayerHand,
+    skip_hand_index: int | None = None,
+    insurance_status: str | None = None,
+) -> list[str]:
+    """Formats one player's non-active hands into compact 1-line `-#` summary lines."""
+    lines: list[str] = []
+    name = player.participant.display_name
+    hand_count = len(player.hands)
+    for hand_index, hand in enumerate(player.hands):
+        if skip_hand_index == hand_index:
+            continue
+        icon, status = _collapsed_hand_summary(hand=hand)
+        split_tag = f" 手 {hand_index + 1}/{hand_count}" if hand_count > 1 else ""
+        cards_text = render_hand(cards=hand.cards)
+        total = hand_value(cards=hand.cards)
+        segments: list[str] = [f"{icon} **{name}**{split_tag} {status}"]
+        if cards_text:
+            segments.append(cards_text)
+            segments.append(f"{total} 點")
+        if insurance_status and hand_index == 0:
+            segments.append(insurance_status)
+        lines.append(metadata_line(text=" · ".join(segments)))
+    return lines
+
+
+def _split_hand_header(index: int, total: int, cards_text: str) -> str:
+    """Returns the heading line announcing one sub-hand of a split player at settlement."""
+    if cards_text:
+        return f"### ✂️ 分牌 · 手 {index + 1} / 共 {total} · {cards_text}"
     return f"### ✂️ 分牌 · 手 {index + 1} / 共 {total}"
 
 
@@ -281,101 +304,95 @@ def build_blackjack_lobby_container(  # noqa: PLR0913 -- lobby container needs e
     return container
 
 
-def _build_dealer_text(
+def _build_dealer_components(
     round_state: BlackjackRound,
     hide_hole: bool,
     dealer_steps: list[BlackjackDealerStep] | None = None,
-    is_settled: bool = False,
-) -> str:
-    """Builds the markdown block for the dealer seat inside a Blackjack V2 container."""
-    parts: list[str] = [f"### ♠️ 莊家 · {SYSTEM_NARRATOR_NAME}"]
-    cards_block = _format_dealer_block(round_state=round_state, hide_hole=hide_hole)
-    if cards_block:
-        parts.append(cards_block)
+) -> list[Component]:
+    """Builds the dealer label and standalone 48px emoji-only card row."""
+    show_total = not hide_hole and bool(round_state.dealer)
+    label = (
+        f"♠️ 二十一點 · 莊家 · {round_state.dealer_total()}" if show_total else "♠️ 二十一點 · 莊家"
+    )
+    components: list[Component] = [TextDisplay(content=metadata_line(text=label))]
+    if round_state.dealer:
+        should_hide_first = hide_hole and len(round_state.dealer) > 1
+        cards_row = render_card_row(cards=round_state.dealer, hide_first=should_hide_first)
+        if cards_row:
+            components.append(TextDisplay(content=cards_row))
     decision_path = _format_dealer_decision_path(steps=dealer_steps or [])
     if decision_path:
-        parts.append(metadata_line(text=f"動作: {decision_path}"))
-    if not is_settled and not hide_hole:
-        parts.append(metadata_line(text="莊家正在依規則出牌"))
-    elif not is_settled:
-        parts.append(metadata_line(text="莊家暗牌待揭示"))
-    parts.append(metadata_line(text="莊家規則: <=16 必補, soft 17 補, hard 17+ 停"))
-    return "\n".join(parts)
+        components.append(TextDisplay(content=metadata_line(text=f"動作: {decision_path}")))
+    return components
 
 
-def _player_seat_header(
+def _build_active_spotlight_components(
+    player: BlackjackPlayerHand, active_hand_index: int
+) -> list[Component]:
+    """Builds the expanded spotlight for the currently acting Blackjack hand."""
+    hand = player.hands[active_hand_index]
+    split_suffix = (
+        f" · ✂️ 手 {active_hand_index + 1}/{len(player.hands)}" if len(player.hands) > 1 else ""
+    )
+    displays: list[Component] = [
+        TextDisplay(content=f"**{player.participant.display_name}** · ▶ 輪到你{split_suffix}")
+    ]
+    cards_row = render_card_row(cards=hand.cards)
+    if cards_row:
+        # Standalone emoji-only TextDisplay triggers Discord's 48x48px jumbo emoji rendering.
+        displays.append(TextDisplay(content=cards_row))
+    displays.append(
+        TextDisplay(content=metadata_line(text=_active_hand_subtext(hand=hand, player=player)))
+    )
+    if player.participant.avatar_url:
+        return [
+            Section(
+                accessory=Thumbnail(media=UnfurledMedia(url=player.participant.avatar_url)),
+                components=displays,
+            )
+        ]
+    return list(displays)
+
+
+def _build_settled_player_component(
     player: BlackjackPlayerHand,
     round_state: BlackjackRound,
-    is_active: bool,
-    insurance_phase: bool,
-    is_settled: bool,
-) -> str:
-    """Returns the bold player-name header line for one seat inside the V2 container."""
-    name = player.participant.display_name
-    if is_settled:
-        return f"**{name}**"
-    if insurance_phase:
-        return f"**{name}** · 🛡️ 保險決定中"
-    if is_active:
-        return f"**{name}** · 🎯 輪到你"
-    if round_state.finished:
-        return f"**{name}**"
-    return f"**{name}** · 待輪到"
-
-
-def _build_player_seat_component(  # noqa: PLR0913, C901 -- seat needs round, player, optional settlement, and failure marker
-    player: BlackjackPlayerHand,
-    round_state: BlackjackRound,
-    active_hand_index: int | None,
-    insurance_status: str | None,
-    settlement: BlackjackPlayerSettlement | None = None,
-    dealer_total: int = 0,
-    is_settled: bool = False,
+    settlement: BlackjackPlayerSettlement | None,
+    dealer_total: int,
     settlement_failed: bool = False,
 ) -> Component:
-    """Builds a single `Section` (with avatar `Thumbnail`) or `TextDisplay` for one player seat.
-
-    All split sub-hands stay inside this single `TextDisplay` so a 6-player table remains safely
-    under Discord's 40-component per-message cap.
-    """
-    is_active = active_hand_index is not None
-    insurance_phase = round_state.phase == "insurance"
-    parts: list[str] = [
-        _player_seat_header(
-            player=player,
-            round_state=round_state,
-            is_active=is_active,
-            insurance_phase=insurance_phase,
-            is_settled=is_settled,
-        )
-    ]
-    hand_count = len(player.hands)
+    """Builds one compact settled player summary block."""
+    name = player.participant.display_name
+    parts: list[str] = []
     # A settled seat renders `settlement.hands` rather than `player.hands` so the
     # result label lines up with the delta that was actually applied.
     if settlement is not None:
-        for hand_index, hand_settlement in enumerate(settlement.hands):
-            if hand_count > 1:
-                parts.append(_split_hand_header(index=hand_index, total=hand_count))
-            summary = _hand_summary_line(cards=hand_settlement.cards)
-            title = player_result_title(
-                outcome=hand_settlement.outcome,
-                player_total=hand_value(cards=hand_settlement.cards),
-                dealer_total=dealer_total,
-            )
-            parts.append(f"{summary}\n{title}")
-    else:
-        for index, hand in enumerate(player.hands):
-            this_active = active_hand_index == index
-            if hand_count > 1:
-                parts.append(_split_hand_header(index=index, total=hand_count))
-            suffix = _hand_status_suffix(hand=hand, is_active=this_active)
-            parts.append(_hand_summary_line(cards=hand.cards, suffix=suffix))
+        hand_count = len(settlement.hands)
+        if hand_count == 1:
+            hand_settlement = settlement.hands[0]
+            cards_text = render_hand(cards=hand_settlement.cards)
+            parts.append(f"**{name}** · {cards_text}" if cards_text else f"**{name}**")
             parts.append(
-                metadata_line(text=_hand_metadata_text(hand=hand, participant=player.participant))
+                player_result_title(
+                    outcome=hand_settlement.outcome,
+                    player_total=hand_value(cards=hand_settlement.cards),
+                    dealer_total=dealer_total,
+                )
             )
-    if insurance_status:
-        parts.append(metadata_line(text=insurance_status))
-    if settlement is not None:
+        else:
+            parts.append(f"**{name}**")
+            for hand_index, hand_settlement in enumerate(settlement.hands):
+                cards_text = render_hand(cards=hand_settlement.cards)
+                parts.append(
+                    _split_hand_header(index=hand_index, total=hand_count, cards_text=cards_text)
+                )
+                parts.append(
+                    player_result_title(
+                        outcome=hand_settlement.outcome,
+                        player_total=hand_value(cards=hand_settlement.cards),
+                        dealer_total=dealer_total,
+                    )
+                )
         ins_line = _format_settlement_insurance_line(settlement=settlement)
         if ins_line:
             parts.append(metadata_line(text=ins_line))
@@ -393,12 +410,15 @@ def _build_player_seat_component(  # noqa: PLR0913, C901 -- seat needs round, pl
         )
         if note:
             parts.append(metadata_line(text=note))
-    elif settlement_failed:
-        # Only a seat whose settlement raised has no result; nothing was booked for it.
-        parts.append(metadata_line(text="結算失敗, 這局不算"))
-    return build_header_component(
-        text="\n".join(part for part in parts if part), avatar_url=player.participant.avatar_url
-    )
+    else:
+        cards_summary = " / ".join(
+            render_hand(cards=hand.cards) for hand in player.hands if hand.cards
+        )
+        parts.append(f"**{name}** · {cards_summary}" if cards_summary else f"**{name}**")
+        if settlement_failed:
+            # Only a seat whose settlement raised has no result; nothing was booked for it.
+            parts.append(metadata_line(text="結算失敗, 這局不算"))
+    return TextDisplay(content="\n".join(part for part in parts if part))
 
 
 def build_in_progress_container(
@@ -406,55 +426,73 @@ def build_in_progress_container(
     force_show_hole: bool = False,
     action_rows: Sequence[ActionRow] = (),
 ) -> Container:
-    """Returns a unified Components V2 container for an in-progress Blackjack table.
+    """Returns a compact Components V2 container for an in-progress Blackjack table.
+
+    Expands only the currently acting hand with 48px standalone card emojis and collapses
+    completed, waiting, and non-active split sibling hands into 1-line summaries.
 
     Args:
         round_state (BlackjackRound): Current Blackjack round state.
         force_show_hole (bool): Whether to reveal the dealer's hole card before settlement.
-        action_rows (Sequence[ActionRow]): Action or insurance control rows embedded at the bottom.
+        action_rows (Sequence[ActionRow]): Action or insurance control rows embedded in the table.
     """
     # No thumbnail on dealer: the bot plays at this table, so its avatar on the dealer seat
     # would collide with its own player seat.
     components: list[Component] = [
-        TextDisplay(
-            content=_build_dealer_text(
-                round_state=round_state, hide_hole=not force_show_hole, is_settled=False
-            )
-        ),
-        Separator(divider=True, spacing=SeparatorSpacingSize.large),
+        *_build_dealer_components(round_state=round_state, hide_hole=not force_show_hole),
+        Separator(divider=True, spacing=SeparatorSpacingSize.small),
     ]
     insurance_phase = round_state.phase == "insurance"
-    for player_index, player in enumerate(round_state.players):
-        if player_index > 0:
-            components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
-        active_hand_index: int | None = None
-        if (
-            round_state.current_player_index == player_index
-            and round_state.phase == "player_actions"
-        ):
+    active_player_index: int | None = None
+    active_hand_index: int | None = None
+    if round_state.phase == "player_actions" and 0 <= round_state.current_player_index < len(
+        round_state.players
+    ):
+        candidate = round_state.players[round_state.current_player_index]
+        if 0 <= round_state.current_hand_index < len(candidate.hands):
+            active_player_index = round_state.current_player_index
             active_hand_index = round_state.current_hand_index
+
+    collapsed_lines: list[str] = []
+    for player_index, player in enumerate(round_state.players):
         insurance_status: str | None = None
         if insurance_phase:
             insurance_status = _insurance_phase_status(player=player)
         elif player.insurance_bet > 0:
             insurance_status = f"保險 {amount_code(amount=player.insurance_bet, compact=True)}"
-        components.append(
-            _build_player_seat_component(
-                player=player,
-                round_state=round_state,
-                active_hand_index=active_hand_index,
-                insurance_status=insurance_status,
+        skip_index = active_hand_index if player_index == active_player_index else None
+        collapsed_lines.extend(
+            _collapsed_seat_lines(
+                player=player, skip_hand_index=skip_index, insurance_status=insurance_status
             )
         )
-    if action_rows:
-        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.large))
-        components.extend(action_rows)
+
     footer_text = (
         f"保險決定中 · 不操作 {BLACKJACK_ACTION_TIMEOUT_SECONDS} 秒會自動結束"
         if insurance_phase
         else f"不操作 {BLACKJACK_ACTION_TIMEOUT_SECONDS} 秒會自動 stand"
     )
-    components.append(TextDisplay(content=metadata_line(text=footer_text)))
+
+    if active_player_index is not None and active_hand_index is not None:
+        components.extend(
+            _build_active_spotlight_components(
+                player=round_state.players[active_player_index],
+                active_hand_index=active_hand_index,
+            )
+        )
+        if action_rows:
+            components.extend(action_rows)
+        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        tail_lines = [*collapsed_lines, metadata_line(text=footer_text)]
+        components.append(TextDisplay(content="\n".join(tail_lines)))
+    else:
+        if collapsed_lines:
+            components.append(TextDisplay(content="\n".join(collapsed_lines)))
+        if action_rows:
+            components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+            components.extend(action_rows)
+        components.append(TextDisplay(content=metadata_line(text=footer_text)))
+
     container = Container(components=components, accent_color=IN_PROGRESS_COLOR)
     _clamp_container_text(container=container)
     return container
@@ -465,7 +503,7 @@ def build_final_container(
     results: list[BlackjackPlayerResult],
     dealer_steps: list[BlackjackDealerStep] | None = None,
 ) -> Container:
-    """Returns a unified Components V2 container for a settled Blackjack table.
+    """Returns a compact Components V2 container for a settled Blackjack table.
 
     Args:
         round_state (BlackjackRound): Settled Blackjack round state.
@@ -475,15 +513,10 @@ def build_final_container(
     """
     dealer_total = round_state.dealer_total()
     components: list[Component] = [
-        TextDisplay(
-            content=_build_dealer_text(
-                round_state=round_state,
-                hide_hole=False,
-                dealer_steps=dealer_steps,
-                is_settled=True,
-            )
+        *_build_dealer_components(
+            round_state=round_state, hide_hole=False, dealer_steps=dealer_steps
         ),
-        Separator(divider=True, spacing=SeparatorSpacingSize.large),
+        Separator(divider=True, spacing=SeparatorSpacingSize.small),
     ]
     results_by_user: dict[int, BlackjackPlayerResult] = {
         result.participant.user_id: result for result in results
@@ -494,14 +527,11 @@ def build_final_container(
         result = results_by_user.get(player.participant.user_id)
         settlement = result.settlement if result is not None else None
         components.append(
-            _build_player_seat_component(
+            _build_settled_player_component(
                 player=player,
                 round_state=round_state,
-                active_hand_index=None,
-                insurance_status=None,
                 settlement=settlement,
                 dealer_total=dealer_total,
-                is_settled=True,
                 settlement_failed=result is None,
             )
         )

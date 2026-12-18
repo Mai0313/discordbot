@@ -1,8 +1,20 @@
 """Fixtures the games tests share."""
 
+from collections.abc import Iterator
+
 import pytest
 
+from discordbot.cogs.games.card_emojis import clear_card_emojis
+
 from tests.helpers.message_cleanup import ScheduledDeletes, record_scheduled_deletes
+
+
+@pytest.fixture(autouse=True)
+def _reset_card_emoji_cache() -> Iterator[None]:
+    """Keeps the in-memory playing-card Application Emoji cache isolated per test."""
+    clear_card_emojis()
+    yield
+    clear_card_emojis()
 
 
 @pytest.fixture

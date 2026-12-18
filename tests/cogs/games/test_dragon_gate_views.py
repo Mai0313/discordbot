@@ -90,7 +90,8 @@ def test_dragon_gate_containers_show_lobby_progress_and_final_state() -> None:
     progress = build_dragon_gate_in_progress_container(round_state=round_state, jackpot=110_000)
     progress_text = container_text(container=progress)
     assert compact_amount(amount=110_000) in progress_text
-    assert "──  ?  ──" in progress_text
+    assert "3♠ 🂠 9♥" in progress_text
+    assert "4 到 8 進球" in progress_text
     # Before any result, only the turn line names a player.
     assert "Alice" in progress_text
 
