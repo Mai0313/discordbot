@@ -24,6 +24,7 @@ from sqlalchemy import (
     and_,
     func,
     select,
+    update,
 )
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -676,6 +677,26 @@ async def update_reply_message_ids(
         if turn is None:
             return
         turn.reply_message_ids = json.dumps(obj=list(reply_message_ids))
+
+
+async def add_reply_turn_cost(reply_message_id: int, additional_cost_usd: float) -> None:
+    """Atomically adds `additional_cost_usd` onto an existing `reply_turn.cost_usd`.
+
+    Initializes a NULL `cost_usd` to `additional_cost_usd` so an unpriced QA turn still records
+    incurred inline media spend. No-ops when no row matches `reply_message_id`.
+
+    Args:
+        reply_message_id (int): Primary-key Discord message id of the `reply_turn` row.
+        additional_cost_usd (float): Non-negative USD spend to add onto the turn's recorded cost.
+    """
+    if additional_cost_usd < 0:
+        raise ValueError(f"additional_cost_usd must be non-negative, got {additional_cost_usd}")
+    async with open_session() as session, session.begin():
+        await session.execute(
+            statement=update(ReplyTurnRow)
+            .where(ReplyTurnRow.reply_message_id == reply_message_id)
+            .values(cost_usd=func.coalesce(ReplyTurnRow.cost_usd, 0.0) + additional_cost_usd)
+        )
 
 
 async def load_reply_turn(reply_message_id: int) -> ReplyTurnRow | None:

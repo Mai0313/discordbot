@@ -117,7 +117,7 @@ _TOKEN_PRICE_FIELDS = frozenset({
 
 
 class MediaUsage(BaseModel):
-    """Token and optional modality breakdown extracted from one image or video render."""
+    """Token and optional modality breakdown extracted from one media render."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -460,6 +460,162 @@ class MediaPricing(BaseModel):
             return self.output_cost_per_video
         if per_second is not None and duration_seconds is not None and duration_seconds > 0:
             return per_second * duration_seconds
+        return None
+
+    def _has_positive_audio_token_rate(self) -> bool:
+        """Returns whether any token rate relevant to an audio or music render is positive."""
+        return any(
+            rate > 0
+            for rate in (
+                self.input_cost_per_token,
+                self.output_cost_per_token,
+                self.input_cost_per_image_token or 0.0,
+                self.input_cost_per_video_token or 0.0,
+                self.input_cost_per_audio_token or 0.0,
+                self.output_cost_per_audio_token or 0.0,
+                self.output_cost_per_image_token or 0.0,
+                self.output_cost_per_video_token or 0.0,
+                self.output_cost_per_reasoning_token or 0.0,
+            )
+        )
+
+    def _estimate_audio_token_cost(self, usage: MediaUsage) -> float:
+        """Returns token-and-modality USD cost for an audio render (unitemized output -> audio rate)."""
+        input_cost = self._estimate_input_token_cost(usage=usage)
+        out_reasoning = min(usage.output_reasoning_tokens or 0, usage.output_tokens)
+        remaining = max(0, usage.output_tokens - out_reasoning)
+        has_output_modalities = (
+            (usage.output_audio_tokens or 0)
+            + (usage.output_text_tokens or 0)
+            + (usage.output_image_tokens or 0)
+            + (usage.output_video_tokens or 0)
+        ) > 0
+        if has_output_modalities:
+            out_audio = min(usage.output_audio_tokens or 0, remaining)
+            remaining = max(0, remaining - out_audio)
+            out_image = min(usage.output_image_tokens or 0, remaining)
+            remaining = max(0, remaining - out_image)
+            out_video = min(usage.output_video_tokens or 0, remaining)
+            out_text = max(0, remaining - out_video)
+        else:
+            # Unitemized output tokens on an audio render are billed at the audio-token rate.
+            out_audio = remaining
+            out_image = 0
+            out_video = 0
+            out_text = 0
+
+        audio_out_rate = (
+            self.output_cost_per_audio_token
+            if self.output_cost_per_audio_token is not None
+            else self.output_cost_per_token
+        )
+        reasoning_rate = (
+            self.output_cost_per_reasoning_token
+            if self.output_cost_per_reasoning_token is not None
+            else self.output_cost_per_token
+        )
+        image_out_rate = (
+            self.output_cost_per_image_token
+            if self.output_cost_per_image_token is not None
+            else self.output_cost_per_token
+        )
+        video_out_rate = (
+            self.output_cost_per_video_token
+            if self.output_cost_per_video_token is not None
+            else self.output_cost_per_token
+        )
+        output_cost = (
+            out_audio * audio_out_rate
+            + out_reasoning * reasoning_rate
+            + out_image * image_out_rate
+            + out_video * video_out_rate
+            + out_text * self.output_cost_per_token
+        )
+        return input_cost + output_cost
+
+    def estimate_voice_cost_usd(
+        self, usage: MediaUsage | None = None, duration_seconds: float | None = None
+    ) -> float | None:
+        """Returns estimated USD cost for a voice (TTS) render, or None when no rate applies.
+
+        Prefers token-and-modality pricing when `usage` carries non-zero tokens and the model
+        defines token rates; otherwise falls back to generic per-second pricing.
+        """
+        has_positive_token_rate = self._has_positive_audio_token_rate()
+        has_non_token_rate = self.output_cost_per_second is not None
+        if (
+            usage is not None
+            and usage.has_tokens
+            and (
+                has_positive_token_rate
+                or (self.has_explicit_token_rates and not has_non_token_rate)
+            )
+        ):
+            if (
+                usage.output_tokens == 0
+                and self.output_cost_per_second is not None
+                and duration_seconds is not None
+                and duration_seconds > 0
+            ):
+                return (
+                    self._estimate_input_token_cost(usage=usage)
+                    + self.output_cost_per_second * duration_seconds
+                )
+            return self._estimate_audio_token_cost(usage=usage)
+
+        if (
+            self.output_cost_per_second is not None
+            and duration_seconds is not None
+            and duration_seconds > 0
+        ):
+            return self.output_cost_per_second * duration_seconds
+        return None
+
+    def estimate_music_cost_usd(
+        self,
+        usage: MediaUsage | None = None,
+        clip_count: int = 1,
+        duration_seconds: float | None = None,
+    ) -> float | None:
+        """Returns estimated USD cost for a music render, or None when no rate applies.
+
+        Prefers positive token rates when `usage` reports tokens; otherwise falls back to
+        LiteLLM's flat per-clip music rate (stored in `output_cost_per_image` on Lyria entries
+        alongside zero token rates) or generic per-second pricing.
+        """
+        has_positive_token_rate = self._has_positive_audio_token_rate()
+        # LiteLLM records Lyria's flat per-clip music price in `output_cost_per_image`.
+        has_non_token_rate = (
+            self.output_cost_per_image is not None or self.output_cost_per_second is not None
+        )
+        if (
+            usage is not None
+            and usage.has_tokens
+            and (
+                has_positive_token_rate
+                or (self.has_explicit_token_rates and not has_non_token_rate)
+            )
+        ):
+            if usage.output_tokens == 0:
+                input_cost = self._estimate_input_token_cost(usage=usage)
+                if self.output_cost_per_image is not None:
+                    return input_cost + self.output_cost_per_image * max(0, clip_count)
+                if (
+                    self.output_cost_per_second is not None
+                    and duration_seconds is not None
+                    and duration_seconds > 0
+                ):
+                    return input_cost + self.output_cost_per_second * duration_seconds
+            return self._estimate_audio_token_cost(usage=usage)
+
+        if self.output_cost_per_image is not None:
+            return self.output_cost_per_image * max(0, clip_count)
+        if (
+            self.output_cost_per_second is not None
+            and duration_seconds is not None
+            and duration_seconds > 0
+        ):
+            return self.output_cost_per_second * duration_seconds
         return None
 
 
@@ -822,6 +978,44 @@ def estimate_video_cost_usd(
     if pricing is None:
         return None
     return pricing.estimate_video_cost_usd(usage=usage, duration_seconds=duration_seconds)
+
+
+def estimate_voice_cost_usd(
+    model_name: str, usage: MediaUsage | None = None, duration_seconds: float | None = None
+) -> float | None:
+    """Returns estimated USD cost for a voice (TTS) render on `model_name`, or None when unpriced.
+
+    Args:
+        model_name (str): TTS model identifier to look up in the cached price table.
+        usage (MediaUsage | None): Optional token/modality usage reported by the TTS endpoint.
+        duration_seconds (float | None): Known audio duration in seconds for per-second fallback.
+    """
+    pricing = get_media_pricing(model_name=model_name)
+    if pricing is None:
+        return None
+    return pricing.estimate_voice_cost_usd(usage=usage, duration_seconds=duration_seconds)
+
+
+def estimate_music_cost_usd(
+    model_name: str,
+    usage: MediaUsage | None = None,
+    clip_count: int = 1,
+    duration_seconds: float | None = None,
+) -> float | None:
+    """Returns estimated USD cost for a music render on `model_name`, or None when unpriced.
+
+    Args:
+        model_name (str): Music model identifier to look up in the cached price table.
+        usage (MediaUsage | None): Optional token/modality usage reported by the music endpoint.
+        clip_count (int): Number of rendered clips (used for Lyria flat per-clip fallback).
+        duration_seconds (float | None): Known audio duration in seconds for per-second fallback.
+    """
+    pricing = get_media_pricing(model_name=model_name)
+    if pricing is None:
+        return None
+    return pricing.estimate_music_cost_usd(
+        usage=usage, clip_count=clip_count, duration_seconds=duration_seconds
+    )
 
 
 def get_supported_modalities(model_name: str) -> set[str]:

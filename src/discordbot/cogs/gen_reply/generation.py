@@ -39,7 +39,9 @@ from discordbot.typings.timeouts import (
 from discordbot.utils.model_pricing import (
     MediaUsage,
     estimate_image_cost_usd,
+    estimate_music_cost_usd,
     estimate_video_cost_usd,
+    estimate_voice_cost_usd,
 )
 from discordbot.utils.llm_transcript import defuse_separator_fences
 from discordbot.cogs.gen_reply.images import to_data_uri
@@ -96,23 +98,8 @@ def speechify_discord_markup(text: str, resolve_name: MentionNameResolver) -> st
 VoiceOutcome = Literal["ok", "empty", "timeout", "error"]
 
 
-class VoiceClip(BaseModel):
-    """Result of one synthesis attempt: the audio (when produced) plus why it ended.
-
-    A failed attempt carries `audio=None` and a non-`"ok"` `outcome`; the caller always degrades
-    to a plain text reply and uses `outcome` to decide its best-effort failure hint.
-    """
-
-    audio: bytes | None = Field(
-        default=None, description="Rendered WAV bytes, or None when no clip was produced."
-    )
-    outcome: VoiceOutcome = Field(
-        ..., description="Why synthesis ended; drives the caller's best-effort failure hint."
-    )
-
-
 class MediaRenderTelemetry(BaseModel):
-    """Token usage and estimated USD cost captured from one media generation call."""
+    """Token usage and estimated USD cost captured from one or more media generation calls."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -127,6 +114,39 @@ class MediaRenderTelemetry(BaseModel):
     )
     cost_usd: float | None = Field(
         default=None, description="Estimated USD cost for the media generation call, or None."
+    )
+
+    @classmethod
+    def combine(cls, items: Sequence["MediaRenderTelemetry"]) -> "MediaRenderTelemetry":
+        """Returns accumulated token counts and USD cost across `items`, preserving None when all absent."""
+        inputs = [item.input_tokens for item in items if item.input_tokens is not None]
+        outputs = [item.output_tokens for item in items if item.output_tokens is not None]
+        cached = [item.cached_tokens for item in items if item.cached_tokens is not None]
+        costs = [item.cost_usd for item in items if item.cost_usd is not None]
+        return cls(
+            input_tokens=sum(inputs) if inputs else None,
+            output_tokens=sum(outputs) if outputs else None,
+            cached_tokens=sum(cached) if cached else None,
+            cost_usd=sum(costs) if costs else None,
+        )
+
+
+class VoiceClip(BaseModel):
+    """Result of one synthesis attempt: the audio (when produced) plus why it ended.
+
+    A failed attempt carries `audio=None` and a non-`"ok"` `outcome`; the caller always degrades
+    to a plain text reply and uses `outcome` to decide its best-effort failure hint.
+    """
+
+    audio: bytes | None = Field(
+        default=None, description="Rendered WAV bytes, or None when no clip was produced."
+    )
+    outcome: VoiceOutcome = Field(
+        ..., description="Why synthesis ended; drives the caller's best-effort failure hint."
+    )
+    telemetry: MediaRenderTelemetry = Field(
+        default_factory=MediaRenderTelemetry,
+        description="Optional token usage and USD cost recorded for this voice render.",
     )
 
 
@@ -328,10 +348,10 @@ class ImageGenerator(BaseModel):
                 )
         raise ValueError("Image operation returned no image data after one retry")
 
-    async def generate(
+    async def generate_with_telemetry(
         self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
-    ) -> bytes | None:
-        """Returns PNG bytes rendered from `user_prompt`, or None on any failure or timeout.
+    ) -> RenderedMedia | None:
+        """Returns rendered PNG bytes and telemetry from `user_prompt`, or None on failure/timeout.
 
         Args:
             user_prompt (str): Image description or edit instructions.
@@ -362,7 +382,22 @@ class ImageGenerator(BaseModel):
             image_bytes=len(rendered.data),
             cost=rendered.telemetry.cost_usd,
         )
-        return rendered.data
+        return rendered
+
+    async def generate(
+        self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
+    ) -> bytes | None:
+        """Returns PNG bytes rendered from `user_prompt`, or None on any failure or timeout.
+
+        Args:
+            user_prompt (str): Image description or edit instructions.
+            end_user_id (str): Discord username sent as the LiteLLM end-user header.
+            image_bytes_list (list[bytes] | None): Optional source image bytes to edit in place.
+        """
+        rendered = await self.generate_with_telemetry(
+            user_prompt=user_prompt, end_user_id=end_user_id, image_bytes_list=image_bytes_list
+        )
+        return rendered.data if rendered is not None else None
 
 
 class PromptGenerator(BaseModel):
@@ -482,10 +517,14 @@ class VoiceGenerator(BaseModel):
                     ),
                     extra_headers={"x-litellm-end-user-id": end_user_id},
                 )
-            rendered = cast("_InteractionResult", responses).output_audio
+            interaction = cast("_InteractionResult", responses)
+            rendered = interaction.output_audio
             if rendered is None or not rendered.data:
                 raise ValueError("TTS interaction returned no audio")
             audio = base64.b64decode(rendered.data)
+            usage = _extract_interaction_usage(usage=getattr(interaction, "usage", None))
+            cost_usd = estimate_voice_cost_usd(model_name=self.model_name, usage=usage)
+            telemetry = _telemetry_from_usage(usage=usage, cost_usd=cost_usd)
             logfire.debug(
                 "Voice synthesis succeeded",
                 model=self.model_name,
@@ -493,8 +532,11 @@ class VoiceGenerator(BaseModel):
                 text_chars=len(spoken),
                 styled=bool(style),
                 audio_bytes=len(audio),
+                input_tokens=telemetry.input_tokens,
+                output_tokens=telemetry.output_tokens,
+                cost=telemetry.cost_usd,
             )
-            return VoiceClip(audio=audio, outcome="ok")
+            return VoiceClip(audio=audio, outcome="ok", telemetry=telemetry)
         except TimeoutError:
             logfire.warn(
                 "Voice synthesis timed out; replying without audio",
@@ -701,10 +743,10 @@ class VideoGenerator(BaseModel):
         video_bytes = await self._download_output_video(uri=video.uri)
         return RenderedMedia(data=video_bytes, telemetry=telemetry)
 
-    async def generate(
+    async def generate_with_telemetry(
         self, user_prompt: str, reference_image_sources: list[LoadedMedia] | None = None
-    ) -> bytes | None:
-        """Returns MP4 bytes rendered from `user_prompt`, or None on any failure or timeout.
+    ) -> RenderedMedia | None:
+        """Returns rendered MP4 bytes and telemetry from `user_prompt`, or None on failure/timeout.
 
         Args:
             user_prompt (str): Video description.
@@ -731,7 +773,21 @@ class VideoGenerator(BaseModel):
             video_bytes=len(rendered.data),
             cost=rendered.telemetry.cost_usd,
         )
-        return rendered.data
+        return rendered
+
+    async def generate(
+        self, user_prompt: str, reference_image_sources: list[LoadedMedia] | None = None
+    ) -> bytes | None:
+        """Returns MP4 bytes rendered from `user_prompt`, or None on any failure or timeout.
+
+        Args:
+            user_prompt (str): Video description.
+            reference_image_sources (list[LoadedMedia] | None): Optional reference images.
+        """
+        rendered = await self.generate_with_telemetry(
+            user_prompt=user_prompt, reference_image_sources=reference_image_sources
+        )
+        return rendered.data if rendered is not None else None
 
     async def _download_output_video(self, uri: str) -> bytes:
         """Downloads a URI-delivered clip within `FILES_READY_TIMEOUT_SECONDS`, retrying while it finalizes."""
@@ -781,6 +837,10 @@ class MusicClip(BaseModel):
     mime_type: str = Field(
         ..., description="Audio mime type Lyria reported, e.g. audio/mp3, used to name the file."
     )
+    telemetry: MediaRenderTelemetry = Field(
+        default_factory=MediaRenderTelemetry,
+        description="Optional token usage and USD cost recorded for this music render.",
+    )
 
 
 class MusicGenerator(BaseModel):
@@ -809,7 +869,8 @@ class MusicGenerator(BaseModel):
                 responses = await self.client.aio.interactions.create(
                     model=self.music_model.name, input=user_prompt
                 )
-            audio = cast("_InteractionResult", responses).output_audio
+            interaction = cast("_InteractionResult", responses)
+            audio = interaction.output_audio
             if audio is None or not audio.data:
                 logfire.warn(
                     "Inline music generation returned no audio; replying without music",
@@ -817,6 +878,9 @@ class MusicGenerator(BaseModel):
                 )
                 return None
             clip = base64.b64decode(audio.data)
+            usage = _extract_interaction_usage(usage=getattr(interaction, "usage", None))
+            cost_usd = estimate_music_cost_usd(model_name=self.music_model.name, usage=usage)
+            telemetry = _telemetry_from_usage(usage=usage, cost_usd=cost_usd)
         except Exception as exc:
             logfire.warn(
                 "Inline music generation failed; replying without music",
@@ -831,5 +895,6 @@ class MusicGenerator(BaseModel):
             model=self.music_model.name,
             music_bytes=len(clip),
             mime_type=audio.mime_type,
+            cost=telemetry.cost_usd,
         )
-        return MusicClip(audio=clip, mime_type=audio.mime_type or "audio/mp3")
+        return MusicClip(audio=clip, mime_type=audio.mime_type or "audio/mp3", telemetry=telemetry)

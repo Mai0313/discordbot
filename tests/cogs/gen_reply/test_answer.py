@@ -46,7 +46,10 @@ from discordbot.services.memory.writer import MemoryWriterAI, RawMemoryDraft, Me
 from discordbot.services.memory.prompts import PHASE1_EVALUATOR_PROMPT
 from discordbot.cogs.gen_reply.streaming import MEMORY_PENDING_NOTE, IncompleteAnswerError
 from discordbot.cogs.gen_reply.generation import (
+    MusicClip,
+    RenderedMedia,
     ImageGenerator,
+    MusicGenerator,
     VoiceGenerator,
     MediaRenderTelemetry,
 )
@@ -1791,3 +1794,106 @@ async def test_image_pipeline_persists_triage_and_pre_answer_telemetry_without_q
     assert row.inline_memory_writes is None
     assert row.inline_memory_forgets is None
     assert row.inline_cooldown is None
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_qa_with_inline_media_persists_combined_cost_onto_reply_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`reply_turn.cost_usd` includes QA cost plus accumulated inline media costs (and handles unpriced QA)."""
+    qa_pricing = TokenPricing(input_cost_per_token=1e-6, output_cost_per_token=2e-6)
+    monkeypatch.setattr(
+        "discordbot.utils.llm_transcript.get_token_pricing",
+        lambda model_name: qa_pricing if model_name == "priced-qa" else None,
+    )
+
+    class _PricedImageGen:
+        async def generate_with_telemetry(
+            self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
+        ) -> RenderedMedia:
+            del user_prompt, end_user_id, image_bytes_list
+            return RenderedMedia(
+                data=b"\x89PNG-fake",
+                telemetry=MediaRenderTelemetry(input_tokens=100, cost_usd=0.04),
+            )
+
+    class _PricedMusicGen:
+        async def generate(self, user_prompt: str) -> MusicClip:
+            del user_prompt
+            return MusicClip(
+                audio=b"ID3-fake",
+                mime_type="audio/mp3",
+                telemetry=MediaRenderTelemetry(cost_usd=0.08),
+            )
+
+    cog = _cog()
+    cog.config = _config_stub(feedback_enabled=True, gemini_api_key="test-key")
+    cog.toolkit.config = cog.config
+    monkeypatch.setattr(cog.toolkit, "image_generator", cast("ImageGenerator", _PricedImageGen()))
+    monkeypatch.setattr(cog.toolkit, "music_generator", cast("MusicGenerator", _PricedMusicGen()))
+
+    # 1. Priced QA + 2 inline images ($0.04 each) + 1 inline music ($0.08).
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(
+                delta=(
+                    "Here you go "
+                    "<generate-image>cat</generate-image>"
+                    "<generate-image>dog</generate-image>"
+                    "<generate-music>lofi</generate-music>"
+                )
+            ),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(
+                    model="priced-qa",
+                    usage=SimpleNamespace(
+                        input_tokens=1000, output_tokens=500, input_tokens_details=None
+                    ),
+                    output=[],
+                ),
+            ),
+        ]
+    ]
+    msg1 = FakeMessage(content="<@999> make art and music", author=FakeAuthor(user_id=31))
+    reply_id1 = await _answer(cog=cog, message=as_message(fake=msg1)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(),
+        allow_research=False,
+        question="make art and music",
+        slow_model=SlowModelSettings(name="priced-qa", effort="low"),
+    )
+    assert reply_id1 is not None
+    row1 = await load_reply_turn(reply_message_id=reply_id1)
+    assert row1 is not None
+    expected_qa_cost = 1000 * 1e-6 + 500 * 2e-6
+    assert row1.cost_usd == pytest.approx(expected_qa_cost + 0.04 + 0.04 + 0.08)
+
+    # 2. Unpriced QA (`cost_usd=None` on initial insert) + priced inline music ($0.08).
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="Music only <generate-music>ambient</generate-music>"),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(
+                    model="unpriced-qa",
+                    usage=SimpleNamespace(
+                        input_tokens=1000, output_tokens=500, input_tokens_details=None
+                    ),
+                    output=[],
+                ),
+            ),
+        ]
+    ]
+    msg2 = FakeMessage(content="<@999> make music", author=FakeAuthor(user_id=31))
+    reply_id2 = await _answer(cog=cog, message=as_message(fake=msg2)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(),
+        allow_research=False,
+        question="make music",
+        slow_model=SlowModelSettings(name="unpriced-qa", effort="low"),
+    )
+    assert reply_id2 is not None
+    row2 = await load_reply_turn(reply_message_id=reply_id2)
+    assert row2 is not None
+    assert row2.cost_usd == pytest.approx(0.08)

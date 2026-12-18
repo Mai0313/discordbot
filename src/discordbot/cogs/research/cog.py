@@ -506,6 +506,25 @@ class ResearchCogs(commands.Cog):
                 _exc_info=exc,
             )
 
+    @staticmethod
+    def _research_usage_and_footer(
+        agent: str, result: ResearchResult
+    ) -> tuple[str, db.ResearchUsage]:
+        """Returns the formatted usage footer and persisted `ResearchUsage` for `result`."""
+        footer, cost = render_usage_footer(
+            model_name=agent,
+            label=agent,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            cached_tokens=result.cached_tokens,
+        )
+        return footer, db.ResearchUsage(
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            cached_tokens=result.cached_tokens,
+            cost_usd=cost,
+        )
+
     async def _finish(
         self,
         thread: "Thread",
@@ -521,13 +540,7 @@ class ResearchCogs(commands.Cog):
             )
             return
         try:
-            footer, cost = render_usage_footer(
-                model_name=agent,
-                label=agent,
-                input_tokens=result.input_tokens,
-                output_tokens=result.output_tokens,
-                cached_tokens=result.cached_tokens,
-            )
+            footer, usage = self._research_usage_and_footer(agent=agent, result=result)
             await deliver_report(
                 thread=thread,
                 status=status,
@@ -548,16 +561,7 @@ class ResearchCogs(commands.Cog):
             )
             await self._fail_run(thread=thread, owner_id=owner_id, status=status, failure=exc)
             return
-        await self._release(
-            thread_id=thread.id,
-            phase="done",
-            usage=db.ResearchUsage(
-                input_tokens=result.input_tokens,
-                output_tokens=result.output_tokens,
-                cached_tokens=result.cached_tokens,
-                cost_usd=cost,
-            ),
-        )
+        await self._release(thread_id=thread.id, phase="done", usage=usage)
 
     async def _finalize_status(
         self, status: Message | None, thread: "Thread", content: str
@@ -688,8 +692,15 @@ class ResearchCogs(commands.Cog):
         if thread is None:
             thread, status = await self._refetch_thread_for_delivery(thread_id=session.thread_id)
         if thread is None:
+            usage = (
+                self._research_usage_and_footer(agent=session.agent, result=result)[1]
+                if result.ok
+                else None
+            )
             await self._release(
-                thread_id=session.thread_id, phase=_terminal_phase(status=result.status)
+                thread_id=session.thread_id,
+                phase=_terminal_phase(status=result.status),
+                usage=usage,
             )
             return
         await self._finish(

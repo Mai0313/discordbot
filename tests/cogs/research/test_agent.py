@@ -78,11 +78,17 @@ async def test_stream_antigravity_persists_id_streams_and_returns_terminal_resul
         status="completed",
         output_text="# Cached",
         usage=SimpleNamespace(
-            total_input_tokens=100, total_output_tokens=20, total_cached_tokens=60
+            total_input_tokens=100,
+            total_tool_use_tokens=40,
+            total_output_tokens=20,
+            total_thought_tokens=15,
+            total_cached_tokens=60,
         ),
         steps=[],
     )
     cached_result = agent._to_result(interaction=cached_interaction)
+    assert cached_result.input_tokens == 140
+    assert cached_result.output_tokens == 35
     assert cached_result.cached_tokens == 60
 
 

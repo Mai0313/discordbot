@@ -21,7 +21,9 @@ from discordbot.utils.model_pricing import (
     get_token_pricing,
     refresh_model_info,
     estimate_image_cost_usd,
+    estimate_music_cost_usd,
     estimate_video_cost_usd,
+    estimate_voice_cost_usd,
     get_supported_modalities,
 )
 from discordbot.utils.llm_transcript import render_usage_footer
@@ -657,3 +659,91 @@ def test_video_pricing_parses_modality_flat_and_per_second_rates(
     assert estimate_video_cost_usd(model_name="null-token-video", usage=itemized) is None
     assert estimate_video_cost_usd(model_name="empty-video-entry", usage=itemized) is None
     assert estimate_video_cost_usd(model_name="unknown-video-model", usage=itemized) is None
+
+
+def test_voice_and_music_pricing_covers_tokens_flat_lyria_and_edge_cases(
+    model_price_mirror_isolated: Path,
+) -> None:
+    """Voice and music pricing support Gemini TTS tokens, Lyria flat output_cost_per_image, per-second, and None."""
+    table = {
+        "gemini/gemini-3.8-flash-tts": {
+            "input_cost_per_token": 5e-7,
+            "cache_read_input_token_cost": 5e-8,
+            "output_cost_per_audio_token": 9e-6,
+            "output_cost_per_token": 9e-6,
+            "mode": "audio_speech",
+        },
+        "gemini/lyria-3.5": {
+            "input_cost_per_token": 0,
+            "output_cost_per_token": 0,
+            "output_cost_per_image": 0.08,
+            "supported_output_modalities": ["audio"],
+        },
+        "hybrid-music": {"input_cost_per_token": 1e-6, "output_cost_per_image": 0.08},
+        "per-sec-audio": {"output_cost_per_second": 0.02},
+        "multimodal-image-and-text": {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "output_cost_per_image": 0.04,
+        },
+        "free-audio-model": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+        "null-audio-model": {"output_cost_per_audio_token": None},
+        "empty-audio-entry": {},
+    }
+    model_price_mirror_isolated.write_text(json.dumps(obj=table), encoding="utf-8")
+
+    # Gemini TTS with itemized and unitemized audio output tokens (and cached input).
+    tts_itemized = MediaUsage(
+        input_tokens=400,
+        output_tokens=1100,
+        cached_tokens=100,
+        output_audio_tokens=1000,
+        output_text_tokens=100,
+    )
+    assert estimate_voice_cost_usd(
+        model_name="gemini-3.8-flash-tts", usage=tts_itemized
+    ) == pytest.approx(300 * 5e-7 + 100 * 5e-8 + 1000 * 9e-6 + 100 * 9e-6)
+    tts_unitemized = MediaUsage(input_tokens=200, output_tokens=1000)
+    assert estimate_voice_cost_usd(
+        model_name="gemini-3.8-flash-tts", usage=tts_unitemized
+    ) == pytest.approx(200 * 5e-7 + 1000 * 9e-6)
+    # Token-only TTS model with absent usage returns None (never fabricates $0.00).
+    assert estimate_voice_cost_usd(model_name="gemini-3.8-flash-tts", usage=None) is None
+    # Voice pricing never borrows `output_cost_per_image` from a multimodal model when usage is absent.
+    assert estimate_voice_cost_usd(model_name="multimodal-image-and-text", usage=None) is None
+
+    # Lyria stores flat per-clip cost in `output_cost_per_image` alongside zero token rates:
+    # both absent usage and reported token usage must resolve to $0.08 per clip, not $0.00.
+    assert estimate_music_cost_usd(model_name="lyria-3.5", usage=None) == pytest.approx(0.08)
+    assert estimate_music_cost_usd(
+        model_name="lyria-3.5", usage=MediaUsage(input_tokens=50, output_tokens=100)
+    ) == pytest.approx(0.08)
+    assert estimate_music_cost_usd(model_name="lyria-3.5", clip_count=2) == pytest.approx(0.16)
+
+    # Hybrid music model with input tokens and zero output tokens adds flat clip cost.
+    assert estimate_music_cost_usd(
+        model_name="hybrid-music", usage=MediaUsage(input_tokens=500, output_tokens=0)
+    ) == pytest.approx(500 * 1e-6 + 0.08)
+
+    # Per-second fallback and explicitly free token-only audio models.
+    assert estimate_voice_cost_usd(model_name="per-sec-audio", duration_seconds=10.0) == (
+        pytest.approx(0.20)
+    )
+    assert estimate_music_cost_usd(model_name="per-sec-audio", duration_seconds=15.0) == (
+        pytest.approx(0.30)
+    )
+    assert estimate_music_cost_usd(model_name="per-sec-audio") is None
+    assert estimate_voice_cost_usd(
+        model_name="free-audio-model", usage=tts_unitemized
+    ) == pytest.approx(0.0)
+    assert estimate_music_cost_usd(
+        model_name="free-audio-model", usage=tts_unitemized
+    ) == pytest.approx(0.0)
+
+    # Null rate, empty entry, and unknown model degrade cleanly to None.
+    assert estimate_voice_cost_usd(model_name="null-audio-model", usage=tts_unitemized) is None
+    assert estimate_voice_cost_usd(model_name="empty-audio-entry", usage=tts_unitemized) is None
+    assert estimate_voice_cost_usd(model_name="unknown-tts", usage=tts_unitemized) is None
+    assert estimate_music_cost_usd(model_name="null-audio-model", usage=tts_unitemized) is None
+    assert estimate_music_cost_usd(model_name="empty-audio-entry", usage=tts_unitemized) is None
+    assert estimate_music_cost_usd(model_name="unknown-music") is None

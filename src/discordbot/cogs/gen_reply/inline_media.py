@@ -31,6 +31,7 @@ from discordbot.cogs.gen_reply.generation import (
     MusicGenerator,
     VideoGenerator,
     VoiceGenerator,
+    MediaRenderTelemetry,
 )
 from discordbot.cogs.gen_reply.references import replied_to_message
 from discordbot.cogs.gen_reply.status_marks import (
@@ -82,6 +83,10 @@ class InlineMediaResult(BaseModel):
         default_factory=list,
         description="Deduplicated Traditional Chinese notices for failed, timed-out, or dropped media.",
     )
+    telemetry: MediaRenderTelemetry = Field(
+        default_factory=MediaRenderTelemetry,
+        description="Accumulated token usage and USD cost across all rendered inline media items.",
+    )
 
 
 class InlineMediaAttacher(BaseModel):
@@ -126,11 +131,16 @@ class InlineMediaAttacher(BaseModel):
         default=None, description="Inline-video renderer; None disables `<generate-video>`."
     )
     _failure_notices: list[str] = PrivateAttr(default_factory=list)
+    _media_telemetry: list[MediaRenderTelemetry] = PrivateAttr(default_factory=list)
 
     def _record_failure(self, notice: str) -> None:
         """Records `notice` once while preserving first-seen order."""
         if notice not in self._failure_notices:
             self._failure_notices.append(notice)
+
+    def _combined_telemetry(self) -> MediaRenderTelemetry:
+        """Returns accumulated usage and USD cost across every inline media item rendered so far."""
+        return MediaRenderTelemetry.combine(items=self._media_telemetry)
 
     async def _build_voice_candidate(self) -> MediaItem | None:
         """Synthesizes `<generate-voice>` to a WAV `MediaItem`, recording a failure notice on error."""
@@ -160,6 +170,7 @@ class InlineMediaAttacher(BaseModel):
         if clip.audio is None:
             self._record_failure(notice=VOICE_FAILURE_NOTICE)
             return None
+        self._media_telemetry.append(clip.telemetry)
         return MediaItem(source=clip.audio, filename=VOICE_REPLY_FILENAME)
 
     async def _load_marker_source_images(self) -> list[LoadedMedia]:
@@ -211,26 +222,27 @@ class InlineMediaAttacher(BaseModel):
         tasks = []
         for prompt in self.markers.image_prompts:
             tasks.append(
-                self.image_generator.generate(
+                self.image_generator.generate_with_telemetry(
                     user_prompt=prompt,
                     end_user_id=self.message.author.name,
                     image_bytes_list=source_bytes or None,
                 )
             )
-        images = await asyncio.gather(*tasks)
+        rendered_images = await asyncio.gather(*tasks)
         candidates: list[MediaItem] = []
         dropped = False
-        for index, image in enumerate(images, start=1):
-            if image is None:
+        for index, rendered in enumerate(rendered_images, start=1):
+            if rendered is None:
                 dropped = True
                 continue
+            self._media_telemetry.append(rendered.telemetry)
             # Use distinct names for multiple images; Discord collides on duplicate filenames.
             filename = (
                 INLINE_IMAGE_FILENAME
                 if len(self.markers.image_prompts) == 1
                 else f"generated_{index}.png"
             )
-            candidates.append(MediaItem(source=image, filename=filename))
+            candidates.append(MediaItem(source=rendered.data, filename=filename))
         if dropped:
             self._record_failure(notice=IMAGE_FAILURE_NOTICE)
         return candidates
@@ -252,6 +264,7 @@ class InlineMediaAttacher(BaseModel):
         if clip is None:
             self._record_failure(notice=MUSIC_FAILURE_NOTICE)
             return None
+        self._media_telemetry.append(clip.telemetry)
         return MediaItem(source=clip.audio, filename=music_filename(mime_type=clip.mime_type))
 
     async def _build_video_candidate(
@@ -270,13 +283,14 @@ class InlineMediaAttacher(BaseModel):
         await self.surface.mark(emoji=VIDEO_EMOJI)
         logfire.info("Generating inline video reply", message_id=self.message.id)
         source_images = await source_images_task if source_images_task is not None else []
-        video_bytes = await self.video_generator.generate(
+        rendered = await self.video_generator.generate_with_telemetry(
             user_prompt=self.markers.video_prompt, reference_image_sources=source_images or None
         )
-        if video_bytes is None:
+        if rendered is None:
             self._record_failure(notice=VIDEO_FAILURE_NOTICE)
             return None
-        return MediaItem(source=video_bytes, filename=INLINE_VIDEO_FILENAME)
+        self._media_telemetry.append(rendered.telemetry)
+        return MediaItem(source=rendered.data, filename=INLINE_VIDEO_FILENAME)
 
     def _take_media_result[ResultT](
         self,
@@ -416,7 +430,9 @@ class InlineMediaAttacher(BaseModel):
                 hosted-URL block spliced above failure notices, schedule/memory notes, and footer.
         """
         if not files and not hosted_urls:
-            return InlineMediaResult(failure_notices=list(self._failure_notices))
+            return InlineMediaResult(
+                failure_notices=list(self._failure_notices), telemetry=self._combined_telemetry()
+            )
         hosted_block = ""
         content: str | None = None
         follow_up: str | None = None
@@ -449,7 +465,11 @@ class InlineMediaAttacher(BaseModel):
                     hosted_count=len(hosted_urls),
                 )
                 self._record_failure(notice=MEDIA_ATTACH_FAILURE_NOTICE)
-                return InlineMediaResult(landed=False, failure_notices=list(self._failure_notices))
+                return InlineMediaResult(
+                    landed=False,
+                    failure_notices=list(self._failure_notices),
+                    telemetry=self._combined_telemetry(),
+                )
         follow_up_message: Message | None = None
         if follow_up is not None:
             follow_up_message = await self._send_hosted_follow_up(
@@ -459,13 +479,18 @@ class InlineMediaAttacher(BaseModel):
                 file_count=len(files),
             )
             if follow_up_message is None:
-                return InlineMediaResult(landed=False, failure_notices=list(self._failure_notices))
+                return InlineMediaResult(
+                    landed=False,
+                    failure_notices=list(self._failure_notices),
+                    telemetry=self._combined_telemetry(),
+                )
         return InlineMediaResult(
             landed=True,
             hosted_block=hosted_block if content is not None else None,
             updated_content=content,
             follow_up_message=follow_up_message,
             failure_notices=list(self._failure_notices),
+            telemetry=self._combined_telemetry(),
         )
 
     async def attach(
@@ -479,6 +504,7 @@ class InlineMediaAttacher(BaseModel):
             render_with_hosted (Callable[[str], str]): Renders reply content with a hosted-URL block.
         """
         self._failure_notices.clear()
+        self._media_telemetry.clear()
         if reply_deleted:
             # User deleted the reply; skip inline media and failure notices.
             return InlineMediaResult()
@@ -491,7 +517,9 @@ class InlineMediaAttacher(BaseModel):
             return InlineMediaResult()
         items = await self._collect_generated_media()
         if not items:
-            return InlineMediaResult(failure_notices=list(self._failure_notices))
+            return InlineMediaResult(
+                failure_notices=list(self._failure_notices), telemetry=self._combined_telemetry()
+            )
         plan = await self.media_delivery.plan(
             items=items,
             upload_limit=upload_limit_for(guild=self.message.guild),

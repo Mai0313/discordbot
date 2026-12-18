@@ -39,6 +39,7 @@ from discordbot.cogs.gen_reply.generation import (
     MusicGenerator,
     VideoGenerator,
     VoiceGenerator,
+    MediaRenderTelemetry,
     speechify_discord_markup,
 )
 from discordbot.cogs.gen_reply.turn_state import current_answer_streamer
@@ -261,6 +262,10 @@ class ResponseStreamer(BaseModel):
     cost_usd: float | None = Field(
         default=None,
         description="Estimated USD cost computed during finalization, or None when unpriced.",
+    )
+    inline_media_telemetry: MediaRenderTelemetry = Field(
+        default_factory=MediaRenderTelemetry,
+        description="Accumulated token usage and USD cost across inline media rendered for this reply.",
     )
     first_reasoning_seconds: float | None = Field(
         default=None,
@@ -721,6 +726,7 @@ class ResponseStreamer(BaseModel):
             cached_tokens=self.cached_tokens,
             cache_write_tokens=self.cache_write_tokens,
             cost=cost,
+            inline_media_cost=self.inline_media_telemetry.cost_usd,
             web_search_queries=self.tool_use.web_search_queries,
             url_fetches=self.tool_use.url_fetches,
             url_citations=self.tool_use.url_citations,
@@ -938,6 +944,7 @@ class ResponseStreamer(BaseModel):
                 hosted_block=hosted_block
             ),
         )
+        self.inline_media_telemetry = result.telemetry
         if result.hosted_block is not None and result.updated_content is not None:
             self._hosted_block = result.hosted_block
             self.stored_content = result.updated_content
@@ -957,6 +964,7 @@ class ResponseStreamer(BaseModel):
         self.cached_tokens = 0
         self.cache_write_tokens = 0
         self.cost_usd = None
+        self.inline_media_telemetry = MediaRenderTelemetry()
         self.first_reasoning_seconds = None
         self.first_token_seconds = None
         self.markers = InlineMarkers(cleaned_text="")
