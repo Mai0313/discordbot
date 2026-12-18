@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 import logfire
 from nextcord import Interaction, HTTPException, AllowedMentions
-from pydantic import Field, BaseModel
+from pydantic import Field, BaseModel, ConfigDict
 from sqlalchemy import Float, Integer, DateTime, func, table, column, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
@@ -181,27 +181,40 @@ def _is_missing_table_error(exc: OperationalError) -> bool:
     return "no such table" in str(exc).lower()
 
 
+class _WindowMetrics(BaseModel):
+    """Internal window aggregate passed into `_build_status`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    window_active: bool = Field(default=False, description="Whether a quota window is active.")
+    window_started_at: datetime | None = Field(
+        default=None, description="Timezone-aware start of the active window, if any."
+    )
+    used_cost_usd: float = Field(default=0.0, description="Total USD spend inside the window.")
+    turns_in_window: int = Field(default=0, description="Number of AI turns inside the window.")
+    input_tokens_in_window: int = Field(
+        default=0, description="Total input tokens inside the window."
+    )
+    output_tokens_in_window: int = Field(
+        default=0, description="Total output tokens inside the window."
+    )
+    reset_at: datetime | None = Field(
+        default=None, description="Timezone-aware reset or release timestamp, if any."
+    )
+
+
 def _build_status(
-    user_id: int,
-    policy: ResolvedQuotaPolicy,
-    current_taipei: datetime,
-    window_active: bool,
-    window_started_at: datetime | None,
-    used_cost_usd: float,
-    turns_in_window: int,
-    input_tokens_in_window: int,
-    output_tokens_in_window: int,
-    reset_at: datetime | None,
+    user_id: int, policy: ResolvedQuotaPolicy, current_taipei: datetime, metrics: _WindowMetrics
 ) -> QuotaStatus:
     """Assembles a `QuotaStatus` from resolved policy and window aggregates."""
-    clamped_used = max(0.0, used_cost_usd)
-    clamped_input = max(0, input_tokens_in_window)
-    clamped_output = max(0, output_tokens_in_window)
+    clamped_used = max(0.0, metrics.used_cost_usd)
+    clamped_input = max(0, metrics.input_tokens_in_window)
+    clamped_output = max(0, metrics.output_tokens_in_window)
     remaining_cost = max(0.0, policy.max_cost_usd - clamped_used)
     used_ratio = clamped_used / policy.max_cost_usd
     remaining_seconds: int | None = None
-    if reset_at is not None:
-        delta_seconds = (reset_at - current_taipei).total_seconds()
+    if metrics.reset_at is not None:
+        delta_seconds = (metrics.reset_at - current_taipei).total_seconds()
         if delta_seconds > 0:
             remaining_seconds = max(1, math.ceil(delta_seconds))
     return QuotaStatus(
@@ -214,16 +227,16 @@ def _build_status(
         progress_bar_style=policy.progress_bar_style,
         usage_footer_note=policy.usage_footer_note,
         notice=policy.notice,
-        window_active=window_active,
-        window_started_at=window_started_at,
+        window_active=metrics.window_active,
+        window_started_at=metrics.window_started_at,
         used_cost_usd=clamped_used,
         remaining_cost_usd=remaining_cost,
         used_ratio=used_ratio,
-        turns_in_window=turns_in_window,
+        turns_in_window=metrics.turns_in_window,
         input_tokens_in_window=clamped_input,
         output_tokens_in_window=clamped_output,
         total_tokens_in_window=clamped_input + clamped_output,
-        reset_at=reset_at,
+        reset_at=metrics.reset_at,
         remaining_seconds=remaining_seconds,
         exceeded=policy.enabled and clamped_used >= policy.max_cost_usd,
     )
@@ -234,16 +247,7 @@ def _inactive_status(
 ) -> QuotaStatus:
     """Returns an empty, non-exceeded `QuotaStatus` for an inactive window or degraded DB."""
     return _build_status(
-        user_id=user_id,
-        policy=policy,
-        current_taipei=current_taipei,
-        window_active=False,
-        window_started_at=None,
-        used_cost_usd=0.0,
-        turns_in_window=0,
-        input_tokens_in_window=0,
-        output_tokens_in_window=0,
-        reset_at=None,
+        user_id=user_id, policy=policy, current_taipei=current_taipei, metrics=_WindowMetrics()
     )
 
 
@@ -340,7 +344,9 @@ async def get_user_quota_status(user_id: int, now: datetime | None = None) -> Qu
                     func.coalesce(func.sum(func.coalesce(_REPLY_TURN_TABLE.c.cost_usd, 0.0)), 0.0),
                     func.count(),
                     func.coalesce(func.sum(func.coalesce(_REPLY_TURN_TABLE.c.input_tokens, 0)), 0),
-                    func.coalesce(func.sum(func.coalesce(_REPLY_TURN_TABLE.c.output_tokens, 0)), 0),
+                    func.coalesce(
+                        func.sum(func.coalesce(_REPLY_TURN_TABLE.c.output_tokens, 0)), 0
+                    ),
                 ).where(
                     _REPLY_TURN_TABLE.c.author_id == user_id,
                     _REPLY_TURN_TABLE.c.created_at >= started_naive,
@@ -357,20 +363,25 @@ async def get_user_quota_status(user_id: int, now: datetime | None = None) -> Qu
                 reply_cost, reply_count, reply_in, reply_out = await _execute_aggregate_or_zero(
                     session=session, stmt=reply_stmt
                 )
-                research_cost, research_count, research_in, research_out = (
-                    await _execute_aggregate_or_zero(session=session, stmt=research_stmt)
-                )
+                (
+                    research_cost,
+                    research_count,
+                    research_in,
+                    research_out,
+                ) = await _execute_aggregate_or_zero(session=session, stmt=research_stmt)
                 return _build_status(
                     user_id=user_id,
                     policy=policy,
                     current_taipei=current_taipei,
-                    window_active=True,
-                    window_started_at=started_at,
-                    used_cost_usd=math.fsum([max(0.0, reply_cost), max(0.0, research_cost)]),
-                    turns_in_window=reply_count + research_count,
-                    input_tokens_in_window=max(0, reply_in) + max(0, research_in),
-                    output_tokens_in_window=max(0, reply_out) + max(0, research_out),
-                    reset_at=expires_at,
+                    metrics=_WindowMetrics(
+                        window_active=True,
+                        window_started_at=started_at,
+                        used_cost_usd=math.fsum([max(0.0, reply_cost), max(0.0, research_cost)]),
+                        turns_in_window=reply_count + research_count,
+                        input_tokens_in_window=max(0, reply_in) + max(0, research_in),
+                        output_tokens_in_window=max(0, reply_out) + max(0, research_out),
+                        reset_at=expires_at,
+                    ),
                 )
 
             cutoff_naive = _as_naive_taipei(dt=current_taipei - window_delta)
@@ -418,13 +429,15 @@ async def get_user_quota_status(user_id: int, now: datetime | None = None) -> Qu
                 user_id=user_id,
                 policy=policy,
                 current_taipei=current_taipei,
-                window_active=bool(turns),
-                window_started_at=turns[0][0] if turns else None,
-                used_cost_usd=used_cost,
-                turns_in_window=len(turns),
-                input_tokens_in_window=input_tokens,
-                output_tokens_in_window=output_tokens,
-                reset_at=reset_at,
+                metrics=_WindowMetrics(
+                    window_active=bool(turns),
+                    window_started_at=turns[0][0] if turns else None,
+                    used_cost_usd=used_cost,
+                    turns_in_window=len(turns),
+                    input_tokens_in_window=input_tokens,
+                    output_tokens_in_window=output_tokens,
+                    reset_at=reset_at,
+                ),
             )
     except OperationalError as exc:
         if _is_missing_table_error(exc=exc):

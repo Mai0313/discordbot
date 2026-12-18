@@ -17,9 +17,9 @@ from discordbot.utils.ai_ban import (
     _button_spam_tracker,
     record_user_restriction,
 )
-from discordbot.cogs.memory.cog import MemoryCogs
 from discordbot.utils.ai_quota import UserQuotaWindowRow, ensure_anchored_window_started
 from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
+from discordbot.cogs.memory.cog import MemoryCogs
 from discordbot.cogs.research.cog import ResearchCogs
 from discordbot.utils.model_pricing import ModelPriceEntry, _LoadedTable
 from discordbot.utils.sqlite_config import open_reply_session
@@ -31,7 +31,7 @@ from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.scheduler import TaskScheduler
 from discordbot.cogs.gen_reply.streaming import ResponseStreamer
 from discordbot.cogs.gen_reply.feedback_store import ReplyTurnRow
-from discordbot.cogs.gen_reply.schedule_store import apply_schedule_batch, list_user_schedules
+from discordbot.cogs.gen_reply.schedule_store import list_user_schedules, apply_schedule_batch
 from discordbot.cogs.gen_reply.research_bridge import maybe_launch_research
 
 from tests.helpers.memory import make_memory_cog
@@ -135,7 +135,9 @@ async def test_gateway_blocks_quota_throttles_flood_and_respects_ban_precedence(
 
     # No cooldown/ban rows were created by quota denials; two access_denial rows were recorded.
     async with open_reply_session() as session:
-        restrictions = (await session.execute(statement=select(UserRestrictionRow))).scalars().all()
+        restrictions = (
+            (await session.execute(statement=select(UserRestrictionRow))).scalars().all()
+        )
         denials = (
             (
                 await session.execute(
@@ -176,9 +178,7 @@ async def test_gateway_blocks_quota_throttles_flood_and_respects_ban_precedence(
 
 
 @pytest.mark.usefixtures("no_memory_review")
-async def test_gateway_non_blocked_turn_starts_anchored_window(
-    bot_config_isolated: Path,
-) -> None:
+async def test_gateway_non_blocked_turn_starts_anchored_window(bot_config_isolated: Path) -> None:
     """A non-blocked AI turn under anchored quota records the user's window anchor."""
     user_id = 7002
     _write_quota_toml(
@@ -245,8 +245,12 @@ async def test_scheduler_skips_recurring_and_stops_oneshot_on_quota_exceeded(
             "max_cost_usd = 5.0\n"
         ),
     )
-    await _seed_spend(user_id=7004, cost_usd=7.0, created_at=due - timedelta(hours=1), reply_id=9101)
-    await _seed_spend(user_id=7005, cost_usd=7.0, created_at=due - timedelta(hours=1), reply_id=9102)
+    await _seed_spend(
+        user_id=7004, cost_usd=7.0, created_at=due - timedelta(hours=1), reply_id=9101
+    )
+    await _seed_spend(
+        user_id=7005, cost_usd=7.0, created_at=due - timedelta(hours=1), reply_id=9102
+    )
 
     daily = '{"kind":"calendar","cadence":"daily","time_of_day":"09:00","prompt":"daily check"}'
     once = '{"kind":"once","run_at":"2026-12-20T09:00","prompt":"one shot"}'
@@ -402,14 +406,15 @@ async def test_qa_reply_appends_near_limit_and_full_quota_warning_footer(
     )
     await ensure_anchored_window_started(user_id=user_id, now=now - timedelta(hours=1))
     # Seed $7.50 prior spend; price table gives this turn $1.00 -> $8.50 total (85%).
-    await _seed_spend(user_id=user_id, cost_usd=7.5, created_at=now - timedelta(minutes=30), reply_id=9201)
+    await _seed_spend(
+        user_id=user_id, cost_usd=7.5, created_at=now - timedelta(minutes=30), reply_id=9201
+    )
     monkeypatch.setattr(
         "discordbot.utils.model_pricing._LOADED_TABLE",
         _LoadedTable(
             prices={
                 "test-llm-model": ModelPriceEntry(
-                    input_cost_per_token=0.001,
-                    output_cost_per_token=0.0,
+                    input_cost_per_token=0.001, output_cost_per_token=0.0
                 )
             },
             served_at=0.0,
@@ -450,16 +455,16 @@ async def test_qa_reply_appends_near_limit_and_full_quota_warning_footer(
     assert USAGE_FOOTER_RE.sub("", rendered2) == "Last reply"
 
 
-async def test_streamer_set_quota_note_respects_2000_char_limit_and_handles_chunked_replies() -> None:
+async def test_streamer_set_quota_note_respects_2000_char_limit_and_handles_chunked_replies() -> (
+    None
+):
     """`set_quota_note` skips when exceeding 2000 chars and edits `last_reply` on chunked replies."""
     cog = _cog()
     # 1. Single reply right at 2000 chars: adding quota warning would exceed limit, so no edit happens.
     msg_full = FakeMessage(content="<@999> long", author=FakeAuthor(user_id=7009))
     surface_full = TurnSurface.for_message(message=as_message(fake=msg_full))
     streamer_full = ResponseStreamer(
-        message=as_message(fake=msg_full),
-        surface=surface_full,
-        media_delivery=cog.media_delivery,
+        message=as_message(fake=msg_full), surface=surface_full, media_delivery=cog.media_delivery
     )
     usage_footer = "\n\n-# gemini-4-neon · ⬆ 10 ⬇ 5"
     body_len = DISCORD_MESSAGE_LIMIT - len(usage_footer)

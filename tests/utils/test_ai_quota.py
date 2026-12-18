@@ -40,10 +40,10 @@ async def _insert_reply_turn(
     author_id: int,
     cost_usd: float | None,
     created_at: datetime,
-    input_tokens: int | None = None,
-    output_tokens: int | None = None,
+    tokens: tuple[int | None, int | None] = (None, None),
 ) -> None:
     """Inserts one `reply_turn` row with explicit cost, token counts, and Taipei timestamp."""
+    input_tokens, output_tokens = tokens
     async with open_reply_session() as session, session.begin():
         session.add(
             instance=ReplyTurnRow(
@@ -72,10 +72,10 @@ async def _insert_research_row(
     owner_id: int,
     cost_usd: float | None,
     created_at: datetime,
-    input_tokens: int | None = None,
-    output_tokens: int | None = None,
+    tokens: tuple[int | None, int | None] = (None, None),
 ) -> None:
     """Inserts one `research` row with explicit cost, token counts, and Taipei timestamp."""
+    input_tokens, output_tokens = tokens
     async with open_reply_session() as session, session.begin():
         session.add(
             instance=ResearchSessionRow(
@@ -95,10 +95,10 @@ async def _insert_research_row(
         )
 
 
-async def test_anchored_mode_read_only_window_lifecycle_tokens_and_expiry(
+async def test_anchored_mode_read_only_window_lifecycle_and_tokens(
     bot_config_isolated: Path,
 ) -> None:
-    """Anchored mode stays read-only on status checks, combines reply+research, and expires cleanly."""
+    """Anchored mode stays read-only on status checks and sums reply + research spend and tokens."""
     _write_quota_toml(
         path=bot_config_isolated,
         body=(
@@ -118,8 +118,6 @@ async def test_anchored_mode_read_only_window_lifecycle_tokens_and_expiry(
     assert initial.window_started_at is None
     assert initial.used_cost_usd == 0.0
     assert initial.turns_in_window == 0
-    assert initial.input_tokens_in_window == 0
-    assert initial.output_tokens_in_window == 0
     assert initial.total_tokens_in_window == 0
     assert initial.reset_at is None
     assert initial.remaining_seconds is None
@@ -133,16 +131,14 @@ async def test_anchored_mode_read_only_window_lifecycle_tokens_and_expiry(
         author_id=user_id,
         cost_usd=9.5,
         created_at=t0 - timedelta(minutes=1),
-        input_tokens=5000,
-        output_tokens=500,
+        tokens=(5000, 500),
     )
     await _insert_reply_turn(
         reply_id=2,
         author_id=9999,
         cost_usd=20.0,
         created_at=t0 + timedelta(minutes=5),
-        input_tokens=9000,
-        output_tokens=900,
+        tokens=(9000, 900),
     )
 
     await ensure_anchored_window_started(user_id=user_id, now=t0)
@@ -150,28 +146,17 @@ async def test_anchored_mode_read_only_window_lifecycle_tokens_and_expiry(
     await ensure_anchored_window_started(user_id=user_id, now=t0 + timedelta(hours=3))
 
     await _insert_reply_turn(
-        reply_id=3,
-        author_id=user_id,
-        cost_usd=4.5,
-        created_at=t0,
-        input_tokens=1000,
-        output_tokens=200,
+        reply_id=3, author_id=user_id, cost_usd=4.5, created_at=t0, tokens=(1000, 200)
     )
     await _insert_reply_turn(
-        reply_id=4,
-        author_id=user_id,
-        cost_usd=None,
-        created_at=t0 + timedelta(hours=1),
-        input_tokens=None,
-        output_tokens=None,
+        reply_id=4, author_id=user_id, cost_usd=None, created_at=t0 + timedelta(hours=1)
     )
     await _insert_research_row(
         thread_id=5,
         owner_id=user_id,
         cost_usd=6.0,
         created_at=t0 + timedelta(hours=2),
-        input_tokens=3000,
-        output_tokens=800,
+        tokens=(3000, 800),
     )
 
     mid = t0 + timedelta(hours=5)
@@ -188,6 +173,26 @@ async def test_anchored_mode_read_only_window_lifecycle_tokens_and_expiry(
     assert status.reset_at == t0 + timedelta(hours=20)
     assert status.remaining_seconds == 15 * 3600
     assert status.exceeded is True
+
+
+async def test_anchored_mode_window_expiry_and_restart(bot_config_isolated: Path) -> None:
+    """Anchored window becomes inactive at exact expiry and refreshes when a new turn starts."""
+    _write_quota_toml(
+        path=bot_config_isolated,
+        body=(
+            "[global.reply.quota]\n"
+            "enabled = true\n"
+            "window_hours = 20.0\n"
+            'window_mode = "anchored"\n'
+            "max_cost_usd = 10.0\n"
+        ),
+    )
+    user_id = 1002
+    t0 = datetime(2026, 12, 18, 10, 0, 0, tzinfo=TAIWAN_TIMEZONE)
+    await ensure_anchored_window_started(user_id=user_id, now=t0)
+    await _insert_reply_turn(
+        reply_id=6, author_id=user_id, cost_usd=10.5, created_at=t0 + timedelta(hours=1)
+    )
 
     # Exact expiry boundary (`now == window_started_at + window_hours`) becomes inactive.
     at_expiry = t0 + timedelta(hours=20)
@@ -234,22 +239,16 @@ async def test_rolling_mode_reset_at_ties_and_cutoff_boundary(bot_config_isolate
         author_id=user_id,
         cost_usd=9.0,
         created_at=now - timedelta(hours=10),
-        input_tokens=100,
-        output_tokens=50,
+        tokens=(100, 50),
     )
     t1 = now - timedelta(hours=8)
     t2 = now - timedelta(hours=5)
     t3 = now - timedelta(hours=2)
     await _insert_reply_turn(
-        reply_id=11, author_id=user_id, cost_usd=1.0, created_at=t1, input_tokens=200, output_tokens=40
+        reply_id=11, author_id=user_id, cost_usd=1.0, created_at=t1, tokens=(200, 40)
     )
     await _insert_research_row(
-        thread_id=12,
-        owner_id=user_id,
-        cost_usd=5.0,
-        created_at=t2,
-        input_tokens=300,
-        output_tokens=60,
+        thread_id=12, owner_id=user_id, cost_usd=5.0, created_at=t2, tokens=(300, 60)
     )
     # Below limit: reset_at is oldest turn + window_hours.
     under = await get_user_quota_status(user_id=user_id, now=now)
@@ -265,7 +264,7 @@ async def test_rolling_mode_reset_at_ties_and_cutoff_boundary(bot_config_isolate
     # Add t3 = 6.0 -> total 12.0 >= 10.0. Dropping t1 leaves 11.0 (still >= 10.0);
     # dropping t1 and t2 leaves 6.0 (< 10.0), so reset_at == t2 + 10h.
     await _insert_reply_turn(
-        reply_id=13, author_id=user_id, cost_usd=6.0, created_at=t3, input_tokens=400, output_tokens=80
+        reply_id=13, author_id=user_id, cost_usd=6.0, created_at=t3, tokens=(400, 80)
     )
     over = await get_user_quota_status(user_id=user_id, now=now)
     assert over.used_cost_usd == pytest.approx(12.0)
@@ -316,7 +315,7 @@ async def test_timezone_consistency_between_utc_and_taipei_inputs(
 
     utc_now = datetime(2026, 12, 18, 3, 0, 0, tzinfo=UTC)  # 11:00 Asia/Taipei
     taipei_now = datetime(2026, 12, 18, 11, 0, 0, tzinfo=TAIWAN_TIMEZONE)
-    naive_taipei_now = datetime(2026, 12, 18, 11, 0, 0)  # noqa: DTZ001 -- intentional naive Taipei check
+    naive_taipei_now = datetime(2026, 12, 18, 11, 0, 0)
 
     from_utc = await get_user_quota_status(user_id=user_id, now=utc_now)
     from_taipei = await get_user_quota_status(user_id=user_id, now=taipei_now)
@@ -425,30 +424,37 @@ def test_render_quota_notice_and_warning_footer_never_expose_usd() -> None:
     assert "額度用完了 (110%)" in rendered_no_reset
 
     # Warning footer cases: below threshold, 80-99%, >= 100%, disabled / threshold 0.0.
-    below = exceeded_status.model_copy(update={"used_cost_usd": 9.0, "used_ratio": 0.79, "exceeded": False})
+    below = exceeded_status.model_copy(
+        update={"used_cost_usd": 9.0, "used_ratio": 0.79, "exceeded": False}
+    )
     assert format_quota_warning_footer(status=below) is None
 
-    near = exceeded_status.model_copy(update={"used_cost_usd": 10.5, "used_ratio": 0.856, "exceeded": False})
+    near = exceeded_status.model_copy(
+        update={"used_cost_usd": 10.5, "used_ratio": 0.856, "exceeded": False}
+    )
     near_footer = format_quota_warning_footer(status=near)
     assert near_footer == "-# 本輪 AI 額度已用 86% (可用 /usage 查看重置時間)"
     assert "$" not in near_footer
 
     near_99 = exceeded_status.model_copy(update={"used_ratio": 0.999, "exceeded": False})
-    assert format_quota_warning_footer(status=near_99) == "-# 本輪 AI 額度已用 99% (可用 /usage 查看重置時間)"
+    assert (
+        format_quota_warning_footer(status=near_99)
+        == "-# 本輪 AI 額度已用 99% (可用 /usage 查看重置時間)"
+    )
 
     full_footer = format_quota_warning_footer(status=exceeded_status)
     assert full_footer == "-# 本輪 AI 額度已用滿 (距離重置還剩 1 小時 30 分, 可用 /usage 查看)"
     assert "12.34" not in full_footer
     assert "13.57" not in full_footer
 
-    assert format_quota_warning_footer(status=near.model_copy(update={"warning_threshold": 0.0})) is None
+    assert (
+        format_quota_warning_footer(status=near.model_copy(update={"warning_threshold": 0.0}))
+        is None
+    )
     assert format_quota_warning_footer(status=near.model_copy(update={"enabled": False})) is None
 
     # Appended after a standard Discord usage footer, `USAGE_FOOTER_RE` strips it cleanly.
-    sample_reply = (
-        "Hello world\n\n-# gemini-4-neon · ⬆ 100 ⬇ 20\n"
-        f"{near_footer}"
-    )
+    sample_reply = f"Hello world\n\n-# gemini-4-neon · ⬆ 100 ⬇ 20\n{near_footer}"
     assert USAGE_FOOTER_RE.sub("", sample_reply) == "Hello world"
 
     # Anti-flood public quota notice throttle is independent per (channel, user).

@@ -8,13 +8,6 @@ from unittest.mock import MagicMock
 import pytest
 from nextcord import Embed
 
-from discordbot.typings.config import QuotaWindowMode, QuotaProgressBarStyle
-from discordbot.utils.ai_quota import (
-    QuotaStatus,
-    UserQuotaWindowRow,
-    ensure_anchored_window_started,
-)
-from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
 from discordbot.cogs.usage.cog import (
     UsageCogs,
     setup,
@@ -23,6 +16,13 @@ from discordbot.cogs.usage.cog import (
     render_progress_bar,
     format_compact_tokens,
 )
+from discordbot.typings.config import QuotaWindowMode, QuotaProgressBarStyle
+from discordbot.utils.ai_quota import (
+    QuotaStatus,
+    UserQuotaWindowRow,
+    ensure_anchored_window_started,
+)
+from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.cogs.gen_reply.feedback_store import ReplyTurnRow
 
@@ -39,7 +39,7 @@ def _write_toml(path: Path, body: str) -> None:
         os.utime(path=path, ns=(st.st_atime_ns, prev_mtime + 1_000_000))
 
 
-def _make_status(
+def _make_status(  # noqa: PLR0913 -- optional knobs for deterministic QuotaStatus test fixtures
     enabled: bool = True,
     window_mode: QuotaWindowMode = "anchored",
     window_hours: float = 20.0,
@@ -119,12 +119,16 @@ def test_render_progress_bar_supports_line_and_blocks_styles() -> None:
     assert render_progress_bar(used_ratio=0.42, style="line") == "━━━━━─────── 42%"
     assert render_progress_bar(used_ratio=0.42, style="blocks") == "█████░░░░░░░ 42%"
     assert render_progress_bar(used_ratio=0.0, style="line") == "──────────── 0%"
-    assert render_progress_bar(used_ratio=0.996, style="line", exceeded=False) == "━━━━━━━━━━━─ 99%"
-    assert render_progress_bar(used_ratio=1.2, style="blocks", exceeded=True) == "████████████ 100%"
+    assert (
+        render_progress_bar(used_ratio=0.996, style="line", exceeded=False) == "━━━━━━━━━━━─ 99%"
+    )
+    assert (
+        render_progress_bar(used_ratio=1.2, style="blocks", exceeded=True) == "████████████ 100%"
+    )
 
 
-def test_build_usage_embed_covers_all_six_states_without_exposing_usd() -> None:
-    """Verifies accent color, copy, fields, footer, and zero USD exposure across all six states."""
+def test_build_usage_embed_anchored_and_disabled_states_without_usd() -> None:
+    """Verifies disabled, anchored inactive, active normal, and active warning states."""
     reset_at = datetime(2026, 12, 21, 6, 0, tzinfo=TAIWAN_TIMEZONE)
     unix = int(reset_at.timestamp())
 
@@ -136,7 +140,8 @@ def test_build_usage_embed_covers_all_six_states_without_exposing_usd() -> None:
         display_name="Wei",
         avatar_url="https://example.test/wei.png",
     )
-    assert disabled.color is not None and disabled.color.value == 0x949BA4
+    assert disabled.color is not None
+    assert disabled.color.value == 0x949BA4
     assert disabled.author.name == "Wei 的 AI 額度"
     assert disabled.description == "目前沒有啟用 AI 用量上限"
     assert _field_map(embed=disabled) == {"額度狀態": "無限制，盡情跟破貓聊吧"}
@@ -147,15 +152,12 @@ def test_build_usage_embed_covers_all_six_states_without_exposing_usd() -> None:
     # 2. Anchored inactive (0%).
     inactive = build_usage_embed(
         status=_make_status(
-            window_active=False,
-            used_cost_usd=0.0,
-            input_tokens=0,
-            output_tokens=0,
-            reset_at=None,
+            window_active=False, used_cost_usd=0.0, input_tokens=0, output_tokens=0, reset_at=None
         ),
         display_name="Wei",
     )
-    assert inactive.color is not None and inactive.color.value == 0x5865F2
+    assert inactive.color is not None
+    assert inactive.color.value == 0x5865F2
     assert "──────────── 0%" in str(inactive.description)
     assert "已用 0% · 剩餘 100%" in str(inactive.description)
     assert _field_map(embed=inactive) == {
@@ -174,7 +176,8 @@ def test_build_usage_embed_covers_all_six_states_without_exposing_usd() -> None:
         ),
         display_name="Wei",
     )
-    assert normal.color is not None and normal.color.value == 0x23A55A
+    assert normal.color is not None
+    assert normal.color.value == 0x23A55A
     assert "━━━━━─────── 42%" in str(normal.description)
     assert "已用 42% · 剩餘 58%" in str(normal.description)
     assert "(快用完囉)" not in str(normal.description)
@@ -201,12 +204,19 @@ def test_build_usage_embed_covers_all_six_states_without_exposing_usd() -> None:
         ),
         display_name="Wei",
     )
-    assert warning.color is not None and warning.color.value == 0xF0B232
+    assert warning.color is not None
+    assert warning.color.value == 0xF0B232
     assert "██████████░░ 85%" in str(warning.description)
     assert "已用 85% · 剩餘 15% (快用完囉)" in str(warning.description)
     assert _field_map(embed=warning)["本輪消耗"] == "1.42M tokens"
     assert warning.footer.text == "額度不夠用可找管理員調整"
     assert "8.5" not in _all_embed_text(embed=warning)
+
+
+def test_build_usage_embed_exhausted_and_rolling_states() -> None:
+    """Verifies exhausted (100%) and rolling active (populated and empty) states."""
+    reset_at = datetime(2026, 12, 21, 6, 0, tzinfo=TAIWAN_TIMEZONE)
+    unix = int(reset_at.timestamp())
 
     # 5. Exhausted (>= 100%, anchored or rolling).
     exhausted = build_usage_embed(
@@ -219,7 +229,8 @@ def test_build_usage_embed_covers_all_six_states_without_exposing_usd() -> None:
         ),
         display_name="Wei",
     )
-    assert exhausted.color is not None and exhausted.color.value == 0xDA373C
+    assert exhausted.color is not None
+    assert exhausted.color.value == 0xDA373C
     assert "━━━━━━━━━━━━ 100%" in str(exhausted.description)
     assert "已用 100% · 本輪額度已用完" in str(exhausted.description)
     assert _field_map(embed=exhausted) == {
@@ -240,7 +251,8 @@ def test_build_usage_embed_covers_all_six_states_without_exposing_usd() -> None:
         ),
         display_name="Wei",
     )
-    assert rolling_active.color is not None and rolling_active.color.value == 0x00A8FC
+    assert rolling_active.color is not None
+    assert rolling_active.color.value == 0x00A8FC
     assert "已用 25% · 剩餘 75%" in str(rolling_active.description)
     assert _field_map(embed=rolling_active) == {
         "釋放預估": f"最早一筆將於 <t:{unix}:R> 開始釋放",
@@ -260,7 +272,8 @@ def test_build_usage_embed_covers_all_six_states_without_exposing_usd() -> None:
         ),
         display_name="Wei",
     )
-    assert rolling_empty.color is not None and rolling_empty.color.value == 0x00A8FC
+    assert rolling_empty.color is not None
+    assert rolling_empty.color.value == 0x00A8FC
     assert _field_map(embed=rolling_empty)["釋放預估"] == "目前無累計消耗"
 
 
@@ -297,7 +310,8 @@ async def test_usage_slash_command_is_public_read_only_and_uses_live_config(
     embed = payload["embed"]
     assert isinstance(embed, Embed)
     assert embed.author.name == "Momo 的 AI 額度"
-    assert embed.color is not None and embed.color.value == 0x5865F2
+    assert embed.color is not None
+    assert embed.color.value == 0x5865F2
     assert "░░░░░░░░░░░░ 0%" in str(embed.description)
     assert embed.footer.text == "有需要請聯絡管理員"
 
@@ -335,7 +349,8 @@ async def test_usage_slash_command_is_public_read_only_and_uses_live_config(
     await UsageCogs.usage.callback(cog, as_interaction(fake=ix_active))
     active_embed = ix_active.followup.sent[0]["embed"]
     assert isinstance(active_embed, Embed)
-    assert active_embed.color is not None and active_embed.color.value == 0x23A55A
+    assert active_embed.color is not None
+    assert active_embed.color.value == 0x23A55A
     assert "█████░░░░░░░ 42%" in str(active_embed.description)
     assert _field_map(embed=active_embed)["本輪消耗"] == "18.4k tokens"
     assert "4.2" not in _all_embed_text(embed=active_embed)
@@ -344,10 +359,11 @@ async def test_usage_slash_command_is_public_read_only_and_uses_live_config(
 def test_usage_setup_registers_cog(monkeypatch: pytest.MonkeyPatch) -> None:
     """`setup` upgrades `reply.db` and registers `UsageCogs` with `override=True`."""
     upgraded: list[str] = []
-    monkeypatch.setattr(
-        "discordbot.cogs.usage.cog.ensure_database_upgraded",
-        lambda section: upgraded.append(section),
-    )
+
+    def _record_upgrade(section: str) -> None:
+        upgraded.append(section)
+
+    monkeypatch.setattr("discordbot.cogs.usage.cog.ensure_database_upgraded", _record_upgrade)
     fake_bot = MagicMock()
     setup(bot=as_bot(fake=fake_bot))
     assert upgraded == ["reply"]
