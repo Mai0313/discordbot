@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+import asyncio
 
 from google import genai
 import httpx2
@@ -12,6 +13,7 @@ from google.genai.errors import APIError
 from google.genai._gaos.lib.compat_errors import APIError as InteractionsAPIError
 
 from discordbot.typings.models import AnswerToolName
+from discordbot.typings.timeouts import YOUTUBE_ANSWER_MAX_REATTACHES
 from discordbot.utils.llm_errors import (
     HIGH_DEMAND_ERROR_NOTICE,
     llm_status_code,
@@ -21,13 +23,14 @@ from discordbot.utils.llm_errors import (
 from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
 from discordbot.cogs.gen_reply.streaming import IncompleteAnswerError, stream_answer
 from discordbot.cogs.gen_reply.interactions import (
+    _reattaching,
     to_interactions_input,
     adapt_interactions_stream,
     interactions_answer_options,
     create_interactions_answer_stream,
 )
 
-from tests.helpers.casting import step_dicts, as_interaction_event_stream
+from tests.helpers.casting import as_client, step_dicts, as_interaction_event_stream
 from tests.helpers.gen_reply import event_stream, interactions_turn_events
 from tests.helpers.reply_fakes import FakeMessage, _streamer
 from tests.helpers.logfire_capture import capture_logs
@@ -387,6 +390,7 @@ async def _tool_use_of(status: str) -> AnswerToolUse:
         steps=[],
         effort="high",
         tool_use=tool_use,
+        message_id=1,
     ):
         pass
     return tool_use
@@ -500,6 +504,7 @@ class _YouTubeAnswerTurn:
             steps=[],
             effort="high",
             tool_use=AnswerToolUse(),
+            message_id=1,
         )
 
     async def answer(self, streamer: "ResponseStreamer | None" = None) -> str:
@@ -591,6 +596,200 @@ async def test_an_interactions_refusal_is_not_retried() -> None:
     assert turn.opened == 1
 
 
+def _sse_response(content: bytes) -> httpx2.Response:
+    """An event stream that sends `content` and then closes cleanly."""
+    return httpx2.Response(
+        status_code=200, headers={"content-type": "text/event-stream"}, content=content
+    )
+
+
+def _text_delta(text: str, event_id: str) -> dict[str, object]:
+    """A delta adding `text` to the answer, carrying the resume token `event_id`."""
+    return {
+        "event_type": "step.delta",
+        "event_id": event_id,
+        "index": 0,
+        "delta": {"type": "text", "text": text},
+    }
+
+
+def _completion(status: str, event_id: str) -> dict[str, object]:
+    """The `interaction.completed` event that settles interaction `i1` with `status`."""
+    return {
+        "event_type": "interaction.completed",
+        "event_id": event_id,
+        "interaction": {"id": "i1", "model": "gemini-3.1-pro-preview", "status": status},
+    }
+
+
+# An answer under way whose events carry the resume tokens a re-attach starts from.
+_RESUMABLE_START: list[dict[str, object]] = [
+    {**_INTERACTION_CREATED, "event_id": "e1"},
+    _text_delta(text="half", event_id="e2"),
+]
+
+
+class _ReattachedAnswerTurn(_YouTubeAnswerTurn):
+    """A YouTube answer whose create stream sends `created` and whose re-attaches meet `reattach`."""
+
+    def __init__(
+        self, created: bytes, reattach: "Callable[[httpx2.Request], httpx2.Response]"
+    ) -> None:
+        self.created = created
+        self.reattach = reattach
+        # (interaction id, last_event_id) of every re-attach request, in order.
+        self.reattaches: list[tuple[str, str | None]] = []
+        super().__init__(first_attempt=self._route)
+
+    def _route(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST":
+            return _sse_response(content=self.created)
+        self.reattaches.append((
+            request.url.path.rsplit("/", 1)[-1],
+            request.url.params.get("last_event_id"),
+        ))
+        return self.reattach(request)
+
+
+@pytest.fixture
+def no_reattach_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sends each re-attach at once instead of after its pause."""
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.interactions.STREAM_REATTACH_DELAY_SECONDS", 0.0
+    )
+
+
+@pytest.mark.usefixtures("no_reattach_delay")
+async def test_a_youtube_answer_whose_stream_ends_early_carries_on_from_its_last_event() -> None:
+    """A stream that closes before the interaction settles re-attaches to it instead of failing.
+
+    The rest of the answer arrives on the re-attached stream, which starts after the last event
+    received, and no second interaction is started.
+    """
+    turn = _ReattachedAnswerTurn(
+        created=_sse(events=_RESUMABLE_START),
+        reattach=lambda request: _sse_response(
+            content=_sse(
+                events=[
+                    _text_delta(text=" and the rest", event_id="e3"),
+                    _completion(status="completed", event_id="e4"),
+                ]
+            )
+        ),
+    )
+    streamer = _streamer(message=FakeMessage(), backend="interactions")
+
+    await turn.answer(streamer=streamer)
+
+    assert streamer.markers.cleaned_text == "half and the rest"
+    assert turn.opened == 1
+    assert turn.reattaches == [("i1", "e2")]
+
+
+@pytest.mark.usefixtures("no_reattach_delay")
+async def test_a_youtube_answer_whose_interaction_is_gone_ends_cut_off() -> None:
+    """A re-attach the API refuses leaves the answer cut off, as it was before re-attaching."""
+    turn = _ReattachedAnswerTurn(
+        created=_sse(events=_RESUMABLE_START), reattach=_http_status(status=404)
+    )
+
+    with pytest.raises(IncompleteAnswerError) as raised:
+        await turn.answer(streamer=_streamer(message=FakeMessage(), backend="interactions"))
+
+    assert raised.value.reason == "no_terminal_event"
+    assert turn.opened == 1
+    assert turn.reattaches == [("i1", "e2")]
+
+
+@pytest.mark.usefixtures("no_reattach_delay")
+async def test_re_attaches_that_deliver_nothing_give_up_counting_from_the_last_that_did() -> None:
+    """Only consecutive re-attaches with no new event count toward the cap.
+
+    The first re-attach delivers part of the answer, so the cap starts over from it.
+    """
+    bodies = iter([_sse(events=[_text_delta(text=" more", event_id="e3")])])
+    turn = _ReattachedAnswerTurn(
+        created=_sse(events=_RESUMABLE_START),
+        reattach=lambda request: _sse_response(content=next(bodies, b"")),
+    )
+    streamer = _streamer(message=FakeMessage(), backend="interactions")
+
+    with pytest.raises(IncompleteAnswerError):
+        await turn.answer(streamer=streamer)
+
+    assert streamer.stored_content == "half more"
+    # order-contract: one generator sends the re-attaches one after another.
+    assert turn.reattaches == [("i1", "e2")] + [("i1", "e3")] * YOUTUBE_ANSWER_MAX_REATTACHES
+
+
+@pytest.mark.usefixtures("no_reattach_delay")
+async def test_a_re_attach_that_never_answers_is_cut_short_and_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hung re-attach handshake is bounded and counted as one that delivered nothing."""
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.interactions.YOUTUBE_ANSWER_REATTACH_TIMEOUT_SECONDS", 0.01
+    )
+    completion = SimpleNamespace(
+        event_type="interaction.completed",
+        event_id="e3",
+        interaction=SimpleNamespace(id="i1", status="completed"),
+    )
+    resumed_from: list[str] = []
+
+    async def get(id: str, stream: bool, last_event_id: str) -> "AsyncIterator[SimpleNamespace]":  # noqa: A002 -- the SDK's own keyword
+        resumed_from.append(last_event_id)
+        if len(resumed_from) == 1:
+            await asyncio.Event().wait()
+        return event_stream(events=[completion])
+
+    started = [
+        SimpleNamespace(
+            event_type="interaction.created", event_id="e1", interaction=SimpleNamespace(id="i1")
+        ),
+        SimpleNamespace(event_type="step.delta", event_id="e2"),
+    ]
+    stream = _reattaching(
+        client=as_client(
+            fake=SimpleNamespace(aio=SimpleNamespace(interactions=SimpleNamespace(get=get)))
+        ),
+        stream=as_interaction_event_stream(fake=event_stream(events=started)),
+        message_id=1,
+    )
+
+    events = [event async for event in stream]
+
+    assert events[-1] is completion
+    # order-contract: one generator sends the re-attaches one after another.
+    assert resumed_from == ["e2", "e2"]
+
+
+@pytest.mark.parametrize(
+    ("last_event", "reason"),
+    [
+        pytest.param(_completion(status="failed", event_id="e3"), "failed", id="completion"),
+        pytest.param(
+            {"event_type": "interaction.status_update", "event_id": "e3", "status": "failed"},
+            "no_terminal_event",
+            id="status-update",
+        ),
+    ],
+)
+async def test_a_youtube_answer_whose_interaction_settled_is_not_re_attached(
+    last_event: dict[str, object], reason: str
+) -> None:
+    """A stream that ends on the interaction's own failure fails as it always has."""
+    turn = _ReattachedAnswerTurn(
+        created=_sse(events=[*_RESUMABLE_START, last_event]), reattach=_http_status(status=500)
+    )
+
+    with pytest.raises(IncompleteAnswerError) as raised:
+        await turn.answer(streamer=_streamer(message=FakeMessage(), backend="interactions"))
+
+    assert raised.value.reason == reason
+    assert turn.reattaches == []
+
+
 @pytest.mark.parametrize(
     ("selected_tools", "expected_types"),
     [
@@ -645,6 +844,7 @@ async def test_interactions_answer_stream_attaches_only_selected_tools(
         steps=[],
         effort="medium",
         tool_use=AnswerToolUse(),
+        message_id=1,
         selected_tools=selected_tools,
     ):
         pass

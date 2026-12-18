@@ -910,6 +910,7 @@ class AnswerTurn(BaseModel):
                     steps=to_interactions_input(answer_input=answer_input, youtube_url=yt_url),
                     effort=slow_model.effort,
                     tool_use=streamer.tool_use,
+                    message_id=self.message.id,
                     selected_tools=selected_tools,
                 )
             return await self._create_qa_stream(

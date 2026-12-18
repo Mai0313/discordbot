@@ -52,6 +52,14 @@ GROK_FILE_UPLOAD_TIMEOUT_SECONDS: Final[float] = 30.0
 # Combined transfer + `ACTIVE` poll bound for uploading a generated clip for persona reply.
 GENERATED_VIDEO_ACTIVATION_TIMEOUT_SECONDS: Final[float] = 60.0
 
+# Handshake bound on re-attaching a YouTube answer's stream with `interactions.get`; expiry
+# counts as a re-attach that delivered nothing.
+YOUTUBE_ANSWER_REATTACH_TIMEOUT_SECONDS: Final[float] = 60.0
+
+# Consecutive re-attaches that deliver nothing before a YouTube answer is left cut off
+# (multiplies `YOUTUBE_ANSWER_REATTACH_TIMEOUT_SECONDS`).
+YOUTUBE_ANSWER_MAX_REATTACHES: Final[int] = 3
+
 # --------------------------------------------------------------------------------------
 # Generated media (VIDEO edit worst case: render + 2 * FILES_READY_TIMEOUT_SECONDS)
 # --------------------------------------------------------------------------------------

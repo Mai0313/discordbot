@@ -811,7 +811,7 @@ footer.end{
     <h3>重試與錯誤承接</h3>
     <div class="note warn">
       <span class="tag">哪些路徑會由 bot 端重試</span>
-      <p>SDK 端維持各自預設重試（<code>OpenAI</code> 與 <code>google-genai</code>），LiteLLM 的 router 負責代理層重試與 fallback；bot 端僅保留兩處單次重試：<code>stream_answer</code> 在尚未輸出正文前遇到可重試的非逾時串流錯誤時重試一次（重用同一則回覆訊息），以及圖像生成（<code>ImageGenerator</code>）在回傳空結果時自動重試一次才報錯。</p>
+      <p>SDK 端維持各自預設重試（<code>OpenAI</code> 與 <code>google-genai</code>），LiteLLM 的 router 負責代理層重試與 fallback；bot 端僅保留兩處單次重試：<code>stream_answer</code> 在尚未輸出正文前遇到可重試的非逾時串流錯誤時重試一次（重用同一則回覆訊息），以及圖像生成（<code>ImageGenerator</code>）在回傳空結果時自動重試一次才報錯。另外，看 YouTube 的回答串流若在 interaction 還沒結束前就乾淨地斷掉，會用 <code>interactions.get</code> 從最後收到的事件接回<strong>同一個</strong> interaction 繼續讀，而不是重開一個；interaction 已不存在，或連續 3 次接回都沒有新事件，才當成被截斷。</p>
       <p>QA 答案與 IMAGE / VIDEO 交付後的人格化回話一律透過 <code>stream_answer</code> 串流（正文開始後不再重試；排程觸發的回合省略即時預覽編輯、等完成後一次送出，讓 <code>&lt;@user_id&gt;</code> 提及生效）：若串流在重試後仍失敗、正文開始後中斷，或未收到完成事件（如內容過濾、輸出預算用盡），回覆會保留已寫出的文字並在底下附上錯誤 embed。</p>
     </div>
   </section>
@@ -913,7 +913,7 @@ footer.end{
       <div class="node dx">
         <span class="nlabel">回應端</span>
         <span class="ntitle">事件流被翻譯回 Responses 的形狀</span>
-        <span class="nbody">思路摘要、正文 delta、用量、完成事件全部改名成 Responses 的欄位，所以預覽、頁尾、標記抽取、記憶排程整套一行都不用改。用量只在完成時發一次（否則會重複累加）。接地引用回報成 <strong>「未回報」而不是 0</strong>——這個後端根本不用那個形狀報接地，寫 0 會被誤讀成沒接地。</span>
+        <span class="nbody">思路摘要、正文 delta、用量、完成事件全部改名成 Responses 的欄位，所以預覽、頁尾、標記抽取、記憶排程整套一行都不用改。用量只在完成時發一次（否則會重複累加）。接地引用回報成 <strong>「未回報」而不是 0</strong>——這個後端根本不用那個形狀報接地，寫 0 會被誤讀成沒接地。串流在 interaction 結束前就乾淨地斷掉時，會帶著最後一個 event id 接回同一個 interaction，後續事件照樣走這套翻譯。</span>
       </div>
     </div>
     <p>來源訊息上會多一個常駐的 ▶️ YouTube 表情（在最後那個 ✅ 之後仍然留著），表示這則回覆是真的看過影片才寫的。這個表情刻意在建立串流器<strong>之前</strong>加上，否則這一趟 REST 往返會被算進「答案延遲」，讓唯一付這個成本的後端數字難看。</p>
