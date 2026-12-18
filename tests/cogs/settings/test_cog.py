@@ -1,7 +1,10 @@
 """Tests for `/settings` slash command authorization, context checks, and setup."""
 
+from typing import Any, cast
+
 import pytest
-from nextcord import Embed
+from nextcord.components import Button as V2Button
+from nextcord.components import Section, ActionRow, Container, TextDisplay
 
 from discordbot.cogs.settings import cog as settings_cog_module
 from discordbot.typings.colors import DISCORD_RED, NEUTRAL_BLUE, DISCORD_YELLOW
@@ -12,6 +15,39 @@ from discordbot.utils.server_settings import set_auto_expand_override
 from tests.helpers.casting import as_interaction
 from tests.helpers.discord_mocks import FakeInteraction, stub_bot
 from tests.helpers.logfire_capture import capture_logs
+
+
+def _collect_text(container: Container) -> str:
+    """Joins every `TextDisplay.content` inside `container` (including nested `Section`s)."""
+    parts: list[str] = []
+    for comp in container.components:
+        if isinstance(comp, TextDisplay):
+            parts.append(comp.content)
+        elif isinstance(comp, Section):
+            for child in comp.components:
+                if isinstance(child, TextDisplay):
+                    parts.append(child.content)
+    return "\n".join(parts)
+
+
+def _count_components(payload: dict[str, Any]) -> int:
+    """Recursively counts every component node in a serialized Discord V2 payload."""
+    total = 1
+    for child in payload.get("components", []):
+        total += _count_components(payload=child)
+    accessory = payload.get("accessory")
+    if isinstance(accessory, dict):
+        total += _count_components(payload=accessory)
+    return total
+
+
+def _first_container(payload: object) -> Container:
+    """Extracts the sole `Container` from a recorded `components` list."""
+    components = cast("dict[str, Any]", payload).get("components")
+    assert isinstance(components, list)
+    assert len(components) == 1
+    assert isinstance(components[0], Container)
+    return components[0]
 
 
 async def test_settings_refuses_dm_with_ephemeral_notice() -> None:
@@ -25,11 +61,9 @@ async def test_settings_refuses_dm_with_ephemeral_notice() -> None:
     assert len(interaction.response.sent) == 1
     sent = interaction.response.sent[0]
     assert sent.get("ephemeral") is True
-    embed = sent.get("embed")
-    assert isinstance(embed, Embed)
-    assert embed.colour is not None
-    assert embed.colour.value == DISCORD_YELLOW
-    assert "私訊" in (embed.description or "")
+    container = _first_container(payload=sent)
+    assert container.accent_color == DISCORD_YELLOW
+    assert "私訊" in _collect_text(container=container)
 
 
 async def test_settings_refuses_unjoined_guild_with_distinct_notice() -> None:
@@ -43,11 +77,9 @@ async def test_settings_refuses_unjoined_guild_with_distinct_notice() -> None:
     assert len(interaction.response.sent) == 1
     sent = interaction.response.sent[0]
     assert sent.get("ephemeral") is True
-    embed = sent.get("embed")
-    assert isinstance(embed, Embed)
-    assert embed.colour is not None
-    assert embed.colour.value == DISCORD_YELLOW
-    assert "沒有被加進這個伺服器" in (embed.description or "")
+    container = _first_container(payload=sent)
+    assert container.accent_color == DISCORD_YELLOW
+    assert "沒有被加進這個伺服器" in _collect_text(container=container)
 
 
 async def test_settings_refuses_non_admin_member() -> None:
@@ -61,15 +93,13 @@ async def test_settings_refuses_non_admin_member() -> None:
     assert len(interaction.response.sent) == 1
     sent = interaction.response.sent[0]
     assert sent.get("ephemeral") is True
-    embed = sent.get("embed")
-    assert isinstance(embed, Embed)
-    assert embed.colour is not None
-    assert embed.colour.value == DISCORD_RED
-    assert "管理員" in (embed.description or "")
+    container = _first_container(payload=sent)
+    assert container.accent_color == DISCORD_RED
+    assert "管理員" in _collect_text(container=container)
 
 
 async def test_settings_opens_ephemeral_panel_for_server_admin() -> None:
-    """Server admins get an ephemeral panel showing current effective states and overrides."""
+    """Server admins get an ephemeral V2 panel showing current effective states and overrides."""
     await set_auto_expand_override(guild_id=100, platform="twitter", enabled=False)
     cog = SettingsCogs(bot=stub_bot())
     interaction = FakeInteraction(
@@ -82,20 +112,27 @@ async def test_settings_opens_ephemeral_panel_for_server_admin() -> None:
     assert interaction.response.deferred_ephemeral is True
     assert len(interaction.edits) == 1
     edit = interaction.edits[0]
-    embed = edit.get("embed")
-    assert isinstance(embed, Embed)
-    assert embed.colour is not None
-    assert embed.colour.value == NEUTRAL_BLUE
-    assert "Twitter / X" in (embed.description or "")
-    assert "關閉（已自訂）" in (embed.description or "")
-    assert "破貓測試群" in (embed.footer.text or "")
+    container = _first_container(payload=edit)
+    assert container.accent_color == NEUTRAL_BLUE
+    text = _collect_text(container=container)
+    assert "Twitter / X" in text
+    assert "關閉 · 已自訂" in text
+    assert "破貓測試群" in text
+    assert "已自訂 1 項" in text
+    sections = [c for c in container.components if isinstance(c, Section)]
+    assert len(sections) == 5
+    assert isinstance(sections[0].accessory, V2Button)
+    assert sections[0].accessory.label == "○ 關閉"
+    action_rows = [c for c in container.components if isinstance(c, ActionRow)]
+    assert len(action_rows) == 1
+    assert _count_components(payload=cast("dict[str, Any]", container.to_dict())) <= 40
     view = edit.get("view")
     assert isinstance(view, ServerSettingsView)
     assert view._origin is interaction
 
 
 async def test_settings_reports_load_error_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Database failures during initial load log at error and edit with a red error embed."""
+    """Database failures during initial load log at error and edit with a red V2 error container."""
     errors = capture_logs(monkeypatch=monkeypatch, level="error")
 
     async def broken_load(guild_id: int) -> object:
@@ -112,10 +149,8 @@ async def test_settings_reports_load_error_cleanly(monkeypatch: pytest.MonkeyPat
 
     assert interaction.response.deferred is True
     assert len(interaction.edits) == 1
-    embed = interaction.edits[0].get("embed")
-    assert isinstance(embed, Embed)
-    assert embed.colour is not None
-    assert embed.colour.value == DISCORD_RED
+    container = _first_container(payload=interaction.edits[0])
+    assert container.accent_color == DISCORD_RED
     assert interaction.edits[0].get("view") is None
     assert len(errors) == 1
 

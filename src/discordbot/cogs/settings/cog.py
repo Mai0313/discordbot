@@ -9,9 +9,8 @@ from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
 from discordbot.cogs.settings.views import (
     SETTINGS_TITLE,
     ServerSettingsView,
-    build_error_embed,
-    build_refusal_embed,
-    build_settings_embed,
+    build_error_container,
+    build_refusal_container,
 )
 from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.utils.server_settings import get_guild_auto_expand
@@ -59,17 +58,21 @@ class SettingsCogs(commands.Cog):
                 else "`/settings` 只適用於伺服器，私訊對話一律使用預設設定。"
             )
             await interaction.response.send_message(
-                embed=build_refusal_embed(title=SETTINGS_TITLE, description=description),
+                components=[
+                    build_refusal_container(title=SETTINGS_TITLE, description=description)
+                ],
                 ephemeral=True,
             )
             return
         if not interaction.permissions.administrator:
             await interaction.response.send_message(
-                embed=build_refusal_embed(
-                    title="權限不足",
-                    description="只有伺服器管理員（Administrator）才能修改這個伺服器的設定。",
-                    is_permission_error=True,
-                ),
+                components=[
+                    build_refusal_container(
+                        title="權限不足",
+                        description="只有伺服器管理員（Administrator）才能修改這個伺服器的設定。",
+                        is_permission_error=True,
+                    )
+                ],
                 ephemeral=True,
             )
             return
@@ -87,14 +90,12 @@ class SettingsCogs(commands.Cog):
                 _exc_info=exc,
             )
             await interaction.edit_original_message(
-                embed=build_error_embed(description="無法讀取伺服器設定，請稍後再試。")
+                components=[build_error_container(description="無法讀取伺服器設定，請稍後再試。")]
             )
             return
 
         view = ServerSettingsView(guild_id=guild.id, guild_name=guild.name, state=state)
-        await interaction.edit_original_message(
-            embed=build_settings_embed(guild_name=guild.name, state=state), view=view
-        )
+        await interaction.edit_original_message(components=[view.build_container()], view=view)
         view.bind_origin(interaction=interaction)
 
 
