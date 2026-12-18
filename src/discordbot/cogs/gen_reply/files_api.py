@@ -10,12 +10,14 @@ import io
 import time
 import asyncio
 from pathlib import Path
+from datetime import UTC, datetime, timedelta
 
 from google import genai
 import logfire
 from google.genai.types import File, FileState
 from openai.types.responses.response_input_file_param import ResponseInputFileParam
 
+from discordbot.typings.media import UploadedFile
 from discordbot.utils.asyncio_locks import LoopLocalSemaphore
 
 # Provider ceiling (2 GiB); callers with a Content-Length abort before downloading.
@@ -28,6 +30,15 @@ INPUT_FILE_UPLOAD_CONCURRENCY = 2
 input_file_upload_semaphore = LoopLocalSemaphore(
     capacity_provider=lambda: INPUT_FILE_UPLOAD_CONCURRENCY
 )
+
+
+def expiry_of(uploaded: File) -> datetime:
+    """Returns `uploaded.expiration_time`, or 47 hours from now when omitted.
+
+    Args:
+        uploaded (File): File resource as the Files API reported it.
+    """
+    return uploaded.expiration_time or (datetime.now(tz=UTC) + timedelta(hours=47))
 
 
 async def upload_file(
@@ -90,8 +101,8 @@ async def poll_while_processing(  # noqa: PLR0913 -- each bound is its caller's 
 
 async def upload_until_active(
     client: genai.Client, source: Path | bytes, mime_type: str, display_name: str
-) -> str:
-    """Returns the `FileState.ACTIVE` URI after uploading `source` and polling it out of `PROCESSING`.
+) -> UploadedFile:
+    """Returns the `FileState.ACTIVE` upload of `source`, polled out of `PROCESSING`.
 
     Applies no timeout of its own; the caller wraps the call in a timeout covering both the
     upload and the poll.
@@ -123,7 +134,45 @@ async def upload_until_active(
     )
     if uploaded.state != FileState.ACTIVE or uploaded.uri is None:
         raise RuntimeError(f"Files API upload of {display_name} failed: state={uploaded.state}")
-    return uploaded.uri
+    return UploadedFile(uri=uploaded.uri, expires_at=expiry_of(uploaded=uploaded))
+
+
+async def _upload_best_effort(
+    client: genai.Client,
+    source: Path | bytes,
+    mime_type: str,
+    filename: str,
+    timeout_seconds: float,
+) -> UploadedFile | None:
+    """Returns the `FileState.ACTIVE` upload of `source`, or None when it timed out or failed."""
+    started = time.monotonic()
+    try:
+        # Bound sits inside the slot and covers upload + poll: google-genai sets no default
+        # transport timeout, so an unbounded upload on a wedged connection holds a slot forever.
+        async with input_file_upload_semaphore.get(), asyncio.timeout(delay=timeout_seconds):
+            uploaded = await upload_until_active(
+                client=client, source=source, mime_type=mime_type, display_name=filename
+            )
+    except TimeoutError as exc:
+        logfire.warn(
+            "files api upload did not finish in time",
+            name=filename,
+            timeout_seconds=timeout_seconds,
+            _exc_info=exc,
+        )
+        return None
+    except Exception as exc:
+        logfire.warn(
+            "files api upload failed", name=filename, error_type=type(exc).__name__, _exc_info=exc
+        )
+        return None
+    logfire.debug(
+        "files api upload done",
+        name=filename,
+        elapsed_seconds=time.monotonic() - started,
+        file_uri=uploaded.uri,
+    )
+    return uploaded
 
 
 async def upload_as_input_file(  # noqa: PLR0913 -- client, source, metadata, timeout, and kill-switch
@@ -151,31 +200,13 @@ async def upload_as_input_file(  # noqa: PLR0913 -- client, source, metadata, ti
     if not file_api_enabled:
         logfire.info("files api upload skipped by kill-switch", name=filename)
         return None
-    started = time.monotonic()
-    try:
-        # Bound sits inside the slot and covers upload + poll: google-genai sets no default
-        # transport timeout, so an unbounded upload on a wedged connection holds a slot forever.
-        async with input_file_upload_semaphore.get(), asyncio.timeout(delay=timeout_seconds):
-            file_uri = await upload_until_active(
-                client=client, source=source, mime_type=mime_type, display_name=filename
-            )
-    except TimeoutError as exc:
-        logfire.warn(
-            "files api upload did not finish in time",
-            name=filename,
-            timeout_seconds=timeout_seconds,
-            _exc_info=exc,
-        )
-        return None
-    except Exception as exc:
-        logfire.warn(
-            "files api upload failed", name=filename, error_type=type(exc).__name__, _exc_info=exc
-        )
-        return None
-    logfire.debug(
-        "files api upload done",
-        name=filename,
-        elapsed_seconds=time.monotonic() - started,
-        file_uri=file_uri,
+    uploaded = await _upload_best_effort(
+        client=client,
+        source=source,
+        mime_type=mime_type,
+        filename=filename,
+        timeout_seconds=timeout_seconds,
     )
-    return ResponseInputFileParam(type="input_file", file_id=file_uri, filename=filename)
+    if uploaded is None:
+        return None
+    return ResponseInputFileParam(type="input_file", file_id=uploaded.uri, filename=filename)
