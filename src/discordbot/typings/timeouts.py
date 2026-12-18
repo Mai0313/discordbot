@@ -167,6 +167,9 @@ FXTWITTER_CONVERSATION_TIMEOUT_SECONDS: Final[int] = 15
 # Bound on downloading a history image URL during reply rendering.
 IMAGE_FETCH_TIMEOUT_SECONDS: Final[int] = 10
 
+# Best-effort bound on fetching one Top-3 leaderboard avatar; expiry falls back to a monogram.
+ECONOMY_AVATAR_FETCH_TIMEOUT_SECONDS: Final[float] = 1.5
+
 # Bound on fetching LiteLLM's upstream price table; expiry falls back to the local mirror.
 PRICE_TABLE_FETCH_TIMEOUT_SECONDS: Final[int] = 5
 

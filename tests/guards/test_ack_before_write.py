@@ -101,7 +101,10 @@ def _edits_the_original_without_deferring(node: ast.AsyncFunctionDef, ack: ast.C
     edits = any(
         isinstance(inner, ast.Call)
         and (
-            (isinstance(inner.func, ast.Name) and inner.func.id == "edit_response_embed")
+            (
+                isinstance(inner.func, ast.Name)
+                and inner.func.id in {"edit_response_embed", "edit_response_message"}
+            )
             or (
                 isinstance(inner.func, ast.Attribute)
                 and inner.func.attr in {"_finish_panel", "_handle_proposal_write_error"}

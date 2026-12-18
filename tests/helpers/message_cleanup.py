@@ -34,6 +34,7 @@ def record_scheduled_deletes(monkeypatch: pytest.MonkeyPatch) -> ScheduledDelete
     scheduled = ScheduledDeletes()
     for module in (
         "discordbot.cli",
+        "discordbot.cogs.economy.presentation",
         "discordbot.cogs.games.interactions",
         "discordbot.utils.interaction_responses",
         "discordbot.utils.message_cleanup",

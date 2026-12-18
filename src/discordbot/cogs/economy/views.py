@@ -1,39 +1,40 @@
-"""Button views for deciding public loan requests."""
+"""Components V2 button views for deciding public loan requests."""
 
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 
 import nextcord
-from nextcord import Embed, ButtonStyle, Interaction
+from nextcord import ButtonStyle, Interaction
 from nextcord.ui import Button
 from nextcord.ext import commands
+from nextcord.components import Button as ComponentButton
+from nextcord.components import ActionRow, Container
 
 from discordbot.utils.avatars import guild_avatar_url
 from discordbot.typings.economy import (
     LOAN_PROPOSAL_TIMEOUT_SECONDS,
+    LoanProposalView,
     LoanProposalAcceptResult,
     LoanProposalExpiredError,
 )
-from discordbot.cogs.economy.embeds import (
-    REPAY_COLOR,
-    CENTRAL_BANK_COLOR,
-    build_error_embed,
-    build_simple_embed,
-    build_credit_approved_embed,
-    build_central_bank_approved_embed,
-)
-from discordbot.utils.discord_embeds import embed_spacer_payload
 from discordbot.utils.message_cleanup import PressBoundView, edit_or_report
+from discordbot.cogs.economy.presentation import (
+    LoanKind,
+    EconomyMessage,
+    build_error_message,
+    timeout_edit_payload,
+    edit_response_message,
+    send_private_followup,
+    build_loan_closed_message,
+    build_loan_approved_message,
+    build_loan_request_container,
+)
 from discordbot.services.economy.database import (
     accept_loan_proposal,
     cancel_loan_proposal,
     reject_loan_proposal,
     reject_expired_loan_proposal,
 )
-from discordbot.utils.interaction_responses import (
-    edit_response_embed,
-    send_ephemeral_notice,
-    send_private_followup,
-)
+from discordbot.utils.interaction_responses import send_ephemeral_notice
 
 
 def is_guild_admin(interaction: Interaction[commands.Bot]) -> bool:
@@ -49,15 +50,15 @@ def is_guild_admin(interaction: Interaction[commands.Bot]) -> bool:
 
 
 class LoanDecisionViewBase(PressBoundView):
-    """Shared buttons and terminal behavior for public loan-decision views.
+    """Shared Components V2 controls and terminal behavior for public loan-decision views.
 
-    Subclasses define `CUSTOM_ID_PREFIX`, panel wording/color, `_approved_embed`, and
-    `_may_decide`. Write buttons defer before DB calls, then edit the panel or send a private
-    followup.
+    Subclasses define `LOAN_KIND`, `CUSTOM_ID_PREFIX`, panel wording, and `_may_decide`.
+    Write buttons defer before DB calls, then stamp and edit the promissory note panel or
+    send a private V2 error followup.
     """
 
+    LOAN_KIND: ClassVar[LoanKind]
     CUSTOM_ID_PREFIX: ClassVar[str]
-    PANEL_COLOR: ClassVar[int]
     TIMEOUT_TITLE: ClassVar[str]
     CANCEL_TITLE: ClassVar[str]
     REJECT_TITLE: ClassVar[str]
@@ -68,16 +69,38 @@ class LoanDecisionViewBase(PressBoundView):
     # Whether passing `_may_decide` means the clicker administers this server.
     APPROVER_IS_GUILD_ADMIN: ClassVar[bool]
 
-    def __init__(self, proposal_id: int, creator_id: int) -> None:
+    def __init__(  # noqa: PLR0913 -- optional display metadata keeps promissory notes self-contained
+        self,
+        proposal_id: int,
+        creator_id: int,
+        borrower_name: str = "",
+        borrower_mention: str = "",
+        lender_name: str = "",
+        lender_mention: str = "",
+        amount: int = 0,
+        monthly_rate_bps: int = 0,
+    ) -> None:
         """Initializes a decision view for one proposal and namespaces its button custom IDs.
 
         Args:
             proposal_id (int): Database ID of the pending loan proposal.
             creator_id (int): Discord user ID of the borrower who created the request.
+            borrower_name (str): Borrower display name for the promissory note.
+            borrower_mention (str): Borrower mention string for V2 metadata.
+            lender_name (str): Lender display name for the promissory note.
+            lender_mention (str): Lender mention string for V2 metadata.
+            amount (int): Proposed loan principal amount.
+            monthly_rate_bps (int): Monthly simple-interest rate in basis points.
         """
         super().__init__(timeout=LOAN_PROPOSAL_TIMEOUT_SECONDS)
         self.proposal_id = proposal_id
         self.creator_id = creator_id
+        self.borrower_name = borrower_name
+        self.borrower_mention = borrower_mention or f"<@{creator_id}>"
+        self.lender_name = lender_name or ("中央銀行" if self.LOAN_KIND == "central_bank" else "")
+        self.lender_mention = lender_mention or self.lender_name
+        self.amount = amount
+        self.monthly_rate_bps = monthly_rate_bps
         for action, button in (
             ("approve", self.approve),
             ("reject", self.reject),
@@ -87,17 +110,35 @@ class LoanDecisionViewBase(PressBoundView):
                 'Button["LoanDecisionViewBase"]', button
             ).custom_id = f"{self.CUSTOM_ID_PREFIX}:{action}"
 
+    def build_action_rows(self) -> list[ActionRow]:
+        """Builds native Components V2 `ActionRow`s from this view's bound `ui.Button` items."""
+        buttons = [
+            ComponentButton.from_dict(cast("Any", child.to_component_dict()))
+            for child in self.children
+            if isinstance(child, Button)
+        ]
+        return [ActionRow(components=buttons)] if buttons else []
+
+    def build_container(self) -> Container:
+        """Builds the live Components V2 `Container` wrapping the promissory note and buttons."""
+        return build_loan_request_container(
+            kind=self.LOAN_KIND,
+            borrower_mention=self.borrower_mention,
+            lender_mention=self.lender_mention,
+            amount=self.amount,
+            monthly_rate_bps=self.monthly_rate_bps,
+            action_rows=self.build_action_rows(),
+        )
+
+    def to_components(self) -> list[Any]:
+        """Serializes the Components V2 `Container` as a single top-level component payload."""
+        return [self.build_container().to_dict()]
+
     async def _may_decide(self, interaction: Interaction[commands.Bot]) -> bool:
         """Returns whether the clicking user may approve or reject this request.
 
         Sends the permission notice before returning `False`; caller must not reply again.
         """
-        raise NotImplementedError
-
-    def _approved_embed(
-        self, result: LoanProposalAcceptResult, approver_mention: str, approver_avatar_url: str
-    ) -> Embed:
-        """Builds the panel an approved request is edited into."""
         raise NotImplementedError
 
     def _approve_guild_id(self, interaction: Interaction[commands.Bot]) -> int | None:
@@ -109,29 +150,64 @@ class LoanDecisionViewBase(PressBoundView):
         """Returns whether the borrower may approve their own request."""
         return False
 
-    def _timeout_embed(self) -> Embed:
-        """Builds the panel an expired request is edited into."""
-        return build_simple_embed(
+    def _note_snapshot(
+        self, proposal: LoanProposalView | None = None
+    ) -> tuple[str, str, int, int]:
+        """Returns `(borrower_name, lender_name, amount, monthly_rate_bps)` for stamped notes."""
+        if proposal is not None:
+            lender = "中央銀行" if self.LOAN_KIND == "central_bank" else proposal.lender_name
+            return (
+                proposal.borrower_name or self.borrower_name,
+                lender or self.lender_name,
+                proposal.amount,
+                proposal.monthly_rate_bps,
+            )
+        default_lender = "中央銀行" if self.LOAN_KIND == "central_bank" else "貸方"
+        return (
+            self.borrower_name or f"User {self.creator_id}",
+            self.lender_name or default_lender,
+            self.amount,
+            self.monthly_rate_bps,
+        )
+
+    async def _build_timeout_message(
+        self, proposal: LoanProposalView | None = None
+    ) -> EconomyMessage:
+        """Builds the stamped expired promissory note panel."""
+        borrower_name, lender_name, amount, rate_bps = self._note_snapshot(proposal=proposal)
+        return await build_loan_closed_message(
+            kind=self.LOAN_KIND,
+            status="expired",
             title=self.TIMEOUT_TITLE,
-            description="### 申請已逾時，自動拒絕",
-            color=self.PANEL_COLOR,
+            heading="### 申請已逾時，自動拒絕",
+            borrower_name=borrower_name,
+            lender_name=lender_name,
+            amount=amount,
+            monthly_rate_bps=rate_bps,
+        )
+
+    async def _build_approved_message(
+        self, result: LoanProposalAcceptResult, approver_name: str, approver_mention: str
+    ) -> EconomyMessage:
+        """Builds the stamped approved promissory note panel."""
+        return await build_loan_approved_message(
+            kind=self.LOAN_KIND,
+            result=result,
+            approver_name=approver_name,
+            approver_mention=approver_mention,
         )
 
     async def on_timeout(self) -> None:
-        """Rejects a stale request and cleans up its message."""
+        """Rejects a stale request, stamps its note `EXPIRED`, and schedules cleanup."""
         proposal = await reject_expired_loan_proposal(proposal_id=self.proposal_id)
         if proposal is None or self.message is None:
             return
         self.stop()
-        embed = self._timeout_embed()
+        message = await self._build_timeout_message(proposal=proposal)
         await edit_or_report(
             message=self.message,
             interaction=self.last_press,
-            payload={
-                "embed": embed,
-                "view": None,
-                **embed_spacer_payload(embeds=[embed], is_edit=True, target=self.message),
-            },
+            payload=timeout_edit_payload(message=message),
             not_found_message="Loan request message gone before its timeout edit",
             forbidden_message="Discord refused the loan request's timeout edit",
             other_message="Loan request timeout edit failed",
@@ -152,12 +228,12 @@ class LoanDecisionViewBase(PressBoundView):
         )
 
     async def _finish_panel(
-        self, interaction: Interaction[commands.Bot], embed: Embed, error_notice: str
+        self, interaction: Interaction[commands.Bot], message: EconomyMessage, error_notice: str
     ) -> None:
-        """Stops the view, replaces the panel with `embed`, and always schedules cleanup."""
+        """Stops the view, replaces the panel with `message`, and always schedules cleanup."""
         self.stop()
         try:
-            await edit_response_embed(interaction=interaction, embed=embed)
+            await edit_response_message(interaction=interaction, message=message)
         except Exception:
             # Broad on purpose: the panel outcome is settled; tell the clicker before LoggedView logs.
             await self._notify_unexpected_error(interaction=interaction, content=error_notice)
@@ -172,7 +248,7 @@ class LoanDecisionViewBase(PressBoundView):
         if isinstance(error, LoanProposalExpiredError):
             await self._finish_panel(
                 interaction=interaction,
-                embed=self._timeout_embed(),
+                message=await self._build_timeout_message(),
                 error_notice="申請已逾時，但更新面板失敗",
             )
             return True
@@ -228,8 +304,10 @@ class LoanDecisionViewBase(PressBoundView):
         await interaction.response.defer()
         self.keep_press(interaction=interaction)
         if interaction.user.id != self.creator_id:
-            embed = build_error_embed(title="權限不足", description=self.CANCEL_DENIED_NOTICE)
-            await send_private_followup(interaction=interaction, embed=embed)
+            error_msg = build_error_message(
+                title="權限不足", description=self.CANCEL_DENIED_NOTICE
+            )
+            await send_private_followup(interaction=interaction, message=error_msg)
             return
 
         try:
@@ -244,19 +322,28 @@ class LoanDecisionViewBase(PressBoundView):
                 return
             raise
         if proposal is None:
-            embed = build_error_embed(
+            error_msg = build_error_message(
                 title="取消失敗", description="### 申請不存在、已處理，或你不是發起者"
             )
-            await send_private_followup(interaction=interaction, embed=embed)
+            await send_private_followup(interaction=interaction, message=error_msg)
             return
 
-        embed = build_simple_embed(
+        borrower_name, lender_name, amount, rate_bps = self._note_snapshot(proposal=proposal)
+        closed_msg = await build_loan_closed_message(
+            kind=self.LOAN_KIND,
+            status="canceled",
             title=self.CANCEL_TITLE,
-            description=f"{self.CLOSED_HEADING}\n發起者 {interaction.user.mention}",
-            color=self.PANEL_COLOR,
+            heading=self.CLOSED_HEADING,
+            borrower_name=borrower_name,
+            lender_name=lender_name,
+            amount=amount,
+            monthly_rate_bps=rate_bps,
+            actor_name=interaction.user.display_name,
+            actor_mention=interaction.user.mention,
+            actor_label="發起者",
         )
         await self._finish_panel(
-            interaction=interaction, embed=embed, error_notice="申請已取消，但更新面板失敗"
+            interaction=interaction, message=closed_msg, error_notice="申請已取消，但更新面板失敗"
         )
 
     async def _handle_approve(self, interaction: Interaction[commands.Bot]) -> None:
@@ -289,17 +376,21 @@ class LoanDecisionViewBase(PressBoundView):
                 return
             raise
         if result is None:
-            embed = build_error_embed(title="批准失敗", description=self.APPROVE_FAILED_NOTICE)
-            await send_private_followup(interaction=interaction, embed=embed)
+            error_msg = build_error_message(
+                title="批准失敗", description=self.APPROVE_FAILED_NOTICE
+            )
+            await send_private_followup(interaction=interaction, message=error_msg)
             return
 
-        embed = self._approved_embed(
+        approved_msg = await self._build_approved_message(
             result=result,
+            approver_name=interaction.user.display_name,
             approver_mention=interaction.user.mention,
-            approver_avatar_url=actor_avatar_url,
         )
         await self._finish_panel(
-            interaction=interaction, embed=embed, error_notice="申請已批准，但更新面板失敗"
+            interaction=interaction,
+            message=approved_msg,
+            error_notice="申請已批准，但更新面板失敗",
         )
 
     async def _handle_reject(self, interaction: Interaction[commands.Bot]) -> None:
@@ -325,25 +416,36 @@ class LoanDecisionViewBase(PressBoundView):
                 return
             raise
         if proposal is None:
-            embed = build_error_embed(title="拒絕失敗", description=self.REJECT_FAILED_NOTICE)
-            await send_private_followup(interaction=interaction, embed=embed)
+            error_msg = build_error_message(
+                title="拒絕失敗", description=self.REJECT_FAILED_NOTICE
+            )
+            await send_private_followup(interaction=interaction, message=error_msg)
             return
 
-        embed = build_simple_embed(
+        borrower_name, lender_name, amount, rate_bps = self._note_snapshot(proposal=proposal)
+        closed_msg = await build_loan_closed_message(
+            kind=self.LOAN_KIND,
+            status="rejected",
             title=self.REJECT_TITLE,
-            description=f"{self.CLOSED_HEADING}\n處理人 {interaction.user.mention}",
-            color=self.PANEL_COLOR,
+            heading=self.CLOSED_HEADING,
+            borrower_name=borrower_name,
+            lender_name=lender_name,
+            amount=amount,
+            monthly_rate_bps=rate_bps,
+            actor_name=interaction.user.display_name,
+            actor_mention=interaction.user.mention,
+            actor_label="處理人",
         )
         await self._finish_panel(
-            interaction=interaction, embed=embed, error_notice="申請已拒絕，但更新面板失敗"
+            interaction=interaction, message=closed_msg, error_notice="申請已拒絕，但更新面板失敗"
         )
 
 
 class CentralBankLoanDecisionView(LoanDecisionViewBase):
     """Button controls for deciding a public central-bank loan request."""
 
+    LOAN_KIND = "central_bank"
     CUSTOM_ID_PREFIX = "central_bank"
-    PANEL_COLOR = CENTRAL_BANK_COLOR
     TIMEOUT_TITLE = "🏛️ 央行申請已逾時"
     CANCEL_TITLE = "🏛️ 央行申請已取消"
     REJECT_TITLE = "🏛️ 央行申請已拒絕"
@@ -355,17 +457,37 @@ class CentralBankLoanDecisionView(LoanDecisionViewBase):
     REJECT_FAILED_NOTICE = "### 申請不存在、已處理，或你沒有權限拒絕"
     APPROVER_IS_GUILD_ADMIN = True
 
-    def __init__(
-        self, proposal_id: int, creator_id: int, allow_self_approval: bool = False
+    def __init__(  # noqa: PLR0913 -- optional display metadata keeps promissory notes self-contained
+        self,
+        proposal_id: int,
+        creator_id: int,
+        allow_self_approval: bool = False,
+        borrower_name: str = "",
+        borrower_mention: str = "",
+        amount: int = 0,
+        monthly_rate_bps: int = 0,
     ) -> None:
-        """Initializes a decision view for one proposal.
+        """Initializes a decision view for one central-bank loan proposal.
 
         Args:
             proposal_id (int): Database ID of the pending loan proposal.
             creator_id (int): Discord user ID of the borrower who created the request.
             allow_self_approval (bool): Whether the borrower may approve their own request.
+            borrower_name (str): Borrower display name for the promissory note.
+            borrower_mention (str): Borrower mention string for V2 metadata.
+            amount (int): Proposed loan principal amount.
+            monthly_rate_bps (int): Monthly simple-interest rate in basis points.
         """
-        super().__init__(proposal_id=proposal_id, creator_id=creator_id)
+        super().__init__(
+            proposal_id=proposal_id,
+            creator_id=creator_id,
+            borrower_name=borrower_name,
+            borrower_mention=borrower_mention,
+            lender_name="中央銀行",
+            lender_mention="中央銀行",
+            amount=amount,
+            monthly_rate_bps=monthly_rate_bps,
+        )
         self.allow_self_approval = allow_self_approval
 
     def _approve_guild_id(self, interaction: Interaction[commands.Bot]) -> int | None:
@@ -383,24 +505,18 @@ class CentralBankLoanDecisionView(LoanDecisionViewBase):
         """
         if is_guild_admin(interaction=interaction):
             return True
-        embed = build_error_embed(
+        error_msg = build_error_message(
             title="權限不足", description="### 只有這個伺服器的管理員可以處理央行借款申請"
         )
-        await send_private_followup(interaction=interaction, embed=embed)
+        await send_private_followup(interaction=interaction, message=error_msg)
         return False
-
-    def _approved_embed(
-        self, result: LoanProposalAcceptResult, approver_mention: str, approver_avatar_url: str
-    ) -> Embed:
-        """Builds the central-bank approval panel; it shows no approver avatar."""
-        return build_central_bank_approved_embed(result=result, approver_mention=approver_mention)
 
 
 class CreditLoanDecisionView(LoanDecisionViewBase):
     """Button controls for deciding a public personal credit request."""
 
+    LOAN_KIND = "credit"
     CUSTOM_ID_PREFIX = "credit"
-    PANEL_COLOR = REPAY_COLOR
     TIMEOUT_TITLE = "信貸申請已逾時"
     CANCEL_TITLE = "信貸申請已取消"
     REJECT_TITLE = "信貸申請已拒絕"
@@ -410,15 +526,41 @@ class CreditLoanDecisionView(LoanDecisionViewBase):
     REJECT_FAILED_NOTICE = "### 申請不存在、已處理，或你不是指定貸方"
     APPROVER_IS_GUILD_ADMIN = False
 
-    def __init__(self, proposal_id: int, lender_id: int, creator_id: int) -> None:
+    def __init__(  # noqa: PLR0913 -- optional display metadata keeps promissory notes self-contained
+        self,
+        proposal_id: int,
+        lender_id: int,
+        creator_id: int,
+        borrower_name: str = "",
+        borrower_mention: str = "",
+        lender_name: str = "",
+        lender_mention: str = "",
+        amount: int = 0,
+        monthly_rate_bps: int = 0,
+    ) -> None:
         """Initializes a decision view for one personal credit proposal.
 
         Args:
             proposal_id (int): Database ID of the pending loan proposal.
             lender_id (int): Discord user ID of the target lender.
             creator_id (int): Discord user ID of the borrower who created the request.
+            borrower_name (str): Borrower display name for the promissory note.
+            borrower_mention (str): Borrower mention string for V2 metadata.
+            lender_name (str): Lender display name for the promissory note.
+            lender_mention (str): Lender mention string for V2 metadata.
+            amount (int): Proposed loan principal amount.
+            monthly_rate_bps (int): Monthly simple-interest rate in basis points.
         """
-        super().__init__(proposal_id=proposal_id, creator_id=creator_id)
+        super().__init__(
+            proposal_id=proposal_id,
+            creator_id=creator_id,
+            borrower_name=borrower_name,
+            borrower_mention=borrower_mention,
+            lender_name=lender_name,
+            lender_mention=lender_mention or f"<@{lender_id}>",
+            amount=amount,
+            monthly_rate_bps=monthly_rate_bps,
+        )
         self.lender_id = lender_id
 
     async def _may_decide(self, interaction: Interaction[commands.Bot]) -> bool:
@@ -430,16 +572,8 @@ class CreditLoanDecisionView(LoanDecisionViewBase):
             return False
         if interaction.user.id == self.lender_id:
             return True
-        embed = build_error_embed(
+        error_msg = build_error_message(
             title="權限不足", description="### 只有指定貸方可以處理這筆信貸申請"
         )
-        await send_private_followup(interaction=interaction, embed=embed)
+        await send_private_followup(interaction=interaction, message=error_msg)
         return False
-
-    def _approved_embed(
-        self, result: LoanProposalAcceptResult, approver_mention: str, approver_avatar_url: str
-    ) -> Embed:
-        """Builds the personal credit approval panel; the approver is the lender."""
-        return build_credit_approved_embed(
-            result=result, approver_mention=approver_mention, lender_avatar_url=approver_avatar_url
-        )

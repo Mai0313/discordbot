@@ -10,7 +10,6 @@ from pydantic import Field, BaseModel
 from discordbot.typings.economy import VIP_PURCHASE_COST
 from discordbot.cogs.economy.cog import EconomyCogs
 from discordbot.cogs.games.seats import claim_seat, release_seats, hand_over_seats
-from discordbot.cogs.economy.embeds import ON_TABLE_NOTE
 from discordbot.cogs.games.blackjack import max_round_loss
 from discordbot.services.economy.holds import (
     spending,
@@ -20,6 +19,8 @@ from discordbot.services.economy.holds import (
     release_stake,
     wait_for_spending,
 )
+from discordbot.utils.discord_components import extract_component_text
+from discordbot.cogs.economy.presentation import ON_TABLE_NOTE
 from discordbot.services.economy.database import (
     buy_vip,
     transfer,
@@ -312,4 +313,6 @@ async def test_a_refused_repayment_blames_the_table_only_when_a_loan_exists_and_
     )
 
     (sent,) = interaction.followup.sent
-    assert (ON_TABLE_NOTE in (sent["embed"].description or "")) is blames_table
+    components = sent["components"]
+    assert components is not None
+    assert (ON_TABLE_NOTE in extract_component_text(components=components)) is blames_table
