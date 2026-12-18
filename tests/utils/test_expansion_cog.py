@@ -1,9 +1,8 @@
-"""What every conversation expansion cog's card owes, checked against each cog.
+"""What every conversation expansion cog's Components V2 card owes, checked against each cog.
 
-The post's own embed and its gallery come from `post_card_embeds` on every one of them, and
-`ConversationExpansionCog`'s default card adds the comment a link singled out. What those
-decide is tested here once per cog; each cog's own file keeps its hooks: the footer, the author
-line, and where its links point.
+The shared V2 builders and `ConversationExpansionCog`'s default 3B frameless card are tested here
+once per cog; each cog's own file keeps its hooks: the footer, the author line, and platform-specific
+layouts.
 """
 
 from typing import Any, Self, Unpack
@@ -13,29 +12,38 @@ from datetime import UTC, datetime
 from collections.abc import Callable
 
 import pytest
-from nextcord import Embed
 import requests
 from sqlalchemy import select
+from nextcord.components import (
+    Section,
+    Component,
+    Container,
+    TextDisplay,
+    MediaGallery,
+    UnfurledMedia,
+    MediaGalleryItem,
+)
 
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
 from discordbot.utils.link_errors import LinkRetryableError
 from discordbot.utils.expansion_cog import (
-    VIDEO_HINT,
     TRUNCATION_NOTICE,
     POST_CARD_MAX_IMAGES,
+    DISCORD_V2_TEXT_LIMIT,
+    DISCORD_V2_COMPONENT_LIMIT,
     ExpansionDelivery,
     ConversationExpansionCog,
+    v2_text_length,
+    build_bottom_bar,
     fetch_card_image,
+    v2_component_count,
     omitted_images_note,
     omitted_videos_note,
+    build_post_top_block,
+    build_link_button_rows,
 )
 from discordbot.utils.sqlite_config import open_reply_session
-from discordbot.utils.discord_embeds import (
-    DISCORD_ATTACHMENT_LIMIT,
-    DEFAULT_EMBED_SPACER_FILENAME,
-    utf16_length,
-    embed_text_length,
-)
+from discordbot.utils.discord_embeds import DISCORD_ATTACHMENT_LIMIT, utf16_length
 from discordbot.utils.media_delivery import MEDIA_ENVELOPE_MARGIN, MediaItem
 from discordbot.cogs.parse_douyin.cog import DouyinCogs
 from discordbot.cogs.parse_threads.cog import ThreadsCogs
@@ -60,11 +68,16 @@ from tests.helpers.link_sources import (
     facebook_post,
     guild_message,
     instagram_post,
+    component_texts,
     hosting_planner,
-    expansion_embeds,
+    nested_containers,
     serve_card_images,
     serve_card_videos,
+    component_media_urls,
+    component_thumbnails,
+    expansion_components,
     stub_conversation_cog,
+    component_link_buttons,
 )
 from tests.helpers.discord_mocks import (
     FakeUser,
@@ -110,60 +123,102 @@ video_cards = pytest.mark.parametrize(
 )
 
 
-async def _expand(cog_type: _CogType, outcome: PlatformConversation[Any]) -> list[Embed]:
-    """Expands a guild message carrying the platform's post link, returning what it delivered."""
+async def _expand(cog_type: _CogType, outcome: PlatformConversation[Any]) -> list[Component]:
+    """Expands a guild message carrying the platform's post link, returning its V2 components."""
     message, _ = await expand(cog_type=cog_type, outcome=outcome)
-    return expansion_embeds(message=message)
+    return expansion_components(message=message)
+
+
+def test_v2_builders_follow_3b_contracts() -> None:
+    """3B helpers: avatar Section vs plain TextDisplay, bottom bar fallback, and Link Button packing."""
+    with_avatar = build_post_top_block(
+        header="🐦 **@alice**", body="hello", author_icon_url="https://cdn.test/avatar.png"
+    )
+    assert isinstance(with_avatar, Section)
+    assert component_thumbnails(components=[with_avatar]) == ["https://cdn.test/avatar.png"]
+
+    without_avatar = build_post_top_block(header="🐦 **@alice**", body="hello", author_icon_url="")
+    assert isinstance(without_avatar, TextDisplay)
+
+    invalid_avatar = build_post_top_block(
+        header="🐦 **@alice**", body="hello", author_icon_url="not-a-url"
+    )
+    assert isinstance(invalid_avatar, TextDisplay)
+
+    bottom_with_url = build_bottom_bar(
+        stats="", open_label="在 X 開啟 ↗", post_url="https://x.com/a/status/1", fallback_label="X"
+    )
+    assert isinstance(bottom_with_url, Section)
+    assert component_texts(components=[bottom_with_url]) == ["-# X"]
+    assert component_link_buttons(components=[bottom_with_url]) == [
+        ("在 X 開啟 ↗", "https://x.com/a/status/1")
+    ]
+
+    bottom_without_url = build_bottom_bar(
+        stats="♥ 10", open_label="在 X 開啟 ↗", post_url="", fallback_label="X"
+    )
+    assert isinstance(bottom_without_url, TextDisplay)
+    assert component_texts(components=[bottom_without_url]) == ["-# ♥ 10"]
+
+    short_urls = [f"https://cdn.test/{index}.mp4" for index in range(6)]
+    long_url = "https://cdn.test/" + "a" * 520 + ".mp4"
+    rows, overflow = build_link_button_rows(
+        urls=[*short_urls, long_url], single_label="🎬 觀看影片 ↗", numbered_prefix="🎬 觀看影片"
+    )
+    assert len(rows) == 2
+    assert len(component_link_buttons(components=rows)) == 6
+    assert len(overflow) == 1
+    assert long_url in overflow[0]
 
 
 @every_card
-async def test_extra_images_become_embeds_sharing_the_post_url(
+async def test_extra_images_render_in_a_media_gallery(
     cog_type: _CogType, post: _PostFactory
 ) -> None:
-    """Sharing the URL is what makes Discord merge them into one gallery under the post."""
+    """Multiple still images render in a top-level `MediaGallery` with no outer `Container`."""
     images = [f"https://cdn.test/{n}.jpg" for n in range(3)]
     outcome = post(image_urls=images)
     assert outcome.target is not None
 
-    embeds = await _expand(cog_type=cog_type, outcome=outcome)
+    components = await _expand(cog_type=cog_type, outcome=outcome)
 
-    assert len(embeds) == 3
-    assert all(embed.url == outcome.target.url for embed in embeds)
-    assert [embed.image.url for embed in embeds] == images
+    assert not isinstance(components[0], Container)
+    assert component_media_urls(components=components) == images
+    assert any(
+        url == outcome.target.url for _label, url in component_link_buttons(components=components)
+    )
 
 
 @every_card
 async def test_a_post_full_of_emoji_is_clipped_by_the_units_discord_counts(
     cog_type: _CogType, post: _PostFactory
 ) -> None:
-    """Discord prices an emoji at the two UTF-16 units it costs, where `len` sees one."""
-    embeds = await _expand(cog_type=cog_type, outcome=post(text="🐈" * 4200))
+    """Discord prices an emoji at two UTF-16 units; the whole V2 message stays within 4,000."""
+    components = await _expand(cog_type=cog_type, outcome=post(text="🐈" * 4200))
 
-    description = embeds[0].description
-    assert description is not None
-    assert utf16_length(value=description) <= 4096
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
 
 
 @default_cards
 async def test_images_past_the_cap_are_counted_in_the_footer(
     cog_type: _CogType, post: _PostFactory
 ) -> None:
-    """A gallery post must not scroll the channel, and must say what it left behind."""
+    """A gallery post caps at `POST_CARD_MAX_IMAGES` and counts what it left behind."""
     images = [f"https://cdn.test/{n}.jpg" for n in range(POST_CARD_MAX_IMAGES + 3)]
 
-    embeds = await _expand(cog_type=cog_type, outcome=post(image_urls=images))
+    components = await _expand(cog_type=cog_type, outcome=post(image_urls=images))
 
-    assert len(embeds) == POST_CARD_MAX_IMAGES
-    footer = embeds[0].footer.text
-    assert footer is not None
+    assert len(component_media_urls(components=components)) == POST_CARD_MAX_IMAGES
+    footer = component_texts(components=components)[-1]
     assert omitted_images_note(count=3) in footer
 
 
 @commented_cards
-async def test_a_named_comment_gets_its_own_card_outside_the_gallery(
+async def test_a_named_comment_renders_in_a_borderless_container(
     cog_type: _CogType, post: _PostFactory, comment: Callable[..., PlatformOutput]
 ) -> None:
-    """A different URL is what keeps the comment from being folded in with the pictures."""
+    """A selected comment sits in a borderless `Container(accent_color=None)` below the post."""
     named = comment(
         comment_id="222",
         text="the one linked",
@@ -172,109 +227,101 @@ async def test_a_named_comment_gets_its_own_card_outside_the_gallery(
     )
     outcome = post(comments=[named], selected_comment_id="222")
 
-    embeds = await _expand(cog_type=cog_type, outcome=outcome)
+    components = await _expand(cog_type=cog_type, outcome=outcome)
 
-    comment_embed = embeds[-1]
-    assert comment_embed.description is not None
-    assert "the one linked" in comment_embed.description
-    assert "Commenter" in (comment_embed.author.name or "")
-    assert comment_embed.url not in {None, embeds[0].url}
+    containers = nested_containers(components=components)
+    assert len(containers) == 1
+    assert containers[0].accent_color is None
+    comment_text = "\n".join(component_texts(components=containers))
+    assert "the one linked" in comment_text
+    assert "Commenter" in comment_text
+    assert "[查看留言](" in comment_text
 
 
 @commented_cards
-async def test_no_comment_card_without_one_named(
+async def test_no_comment_container_without_one_named(
     cog_type: _CogType, post: _PostFactory, comment: Callable[..., PlatformOutput]
 ) -> None:
-    """A plain link shows the post alone; the comments the page carried are not the card's."""
+    """A plain link shows the post alone without a comment container."""
     unnamed = comment(comment_id="999", text="some comment", author_name="a")
 
-    embeds = await _expand(cog_type=cog_type, outcome=post(comments=[unnamed]))
+    components = await _expand(cog_type=cog_type, outcome=post(comments=[unnamed]))
 
-    # A comment card carries the comment's own URL; the post and its gallery share the post's.
-    assert all(embed.url == embeds[0].url for embed in embeds)
+    assert nested_containers(components=components) == []
 
 
 @default_cards
-async def test_a_video_post_shows_a_link_instead_of_an_empty_card(
+async def test_a_video_post_shows_a_watch_button_instead_of_an_empty_card(
     cog_type: _CogType, post: _PostFactory
 ) -> None:
-    """Nothing here attaches the clip, so the link is the whole of what can be shown."""
-    embeds = await _expand(
+    """When the video is not attached, a watch Link Button gives the reader direct access."""
+    components = await _expand(
         cog_type=cog_type, outcome=post(image_urls=[], video_urls=["https://cdn.test/clip.mp4"])
     )
 
-    description = embeds[0].description
-    assert description is not None
-    assert VIDEO_HINT.partition("{url}")[0] in description
+    assert any(
+        label == "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
+    )
 
 
 @default_cards
 async def test_a_long_post_is_cut_with_a_notice(cog_type: _CogType, post: _PostFactory) -> None:
-    """A truncated post must never read as a whole one."""
-    embeds = await _expand(cog_type=cog_type, outcome=post(text="x" * 5000))
+    """A truncated post stays within 4,000 UTF-16 units and ends with `TRUNCATION_NOTICE`."""
+    components = await _expand(cog_type=cog_type, outcome=post(text="x" * 5000))
 
-    description = embeds[0].description
-    assert description is not None
-    assert len(description) <= 4096
-    assert description.endswith(TRUNCATION_NOTICE)
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert component_texts(components=components)[0].endswith(TRUNCATION_NOTICE)
 
 
 @default_cards
-async def test_a_long_post_with_a_video_stays_inside_the_description_limit(
+async def test_a_long_post_with_a_video_stays_inside_the_v2_limit(
     cog_type: _CogType, post: _PostFactory
 ) -> None:
-    """The hint is reserved before the clip, or Discord rejects the send and the card is lost."""
-    embeds = await _expand(
+    """A long video post stays within the V2 text ceiling and keeps both truncation notice and button."""
+    components = await _expand(
         cog_type=cog_type, outcome=post(text="x" * 5000, video_urls=["https://cdn.test/clip.mp4"])
     )
 
-    description = embeds[0].description
-    assert description is not None
-    assert len(description) <= 4096
-    assert VIDEO_HINT.partition("{url}")[0] in description
-    # Without this the same test passes on a clip that truncated silently.
-    assert TRUNCATION_NOTICE in description
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert TRUNCATION_NOTICE in component_texts(components=components)[0]
+    assert any(
+        label == "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
+    )
 
 
 @commented_cards
 async def test_a_long_post_and_a_long_comment_fit_one_message(
     cog_type: _CogType, post: _PostFactory, comment: Callable[..., PlatformOutput]
 ) -> None:
-    """Discord counts every embed in a message together and rejects the whole send when over."""
+    """Discord counts every TextDisplay in a message together against the 4,000-char V2 ceiling."""
     named = comment(comment_id="222", text="y" * 4000, author_name="Commenter")
     outcome = post(text="x" * 5000, comments=[named], selected_comment_id="222")
 
-    embeds = await _expand(cog_type=cog_type, outcome=outcome)
+    components = await _expand(cog_type=cog_type, outcome=outcome)
 
-    assert sum(embed_text_length(embed=embed) for embed in embeds) <= 6000
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
 
 
 @commented_cards
-async def test_a_long_comment_under_a_short_post_stays_inside_the_description_limit(
+async def test_a_long_comment_under_a_short_post_stays_inside_the_v2_limit(
     cog_type: _CogType, post: _PostFactory, comment: Callable[..., PlatformOutput]
 ) -> None:
-    """A short post leaves the comment more of the message than one description may carry."""
+    """A long comment under a short post is clipped cleanly with `TRUNCATION_NOTICE`."""
     named = comment(comment_id="222", text="y" * 5000, author_name="Commenter")
     outcome = post(text="hi", comments=[named], selected_comment_id="222")
 
-    embeds = await _expand(cog_type=cog_type, outcome=outcome)
+    components = await _expand(cog_type=cog_type, outcome=outcome)
 
-    description = embeds[-1].description
-    assert description is not None
-    assert utf16_length(value=description) <= 4096
-    assert description.endswith(TRUNCATION_NOTICE)
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    containers = nested_containers(components=components)
+    assert component_texts(components=containers)[0].endswith(TRUNCATION_NOTICE)
 
 
 @commented_cards
 async def test_a_named_comment_takes_its_room_from_the_post(
     cog_type: _CogType, post: _PostFactory, comment: Callable[..., PlatformOutput]
 ) -> None:
-    """A long post gives up part of the message before a named comment is budgeted beside it.
-
-    Measured against the same post with no comment named, which is cut only at the description
-    ceiling: without the reservation the post takes that whole ceiling either way and the comment
-    card gets only what is left over.
-    """
+    """A long post gives up room before a named comment is budgeted beside it."""
     named = comment(comment_id="222", text="y" * 4000, author_name="Commenter")
 
     alone = await _expand(cog_type=cog_type, outcome=post(text="x" * 5000))
@@ -283,29 +330,21 @@ async def test_a_named_comment_takes_its_room_from_the_post(
         outcome=post(text="x" * 5000, comments=[named], selected_comment_id="222"),
     )
 
-    assert utf16_length(value=beside_comment[0].description or "") < utf16_length(
-        value=alone[0].description or ""
+    assert utf16_length(value=component_texts(components=beside_comment)[0]) < utf16_length(
+        value=component_texts(components=alone)[0]
     )
 
 
 def _uploads(payload: DiscordPayload) -> dict[str, bytes]:
-    """The non-spacer media files a delivered card attached, by name."""
-    return {
-        str(file.filename): file.fp.read()
-        for file in payload.get("files", [])
-        if str(file.filename) != DEFAULT_EMBED_SPACER_FILENAME
-    }
+    """The media files a delivered card attached, by name."""
+    return {str(file.filename): file.fp.read() for file in payload.get("files", [])}
 
 
 @every_card
 async def test_card_images_are_uploaded_rather_than_linked(
     cog_type: _CogType, post: _PostFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Discord fetches a linked image once, at send, and keeps a failed fetch as an empty image.
-
-    So each embed names an upload carrying its own image's bytes, and the gallery still shares
-    the post's URL.
-    """
+    """`MediaGallery` images are downloaded and rewritten to `attachment://` uploads while avatars stay linked."""
     serve_card_images(monkeypatch=monkeypatch)
     images = [f"https://cdn.test/{n}.jpg" for n in range(3)]
     outcome = post(image_urls=images)
@@ -315,12 +354,12 @@ async def test_card_images_are_uploaded_rather_than_linked(
 
     payload = expansion_payload(message=message)
     uploads = _uploads(payload=payload)
-    shown = [embed.image.url or "" for embed in payload["embeds"]]
+    components = expansion_components(message=message)
+    shown = component_media_urls(components=components)
     assert all(url.startswith("attachment://") for url in shown)
     assert [uploads[url.removeprefix("attachment://")].rstrip(b"\0") for url in shown] == [
         image.encode() for image in images
     ]
-    assert all(embed.url == outcome.target.url for embed in payload["embeds"])
 
 
 @every_card
@@ -331,9 +370,9 @@ async def test_an_image_that_fails_to_download_keeps_its_link(
     images = [f"https://cdn.test/{n}.jpg" for n in range(3)]
     serve_card_images(monkeypatch=monkeypatch, refused=frozenset({images[1]}))
 
-    embeds = await _expand(cog_type=cog_type, outcome=post(image_urls=images))
+    components = await _expand(cog_type=cog_type, outcome=post(image_urls=images))
 
-    shown = [embed.image.url or "" for embed in embeds]
+    shown = component_media_urls(components=components)
     assert shown[1] == images[1]
     assert all(url.startswith("attachment://") for url in (shown[0], shown[2]))
 
@@ -349,9 +388,9 @@ async def test_a_channel_refusing_attachments_keeps_every_link(
     )
     images = [f"https://cdn.test/{n}.jpg" for n in range(3)]
 
-    embeds = await _expand(cog_type=cog_type, outcome=post(image_urls=images))
+    components = await _expand(cog_type=cog_type, outcome=post(image_urls=images))
 
-    assert [embed.image.url for embed in embeds] == images
+    assert component_media_urls(components=components) == images
     assert asked == []
 
 
@@ -438,17 +477,21 @@ def test_fetch_card_image_rejects_oversize_payloads(
         assert streamed is False
 
 
-async def test_attach_card_images_short_circuits_without_slots_or_headroom(
+async def test_attach_card_images_short_circuits_without_slots_or_headroom_and_skips_thumbnails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When no attachment slots or upload headroom remain, card images are not even downloaded."""
+    """Card image upload skips `Thumbnail` avatars and short-circuits when slots or bytes are full."""
     asked = serve_card_images(monkeypatch=monkeypatch)
     cog = TwitterCogs(bot=stub_bot())
-    embed = Embed(url="https://x.com/a/status/1")
-    embed.set_image(url="https://cdn.test/img.jpg")
+    top = build_post_top_block(
+        header="🐦 **@alice**", body="hi", author_icon_url="https://cdn.test/avatar.png"
+    )
+    gallery = MediaGallery(
+        items=[MediaGalleryItem(media=UnfurledMedia(url="https://cdn.test/img.jpg"))]
+    )
 
     full_slots = ExpansionDelivery(
-        embeds=[embed],
+        components=[top, gallery],
         media=[
             MediaItem(source=b"x", filename=f"clip_{index}.mp4")
             for index in range(DISCORD_ATTACHMENT_LIMIT)
@@ -459,10 +502,10 @@ async def test_attach_card_images_short_circuits_without_slots_or_headroom(
         message=as_message(fake=message), url="https://x.com/a/status/1", delivery=full_slots
     )
     assert asked == []
-    assert embed.image.url == "https://cdn.test/img.jpg"
+    assert gallery.items[0].media.url == "https://cdn.test/img.jpg"
 
     no_headroom = ExpansionDelivery(
-        embeds=[embed], media=[MediaItem(source=b"x" * 100, filename="clip.mp4")]
+        components=[top, gallery], media=[MediaItem(source=b"x" * 100, filename="clip.mp4")]
     )
     tight_message = guild_message(
         content="https://x.com/a/status/1", filesize_limit=MEDIA_ENVELOPE_MARGIN + 100
@@ -473,7 +516,16 @@ async def test_attach_card_images_short_circuits_without_slots_or_headroom(
         delivery=no_headroom,
     )
     assert asked == []
-    assert embed.image.url == "https://cdn.test/img.jpg"
+    assert gallery.items[0].media.url == "https://cdn.test/img.jpg"
+
+    # With room available, only the gallery item is fetched; the Thumbnail avatar stays linked.
+    delivery = ExpansionDelivery(components=[top, gallery], media=[])
+    await cog._attach_card_images(
+        message=as_message(fake=message), url="https://x.com/a/status/1", delivery=delivery
+    )
+    assert asked == ["https://cdn.test/img.jpg"]
+    assert gallery.items[0].media.url.startswith("attachment://card_image_")
+    assert component_thumbnails(components=[top]) == ["https://cdn.test/avatar.png"]
 
 
 async def _expand_with_cog(
@@ -494,10 +546,10 @@ async def _expand_with_cog(
 
 
 @video_cards
-async def test_target_video_is_attached_omitting_video_hint_and_cleaned_up(
+async def test_target_video_is_attached_omitting_video_button_and_cleaned_up(
     cog_type: _CogType, post: _PostFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A downloaded target video attaches natively, drops `VIDEO_HINT`, and removes its scratch file."""
+    """A downloaded target video attaches in MediaGallery, drops the watch button, and cleans up."""
     clip = "https://cdn.test/clip.mp4"
     calls = serve_card_videos(monkeypatch=monkeypatch)
 
@@ -505,10 +557,14 @@ async def test_target_video_is_attached_omitting_video_hint_and_cleaned_up(
 
     payload = expansion_payload(message=message)
     uploads = _uploads(payload=payload)
+    components = expansion_components(message=message)
     assert list(uploads.keys()) == ["video_0.mp4"]
     assert uploads["video_0.mp4"].rstrip(b"\0") == clip.encode()
-    assert VIDEO_HINT.partition("{url}")[0] not in (payload["embeds"][0].description or "")
-    assert "另有" not in (payload["embeds"][0].footer.text or "")
+    assert component_media_urls(components=components) == ["attachment://video_0.mp4"]
+    assert all(
+        label != "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
+    )
+    assert "另有" not in "\n".join(component_texts(components=components))
     assert not calls[0]["filepath"].exists()
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
 
@@ -525,18 +581,24 @@ async def test_multi_video_post_attaches_all_clips_and_omits_footer_video_count(
 
     payload = expansion_payload(message=message)
     uploads = _uploads(payload=payload)
+    components = expansion_components(message=message)
     assert [uploads[f"video_{index}.mp4"].rstrip(b"\0") for index in range(3)] == [
         clip.encode() for clip in clips
     ]
-    assert VIDEO_HINT.partition("{url}")[0] not in (payload["embeds"][0].description or "")
-    assert "部影片" not in (payload["embeds"][0].footer.text or "")
+    assert component_media_urls(components=components) == [
+        f"attachment://video_{index}.mp4" for index in range(3)
+    ]
+    assert all(
+        label != "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
+    )
+    assert "部影片" not in "\n".join(component_texts(components=components))
 
 
 @video_cards
 async def test_oversize_video_falls_back_to_link_and_logs_info(
     cog_type: _CogType, post: _PostFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An oversize clip degrades to `VIDEO_HINT` at `info` with no traceback instead of failing."""
+    """An oversize clip degrades to a watch Link Button at `info` with no traceback."""
     clip = "https://cdn.test/huge.mp4"
     serve_card_videos(monkeypatch=monkeypatch, oversize=frozenset({clip}))
     infos = capture_logs(monkeypatch=monkeypatch, level="info")
@@ -544,8 +606,11 @@ async def test_oversize_video_falls_back_to_link_and_logs_info(
     message, _ = await expand(cog_type=cog_type, outcome=post(image_urls=[], video_urls=[clip]))
 
     payload = expansion_payload(message=message)
+    components = expansion_components(message=message)
     assert _uploads(payload=payload) == {}
-    assert VIDEO_HINT.partition("{url}")[0] in (payload["embeds"][0].description or "")
+    assert any(
+        label == "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
+    )
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
     assert any("byte cap" in msg and "_exc_info" not in fields for msg, fields in infos)
 
@@ -554,7 +619,7 @@ async def test_oversize_video_falls_back_to_link_and_logs_info(
 async def test_partial_video_failure_delivers_succeeded_clip_and_counts_remaining(
     cog_type: _CogType, post: _PostFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One working clip still attaches while two failed clips yield `VIDEO_HINT` plus `另有 1 部影片`."""
+    """One working clip attaches while two failed clips yield a watch button plus `另有 1 部影片`."""
     clips = [f"https://cdn.test/{index}.mp4" for index in range(3)]
     serve_card_videos(
         monkeypatch=monkeypatch, refused=frozenset({clips[1]}), oversize=frozenset({clips[2]})
@@ -564,19 +629,20 @@ async def test_partial_video_failure_delivers_succeeded_clip_and_counts_remainin
 
     payload = expansion_payload(message=message)
     uploads = _uploads(payload=payload)
-    description = payload["embeds"][0].description or ""
+    components = expansion_components(message=message)
+    buttons = component_link_buttons(components=components)
     assert list(uploads.keys()) == ["video_0.mp4"]
     expected_link = clips[1] if cog_type is TwitterCogs else SAMPLE_POST_URLS[cog_type.SOURCE]
-    assert VIDEO_HINT.format(url=expected_link) in description
-    assert clips[0] not in description
-    assert omitted_videos_note(count=1) in (payload["embeds"][0].footer.text or "")
+    assert ("🎬 觀看影片 ↗", expected_link) in buttons
+    assert all(url != clips[0] for _label, url in buttons)
+    assert omitted_videos_note(count=1) in "\n".join(component_texts(components=components))
 
 
 @video_cards
 async def test_oversize_video_is_hosted_when_media_hosting_is_available(
     cog_type: _CogType, post: _PostFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """With media hosting active, download cap rises to 100 MiB and oversize clips publish URLs."""
+    """With media hosting active, download cap rises to 100 MiB and oversize clips publish Link Buttons."""
     clip = "https://cdn.test/big.mp4"
     guild_limit = 2 * 1024 * 1024
     calls = serve_card_videos(monkeypatch=monkeypatch, size=guild_limit + 512)
@@ -589,12 +655,17 @@ async def test_oversize_video_is_hosted_when_media_hosting_is_available(
     )
 
     payload = expansion_payload(message=message)
+    components = expansion_components(message=message)
     assert calls[0]["max_bytes"] == cog_type.VIDEO_DOWNLOAD_MAX_BYTES
     assert _uploads(payload=payload) == {}
-    content = payload.get("content") or ""
-    assert content.startswith("https://media.test/")
-    assert content.endswith(".mp4")
-    assert VIDEO_HINT.partition("{url}")[0] not in (payload["embeds"][0].description or "")
+    hosted = [
+        url
+        for label, url in component_link_buttons(components=components)
+        if label == "🎬 觀看影片 ↗"
+    ]
+    assert len(hosted) == 1
+    assert hosted[0].startswith("https://media.test/")
+    assert hosted[0].endswith(".mp4")
 
 
 @video_cards
@@ -619,7 +690,7 @@ async def test_without_media_hosting_download_cap_matches_native_upload_room(
 async def test_channel_refusing_uploads_without_hosting_skips_video_download(
     cog_type: _CogType, post: _PostFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Without upload permission or hosting, nothing is downloaded and `VIDEO_HINT` remains."""
+    """Without upload permission or hosting, nothing is downloaded and a watch button remains."""
     calls = serve_card_videos(monkeypatch=monkeypatch)
     monkeypatch.setattr(
         "discordbot.utils.expansion_cog.target_allows_file_uploads", lambda target: False
@@ -633,16 +704,19 @@ async def test_channel_refusing_uploads_without_hosting_skips_video_download(
     )
 
     payload = expansion_payload(message=message)
+    components = expansion_components(message=message)
     assert calls == []
     assert payload.get("files", []) == []
-    assert VIDEO_HINT.partition("{url}")[0] in (payload["embeds"][0].description or "")
+    assert any(
+        label == "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
+    )
 
 
 @video_cards
 async def test_channel_refusing_uploads_with_hosting_hosts_video_without_attaching(
     cog_type: _CogType, post: _PostFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Without Attach Files permission, an enabled media host still delivers the clip by URL."""
+    """Without Attach Files permission, an enabled media host still delivers the clip by Link Button."""
     serve_card_videos(monkeypatch=monkeypatch)
     monkeypatch.setattr(
         "discordbot.utils.expansion_cog.target_allows_file_uploads", lambda target: False
@@ -658,9 +732,15 @@ async def test_channel_refusing_uploads_with_hosting_hosts_video_without_attachi
     )
 
     payload = expansion_payload(message=message)
+    components = expansion_components(message=message)
     assert payload.get("files", []) == []
-    assert (payload.get("content") or "").startswith("https://media.test/")
-    assert VIDEO_HINT.partition("{url}")[0] not in (payload["embeds"][0].description or "")
+    hosted = [
+        url
+        for label, url in component_link_buttons(components=components)
+        if label == "🎬 觀看影片 ↗"
+    ]
+    assert len(hosted) == 1
+    assert hosted[0].startswith("https://media.test/")
 
 
 @video_cards
@@ -674,11 +754,14 @@ async def test_more_than_ten_videos_caps_downloads_and_shows_clamped_notice(
     message, _ = await expand(cog_type=cog_type, outcome=post(image_urls=[], video_urls=clips))
 
     payload = expansion_payload(message=message)
+    components = expansion_components(message=message)
+    full_text = "\n".join(component_texts(components=components))
     assert len(calls) == DISCORD_ATTACHMENT_LIMIT
     assert len(payload.get("files", [])) == DISCORD_ATTACHMENT_LIMIT
-    assert "已省略 2 部影片" in (payload.get("content") or "")
-    assert VIDEO_HINT.partition("{url}")[0] not in (payload["embeds"][0].description or "")
-    assert "部影片" not in (payload["embeds"][0].footer.text or "")
+    assert "已省略 2 部影片" in full_text
+    assert all(
+        label != "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
+    )
 
 
 @video_cards
@@ -695,10 +778,15 @@ async def test_mixed_photo_and_video_post_uploads_both_within_shared_budget(
 
     payload = expansion_payload(message=message)
     uploads = _uploads(payload=payload)
+    components = expansion_components(message=message)
     assert {"video_0.mp4", "video_1.mp4"} < set(uploads)
     assert len(uploads) == 4
-    assert all((embed.image.url or "").startswith("attachment://") for embed in payload["embeds"])
-    assert VIDEO_HINT.partition("{url}")[0] not in (payload["embeds"][0].description or "")
+    assert all(
+        url.startswith("attachment://") for url in component_media_urls(components=components)
+    )
+    assert all(
+        label != "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
+    )
 
 
 @video_cards
@@ -718,8 +806,9 @@ async def test_card_images_stay_linked_when_videos_consume_remaining_upload_room
     )
 
     payload = expansion_payload(message=message)
+    components = expansion_components(message=message)
     assert list(_uploads(payload=payload).keys()) == ["video_0.mp4"]
-    assert payload["embeds"][0].image.url == image
+    assert image in component_media_urls(components=components)
 
 
 @video_cards
@@ -738,11 +827,11 @@ async def test_combined_video_overflow_drops_excess_and_falls_back_to_link(
 
     payload = expansion_payload(message=message)
     uploads = _uploads(payload=payload)
-    description = payload["embeds"][0].description or ""
+    components = expansion_components(message=message)
     assert list(uploads.keys()) == ["video_0.mp4"]
     expected_link = clips[1] if cog_type is TwitterCogs else SAMPLE_POST_URLS[cog_type.SOURCE]
-    assert VIDEO_HINT.format(url=expected_link) in description
-    assert "部影片" not in (payload["embeds"][0].footer.text or "")
+    assert ("🎬 觀看影片 ↗", expected_link) in component_link_buttons(components=components)
+    assert "部影片" not in "\n".join(component_texts(components=components))
 
 
 async def test_video_download_timeout_degrades_to_link_without_failing_post(
@@ -766,8 +855,11 @@ async def test_video_download_timeout_degrades_to_link_without_failing_post(
     await cog.on_message(message=as_message(fake=message))
 
     payload = expansion_payload(message=message)
+    components = expansion_components(message=message)
     assert _uploads(payload=payload) == {}
-    assert VIDEO_HINT.partition("{url}")[0] in (payload["embeds"][0].description or "")
+    assert any(
+        label == "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
+    )
     assert message.reactions[-1] == EXPANSION_DONE_EMOJI
     assert any("timed out" in msg for msg, _ in warns)
 
@@ -783,7 +875,8 @@ async def test_download_videos_defaults_to_off_on_base_conversation_cog(
         POST_LINK = FacebookCogs.POST_LINK
         PLACEHOLDER_TEXT = FacebookCogs.PLACEHOLDER_TEXT
         READ_TIMEOUT_SECONDS = FacebookCogs.READ_TIMEOUT_SECONDS
-        EMBED_COLOR = FacebookCogs.EMBED_COLOR
+        OPEN_LABEL = FacebookCogs.OPEN_LABEL
+        FALLBACK_FOOTER = FacebookCogs.FALLBACK_FOOTER
         downloader_factory = FacebookCogs.downloader_factory
 
         def _footer_text(self, post: FacebookOutput, shown_images: int) -> str:
@@ -798,8 +891,9 @@ async def test_download_videos_defaults_to_off_on_base_conversation_cog(
     )
 
     assert calls == []
-    assert VIDEO_HINT.partition("{url}")[0] in (
-        expansion_embeds(message=message)[0].description or ""
+    assert any(
+        label == "🎬 觀看影片 ↗"
+        for label, _url in component_link_buttons(components=expansion_components(message=message))
     )
 
 

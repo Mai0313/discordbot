@@ -1352,13 +1352,13 @@ body {
     </section>
 
     <!-- ═══════════════════════════════════════════════════ 03 -->
-    <section id="s3" class="section" data-keywords="parse_twitter parse_threads parse_facebook parse_instagram parse_douyin expansion card auto expand">
+    <section id="s3" class="section" data-keywords="parse_twitter parse_threads parse_facebook parse_instagram parse_douyin expansion card auto expand components v2">
       <div class="section-head">
         <span class="section-num">03</span>
-        <h3>社群連結自動展開卡片</h3>
+        <h3>社群連結自動展開卡片 (Components V2 · 3B)</h3>
         <span class="section-src">utils/expansion_cog.py + cogs/parse_*/</span>
       </div>
-      <p class="section-desc">五個平台共用同一套展開生命週期（先佔回覆位 → 掛平台標記＋狀態反應 → 上傳卡片圖片並隱藏原連結預覽）。下方可切換五個平台與反應狀態鏈。</p>
+      <p class="section-desc">五個平台共用統一 3B 無外框原生貼文版面 (Components V2): 頂部以 Section 呈現作者＋時間＋內文與右上角真實頭貼 (無頭貼時退回純 TextDisplay), 中段以原生 MediaGallery 最多 10 張圖/影片, 引用貼文或指定留言以無色條 Container 區隔, 底部統一 Section 放統計數字與平台開啟 Link Button。</p>
 
       <div class="tab-bar" data-tabs="s3">
         <button class="tab-btn active" data-target="s3-twitter">🐦 Twitter / X</button>
@@ -1370,7 +1370,7 @@ body {
 
       <div id="s3-twitter" class="tab-panel active">
         <div class="stage">
-          <div class="stage-label"><span>TwitterCogs · 祖先串（灰 #65686C）+ 主貼文（#1DA1F2）+ 引用貼文（灰 #65686C）</span><span class="badge-tag">#1DA1F2</span></div>
+          <div class="stage-label"><span>TwitterCogs · 祖先串 + 3B 無外框主貼文 (右上頭貼 + MediaGallery) + 無色條引用 Container + 統一底欄</span><span class="badge-tag">V2 · 3B</span></div>
           <div class="dc-msg">
             <div class="dc-avatar user">W</div>
             <div class="dc-msg-body">
@@ -1387,29 +1387,26 @@ body {
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:30</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#65686C">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">O</span>@orig_author</div>
-                    <div class="dc-embed-desc"><strong>↩️ 回覆的貼文</strong><br>先拋磚引玉問一下，大家 bot 設定都怎麼拆機密跟一般預設？</div>
-                  </div>
+              <div style="display:flex;flex-direction:column;gap:10px;max-width:520px;margin-top:4px">
+                <div>
+                  <div class="dc-v2-footer">↩️ 回覆 <strong>@orig_author</strong> · <a class="dc-link" href="#s3">原文</a></div>
+                  <div class="dc-v2-headline" style="margin-top:2px">先拋磚引玉問一下，大家 bot 設定都怎麼拆機密跟一般預設？</div>
                 </div>
-                <div class="dc-embed" style="--embed-color:#1DA1F2">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">D</span>@demo</div>
-                    <div class="dc-embed-desc">機密留 <span class="dc-code">.env</span>，預設放進 git 的 <span class="dc-code">config.toml</span>，部署覆蓋放掛載卷 <span class="dc-code">./data/config.toml</span>，免重 build 就能改設定！</div>
-                    <div class="dc-gallery">
-                      <div class="dc-media-placeholder">attachment://card_image_0.jpg</div>
-                      <div class="dc-media-placeholder">attachment://card_image_1.jpg</div>
-                    </div>
-                    <div class="dc-embed-footer">♥ 1,284 · 💬 96 · 今天 03:12</div>
-                  </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-section" style="align-items:flex-start">
+                  <div class="dc-v2-headline">🐦 <strong>@demo</strong> · <span class="dc-v2-footer">2026年12月18日 03:12</span><br>機密留 <span class="dc-code">.env</span>，預設放進 git 的 <span class="dc-code">config.toml</span>，部署覆蓋放掛載卷 <span class="dc-code">./data/config.toml</span>，免重 build 就能改設定！</div>
+                  <div class="dc-v2-thumb" style="width:64px;height:64px;background:linear-gradient(135deg,#1DA1F2,#5865F2)">D</div>
                 </div>
-                <div class="dc-embed" style="--embed-color:#65686C">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">Q</span>@quoted_dev</div>
-                    <div class="dc-embed-desc"><strong>💬 引用的貼文</strong><br>Python 3.12 內建 tomllib 真的省掉很多依賴。</div>
-                  </div>
+                <div class="dc-gallery">
+                  <div class="dc-media-placeholder">attachment://card_image_0.jpg</div>
+                  <div class="dc-media-placeholder">attachment://card_image_1.jpg</div>
+                </div>
+                <div class="dc-v2-container" style="border-left:1px solid var(--dc-embed-border);margin-top:0">
+                  <div class="dc-v2-details">💬 <strong>@quoted_dev</strong> · <a class="dc-link" href="#s3">原文</a><br>Python 3.12 內建 tomllib 真的省掉很多依賴。</div>
+                </div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-footer">♥ 1,284 · 💬 96</div>
+                  <a class="dc-btn secondary" href="#s3" style="text-decoration:none">在 X 開啟 ↗</a>
                 </div>
               </div>
             </div>
@@ -1419,34 +1416,32 @@ body {
 
       <div id="s3-threads" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>ThreadsCogs · 串文灰階漸層（0xC0 → 0x40）· 引用的貼文以引言區塊放在引用它的貼文開頭 · 目標貼文引用的圖片接在後面（Blurple #5865F2）</span><span class="badge-tag">chain + quote</span></div>
+          <div class="stage-label"><span>ThreadsCogs · 串文分隔線 + 3B 無外框主貼文 + 無色條引用 Container (含引用 MediaGallery) + 統一底欄</span><span class="badge-tag">V2 · 3B</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:31</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#C0C0C0">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">B</span>@bob</div>
-                    <div class="dc-embed-desc"><div class="dc-quote"><a class="dc-link" href="#s3">@carol</a><br>新開的深夜拉麵，湯頭濃到可以直接拌飯吃。<br>🖼️ <a class="dc-link" href="#s3">3 張圖片</a></div>排了一個小時，真的有這麼誇張？</div>
-                    <div class="dc-embed-footer">❤️ 52 | 💬 8 | 🔁 1 | 🔗 2 | ↗️ 0</div>
+              <div style="display:flex;flex-direction:column;gap:10px;max-width:520px;margin-top:4px">
+                <div>
+                  <div class="dc-v2-footer">↩️ 回覆 <strong>@bob</strong> · <a class="dc-link" href="#s3">原文</a></div>
+                  <div class="dc-v2-headline" style="margin-top:2px"><div class="dc-quote"><a class="dc-link" href="#s3">@carol</a><br>新開的深夜拉麵，湯頭濃到可以直接拌飯吃。<br>🖼️ <a class="dc-link" href="#s3">3 張圖片</a></div>排了一個小時，真的有這麼誇張？</div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-section" style="align-items:flex-start">
+                  <div class="dc-v2-headline">🧵 <strong>@alice</strong> · <span class="dc-v2-footer">2026年12月18日 03:20</span><br>有，而且十點過後不用等太久！</div>
+                  <div class="dc-v2-thumb" style="width:64px;height:64px;background:linear-gradient(135deg,#2b2d31,#5865F2)">A</div>
+                </div>
+                <div class="dc-embed-media"><div class="dc-media-placeholder">attachment://card_image_0.jpg</div></div>
+                <div class="dc-v2-container" style="border-left:1px solid var(--dc-embed-border);margin-top:0">
+                  <div class="dc-v2-details">💬 <strong>@dave</strong> · <a class="dc-link" href="#s3">原文</a><br>這家叉燒飯才是本體。</div>
+                  <div class="dc-gallery">
+                    <div class="dc-media-placeholder">attachment://card_image_1.jpg</div>
+                    <div class="dc-media-placeholder">attachment://card_image_2.jpg</div>
                   </div>
                 </div>
-                <div class="dc-embed" style="--embed-color:#404040">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">A</span>@alice</div>
-                    <div class="dc-embed-desc"><div class="dc-quote"><a class="dc-link" href="#s3">@dave</a><br>這家叉燒飯才是本體。</div>有，而且十點過後不用等太久！</div>
-                    <div class="dc-embed-media"><div class="dc-media-placeholder">attachment://card_image_0.jpg</div></div>
-                    <div class="dc-embed-footer">❤️ 128 | 💬 14 | 🔁 3 | 🔗 1 | ↗️ 6</div>
-                  </div>
-                </div>
-                <div class="dc-embed" style="--embed-color:#5865F2">
-                  <div class="dc-embed-main">
-                    <div class="dc-gallery">
-                      <div class="dc-media-placeholder">attachment://card_image_1.jpg</div>
-                      <div class="dc-media-placeholder">attachment://card_image_2.jpg</div>
-                    </div>
-                  </div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-footer">❤️ 128 | 💬 14 | 🔁 3 | 🔗 1 | ↗️ 6</div>
+                  <a class="dc-btn secondary" href="#s3" style="text-decoration:none">在 Threads 開啟 ↗</a>
                 </div>
               </div>
             </div>
@@ -1455,13 +1450,17 @@ body {
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:33</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#4E5058">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">A</span>@alice</div>
-                    <div class="dc-embed-desc"><div class="dc-quote">🔗 <em>引用的貼文目前無法瀏覽(可能已刪除或改為私人)</em></div>原文被刪了，但這說法我還是不同意。</div>
-                    <div class="dc-embed-footer">❤️ 9 | 💬 2 | 🔁 0 | 🔗 0 | ↗️ 0</div>
-                  </div>
+              <div style="display:flex;flex-direction:column;gap:10px;max-width:520px;margin-top:4px">
+                <div class="dc-v2-section" style="align-items:flex-start">
+                  <div class="dc-v2-headline">🧵 <strong>@alice</strong> · <span class="dc-v2-footer">2026年12月18日 03:32</span><br>原文被刪了，但這說法我還是不同意。</div>
+                  <div class="dc-v2-thumb" style="width:64px;height:64px;background:linear-gradient(135deg,#2b2d31,#5865F2)">A</div>
+                </div>
+                <div class="dc-v2-container" style="border-left:1px solid var(--dc-embed-border);margin-top:0">
+                  <div class="dc-v2-footer">🔗 引用的貼文目前無法瀏覽(可能已刪除或改為私人)</div>
+                </div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-footer">❤️ 9 | 💬 2 | 🔁 0 | 🔗 0 | ↗️ 0</div>
+                  <a class="dc-btn secondary" href="#s3" style="text-decoration:none">在 Threads 開啟 ↗</a>
                 </div>
               </div>
             </div>
@@ -1471,24 +1470,25 @@ body {
 
       <div id="s3-facebook" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>FacebookCogs · 主貼文（#1877F2）+ 網址指定留言（灰 #65686C）</span><span class="badge-tag">#1877F2</span></div>
+          <div class="stage-label"><span>FacebookCogs · 3B 無外框主貼文 + 無色條指定留言 Container + 統一底欄 + 外部影片 ActionRow</span><span class="badge-tag">V2 · 3B</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:32</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#1877F2">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">F</span>台北美食情報站</div>
-                    <div class="dc-embed-desc">本週末快閃市集清單整理好了，總共 28 攤甜點與手沖咖啡。<br><br>🎬 <a class="dc-link" href="#s3">點此觀看影片</a></div>
-                    <div class="dc-embed-footer">美食交流社團 · 👍 2,410 · 💬 318 · ↗️ 504</div>
-                  </div>
+              <div style="display:flex;flex-direction:column;gap:10px;max-width:520px;margin-top:4px">
+                <div class="dc-v2-section" style="align-items:flex-start">
+                  <div class="dc-v2-headline">📘 <strong>台北美食情報站</strong> · <span class="dc-v2-footer">2026年12月18日 03:00</span><br>本週末快閃市集清單整理好了，總共 28 攤甜點與手沖咖啡。</div>
+                  <div class="dc-v2-thumb" style="width:64px;height:64px;background:linear-gradient(135deg,#1877F2,#5865F2)">F</div>
                 </div>
-                <div class="dc-embed" style="--embed-color:#65686C">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">C</span>陳小明</div>
-                    <div class="dc-embed-desc"><strong>💬 指定的留言</strong><br>週六下午三點後有現場烘豆試喝，推薦提早去！</div>
-                  </div>
+                <div class="dc-v2-container" style="border-left:1px solid var(--dc-embed-border);margin-top:0">
+                  <div class="dc-v2-details">💬 <strong>陳小明</strong> · <a class="dc-link" href="#s3">查看留言</a><br>週六下午三點後有現場烘豆試喝，推薦提早去！</div>
+                </div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-footer">美食交流社團 · 👍 2,410 · 💬 318 · ↗️ 504</div>
+                  <a class="dc-btn secondary" href="#s3" style="text-decoration:none">在 Facebook 開啟 ↗</a>
+                </div>
+                <div class="dc-row" style="margin-top:0">
+                  <a class="dc-btn secondary" href="#s3" style="text-decoration:none">🎬 觀看影片 ↗</a>
                 </div>
               </div>
             </div>
@@ -1498,19 +1498,20 @@ body {
 
       <div id="s3-instagram" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>InstagramCogs · 主貼文 / Reel（#E4405F）+ 互動數字</span><span class="badge-tag">#E4405F</span></div>
+          <div class="stage-label"><span>InstagramCogs · 3B 無外框主貼文 / Reel (右上頭貼 + MediaGallery 最多 10 張) + 統一底欄</span><span class="badge-tag">V2 · 3B</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:33</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#E4405F">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">I</span>攝影日常 (@photo_daily)</div>
-                    <div class="dc-embed-desc">清晨五點半的象山薄霧，剛好趕上第一道金色晨光 🌅</div>
-                    <div class="dc-embed-media"><div class="dc-media-placeholder">attachment://card_image_0.jpg</div></div>
-                    <div class="dc-embed-footer">❤️ 8,920 · 💬 142 · 🖼️ 另有 3 張</div>
-                  </div>
+              <div style="display:flex;flex-direction:column;gap:10px;max-width:520px;margin-top:4px">
+                <div class="dc-v2-section" style="align-items:flex-start">
+                  <div class="dc-v2-headline">📷 <strong>攝影日常 (@photo_daily)</strong> · <span class="dc-v2-footer">2026年12月18日 03:15</span><br>清晨五點半的象山薄霧，剛好趕上第一道金色晨光 🌅</div>
+                  <div class="dc-v2-thumb" style="width:64px;height:64px;background:linear-gradient(135deg,#E4405F,#F77737)">I</div>
+                </div>
+                <div class="dc-embed-media"><div class="dc-media-placeholder">attachment://card_image_0.jpg</div></div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-footer">❤️ 8,920 · 💬 142 · 🖼️ 另有 3 張</div>
+                  <a class="dc-btn secondary" href="#s3" style="text-decoration:none">在 Instagram 開啟 ↗</a>
                 </div>
               </div>
             </div>
@@ -1520,24 +1521,17 @@ body {
 
       <div id="s3-douyin" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>DouyinCogs · 標題卡（#FE2C55）+ 原生影片附件（超限時降級託管連結）</span><span class="badge-tag">#FE2C55</span></div>
+          <div class="stage-label"><span>DouyinCogs · 3B 無外框 (無頭貼自動退回純 TextDisplay) + 原生 MediaGallery 影片 + 統一底欄</span><span class="badge-tag">V2 · 3B</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:34</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#FE2C55">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author"><span class="dc-embed-author-icon">抖</span>深夜廚房阿強</div>
-                    <div class="dc-embed-desc">三分鐘搞定脆皮蛋餅，不用揉麵直接調粉漿就能下鍋！</div>
-                  </div>
-                </div>
-              </div>
-              <div class="dc-attach">
-                <div class="dc-attach-icon">🎬</div>
-                <div>
-                  <div class="dc-attach-name">douyin_7428193012.mp4</div>
-                  <div class="dc-attach-size">8.4 MB · 1080p</div>
+              <div style="display:flex;flex-direction:column;gap:10px;max-width:520px;margin-top:4px">
+                <div class="dc-v2-headline">🎵 <strong>深夜廚房阿強</strong><br>三分鐘搞定脆皮蛋餅，不用揉麵直接調粉漿就能下鍋！</div>
+                <div class="dc-embed-media"><div class="dc-media-placeholder">🎬 attachment://douyin_7428193012.mp4</div></div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-footer">影片 · 8.4 MB</div>
+                  <a class="dc-btn secondary" href="#s3" style="text-decoration:none">在抖音開啟 ↗</a>
                 </div>
               </div>
             </div>

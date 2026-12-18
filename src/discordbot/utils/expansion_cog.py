@@ -1,7 +1,7 @@
-"""Shared base cogs and card-building helpers for link auto-expansion.
+"""Shared base cogs and Components V2 card builders for link auto-expansion.
 
 `ExpansionCog` owns the placeholder lifecycle, reactions, image upload, and delivery;
-`ConversationExpansionCog` adds blocking conversation reads and the default embed card.
+`ConversationExpansionCog` adds blocking conversation reads and the default 3B frameless card.
 `utils/expansion_placeholder.py` owns the persisted placeholder and restart-resume half.
 
 Failures leave no message in the channel; the reaction on the source message is the sole report.
@@ -16,13 +16,25 @@ from pathlib import Path
 from datetime import datetime
 from mimetypes import guess_extension
 import contextlib
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Sequence, Coroutine
 
 import logfire
-from nextcord import Color, Embed, Message, NotFound
+from nextcord import Message, NotFound, ButtonStyle
 from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 import requests
 from nextcord.ext import commands
+from nextcord.components import Button as V2Button
+from nextcord.components import (
+    Section,
+    ActionRow,
+    Component,
+    Container,
+    Thumbnail,
+    TextDisplay,
+    MediaGallery,
+    UnfurledMedia,
+    MediaGalleryItem,
+)
 
 from discordbot.utils.urls import PostLink
 from discordbot.utils.ai_ban import check_bot_ban_denial, record_access_denial
@@ -49,10 +61,7 @@ from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.utils.discord_embeds import (
     DISCORD_ATTACHMENT_LIMIT,
-    DISCORD_EMBED_TOTAL_LIMIT,
-    DISCORD_EMBED_DESCRIPTION_LIMIT,
     utf16_length,
-    embed_text_length,
     clip_to_utf16_limit,
     target_allows_file_uploads,
 )
@@ -78,21 +87,21 @@ from discordbot.utils.expansion_placeholder import (
     resume_expansion_placeholders,
 )
 
-# Cap images per card to avoid channel flood; not a model context budget.
-POST_CARD_MAX_IMAGES = 4
+# Discord Components V2 hard limits for one message.
+DISCORD_V2_TEXT_LIMIT = 4000
+DISCORD_V2_COMPONENT_LIMIT = 40
+DISCORD_MEDIA_GALLERY_MAX_ITEMS = 10
+DISCORD_BUTTON_URL_LIMIT = 512
+DISCORD_ACTION_ROW_BUTTON_LIMIT = 5
 
-# Neutral rail color for secondary cards (quoted/replied posts, comments), distinct from platform
-# brand colors.
-CONTEXT_CARD_COLOR = 0x65686C
+# Cap images per card to one native MediaGallery; not a model context budget.
+POST_CARD_MAX_IMAGES = DISCORD_MEDIA_GALLERY_MAX_ITEMS
 
 TRUNCATION_NOTICE = "\n\n⋯（全文請看原貼文）"
 VIDEO_HINT = "\n\n🎬 [點此觀看影片]({url})"
 
-# Unmeasured UTF-16 overhead on secondary cards (author line, header, spacing).
-_CONTEXT_CARD_SLACK = 400
-
 # UTF-16 budget reserved from the post card so a singled-out comment always fits.
-_COMMENT_RESERVE = 2000
+_COMMENT_RESERVE = 1400
 _COMMENT_HEADER = "💬 **指定的留言**"
 
 # Matches spoiler bars (`||...||`) and angle-bracketed links (`<...>`) shortest-first; does not
@@ -178,75 +187,197 @@ class ConversationReader[ConversationT](Protocol):
         ...
 
 
-def with_gallery(card: Embed, images: list[str]) -> list[Embed]:
-    """Returns `card` with its first image attached, followed by a bare embed per extra image.
-
-    Extra embeds reuse `card.url` to merge into one Discord gallery under `card`.
+def is_valid_button_url(url: str) -> bool:
+    """Returns whether `url` is accepted by Discord link buttons.
 
     Args:
-        card (Embed): The post's own embed.
-        images (list[str]): Image URLs to show, empty for none.
+        url (str): Candidate URL.
     """
-    if images:
-        card.set_image(url=images[0])
-    embeds = [card]
-    for image_url in images[1:]:
-        extra = Embed(url=card.url)
-        extra.set_image(url=image_url)
-        embeds.append(extra)
-    return embeds
+    return url.startswith(("http://", "https://")) and len(url) <= DISCORD_BUTTON_URL_LIMIT
 
 
-def post_card_embeds(  # noqa: PLR0913 -- one argument per part a platform supplies
-    post: CardPost,
-    color: int,
-    author: str,
-    footer: str,
-    images: list[str],
-    suffix: str,
-    reserve: int,
-) -> list[Embed]:
-    """Returns the linked post's embed followed by one bare embed per extra image.
-
-    Clips long bodies with `TRUNCATION_NOTICE` rather than splitting across embeds.
+def is_valid_http_url(url: str) -> bool:
+    """Returns whether `url` uses an HTTP(S) scheme.
 
     Args:
-        post (CardPost): The linked post.
-        color (int): The platform's own colour for the post's rail.
-        author (str): The author line, empty for none.
-        footer (str): The counter line.
-        images (list[str]): The images to show, the first on the post's own embed.
-        suffix (str): Text appended after the body, reserved before clipping so a body at the
-            ceiling never overflows.
-        reserve (int): UTF-16 units reserved from the message-wide ceiling for secondary cards,
-            0 when there are none.
+        url (str): Candidate URL.
     """
-    limit = min(
-        DISCORD_EMBED_DESCRIPTION_LIMIT - utf16_length(value=suffix),
-        DISCORD_EMBED_TOTAL_LIMIT - reserve,
-    )
-    description = (
-        clip_to_utf16_limit(text=post.text, limit=limit, notice=TRUNCATION_NOTICE) + suffix
-    )
-    main = Embed(
-        description=description or None,
-        url=post.url,
-        color=Color(value=color),
-        timestamp=post.taken_at,
-    )
-    if author:
-        main.set_author(name=author, url=post.url, icon_url=post.author_icon_url or None)
-    main.set_footer(text=footer)
-    return with_gallery(card=main, images=images)
+    return url.startswith(("http://", "https://"))
 
 
-def context_card_budget(card: Embed) -> int:
-    """Returns remaining UTF-16 units under Discord's message-wide limit for secondary cards.
+def v2_text_length(components: Sequence[Component]) -> int:
+    """Returns total UTF-16 code units across every `TextDisplay` in `components`.
 
     Args:
-        card (Embed): The linked post's own embed.
+        components (Sequence[Component]): Components V2 tree to measure.
     """
-    return DISCORD_EMBED_TOTAL_LIMIT - embed_text_length(embed=card) - _CONTEXT_CARD_SLACK
+    total = 0
+    for component in components:
+        if isinstance(component, TextDisplay):
+            total += utf16_length(value=component.content)
+        elif isinstance(component, (Container, Section)):
+            total += v2_text_length(components=component.components)
+    return total
+
+
+def v2_component_count(components: Sequence[Component]) -> int:
+    """Returns total Components V2 nodes across `components`, including nested children.
+
+    Args:
+        components (Sequence[Component]): Components V2 tree to count.
+    """
+    total = 0
+    for component in components:
+        total += 1
+        if isinstance(component, Section):
+            total += v2_component_count(components=component.components)
+            if component.accessory is not None:
+                total += 1
+        elif isinstance(component, (Container, ActionRow)):
+            total += v2_component_count(components=component.components)
+    return total
+
+
+def format_post_header(platform_emoji: str, author: str, taken_at: datetime | None = None) -> str:
+    """Builds the 3B post header line `<emoji> **<author>** · <t:unix:f>`.
+
+    Args:
+        platform_emoji (str): Platform marker emoji.
+        author (str): Author display or handle string, empty for none.
+        taken_at (datetime | None): Optional publication timestamp.
+    """
+    head = f"{platform_emoji} **{author}**" if author else platform_emoji
+    if taken_at is not None:
+        return f"{head} · <t:{int(taken_at.timestamp())}:f>"
+    return head
+
+
+def build_post_top_block(
+    header: str, body: str = "", author_icon_url: str = "", preface: str = ""
+) -> Component:
+    """Builds the 3B top block: `Section` with right-side avatar `Thumbnail`, or plain `TextDisplay`.
+
+    When `author_icon_url` is absent or not an HTTP(S) URL, returns a top-level `TextDisplay`
+    with no dummy avatar.
+
+    Args:
+        header (str): Author and optional timestamp line.
+        body (str): Post text body, empty when the post is media-only.
+        author_icon_url (str): Real author avatar URL, empty when unavailable.
+        preface (str): Optional reply/thread context subtext placed above the header.
+    """
+    parts = [part for part in (preface, header, body) if part]
+    text_display = TextDisplay(content="\n".join(parts))
+    if author_icon_url and is_valid_http_url(url=author_icon_url):
+        return Section(
+            components=[text_display],
+            accessory=Thumbnail(media=UnfurledMedia(url=author_icon_url)),
+        )
+    return text_display
+
+
+def build_media_galleries(media_urls: Sequence[str]) -> list[MediaGallery]:
+    """Packs media URLs (`https://...` or `attachment://...`) into `MediaGallery` blocks of up to 10.
+
+    Args:
+        media_urls (Sequence[str]): Ordered image or video URLs to display.
+    """
+    valid = [url for url in media_urls if url]
+    return [
+        MediaGallery(
+            items=[
+                MediaGalleryItem(media=UnfurledMedia(url=media_url))
+                for media_url in valid[start : start + DISCORD_MEDIA_GALLERY_MAX_ITEMS]
+            ]
+        )
+        for start in range(0, len(valid), DISCORD_MEDIA_GALLERY_MAX_ITEMS)
+    ]
+
+
+def build_nested_container(
+    header: str, body: str = "", media_urls: Sequence[str] = (), footer: str = ""
+) -> Container:
+    """Builds a borderless `Container(accent_color=None)` for a quoted post or highlighted comment.
+
+    Args:
+        header (str): Quoted post or comment header line.
+        body (str): Body text, empty when media-only.
+        media_urls (Sequence[str]): Optional media URLs rendered inside the container.
+        footer (str): Optional muted subtext line at the bottom of the container.
+    """
+    children: list[Component] = []
+    text = "\n".join(part for part in (header, body) if part)
+    if text:
+        children.append(TextDisplay(content=text))
+    children.extend(build_media_galleries(media_urls=media_urls))
+    if footer:
+        children.append(TextDisplay(content=f"-# {footer}"))
+    return Container(accent_color=None, components=children)
+
+
+def build_bottom_bar(stats: str, open_label: str, post_url: str, fallback_label: str) -> Component:
+    """Builds the unified 3B bottom bar `Section` with stats subtext and platform Link `Button`.
+
+    Falls back to a plain `TextDisplay` when `post_url` is absent or not a valid button URL.
+
+    Args:
+        stats (str): Counter and omission summary text, empty to use `fallback_label`.
+        open_label (str): Platform link button label (e.g. `在 X 開啟 ↗`).
+        post_url (str): Canonical post URL opened by the button.
+        fallback_label (str): Concise non-empty subtext used when `stats` is blank.
+    """
+    subtext = TextDisplay(content=f"-# {stats.strip() or fallback_label}")
+    if post_url and is_valid_button_url(url=post_url):
+        return Section(
+            components=[subtext],
+            accessory=V2Button(style=ButtonStyle.link, label=open_label, url=post_url),
+        )
+    return subtext
+
+
+def build_link_button_rows(
+    urls: Sequence[str], single_label: str, numbered_prefix: str
+) -> tuple[list[ActionRow], list[str]]:
+    """Packs external video/hosted URLs into Link `Button` `ActionRow`s, overflowing long URLs to text.
+
+    Discord rejects link buttons with URLs longer than 512 characters, so any valid HTTP(S) URL
+    above that limit is returned as a markdown fallback line instead of failing delivery.
+
+    Args:
+        urls (Sequence[str]): Candidate URLs (deduplicated preserving order).
+        single_label (str): Button label when exactly one button is emitted.
+        numbered_prefix (str): Label prefix when multiple buttons are emitted (`{prefix} {n} ↗`).
+    """
+    unique_urls = list(dict.fromkeys(url for url in urls if is_valid_http_url(url=url)))
+    button_urls = [url for url in unique_urls if is_valid_button_url(url=url)]
+    overflow_lines = [
+        f"🎬 [觀看影片]({url})" for url in unique_urls if not is_valid_button_url(url=url)
+    ]
+    rows: list[ActionRow] = []
+    single = len(button_urls) == 1
+    for start in range(0, len(button_urls), DISCORD_ACTION_ROW_BUTTON_LIMIT):
+        chunk = button_urls[start : start + DISCORD_ACTION_ROW_BUTTON_LIMIT]
+        buttons: list[Component] = [
+            V2Button(
+                style=ButtonStyle.link,
+                label=single_label if single else f"{numbered_prefix} {start + offset + 1} ↗",
+                url=target_url,
+            )
+            for offset, target_url in enumerate(chunk)
+        ]
+        rows.append(ActionRow(components=buttons))
+    return rows, overflow_lines
+
+
+def _iter_media_galleries(components: Sequence[Component]) -> list[MediaGallery]:
+    """Collects every `MediaGallery` across `components` in reading order (including inside containers)."""
+    galleries: list[MediaGallery] = []
+    for component in components:
+        if isinstance(component, MediaGallery):
+            galleries.append(component)
+        elif isinstance(component, Container):
+            galleries.extend(_iter_media_galleries(components=component.components))
+    return galleries
 
 
 def fetch_card_image(url: str, max_bytes: int = 25 * 1024 * 1024) -> LoadedMedia:
@@ -417,15 +548,13 @@ class ExpansionDelivery(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    content: str | None = Field(
-        default=None,
-        description="Text under the card, or None when the card is embeds and attachments alone.",
+    components: list[SkipValidation[Component]] = Field(
+        ..., description="Top-level Components V2 blocks sent as the expanded card."
     )
-    embeds: list[SkipValidation[Embed]] = Field(..., description="The finished card.")
     media: list[MediaItem] = Field(
         default_factory=list,
         description=(
-            "Media attaching natively beside the card, sized so its images can be fitted after it."
+            "Media attaching natively beside the card, referenced via `attachment://` URLs."
         ),
     )
 
@@ -676,13 +805,18 @@ class ExpansionCog[ParsedT](commands.Cog):
     async def _attach_card_images(
         self, message: Message, url: str, delivery: ExpansionDelivery
     ) -> None:
-        """Downloads card images and uploads them as attachments within message upload limits."""
-        # Reverse order prioritizes the linked/quoted post over ancestor embeds when caps bind.
+        """Downloads `MediaGallery` images and uploads them as attachments within upload limits.
+
+        Author avatar `Thumbnail` accessories stay linked and are never downloaded here.
+        """
+        galleries = _iter_media_galleries(components=delivery.components)
+        # Reverse gallery order prioritizes the linked/quoted post over ancestor galleries when caps bind.
         image_urls = list(
             dict.fromkeys(
-                embed.image.url
-                for embed in reversed(delivery.embeds)
-                if embed.image.url and embed.image.url.startswith(("https://", "http://"))
+                gallery_item.media.url
+                for gallery in reversed(galleries)
+                for gallery_item in gallery.items
+                if gallery_item.media.url and is_valid_http_url(url=gallery_item.media.url)
             )
         )
         if not image_urls or not target_allows_file_uploads(target=message):
@@ -718,10 +852,11 @@ class ExpansionCog[ParsedT](commands.Cog):
             for image_url, item in items.items()
             if id(item) in attached
         }
-        for embed in delivery.embeds:
-            attachment = uploaded.get(embed.image.url or "")
-            if attachment is not None:
-                embed.set_image(url=attachment)
+        for gallery in galleries:
+            for gallery_item in gallery.items:
+                attachment = uploaded.get(gallery_item.media.url or "")
+                if attachment is not None:
+                    gallery_item.media = UnfurledMedia(url=attachment)
         delivery.media.extend(plan.native)
         if len(uploaded) < len(items):
             logfire.info(
@@ -786,9 +921,8 @@ class ExpansionCog[ParsedT](commands.Cog):
         # classified by `report_expansion_delivery_failure`.
         try:
             await placeholder.deliver(
-                content=delivery.content,
-                embeds=delivery.embeds,
-                files=[item.to_file() for item in delivery.media],
+                components=delivery.components,
+                files=[item.to_file() for item in delivery.media] or None,
             )
         except Exception as error:
             report_expansion_delivery_failure(
@@ -838,20 +972,20 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
 ):
     """Base for a cog whose reader parses a post and its discussion in one blocking call.
 
-    The read, optional target-video download, refusal of an unreadable post, and default card
-    are written here. A subclass declares `ExpansionCog`'s attributes plus the three below and
-    `_footer_text`, and `_comment_url` as well when its conversations can carry a selected
-    comment; the remaining hooks have defaults it overrides where its platform differs. The
-    default card is the post, its gallery and the comment its URL singled out; a platform whose
-    card shows other context replaces `_build_embeds` and builds it from `post_card_embeds` and
-    `context_card_budget`.
+    The read, optional target-video download, refusal of an unreadable post, and default 3B
+    Components V2 card are written here. A subclass declares `ExpansionCog`'s attributes plus the
+    ones below and `_footer_text`, and `_comment_url` as well when its conversations can carry a
+    selected comment; the remaining hooks have defaults it overrides where its platform differs.
     """
 
     READ_TIMEOUT_SECONDS: ClassVar[float]
     """The wall-clock bound on one read; `typings/timeouts.py` owns the number."""
 
-    EMBED_COLOR: ClassVar[int]
-    """The platform's own colour, down the post card's left edge."""
+    OPEN_LABEL: ClassVar[str]
+    """Label on the bottom-bar link button (e.g. `在 X 開啟 ↗`)."""
+
+    FALLBACK_FOOTER: ClassVar[str]
+    """Concise non-empty footer subtext used when a post has no numeric counters."""
 
     DOWNLOAD_VIDEOS: ClassVar[bool] = False
     """Whether to download and deliver target videos instead of linking them."""
@@ -1016,11 +1150,11 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
 
     async def _plan_video_delivery(
         self, message: Message, url: str, total_videos: int, video_paths: list[Path]
-    ) -> tuple[list[MediaItem], list[str], list[int]]:
-        """Plans video attachments and hosted links, returning `(native, content_lines, undelivered_indices)`."""
+    ) -> tuple[list[MediaItem], list[str], list[str], list[int]]:
+        """Plans video attachments and hosted links, returning `(native, hosted_urls, notices, undelivered_indices)`."""
         all_indices = list(range(total_videos))
         if not self.DOWNLOAD_VIDEOS or total_videos == 0 or not video_paths:
-            return [], [], all_indices
+            return [], [], [], all_indices
 
         items = [MediaItem(source=path, filename=path.name) for path in video_paths]
         allows_uploads = target_allows_file_uploads(target=message)
@@ -1037,17 +1171,16 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
                 dropped=len(plan.dropped_items),
             )
         if not plan.native and not plan.hosted_urls:
-            return [], [], all_indices
+            return [], [], [], all_indices
 
         attempted = min(total_videos, DISCORD_ATTACHMENT_LIMIT)
         clamped_count = max(total_videos - DISCORD_ATTACHMENT_LIMIT, 0) + len(plan.clamped_items)
-        content_lines: list[str] = []
+        notices: list[str] = []
         if clamped_count:
-            content_lines.append(
+            notices.append(
                 f"-# 已省略 {clamped_count} 部影片 (Discord 單則訊息最多 "
                 f"{DISCORD_ATTACHMENT_LIMIT} 個附件)"
             )
-        content_lines.extend(plan.hosted_urls)
 
         undelivered_ids = {id(item) for item in (*plan.dropped_items, *plan.clamped_items)}
         delivered_indices = {
@@ -1062,12 +1195,12 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
         ]
         if plan.dropped_items and not undelivered_indices:
             undelivered_indices = [0]
-        return plan.native, content_lines, undelivered_indices
+        return plan.native, list(plan.hosted_urls), notices, undelivered_indices
 
     async def build_delivery(
         self, message: Message, url: str, parsed: _ConversationRead[ConversationT]
     ) -> ExpansionDelivery | None:
-        """Returns the finished card and target videos, or None when target is unreadable.
+        """Returns the finished V2 card and target videos, or None when target is unreadable.
 
         Args:
             message (Message): The message carrying the link.
@@ -1084,25 +1217,30 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
             )
             return None
 
-        native_media, content_lines, undelivered_indices = await self._plan_video_delivery(
+        native_media, hosted_urls, notices, undelivered_indices = await self._plan_video_delivery(
             message=message,
             url=url,
             total_videos=len(target.video_urls),
             video_paths=parsed.video_paths,
         )
-        embeds = self._build_embeds(
-            conversation=conversation, undelivered_video_indices=undelivered_indices
+        components = self._build_components(
+            conversation=conversation,
+            native_media=native_media,
+            hosted_urls=hosted_urls,
+            notices=notices,
+            undelivered_video_indices=undelivered_indices,
         )
-        return ExpansionDelivery(
-            content="\n".join(content_lines) if content_lines else None,
-            embeds=embeds,
-            media=native_media,
-        )
+        return ExpansionDelivery(components=components, media=native_media)
 
-    def _build_embeds(
-        self, conversation: ConversationT, undelivered_video_indices: list[int] | None = None
-    ) -> list[Embed]:
-        """Builds the post embed, gallery embeds, and optional selected-comment embed."""
+    def _build_components(
+        self,
+        conversation: ConversationT,
+        native_media: Sequence[MediaItem] = (),
+        hosted_urls: Sequence[str] = (),
+        notices: Sequence[str] = (),
+        undelivered_video_indices: list[int] | None = None,
+    ) -> list[Component]:
+        """Builds the 3B frameless Components V2 card and optional selected-comment container."""
         post: PostT | None = conversation.target
         if post is None:
             return []
@@ -1112,11 +1250,13 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
             if undelivered_video_indices is None
             else undelivered_video_indices
         )
-        hint = (
-            VIDEO_HINT.format(url=self._video_link(post=post, index=missing_videos[0]))
-            if missing_videos
-            else ""
+        video_urls: list[str] = list(hosted_urls)
+        if missing_videos:
+            video_urls.append(self._video_link(post=post, index=missing_videos[0]))
+        video_rows, overflow_video_lines = build_link_button_rows(
+            urls=video_urls, single_label="🎬 觀看影片 ↗", numbered_prefix="🎬 觀看影片"
         )
+
         shown = post.image_urls[:POST_CARD_MAX_IMAGES]
         footer_parts = [
             part
@@ -1128,43 +1268,80 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
             )
             if part
         ]
-        embeds = post_card_embeds(
-            post=post,
-            color=self.EMBED_COLOR,
-            author=self._author_label(post=post),
-            footer=" · ".join(footer_parts),
-            images=shown,
-            suffix=hint,
-            reserve=_COMMENT_RESERVE if comment is not None else 0,
+        footer_stats = " · ".join(footer_parts)
+        bottom_bar = build_bottom_bar(
+            stats=footer_stats,
+            open_label=self.OPEN_LABEL,
+            post_url=post.url,
+            fallback_label=self.FALLBACK_FOOTER,
         )
-        if comment is not None:
-            embeds.append(
-                self._comment_embed(
-                    comment=comment, post_url=post.url, budget=context_card_budget(card=embeds[0])
-                )
-            )
-        return embeds
 
-    def _comment_embed(self, comment: PostT, post_url: str, budget: int) -> Embed:
-        """Returns the neutral-rail embed for the comment singled out by the URL."""
-        header = f"{_COMMENT_HEADER}\n\n"
-        # Beside a short post the message-wide budget exceeds what one description may carry.
-        body = clip_to_utf16_limit(
-            text=comment.text,
-            limit=min(budget, DISCORD_EMBED_DESCRIPTION_LIMIT) - utf16_length(value=header),
-            notice=TRUNCATION_NOTICE,
+        all_notices = [*notices, *overflow_video_lines]
+        notice_component = TextDisplay(content="\n".join(all_notices)) if all_notices else None
+
+        header = format_post_header(
+            platform_emoji=LINK_SOURCE_EMOJIS[self.SOURCE],
+            author=self._author_label(post=post),
+            taken_at=post.taken_at,
         )
-        embed = Embed(
-            description=f"{header}{body}",
-            # Distinct URL keeps Discord from merging the comment into the post's image gallery.
-            url=self._comment_url(post_url=post_url, comment=comment),
-            color=Color(value=CONTEXT_CARD_COLOR),
-            timestamp=comment.taken_at,
+        fixed_text = (
+            utf16_length(value=header)
+            + v2_text_length(components=[bottom_bar])
+            + (
+                v2_text_length(components=[notice_component])
+                if notice_component is not None
+                else 0
+            )
         )
+        remaining = max(DISCORD_V2_TEXT_LIMIT - fixed_text, 0)
+
+        comment_header = ""
+        if comment is not None:
+            comment_header = self._format_comment_header(comment=comment, post_url=post.url)
+            comment_reserve = min(
+                _COMMENT_RESERVE, max(remaining // 2, utf16_length(value=comment_header) + 100)
+            )
+            body_limit = max(remaining - comment_reserve - 1, 0)
+        else:
+            body_limit = max(remaining - 1, 0)
+
+        clipped_body = clip_to_utf16_limit(
+            text=post.text, limit=body_limit, notice=TRUNCATION_NOTICE
+        )
+        top_block = build_post_top_block(
+            header=header, body=clipped_body, author_icon_url=post.author_icon_url
+        )
+
+        components: list[Component] = [top_block]
+        media_urls = [*shown, *(f"attachment://{item.filename}" for item in native_media)]
+        components.extend(build_media_galleries(media_urls=media_urls))
+
+        if comment is not None:
+            used_by_body = (1 + utf16_length(value=clipped_body)) if clipped_body else 0
+            comment_budget = max(
+                remaining - used_by_body - utf16_length(value=comment_header) - 1, 0
+            )
+            clipped_comment = clip_to_utf16_limit(
+                text=comment.text, limit=comment_budget, notice=TRUNCATION_NOTICE
+            )
+            components.append(build_nested_container(header=comment_header, body=clipped_comment))
+
+        if notice_component is not None:
+            components.append(notice_component)
+        components.append(bottom_bar)
+        components.extend(video_rows)
+        return components
+
+    def _format_comment_header(self, comment: PostT, post_url: str) -> str:
+        """Formats the selected-comment header inside its borderless `Container`."""
         author = self._comment_author_label(comment=comment)
-        if author:
-            embed.set_author(name=author, icon_url=comment.author_icon_url or None)
-        return embed
+        parts: list[str] = [f"💬 **{author}**" if author else _COMMENT_HEADER]
+        if comment.taken_at is not None:
+            parts.append(f"<t:{int(comment.taken_at.timestamp())}:f>")
+        comment_url = self._comment_url(post_url=post_url, comment=comment)
+        if comment_url and is_valid_http_url(url=comment_url):
+            parts.append(f"[查看留言]({comment_url})")
+        return " · ".join(parts)
 
     def _author_label(self, post: PostT) -> str:
         """The post card's author line, empty for none."""

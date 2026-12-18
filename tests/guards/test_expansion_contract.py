@@ -322,7 +322,8 @@ def test_an_expansion_cog_declares_what_the_shell_asks_it_for(
     assert cog.build_delivery is not ExpansionCog.build_delivery
     if issubclass(cog, ConversationExpansionCog):
         assert cog.READ_TIMEOUT_SECONDS > 0
-        assert cog.EMBED_COLOR
+        assert cog.OPEN_LABEL
+        assert cog.FALLBACK_FOOTER
         assert callable(getattr(cog, "downloader_factory", None))
         assert cog._footer_text is not ConversationExpansionCog._footer_text
 
