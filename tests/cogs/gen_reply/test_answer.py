@@ -1622,7 +1622,11 @@ async def test_qa_pipeline_persists_debug_telemetry_including_markers_and_domain
 ) -> None:
     """QA turns record triage metrics, pre-answer timing, cited domains, and inline side effects."""
     cog = _cog()
-    cog.config = _config_stub(feedback_enabled=True, cooldown=CooldownConfig(enabled=True))
+    cog.config = _config_stub(
+        feedback_enabled=True,
+        cooldown=CooldownConfig(enabled=True),
+        triage_tool_selection_enabled=True,
+    )
     cog.toolkit.config = cog.config
     monkeypatch.setattr(
         RuntimeModelCatalog,

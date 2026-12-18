@@ -161,8 +161,9 @@ async def test_gen_reply_on_message_dispatches_routes(  # noqa: PLR0915 -- orche
 ) -> None:
     """Verifies on_message dispatches each route to the expected handler."""
     cog = _cog()
-    # A deployment where every route can run (VIDEO requires a Gemini key).
+    # A deployment where every route can run (VIDEO requires a Gemini key) with triage tool selection enabled.
     cog.config.gemini_api_key = "test-key"
+    cog.config.triage_tool_selection_enabled = True
     # Distinctive non-fallback grade so the effort reaching the answer model is checked to
     # be the graded value, not the "high" default a failed parse would also produce.
     _recorded(cog).responses.output_parsed = RouteClassification(
@@ -400,13 +401,22 @@ def test_media_route_without_an_instruction_is_answered_as_qa(
     )
 
     resolved = pipeline._apply_route_overrides(
-        route=RouteClassification(decision=decision, effort="high")
+        route=RouteClassification(decision=decision, effort="high"),
+        chosen_slow_model=cog.toolkit.runtime_models.slow_model,
     )
 
     if keeps_route:
-        assert (resolved.decision, resolved.effort) == (decision, "high")
+        assert (resolved.decision, resolved.effort, resolved.select_tools) == (
+            decision,
+            "high",
+            [],
+        )
     else:
-        assert (resolved.decision, resolved.effort) == ("QA", "low")
+        assert (resolved.decision, resolved.effort, resolved.select_tools) == (
+            "QA",
+            "low",
+            list(cog.toolkit.runtime_models.slow_model.available_tool_names),
+        )
 
 
 def _link_config(gemini_api_key: str) -> LLMConfig:
@@ -578,8 +588,9 @@ async def test_on_message_does_not_start_incidental_link_context(
 async def test_pipeline_offers_only_chosen_model_tools_to_triage_and_answer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`ReplyPipeline` scopes triage's `available_tools` and QA tools to the chosen `slow_model`."""
+    """With `triage_tool_selection_enabled=True`, `ReplyPipeline` scopes triage and QA tools to `slow_model`."""
     cog = _cog()
+    cog.config.triage_tool_selection_enabled = True
     monkeypatch.setattr(
         RuntimeModelCatalog,
         "slow_candidates",
@@ -595,6 +606,56 @@ async def test_pipeline_offers_only_chosen_model_tools_to_triage_and_answer(
     assert "url_fetch" not in rec.parse_instructions[0]
     assert "`web_search`" in rec.parse_instructions[0]
     assert rec.create_tools == [[{"type": "web_search"}]]
+
+
+@pytest.mark.usefixtures("quiet_turn")
+async def test_pipeline_attaches_all_model_tools_uniformly_when_triage_tool_selection_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """By default (`triage_tool_selection_enabled=False`), triage omits tool rules and QA attaches all model tools."""
+    cog = _cog()
+    assert cog.config.triage_tool_selection_enabled is False
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="QA", effort="medium", select_tools=[]
+    )
+
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gemini-4-neon", effort="low"),)),
+    )
+    await cog.on_message(message=as_message(fake=_link_message(text="hi")))
+
+    # Even if triage ignores the empty-list prompt and returns a subset, QA still gets all tools.
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="QA", effort="medium", select_tools=["web_search"]
+    )
+    await cog.on_message(message=as_message(fake=_link_message(text="check this")))
+
+    monkeypatch.setattr(
+        RuntimeModelCatalog,
+        "slow_candidates",
+        property(lambda _self: (SlowModelSettings(name="gpt-5.4", effort="low"),)),
+    )
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="QA", effort="medium", select_tools=[]
+    )
+    await cog.on_message(message=as_message(fake=_link_message(text="hello")))
+
+    rec = _recorded(cog).responses
+    for instructions in rec.parse_instructions:
+        assert "leave it empty (`[]`)" in instructions
+        assert "`web_search`" not in instructions
+        assert "`url_fetch`" not in instructions
+    assert rec.create_tools == [
+        [{"googleSearch": {}}, {"urlContext": {}}],
+        [{"googleSearch": {}}, {"urlContext": {}}],
+        [{"type": "web_search"}],
+    ]
+    assert "Available tools: web_search, url_fetch" in str(rec.create_inputs[0])
+    assert "Available tools: web_search, url_fetch" in str(rec.create_inputs[1])
+    assert "Available tools: web_search" in str(rec.create_inputs[2])
+    assert "Available tools: web_search, url_fetch" not in str(rec.create_inputs[2])
 
 
 @pytest.mark.parametrize("name", _LINK_SOURCES)

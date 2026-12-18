@@ -115,6 +115,14 @@ class LLMConfig(BaseModel):
             "remain stripped silently."
         ),
     )
+    triage_tool_selection_enabled: bool = Field(
+        default=False,
+        description=(
+            "Whether triage selects built-in QA answer tools (`select_tools`) per turn; when "
+            "false triage leaves `select_tools` empty and every QA turn attaches all built-in "
+            "tools supported by the chosen answer model."
+        ),
+    )
     cooldown: CooldownConfig = Field(
         default_factory=CooldownConfig,
         description="AI cooldown, strike ladder, and automatic bot-ban settings.",
@@ -169,6 +177,7 @@ class LLMConfig(BaseModel):
             "feedback_enabled": reply.feedback_enabled,
             "feedback_context_enabled": reply.feedback_context_enabled,
             "schedules_enabled": reply.schedules_enabled,
+            "triage_tool_selection_enabled": reply.triage_tool_selection_enabled,
             "cooldown": reply.cooldown,
             "file_api_enabled": reply.file_api_enabled,
             "banned_user_notice": reply.banned_user_notice,

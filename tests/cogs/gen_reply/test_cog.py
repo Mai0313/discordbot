@@ -618,7 +618,10 @@ async def test_run_turn_records_mid_thinking_and_mid_content_failures_even_with_
     """Mid-stream errors capture `had_reasoning`, `had_content`, status code, and QA diagnostics."""
     cog = _cog()
     cog.config = LLMConfig.model_construct(
-        base_url="http://127.0.0.1/v1", api_key="test-key", feedback_enabled=False
+        base_url="http://127.0.0.1/v1",
+        api_key="test-key",
+        feedback_enabled=False,
+        triage_tool_selection_enabled=True,
     )
     cog.toolkit.config = cog.config
     monkeypatch.setattr(
@@ -766,6 +769,7 @@ async def test_run_turn_records_post_route_pre_dispatch_failure_with_model_none(
 ) -> None:
     """Failures after triage finishes but before answer/media dispatch record `model=None`."""
     cog = _cog()
+    cog.config.triage_tool_selection_enabled = True
     _recorded(cog).responses.output_parsed = RouteClassification(
         decision="QA", effort="medium", select_tools=["web_search"]
     )

@@ -67,6 +67,8 @@ feedback_enabled = true
 feedback_context_enabled = true
 # When false, omits inline schedule markers, context summaries, and background scheduled-task firing.
 schedules_enabled = true
+# When false, triage skips per-turn tool selection and every QA turn attaches all built-in tools supported by the chosen answer model.
+triage_tool_selection_enabled = false
 # Notice shown to permanently banned users (`{reason}` line is omitted when absent).
 banned_user_notice = """
 好了啦下去 你已經被永久禁止使用機器人功能

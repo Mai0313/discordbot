@@ -722,6 +722,14 @@ class ReplyGlobalConfig(BaseModel):
             "in turn context, and the scheduler loop does not fire tasks."
         ),
     )
+    triage_tool_selection_enabled: bool = Field(
+        default=False,
+        description=(
+            "Whether triage selects built-in QA answer tools (`select_tools`) per turn; when "
+            "false triage leaves `select_tools` empty and every QA turn attaches all built-in "
+            "tools supported by the chosen answer model."
+        ),
+    )
     banned_user_notice: str = Field(
         default=DEFAULT_BANNED_USER_NOTICE,
         description=(

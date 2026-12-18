@@ -322,8 +322,10 @@ class ReplyPipeline(BaseModel):
             selected_tools=route.select_tools,
         )
 
-    def _apply_route_overrides(self, route: "RouteClassification") -> "RouteClassification":
-        """Applies regeneration, scheduled-turn QA forcing, keyless or bare-attachment media downgrades, and effort cap."""
+    def _apply_route_overrides(
+        self, route: "RouteClassification", chosen_slow_model: SlowModelSettings
+    ) -> "RouteClassification":
+        """Applies regeneration, scheduled-turn QA forcing, media downgrades, effort cap, and uniform tool attachment."""
         resolved = route
         if self.regen is not None:
             overrides: dict[str, object] = {"decision": "QA"}
@@ -354,8 +356,14 @@ class ReplyPipeline(BaseModel):
                     user_id=self.message.author.id
                 ),
             )
-            if clamped != resolved.effort:
-                resolved = resolved.model_copy(update={"effort": clamped})
+            select_tools = (
+                resolved.select_tools
+                if self.config.triage_tool_selection_enabled
+                else list(chosen_slow_model.available_tool_names)
+            )
+            resolved = resolved.model_copy(
+                update={"effort": clamped, "select_tools": select_tools}
+            )
         return resolved
 
     def _finalize_route(
@@ -370,7 +378,7 @@ class ReplyPipeline(BaseModel):
             route.recall_user_ids if isinstance(route, RecallRouteClassification) else []
         )
         recall_picks.set_result(recall_user_ids)
-        resolved = self._apply_route_overrides(route=route)
+        resolved = self._apply_route_overrides(route=route, chosen_slow_model=chosen_slow_model)
         raw_triage = classifier.last_telemetry
         triage = TriageTelemetry(
             model=raw_triage.model if raw_triage is not None else None,
@@ -436,7 +444,11 @@ class ReplyPipeline(BaseModel):
                     recall_candidates=recall.optional_candidates,
                     server_memory_block=recall.server_memory_block,
                     fallback_effort=chosen_slow_model.effort,
-                    available_tools=chosen_slow_model.available_tool_names,
+                    available_tools=(
+                        chosen_slow_model.available_tool_names
+                        if self.config.triage_tool_selection_enabled
+                        else ()
+                    ),
                 )
                 # Resolve before handing prep_task to a media route (finally stops cancelling it).
                 route, triage = self._finalize_route(
