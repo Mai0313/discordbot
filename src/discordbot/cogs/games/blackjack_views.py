@@ -1,4 +1,4 @@
-"""Blackjack lobby and table views, and the seat embeds they render."""
+"""Blackjack lobby and table views, and the Components V2 containers they render."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ import contextlib
 
 import logfire
 import nextcord
-from nextcord import Embed, Message, ButtonStyle, Interaction
+from nextcord import Message, ButtonStyle, Interaction, SeparatorSpacingSize
+from nextcord.components import Section, ActionRow, Component, Container, Separator, TextDisplay
 
 from discordbot.typings.games import (
     Card,
@@ -34,19 +35,22 @@ from discordbot.cogs.games.blackjack import (
     is_five_card_win,
     is_five_card_twenty_one,
 )
+from discordbot.utils.discord_embeds import utf16_length, clip_to_utf16_limit
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.cogs.games.bot_player import choose_bot_action, bot_takes_insurance
 from discordbot.cogs.games.settlement import settle_blackjack_player
 from discordbot.utils.message_cleanup import edit_or_report
 from discordbot.cogs.games.interactions import (
+    DISCORD_V2_TEXT_TOTAL_LIMIT,
     GameView,
+    StaticContainerView,
     table_edit_kwargs,
     publish_final_table,
     set_view_item_visible,
+    build_header_component,
+    container_text_utf16_length,
 )
 from discordbot.cogs.games.presentation import (
-    WIN_COLOR,
-    LOSE_COLOR,
     PUSH_COLOR,
     WIN_RESULT_EMOJI,
     BUST_RESULT_EMOJI,
@@ -68,7 +72,7 @@ from discordbot.services.economy.presentation import amount_code, currency_text
 
 if TYPE_CHECKING:
     from random import Random
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Callable, Sequence, Coroutine
 
     from nextcord.ui import Button
     from nextcord.ext import commands
@@ -90,7 +94,7 @@ def _hand_summary_line(cards: list[Card], suffix: str = "") -> str:
 
 
 def _format_dealer_block(round_state: BlackjackRound, hide_hole: bool) -> str:
-    """Formats dealer cards for an in-progress or final table embed."""
+    """Formats dealer cards for an in-progress or final table container."""
     if hide_hole:
         if not round_state.dealer:
             return ""
@@ -128,7 +132,7 @@ def _hand_status_suffix(hand: BlackjackHandState, is_active: bool) -> str:  # no
     if is_five_card_win(cards=hand.cards):
         return f" {WIN_RESULT_EMOJI} 過五關"
     if hand.doubled and hand.finished:
-        return " 💰 doubled"
+        return " ⚡ doubled"
     if hand.finished:
         return " ✋ stand"
     if is_active:
@@ -150,7 +154,7 @@ def _hand_metadata_text(hand: BlackjackHandState, participant: GameParticipant) 
 
 def _split_hand_header(index: int, total: int) -> str:
     """Returns the heading line announcing one sub-hand of a split player."""
-    return f"### 🪓 分牌 · 手 {index + 1} / 共 {total}"
+    return f"### ✂️ 分牌 · 手 {index + 1} / 共 {total}"
 
 
 def _insurance_phase_status(player: BlackjackPlayerHand) -> str:
@@ -187,121 +191,6 @@ def _participant_lines(participants: list[GameParticipant]) -> str:
     return "\n".join(lines)
 
 
-def build_blackjack_lobby_embed(
-    owner: GameParticipant,
-    participants: list[GameParticipant],
-    requested_bet: int,
-    max_players: int,
-    status: str | None = None,
-) -> Embed:
-    """Returns the lobby embed shown before a Blackjack table starts.
-
-    Args:
-        owner (GameParticipant): Table owner who opened the lobby.
-        participants (list[GameParticipant]): Seated participants in join order.
-        requested_bet (int): Table base stake displayed in the footer.
-        max_players (int): Maximum seats allowed at the table.
-        status (str | None): Optional status line placed in the embed description.
-    """
-    embed = Embed(title="♠️ 二十一點 · 開桌準備", color=PUSH_COLOR)
-    if status:
-        embed.description = status
-    embed.add_field(
-        name=f"{LOBBY_PLAYERS_FIELD_EMOJI} 桌上玩家 ({len(participants)}/{max_players})",
-        value=_participant_lines(participants=participants),
-        inline=False,
-    )
-    if owner.avatar_url:
-        embed.set_thumbnail(url=owner.avatar_url)
-    embed.set_footer(text=f"基本下注 {currency_text(amount=requested_bet, compact=True)}")
-    return embed
-
-
-def _dealer_in_progress_color(round_state: BlackjackRound) -> int:
-    """Returns the in-progress dealer seat color."""
-    if round_state.phase == "insurance":
-        return IN_PROGRESS_COLOR
-    return PUSH_COLOR
-
-
-def _player_seat_color(
-    settlement: BlackjackPlayerSettlement | None, is_active: bool, insurance_phase: bool
-) -> int:
-    """Picks a player seat embed color from settlement or in-progress state."""
-    if settlement is not None:
-        return delta_color(delta=settlement.delta)
-    if insurance_phase or is_active:
-        return IN_PROGRESS_COLOR
-    return PUSH_COLOR
-
-
-def _dealer_settlement_color(results: list[BlackjackPlayerResult]) -> int:
-    """Picks the dealer seat color: red if any player won, green if any lost, else push."""
-    any_player_won = any(result.settlement.delta > 0 for result in results)
-    if any_player_won:
-        return LOSE_COLOR
-    any_player_lost = any(result.settlement.delta < 0 for result in results)
-    if any_player_lost:
-        return WIN_COLOR
-    return PUSH_COLOR
-
-
-def build_dealer_seat_embed(
-    round_state: BlackjackRound,
-    hide_hole: bool,
-    dealer_steps: list[BlackjackDealerStep] | None = None,
-    is_settled: bool = False,
-    results: list[BlackjackPlayerResult] | None = None,
-) -> Embed:
-    """Returns the dealer seat embed shown alongside player seats.
-
-    Args:
-        round_state (BlackjackRound): Current Blackjack round state.
-        hide_hole (bool): Whether to mask the dealer's hole card.
-        dealer_steps (list[BlackjackDealerStep] | None): Rule-driven dealer draw steps, if played.
-        is_settled (bool): Whether the round has settled.
-        results (list[BlackjackPlayerResult] | None): Settled player results used to color the
-            dealer embed once `is_settled` is True.
-    """
-    description_parts: list[str] = [
-        _format_dealer_block(round_state=round_state, hide_hole=hide_hole)
-    ]
-    decision_path = _format_dealer_decision_path(steps=dealer_steps or [])
-    if decision_path:
-        description_parts.append(metadata_line(text=f"動作: {decision_path}"))
-    if not is_settled and not hide_hole:
-        description_parts.append(metadata_line(text="莊家正在依規則出牌"))
-    elif not is_settled:
-        description_parts.append(metadata_line(text="莊家暗牌待揭示"))
-    if is_settled:
-        color = _dealer_settlement_color(results=results or [])
-    else:
-        color = _dealer_in_progress_color(round_state=round_state)
-    embed = Embed(
-        title="♠️ 莊家",
-        description="\n".join(part for part in description_parts if part),
-        color=color,
-    )
-    # No thumbnail: the bot plays at this table, so its avatar on the dealer seat would
-    # collide with its own player seat.
-    embed.set_author(name=SYSTEM_NARRATOR_NAME)
-    embed.set_footer(text="莊家規則: <=16 必補, soft 17 補, hard 17+ 停")
-    return embed
-
-
-def _player_seat_status_footer(
-    round_state: BlackjackRound, is_active: bool, insurance_phase: bool
-) -> str:
-    """Returns the per-player seat footer."""
-    if insurance_phase:
-        return "保險決定中"
-    if is_active:
-        return f"進行中 · 不操作 {BLACKJACK_ACTION_TIMEOUT_SECONDS} 秒會自動 stand"
-    if round_state.finished:
-        return "已結算"
-    return "待輪到"
-
-
 def _format_settlement_insurance_line(settlement: BlackjackPlayerSettlement) -> str | None:
     """Returns the small-text insurance settlement line, if any."""
     ins = settlement.insurance
@@ -318,61 +207,179 @@ def _format_settlement_insurance_line(settlement: BlackjackPlayerSettlement) -> 
     )
 
 
-def build_player_seat_embed(  # noqa: PLR0913, C901 -- seat needs round, player, and optional settlement
+def _collect_text_displays(components: Sequence[Component]) -> list[TextDisplay]:
+    """Collects all `TextDisplay` nodes recursively inside a container component tree."""
+    displays: list[TextDisplay] = []
+    for component in components:
+        if isinstance(component, TextDisplay):
+            displays.append(component)
+        elif isinstance(component, (Section, Container)):
+            displays.extend(_collect_text_displays(components=component.components))
+    return displays
+
+
+def _clamp_container_text(container: Container, limit: int = DISCORD_V2_TEXT_TOTAL_LIMIT) -> None:
+    """Trims the longest `TextDisplay` blocks if `container` exceeds Discord's UTF-16 text cap."""
+    excess = container_text_utf16_length(container=container) - limit
+    if excess <= 0:
+        return
+    displays = _collect_text_displays(components=container.components)
+    while excess > 0 and displays:
+        longest = max(displays, key=lambda display: utf16_length(value=display.content))
+        current_len = utf16_length(value=longest.content)
+        if current_len <= 1:
+            break
+        target_len = max(current_len - excess, 1)
+        clipped = clip_to_utf16_limit(text=longest.content, limit=target_len, notice="…")
+        longest.content = clipped
+        new_excess = container_text_utf16_length(container=container) - limit
+        if new_excess >= excess:
+            break
+        excess = new_excess
+
+
+def build_blackjack_lobby_container(  # noqa: PLR0913 -- lobby container needs every header and control input
+    owner: GameParticipant,
+    participants: list[GameParticipant],
+    requested_bet: int,
+    max_players: int,
+    status: str | None = None,
+    action_rows: Sequence[ActionRow] = (),
+) -> Container:
+    """Returns the Components V2 lobby container shown before a Blackjack table starts.
+
+    Args:
+        owner (GameParticipant): Table owner who opened the lobby.
+        participants (list[GameParticipant]): Seated participants in join order.
+        requested_bet (int): Table base stake displayed in the footer.
+        max_players (int): Maximum seats allowed at the table.
+        status (str | None): Optional status line placed under the lobby title.
+        action_rows (Sequence[ActionRow]): Lobby control rows embedded inside the container.
+    """
+    header_parts: list[str] = ["### ♠️ 二十一點 · 開桌準備"]
+    if status:
+        header_parts.append(status)
+    header_parts.append(
+        f"\n**{LOBBY_PLAYERS_FIELD_EMOJI} 桌上玩家 ({len(participants)}/{max_players})**"
+    )
+    header_parts.append(_participant_lines(participants=participants))
+    components: list[Component] = [
+        build_header_component(text="\n".join(header_parts), avatar_url=owner.avatar_url)
+    ]
+    if action_rows:
+        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+        components.extend(action_rows)
+    components.append(
+        TextDisplay(
+            content=metadata_line(
+                text=f"基本下注 {currency_text(amount=requested_bet, compact=True)}"
+            )
+        )
+    )
+    container = Container(components=components, accent_color=PUSH_COLOR)
+    _clamp_container_text(container=container)
+    return container
+
+
+def _build_dealer_text(
+    round_state: BlackjackRound,
+    hide_hole: bool,
+    dealer_steps: list[BlackjackDealerStep] | None = None,
+    is_settled: bool = False,
+) -> str:
+    """Builds the markdown block for the dealer seat inside a Blackjack V2 container."""
+    parts: list[str] = [f"### ♠️ 莊家 · {SYSTEM_NARRATOR_NAME}"]
+    cards_block = _format_dealer_block(round_state=round_state, hide_hole=hide_hole)
+    if cards_block:
+        parts.append(cards_block)
+    decision_path = _format_dealer_decision_path(steps=dealer_steps or [])
+    if decision_path:
+        parts.append(metadata_line(text=f"動作: {decision_path}"))
+    if not is_settled and not hide_hole:
+        parts.append(metadata_line(text="莊家正在依規則出牌"))
+    elif not is_settled:
+        parts.append(metadata_line(text="莊家暗牌待揭示"))
+    parts.append(metadata_line(text="莊家規則: <=16 必補, soft 17 補, hard 17+ 停"))
+    return "\n".join(parts)
+
+
+def _player_seat_header(
+    player: BlackjackPlayerHand,
+    round_state: BlackjackRound,
+    is_active: bool,
+    insurance_phase: bool,
+    is_settled: bool,
+) -> str:
+    """Returns the bold player-name header line for one seat inside the V2 container."""
+    name = player.participant.display_name
+    if is_settled:
+        return f"**{name}**"
+    if insurance_phase:
+        return f"**{name}** · 🛡️ 保險決定中"
+    if is_active:
+        return f"**{name}** · 🎯 輪到你"
+    if round_state.finished:
+        return f"**{name}**"
+    return f"**{name}** · 待輪到"
+
+
+def _build_player_seat_component(  # noqa: PLR0913, C901 -- seat needs round, player, optional settlement, and failure marker
     player: BlackjackPlayerHand,
     round_state: BlackjackRound,
     active_hand_index: int | None,
     insurance_status: str | None,
     settlement: BlackjackPlayerSettlement | None = None,
     dealer_total: int = 0,
-) -> Embed:
-    """Returns one player's seat embed (human or bot).
+    is_settled: bool = False,
+    settlement_failed: bool = False,
+) -> Component:
+    """Builds a single `Section` (with avatar `Thumbnail`) or `TextDisplay` for one player seat.
 
-    Args:
-        player (BlackjackPlayerHand): Seated player and their sub-hands.
-        round_state (BlackjackRound): Current Blackjack round state.
-        active_hand_index (int | None): Index of the player's active sub-hand, or None.
-        insurance_status (str | None): Optional insurance status text to display.
-        settlement (BlackjackPlayerSettlement | None): Settled result for the seat, if settled.
-        dealer_total (int): Final dealer total used in settled outcome titles.
+    All split sub-hands stay inside this single `TextDisplay` so a 6-player table remains safely
+    under Discord's 40-component per-message cap.
     """
     is_active = active_hand_index is not None
     insurance_phase = round_state.phase == "insurance"
-    color = _player_seat_color(
-        settlement=settlement, is_active=is_active, insurance_phase=insurance_phase
-    )
-    description_parts: list[str] = []
+    parts: list[str] = [
+        _player_seat_header(
+            player=player,
+            round_state=round_state,
+            is_active=is_active,
+            insurance_phase=insurance_phase,
+            is_settled=is_settled,
+        )
+    ]
     hand_count = len(player.hands)
     # A settled seat renders `settlement.hands` rather than `player.hands` so the
     # result label lines up with the delta that was actually applied.
     if settlement is not None:
         for hand_index, hand_settlement in enumerate(settlement.hands):
             if hand_count > 1:
-                description_parts.append(_split_hand_header(index=hand_index, total=hand_count))
+                parts.append(_split_hand_header(index=hand_index, total=hand_count))
             summary = _hand_summary_line(cards=hand_settlement.cards)
             title = player_result_title(
                 outcome=hand_settlement.outcome,
                 player_total=hand_value(cards=hand_settlement.cards),
                 dealer_total=dealer_total,
             )
-            description_parts.append(f"{summary}\n{title}")
+            parts.append(f"{summary}\n{title}")
     else:
         for index, hand in enumerate(player.hands):
             this_active = active_hand_index == index
             if hand_count > 1:
-                description_parts.append(_split_hand_header(index=index, total=hand_count))
+                parts.append(_split_hand_header(index=index, total=hand_count))
             suffix = _hand_status_suffix(hand=hand, is_active=this_active)
-            description_parts.append(_hand_summary_line(cards=hand.cards, suffix=suffix))
-            description_parts.append(
+            parts.append(_hand_summary_line(cards=hand.cards, suffix=suffix))
+            parts.append(
                 metadata_line(text=_hand_metadata_text(hand=hand, participant=player.participant))
             )
     if insurance_status:
-        description_parts.append(metadata_line(text=insurance_status))
+        parts.append(metadata_line(text=insurance_status))
     if settlement is not None:
         ins_line = _format_settlement_insurance_line(settlement=settlement)
         if ins_line:
-            description_parts.append(metadata_line(text=ins_line))
-        description_parts.append(
+            parts.append(metadata_line(text=ins_line))
+        parts.append(
             settlement_metadata(
                 delta=settlement.delta,
                 new_balance=settlement.new_balance,
@@ -385,35 +392,41 @@ def build_player_seat_embed(  # noqa: PLR0913, C901 -- seat needs round, player,
             player=player, dealer=round_state.dealer, peeked_blackjack=round_state.peeked_blackjack
         )
         if note:
-            description_parts.append(metadata_line(text=note))
-    embed = Embed(description="\n".join(part for part in description_parts if part), color=color)
-    embed.set_author(name=player.participant.display_name)
-    if player.participant.avatar_url:
-        embed.set_thumbnail(url=player.participant.avatar_url)
-    embed.set_footer(
-        text=_player_seat_status_footer(
-            round_state=round_state, is_active=is_active, insurance_phase=insurance_phase
-        )
+            parts.append(metadata_line(text=note))
+    elif settlement_failed:
+        # Only a seat whose settlement raised has no result; nothing was booked for it.
+        parts.append(metadata_line(text="結算失敗, 這局不算"))
+    return build_header_component(
+        text="\n".join(part for part in parts if part), avatar_url=player.participant.avatar_url
     )
-    return embed
 
 
-def build_in_progress_embeds(
-    round_state: BlackjackRound, force_show_hole: bool = False
-) -> list[Embed]:
-    """Returns the dealer and per-player seat embeds for an in-progress table.
+def build_in_progress_container(
+    round_state: BlackjackRound,
+    force_show_hole: bool = False,
+    action_rows: Sequence[ActionRow] = (),
+) -> Container:
+    """Returns a unified Components V2 container for an in-progress Blackjack table.
 
     Args:
         round_state (BlackjackRound): Current Blackjack round state.
         force_show_hole (bool): Whether to reveal the dealer's hole card before settlement.
+        action_rows (Sequence[ActionRow]): Action or insurance control rows embedded at the bottom.
     """
-    embeds: list[Embed] = [
-        build_dealer_seat_embed(
-            round_state=round_state, hide_hole=not force_show_hole, is_settled=False
-        )
+    # No thumbnail on dealer: the bot plays at this table, so its avatar on the dealer seat
+    # would collide with its own player seat.
+    components: list[Component] = [
+        TextDisplay(
+            content=_build_dealer_text(
+                round_state=round_state, hide_hole=not force_show_hole, is_settled=False
+            )
+        ),
+        Separator(divider=True, spacing=SeparatorSpacingSize.large),
     ]
     insurance_phase = round_state.phase == "insurance"
     for player_index, player in enumerate(round_state.players):
+        if player_index > 0:
+            components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
         active_hand_index: int | None = None
         if (
             round_state.current_player_index == player_index
@@ -425,23 +438,34 @@ def build_in_progress_embeds(
             insurance_status = _insurance_phase_status(player=player)
         elif player.insurance_bet > 0:
             insurance_status = f"保險 {amount_code(amount=player.insurance_bet, compact=True)}"
-        embeds.append(
-            build_player_seat_embed(
+        components.append(
+            _build_player_seat_component(
                 player=player,
                 round_state=round_state,
                 active_hand_index=active_hand_index,
                 insurance_status=insurance_status,
             )
         )
-    return embeds
+    if action_rows:
+        components.append(Separator(divider=True, spacing=SeparatorSpacingSize.large))
+        components.extend(action_rows)
+    footer_text = (
+        f"保險決定中 · 不操作 {BLACKJACK_ACTION_TIMEOUT_SECONDS} 秒會自動結束"
+        if insurance_phase
+        else f"不操作 {BLACKJACK_ACTION_TIMEOUT_SECONDS} 秒會自動 stand"
+    )
+    components.append(TextDisplay(content=metadata_line(text=footer_text)))
+    container = Container(components=components, accent_color=IN_PROGRESS_COLOR)
+    _clamp_container_text(container=container)
+    return container
 
 
-def build_final_embeds(
+def build_final_container(
     round_state: BlackjackRound,
     results: list[BlackjackPlayerResult],
     dealer_steps: list[BlackjackDealerStep] | None = None,
-) -> list[Embed]:
-    """Returns the dealer and per-player seat embeds for a settled table.
+) -> Container:
+    """Returns a unified Components V2 container for a settled Blackjack table.
 
     Args:
         round_state (BlackjackRound): Settled Blackjack round state.
@@ -450,34 +474,41 @@ def build_final_embeds(
         dealer_steps (list[BlackjackDealerStep] | None): Rule-driven dealer draw steps, if played.
     """
     dealer_total = round_state.dealer_total()
-    embeds: list[Embed] = [
-        build_dealer_seat_embed(
-            round_state=round_state,
-            hide_hole=False,
-            dealer_steps=dealer_steps,
-            is_settled=True,
-            results=results,
-        )
+    components: list[Component] = [
+        TextDisplay(
+            content=_build_dealer_text(
+                round_state=round_state,
+                hide_hole=False,
+                dealer_steps=dealer_steps,
+                is_settled=True,
+            )
+        ),
+        Separator(divider=True, spacing=SeparatorSpacingSize.large),
     ]
     results_by_user: dict[int, BlackjackPlayerResult] = {
         result.participant.user_id: result for result in results
     }
-    for player in round_state.players:
+    for player_index, player in enumerate(round_state.players):
+        if player_index > 0:
+            components.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
         result = results_by_user.get(player.participant.user_id)
         settlement = result.settlement if result is not None else None
-        seat_embed = build_player_seat_embed(
-            player=player,
-            round_state=round_state,
-            active_hand_index=None,
-            insurance_status=None,
-            settlement=settlement,
-            dealer_total=dealer_total,
+        components.append(
+            _build_player_seat_component(
+                player=player,
+                round_state=round_state,
+                active_hand_index=None,
+                insurance_status=None,
+                settlement=settlement,
+                dealer_total=dealer_total,
+                is_settled=True,
+                settlement_failed=result is None,
+            )
         )
-        if result is None:
-            # Only a seat whose settlement raised has no result; nothing was booked for it.
-            seat_embed.set_footer(text="結算失敗, 這局不算")
-        embeds.append(seat_embed)
-    return embeds
+    net_delta = sum(result.settlement.delta for result in results)
+    container = Container(components=components, accent_color=delta_color(delta=net_delta))
+    _clamp_container_text(container=container)
+    return container
 
 
 class BlackjackLobbyView(BaseGameLobbyView):
@@ -524,18 +555,19 @@ class BlackjackLobbyView(BaseGameLobbyView):
         self._shoe_store = shoe_store
         self._channel_id = channel_id
 
-    def lobby_embed(self, status: str | None = None) -> Embed:
-        """Returns the Blackjack lobby embed from current participants.
+    def lobby_container(self, status: str | None = None) -> Container:
+        """Returns the Blackjack lobby container from current participants.
 
         Args:
-            status (str | None): Optional status line placed in the embed description.
+            status (str | None): Optional status line placed under the lobby title.
         """
-        return build_blackjack_lobby_embed(
+        return build_blackjack_lobby_container(
             owner=self.owner,
             participants=self.participants,
             requested_bet=self.requested_bet,
             max_players=MAX_BLACKJACK_PLAYERS,
             status=status,
+            action_rows=self.build_action_rows(),
         )
 
     async def _start_game(self, interaction: Interaction[commands.Bot]) -> bool:
@@ -570,10 +602,8 @@ class BlackjackLobbyView(BaseGameLobbyView):
             view.keep_press(interaction=interaction)
             if not round_state.finished:
                 view.sync_buttons()
-                seat_embeds = build_in_progress_embeds(round_state=round_state)
                 await self._show_table(
-                    interaction=interaction,
-                    payload=table_edit_kwargs(embeds=seat_embeds, view=view, target=message),
+                    interaction=interaction, payload=table_edit_kwargs(view=view)
                 )
         except Exception:
             # No card of this deal was shown and the round dealt from its own copy, so the lobby
@@ -657,6 +687,12 @@ class BlackjackView(GameView):
         )
         self.sync_buttons()
 
+    def build_container(self) -> Container:
+        """Returns the current in-progress V2 container with embedded controls."""
+        return build_in_progress_container(
+            round_state=self.round_state, action_rows=self.build_action_rows()
+        )
+
     def holds_seats(self) -> bool:
         """Returns whether the table still holds its players' seats."""
         return not self._seats_released
@@ -735,7 +771,7 @@ class BlackjackView(GameView):
             )
 
     @nextcord.ui.button(
-        label="再要一張", emoji="🃏", style=ButtonStyle.primary, custom_id="bj:hit", row=0
+        label="要牌", emoji="🃏", style=ButtonStyle.primary, custom_id="bj:hit", row=0
     )
     async def hit(
         self, _button: Button[BlackjackView], interaction: Interaction[commands.Bot]
@@ -749,7 +785,7 @@ class BlackjackView(GameView):
         await self._run_player_action(interaction=interaction, apply=self.round_state.hit)
 
     @nextcord.ui.button(
-        label="停手", emoji="✋", style=ButtonStyle.secondary, custom_id="bj:stand", row=0
+        label="停牌", emoji="✋", style=ButtonStyle.secondary, custom_id="bj:stand", row=0
     )
     async def stand(
         self, _button: Button[BlackjackView], interaction: Interaction[commands.Bot]
@@ -763,7 +799,7 @@ class BlackjackView(GameView):
         await self._run_player_action(interaction=interaction, apply=self.round_state.stand)
 
     @nextcord.ui.button(
-        label="加倍", emoji="💰", style=ButtonStyle.success, custom_id="bj:double", row=1
+        label="加倍", emoji="⚡", style=ButtonStyle.success, custom_id="bj:double", row=0
     )
     async def double(
         self, _button: Button[BlackjackView], interaction: Interaction[commands.Bot]
@@ -777,7 +813,7 @@ class BlackjackView(GameView):
         await self._run_player_action(interaction=interaction, apply=self.round_state.double_down)
 
     @nextcord.ui.button(
-        label="分牌", emoji="🪓", style=ButtonStyle.success, custom_id="bj:split", row=1
+        label="分牌", emoji="✂️", style=ButtonStyle.success, custom_id="bj:split", row=0
     )
     async def split(
         self, _button: Button[BlackjackView], interaction: Interaction[commands.Bot]
@@ -791,7 +827,7 @@ class BlackjackView(GameView):
         await self._run_player_action(interaction=interaction, apply=self.round_state.split)
 
     @nextcord.ui.button(
-        label="投降", emoji="🏳️", style=ButtonStyle.danger, custom_id="bj:surrender", row=1
+        label="投降", emoji="🏳️", style=ButtonStyle.danger, custom_id="bj:surrender", row=0
     )
     async def surrender(
         self, _button: Button[BlackjackView], interaction: Interaction[commands.Bot]
@@ -1104,18 +1140,15 @@ class BlackjackView(GameView):
     async def _edit_in_progress_locked(
         self, message: Message, interaction: Interaction[commands.Bot]
     ) -> None:
-        """Refreshes the per-seat embeds while holding the round lock.
+        """Refreshes the table V2 container while holding the round lock.
 
         Non-fatal edit failures are logged rather than raised so a transient Discord error
         cannot strand a bot turn or later action.
         """
         self.keep_press(interaction=interaction)
         self.sync_buttons()
-        seat_embeds = build_in_progress_embeds(round_state=self.round_state)
         try:
-            await interaction.edit_original_message(
-                **table_edit_kwargs(embeds=seat_embeds, view=self, target=message)
-            )
+            await interaction.edit_original_message(**table_edit_kwargs(view=self))
         # Broad on purpose: a failed intermediate refresh must not strand bot turns or later moves.
         except Exception as exc:
             report_discord_failure(
@@ -1137,7 +1170,7 @@ class BlackjackView(GameView):
     async def _finalize_locked(
         self, message: Message, interaction: Interaction[commands.Bot] | None
     ) -> None:
-        """Applies settlements and publishes the final table embeds once.
+        """Applies settlements and publishes the final table container once.
 
         A seat whose settlement raises is left unsettled and gets no history row; the other seats
         still settle and the table still publishes.
@@ -1241,13 +1274,13 @@ class BlackjackView(GameView):
             name="blackjack-round-history",
         )
 
-        seat_embeds = build_final_embeds(
+        final_container = build_final_container(
             round_state=self.round_state, results=results, dealer_steps=dealer_steps
         )
         self.clear_items()
         landed = await publish_final_table(
             message=message,
-            embeds=seat_embeds,
+            container=final_container,
             user_name=self.owner.account_name,
             game_name="Blackjack",
             interaction=interaction,
@@ -1285,27 +1318,35 @@ class BlackjackView(GameView):
     ) -> None:
         """Refreshes only the view so disabled buttons are visible immediately."""
         await self._safe_edit_locked(
-            message=message, interaction=interaction, payload={"view": self}, step="view"
+            message=message,
+            interaction=interaction,
+            payload=table_edit_kwargs(view=self),
+            step="view",
         )
 
     async def _animate_peek_locked(
         self, message: Message, interaction: Interaction[commands.Bot] | None
     ) -> None:
         """Renders the dealer hole-card peek as a 2-stage reveal."""
-        body_hidden = build_in_progress_embeds(round_state=self.round_state)
+        action_rows = self.build_action_rows()
+        hidden_container = build_in_progress_container(
+            round_state=self.round_state, force_show_hole=False, action_rows=action_rows
+        )
         await self._safe_edit_locked(
             message=message,
             interaction=interaction,
-            payload=table_edit_kwargs(embeds=body_hidden, view=self, target=message),
+            payload=table_edit_kwargs(view=StaticContainerView(container=hidden_container)),
             step="peek hidden",
         )
         await asyncio.sleep(delay=PEEK_REVEAL_DELAY_SECONDS)
 
-        reveal_body = build_in_progress_embeds(round_state=self.round_state, force_show_hole=True)
+        reveal_container = build_in_progress_container(
+            round_state=self.round_state, force_show_hole=True, action_rows=action_rows
+        )
         await self._safe_edit_locked(
             message=message,
             interaction=interaction,
-            payload=table_edit_kwargs(embeds=reveal_body, view=self, target=message),
+            payload=table_edit_kwargs(view=StaticContainerView(container=reveal_container)),
             step="peek reveal",
         )
         await asyncio.sleep(delay=PEEK_REVEAL_DELAY_SECONDS)

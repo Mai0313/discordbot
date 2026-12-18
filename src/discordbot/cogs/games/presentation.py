@@ -1,4 +1,4 @@
-"""Shared presentation helpers for casino game embeds."""
+"""Shared presentation helpers for casino game Components V2 cards."""
 
 from typing import Final
 

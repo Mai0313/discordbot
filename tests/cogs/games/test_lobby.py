@@ -9,7 +9,7 @@ import contextlib
 
 import pytest
 import nextcord
-from nextcord import Embed, Interaction, HTTPException
+from nextcord import Interaction, HTTPException
 from sqlalchemy.exc import OperationalError
 
 from discordbot.typings.economy import (
@@ -18,6 +18,7 @@ from discordbot.typings.economy import (
     JackpotSettlementBatchResult,
 )
 from discordbot.cogs.games.dragon_gate import ANTE, GAME_ID
+from discordbot.cogs.games.interactions import StaticContainerView
 from discordbot.services.economy.database import (
     top_losers,
     get_jackpot_snapshot,
@@ -31,7 +32,9 @@ from tests.helpers.games import (
     seat,
     joins_as,
     lobby_button,
+    container_text,
     everyone_stays,
+    payload_container,
     scripted_blackjack_lobby,
 )
 from tests.helpers.casting import (
@@ -163,8 +166,10 @@ async def test_a_lobby_someone_joined_times_out_through_the_join_in_a_shut_out_c
     # The join's own refresh, then the timeout's edit while the token lives.
     assert len(join.edits) == (1 if expired else 2)
     if not expired:
-        joined, closed = (edit["embeds"][0].description for edit in join.edits)
-        assert closed, "the timeout's edit says the lobby closed"
+        joined, closed = (
+            container_text(container=payload_container(payload=edit)) for edit in join.edits
+        )
+        assert "Lobby 已逾時" in closed, "the timeout's edit says the lobby closed"
         assert closed != joined
     assert scheduled.interactions == [join]
 
@@ -197,7 +202,7 @@ async def test_a_lobby_kept_open_by_refused_presses_closes_through_the_newest_on
     await lobby.on_timeout()
 
     assert len(press.edits) == 1, "the refused press edited nothing; the timeout's edit did"
-    assert press.edits[0]["embeds"][0].description, "the timeout's edit says the lobby closed"
+    assert "Lobby 已逾時" in container_text(container=payload_container(payload=press.edits[0]))
     assert (scheduled.messages, scheduled.interactions) == ([message], [press])
     assert [sent["ephemeral"] for sent in press.followup.sent] == (
         [True] if presser == "owner" else []
@@ -236,7 +241,7 @@ async def test_a_lobby_press_that_fails_after_its_acknowledgement_still_closes_t
     await lobby.on_timeout()
 
     assert len(press.edits) == 1, "the failed press edited nothing; the timeout's edit did"
-    assert press.edits[0]["embeds"][0].description, "the timeout's edit says the lobby closed"
+    assert "Lobby 已逾時" in container_text(container=payload_container(payload=press.edits[0]))
     assert (scheduled.messages, scheduled.interactions) == ([message], [press])
 
 
@@ -295,9 +300,8 @@ async def test_dragon_gate_lobby_join_leave_and_owner_start(
         as_interaction(fake=FakeInteraction(user=FakeUser(user_id=2), message=message))
     )
     assert view.participants == [owner, bob]
-    join_embed = message.edits[-1]["embeds"][0]
-    assert isinstance(join_embed, Embed)
-    assert isinstance(join_embed.description, str)
+    join_text = container_text(container=payload_container(payload=message.edits[-1]))
+    assert "Bob" in join_text
 
     leave_button = lobby_button(view=view, label="離開")
     await leave_button.callback(
@@ -354,9 +358,8 @@ async def test_dragon_gate_lobby_ante_rejection_keeps_lobby_open(
     assert view.participants == [owner]
     assert view._started is False
     assert isinstance(message.edits[-1]["view"], DragonGateLobbyView)
-    embed = message.edits[-1]["embeds"][0]
-    assert isinstance(embed, Embed)
-    assert "Bob" in str(embed.description), "the lobby says who it dropped"
+    lobby_text = container_text(container=payload_container(payload=message.edits[-1]))
+    assert "Bob" in lobby_text, "the lobby says who it dropped"
     await assert_wallet_consistent(user_id=1, expected_balance=owner.balance_at_start)
     assert await get_jackpot_pool(game_id=GAME_ID) == pool_before
 
@@ -494,7 +497,7 @@ async def test_a_start_whose_table_never_lands_returns_every_whole_ante_from_a_d
             OperationalError("ante", None, sqlite3.OperationalError("database is locked")),
         ),
         (
-            "discordbot.cogs.games.dragon_gate_views.DragonGateView.in_progress_embeds",
+            "discordbot.cogs.games.dragon_gate_views.DragonGateView.sync_controls",
             ValueError("table"),
         ),
     ],
@@ -583,7 +586,7 @@ async def test_lobby_on_timeout_waits_for_lock_and_keeps_disabled_view(
 
     assert scheduled.messages == [message]
     assert len(message.edits) == 1
-    assert message.edits[0]["view"] is lobby
+    assert isinstance(message.edits[0]["view"], StaticContainerView)
     assert all(child.disabled for child in lobby.children if isinstance(child, nextcord.ui.Button))
 
     late_join = FakeInteraction(user=FakeUser(user_id=2, name="bob"), message=message)

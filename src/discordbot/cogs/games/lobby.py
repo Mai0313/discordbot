@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 import asyncio
 
 import nextcord
-from nextcord import Embed, Message, NotFound, Forbidden, ButtonStyle, Interaction
+from nextcord import Message, NotFound, Forbidden, ButtonStyle, Interaction
 
 from discordbot.typings.economy import JackpotSettlementRequest, JackpotSettlementBatchResult
 from discordbot.cogs.games.seats import claim_seat, release_seats, seated_elsewhere
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.message_cleanup import edit_or_report
 from discordbot.services.economy.holds import wait_for_spending
-from discordbot.cogs.games.interactions import GameView, table_edit_kwargs
+from discordbot.cogs.games.interactions import GameView, StaticContainerView, table_edit_kwargs
 from discordbot.services.economy.database import apply_jackpot_settlement_batch
 
 if TYPE_CHECKING:
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
     from nextcord.ui import Button
     from nextcord.ext import commands
+    from nextcord.components import Container
 
     from discordbot.typings.games import GameParticipant, RefreshParticipantsResult
 
@@ -96,6 +97,7 @@ class BaseGameLobbyView(GameView):
         self._lock = asyncio.Lock()
         self._started = False
         self._timed_out = False
+        self._lobby_status: str | None = None
 
     @property
     def participants(self) -> list[GameParticipant]:
@@ -110,13 +112,15 @@ class BaseGameLobbyView(GameView):
             self._timed_out = True
             self._disable_buttons()
             self.stop()
-            embed = self.lobby_embed(status="Lobby 已逾時")
+            closed_view = StaticContainerView(
+                container=self.lobby_container(status="Lobby 已逾時")
+            )
             message = self.message
             last_press = self.last_press
         await edit_or_report(
             message=message,
             interaction=last_press,
-            payload=table_edit_kwargs(embeds=[embed], view=self, target=message),
+            payload=table_edit_kwargs(view=closed_view),
             not_found_message="Lobby message gone before its timeout edit",
             forbidden_message="Discord refused the lobby's timeout edit",
             other_message="Lobby timeout edit failed",
@@ -308,10 +312,8 @@ class BaseGameLobbyView(GameView):
         if message is None:
             return
         self.keep_press(interaction=interaction)
-        embed = self.lobby_embed(status=status)
-        await interaction.edit_original_message(
-            **table_edit_kwargs(embeds=[embed], view=self, target=message)
-        )
+        self._lobby_status = status
+        await interaction.edit_original_message(**table_edit_kwargs(view=self))
 
     async def _show_table(
         self, interaction: Interaction[commands.Bot], payload: dict[str, Any]
@@ -357,11 +359,15 @@ class BaseGameLobbyView(GameView):
         """Gives back those of these seats no table has taken over."""
         release_seats(user_ids=user_ids, holder=self)
 
-    def lobby_embed(self, status: str | None = None) -> Embed:
-        """Returns the lobby embed for a concrete game type.
+    def build_container(self) -> Container:
+        """Returns the Components V2 `Container` for the lobby's current state."""
+        return self.lobby_container(status=self._lobby_status)
+
+    def lobby_container(self, status: str | None = None) -> Container:
+        """Returns the lobby Components V2 `Container` for a concrete game type.
 
         Args:
-            status (str | None): Optional status line placed in the embed description.
+            status (str | None): Optional status line placed in the lobby header.
         """
         raise NotImplementedError
 

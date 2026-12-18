@@ -2033,13 +2033,13 @@ body {
     </section>
 
     <!-- ═══════════════════════════════════════════════════ 07 -->
-    <section id="s7" class="section" data-keywords="games blackjack dragon_gate lobby modal history casino table">
+    <section id="s7" class="section" data-keywords="games blackjack dragon_gate lobby modal history casino table v2 container">
       <div class="section-head">
         <span class="section-num">07</span>
-        <h3>賭場遊戲牌桌與大廳</h3>
+        <h3>賭場遊戲牌桌與大廳 (Components V2)</h3>
         <span class="section-src">cogs/games/</span>
       </div>
-      <p class="section-desc">包含多人二十一點（開桌大廳、雙卡進行中牌桌、保險按鈕、結算與歷史紀錄）與射龍門（開桌大廳、進行中彩金池牌桌、下拉選單下注與自訂金額 Modal）。</p>
+      <p class="section-desc">多人二十一點與射龍門皆改為單一 Components V2 <code>Container</code>（整合 <code>Section</code>、<code>Thumbnail</code>、<code>Separator</code> 與內嵌 <code>ActionRow</code>），並於射龍門採用現代 <code>Label</code> 下注 Modal（快速籌碼 <code>StringSelect</code> + 自訂精確金額 <code>TextInput</code>）。</p>
 
       <div class="tab-bar" data-tabs="s7">
         <button class="tab-btn active" data-target="s7-bj-table">♠️ 21 點進行中</button>
@@ -2050,112 +2050,96 @@ body {
 
       <div id="s7-bj-table" class="tab-panel active">
         <div class="stage">
-          <div class="stage-label"><span>BlackjackView · 莊家卡 + 玩家座位卡（藍=輪到 / 綠=贏 / 紅=輸 / 黃=待輪或和）</span><span class="badge-tag">PressBoundView</span></div>
+          <div class="stage-label"><span>BlackjackView · 單一 V2 Container（莊家 + 分隔線 + 玩家 Section + 內嵌單排按鈕，&le; 40 元件）</span><span class="badge-tag">Components V2</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:50</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#FEE75C">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author">賭場系統</div>
-                    <div class="dc-embed-title">♠️ 莊家</div>
-                    <div class="dc-embed-desc">
-                      <div class="md-h1">🂠  K♥</div>
-                      <span class="dc-subtext">莊家暗牌待揭示</span>
-                    </div>
-                    <div class="dc-embed-footer">莊家規則: &lt;=16 必補, soft 17 補, hard 17+ 停</div>
+              <div class="dc-v2-container" style="--v2-accent:#5865F2">
+                <div class="dc-v2-details">
+                  <div class="dc-v2-heading">♠️ 莊家 · 賭場系統</div>
+                  <div style="font-size:20px;font-weight:700;color:var(--dc-strong);letter-spacing:0.04em;margin:4px 0">🂠  K♥</div>
+                  <span class="dc-subtext" style="margin-top:0">莊家暗牌待揭示 · 莊家規則: &lt;=16 必補, soft 17 補, hard 17+ 停</span>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-details">
+                    <div><strong>▶ Wei</strong> · <span class="dc-code">輪到你</span></div>
+                    <div style="font-size:20px;font-weight:700;color:var(--dc-strong);letter-spacing:0.04em;margin:4px 0">A♠  8♦</div>
+                    <span class="dc-subtext" style="margin-top:0">軟 19 · 下注 <span class="dc-code">10K</span></span>
+                  </div>
+                  <div class="dc-v2-thumb">W</div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-details">
+                    <div><strong>破貓</strong> · ✨ 天生 Blackjack!</div>
+                    <div style="font-size:20px;font-weight:700;color:var(--dc-strong);letter-spacing:0.04em;margin:4px 0">A♣  J♠</div>
+                    <span class="dc-subtext" style="margin-top:0">21 點 · 下注 <span class="dc-code">10K</span> · 已完成</span>
+                  </div>
+                  <div class="dc-v2-thumb" style="background:linear-gradient(135deg,#5865F2,#EB459E)">破</div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-rows" style="margin-top:0">
+                  <div class="dc-row">
+                    <button class="dc-btn primary" type="button">🃏 要牌</button>
+                    <button class="dc-btn secondary" type="button">✋ 停牌</button>
+                    <button class="dc-btn success" type="button">⚡ 加倍</button>
+                    <button class="dc-btn success" type="button" disabled>✂️ 分牌</button>
+                    <button class="dc-btn danger" type="button">🏳️ 投降</button>
                   </div>
                 </div>
-                <div class="dc-embed" style="--embed-color:#5865F2">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author">Wei</div>
-                    <div class="dc-embed-desc">
-                      <div class="md-h1">A♠  8♦</div>
-                      <span class="dc-subtext">軟 19 · 下注 10K · 輪到你</span>
-                    </div>
-                    <div class="dc-embed-footer">進行中 · 不操作 180 秒會自動 stand</div>
-                  </div>
-                  <div class="dc-embed-thumb">W</div>
-                </div>
-                <div class="dc-embed" style="--embed-color:#57F287">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-author">破貓</div>
-                    <div class="dc-embed-desc">
-                      <div class="md-h1">A♣  J♠</div>
-                      <strong>✨ 天生 Blackjack！</strong>
-                      <span class="dc-subtext">本局 +15K · 餘額 100.2K</span>
-                    </div>
-                    <div class="dc-embed-footer">已結算</div>
-                  </div>
-                  <div class="dc-embed-thumb">破</div>
-                </div>
-              </div>
-              <div class="dc-rows">
-                <div class="dc-row">
-                  <button class="dc-btn primary" type="button">🃏 再要一張</button>
-                  <button class="dc-btn secondary" type="button">✋ 停手</button>
-                </div>
-                <div class="dc-row">
-                  <button class="dc-btn success" type="button">💰 加倍</button>
-                  <button class="dc-btn success" type="button" disabled>🪓 分牌</button>
-                  <button class="dc-btn danger" type="button">🏳️ 投降</button>
-                </div>
+                <div class="dc-v2-footer">進行中 · 不操作 180 秒會自動 stand</div>
               </div>
             </div>
           </div>
-          <div class="inline-note">保險階段（莊家明牌 A）Row 1 改顯示：<code>🛡️ 保險 ½</code>（綠）與 <code>❌ 不保險</code>（灰）。</div>
+          <div class="inline-note">保險階段（莊家明牌 A）內嵌按鈕改顯示：<code>🛡️ 保險 ½</code>（綠）與 <code>❌ 不保險</code>（灰）；6 位玩家含分牌手牌仍合併於各玩家單一 <code>TextDisplay</code>，整則訊息最多 34 個元件（低於 40 上限）。</div>
         </div>
       </div>
 
       <div id="s7-bj-lobby" class="tab-panel">
         <div class="stage-grid">
           <div class="stage">
-            <div class="stage-label"><span>BlackjackLobbyView</span><span class="badge-tag">#FEE75C</span></div>
+            <div class="stage-label"><span>BlackjackLobbyView · V2 Container</span><span class="badge-tag">#FEE75C</span></div>
             <div class="dc-msg">
               <div class="dc-avatar">破</div>
               <div class="dc-msg-body">
                 <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:49</span></div>
-                <div class="dc-embeds">
-                  <div class="dc-embed" style="--embed-color:#FEE75C">
-                    <div class="dc-embed-main">
-                      <div class="dc-embed-title">♠️ 二十一點 · 開桌準備</div>
-                      <div class="dc-fields">
-                        <div class="dc-field"><div class="dc-field-name">👥 桌上玩家 (2/5)</div><div class="dc-field-val"><strong>1. Wei</strong> · 下注 <span class="dc-code">10K</span><br><strong>2. 破貓</strong> · 下注 <span class="dc-code">10K</span></div></div>
-                      </div>
-                      <div class="dc-embed-footer">基本下注 10K 虛擬歡樂豆</div>
+                <div class="dc-v2-container" style="--v2-accent:#FEE75C">
+                  <div class="dc-v2-section">
+                    <div class="dc-v2-details">
+                      <div class="dc-v2-heading">♠️ 二十一點 · 開桌準備</div>
+                      <div><strong>👥 桌上玩家 (2/5)</strong><br><strong>1. Wei</strong> · 下注 <span class="dc-code">10K</span><br><strong>2. 破貓</strong> · 下注 <span class="dc-code">10K</span></div>
                     </div>
-                    <div class="dc-embed-thumb">W</div>
+                    <div class="dc-v2-thumb">W</div>
                   </div>
-                </div>
-                <div class="dc-rows">
-                  <div class="dc-row">
-                    <button class="dc-btn success" type="button">✅ 加入</button>
-                    <button class="dc-btn secondary" type="button">🚪 離開</button>
-                    <button class="dc-btn primary" type="button">▶️ 開始</button>
+                  <div class="dc-v2-sep"></div>
+                  <div class="dc-rows" style="margin-top:0">
+                    <div class="dc-row">
+                      <button class="dc-btn success" type="button">✅ 加入</button>
+                      <button class="dc-btn secondary" type="button">🚪 離開</button>
+                      <button class="dc-btn primary" type="button">▶️ 開始</button>
+                    </div>
                   </div>
+                  <div class="dc-v2-footer">基本下注 10K 虛擬歡樂豆</div>
                 </div>
               </div>
             </div>
           </div>
 
           <div class="stage">
-            <div class="stage-label"><span>/games blackjack_history</span><span class="badge-tag">history_text.py</span></div>
+            <div class="stage-label"><span>/games blackjack_history · V2 Container</span><span class="badge-tag">history_text.py</span></div>
             <div class="dc-msg">
               <div class="dc-avatar">破</div>
               <div class="dc-msg-body">
                 <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:51</span></div>
-                <div class="dc-embeds">
-                  <div class="dc-embed" style="--embed-color:#57F287">
-                    <div class="dc-embed-main">
-                      <div class="dc-embed-title">🃏 Wei 的二十一點紀錄</div>
-                      <div class="dc-embed-desc">
-                        近 3 場 · 2 勝 1 敗 0 和 · 淨損益 +16,000
-                        <div class="dc-pre">11/25 03:50  A♠ 8♦ (19)  K♥ 8♣ (18)  10,000  +11,000 WIN
+                <div class="dc-v2-container" style="--v2-accent:#57F287">
+                  <div class="dc-v2-details">
+                    <div class="dc-v2-heading">🃏 Wei 的二十一點紀錄</div>
+                    <div>近 3 場 · 2 勝 1 敗 0 和 · 淨損益 <span class="dc-code">+16,000</span></div>
+                    <div class="dc-pre">11/25 03:50  A♠ 8♦ (19)  K♥ 8♣ (18)  10,000  +11,000 WIN
 11/25 03:45  Q♦ 9♠ (19)  9♣ 7♦ 6♠ (22)  5,000   +5,500 WIN
 11/25 03:40  7♥ 8♠ 9♣ (24)  K♠ 7♣ (17)  500     -500 BUST</div>
-                      </div>
-                    </div>
                   </div>
                 </div>
               </div>
@@ -2166,79 +2150,70 @@ body {
 
       <div id="s7-dg-table" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>DragonGateView · 選「✏️ 自訂」可開啟真實樣式下注 Modal</span><span class="badge-tag">Select + Modal</span></div>
+          <div class="stage-label"><span>DragonGateView · 統一 V2 Container + 現代 Label 下注 Modal（點擊按鈕可開啟預覽）</span><span class="badge-tag">V2 + Label Modal</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:52</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#FEE75C">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">♦️ 射龍門 · 第 3 手</div>
-                    <div class="dc-embed-desc">
-                      <div class="md-h2">💰 彩金池 84.5K</div>
-                      <div class="md-h1">3♠  ──  ?  ──  Q♥</div>
-                      <div class="md-h2">🎯 輪到 Wei</div>
-                    </div>
-                    <div class="dc-embed-footer">180 秒無互動會結束牌桌</div>
+              <div class="dc-v2-container" style="--v2-accent:#FEE75C">
+                <div class="dc-v2-section">
+                  <div class="dc-v2-details">
+                    <div class="dc-v2-heading">♦️ 射龍門 · 第 3 手</div>
+                    <div style="font-size:16px;font-weight:700;color:var(--dc-strong);margin:2px 0">💰 彩金池 <span class="dc-code">84.5K</span></div>
+                    <div style="font-size:20px;font-weight:700;color:var(--dc-strong);letter-spacing:0.04em;margin:4px 0">3♠  ──  ?  ──  Q♥</div>
+                    <div>🎯 <strong>輪到 Wei</strong></div>
                   </div>
-                  <div class="dc-embed-thumb">W</div>
+                  <div class="dc-v2-thumb">W</div>
                 </div>
-                <div class="dc-embed" style="--embed-color:#FEE75C">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-desc">
-                      <strong>紀錄:</strong>
-                      <div class="dc-pre">#1 Alice  4♣-J♦ → 8♠  +5K
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-details">
+                  <strong>紀錄:</strong>
+                  <div class="dc-pre">#1 Alice  4♣-J♦ → 8♠  +5K
 #2 Bob    5♥-9♠ → 5♦  -10K (撞柱)
 
 Wei    +0
 Alice  +5K
 Bob    -10K</div>
-                    </div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-rows" style="margin-top:0">
+                  <div class="dc-row">
+                    <button class="dc-btn primary" type="button" id="dg-open-bet-modal">🪙 下注 / 籌碼設定</button>
+                    <button class="dc-btn danger" type="button">🚪 離桌</button>
+                    <button class="dc-btn secondary" type="button" disabled>⬆️ 同點猜大</button>
+                    <button class="dc-btn secondary" type="button" disabled>⬇️ 同點猜小</button>
                   </div>
                 </div>
-              </div>
-              <div class="dc-rows">
-                <div class="dc-row">
-                  <select class="dc-select" id="dg-bet-select" aria-label="選擇下注金額">
-                    <option value="">🪙 選擇下注金額</option>
-                    <option value="min">🪙 底注 1K</option>
-                    <option value="max">💰 全池 84.5K</option>
-                    <option value="custom">✏️ 自訂（彈出視窗輸入精確金額）</option>
-                  </select>
-                </div>
-                <div class="dc-row">
-                  <button class="dc-btn danger" type="button">🚪 離桌</button>
-                  <button class="dc-btn secondary" type="button" disabled>⬆️ 同點猜大</button>
-                  <button class="dc-btn secondary" type="button" disabled>⬇️ 同點猜小</button>
-                </div>
+                <div class="dc-v2-footer">180 秒無互動會結束牌桌</div>
               </div>
             </div>
           </div>
+          <div class="inline-note">點選 <code>🪙 下注 / 籌碼設定</code> 開啟 <code>ModernModal</code>（<code>Label</code> type 18），內含動態篩選的快速籌碼 <code>StringSelect</code> 與可選自訂精確金額 <code>TextInput</code>（支援逗號與 <code>k</code> / <code>m</code>）。</div>
         </div>
       </div>
 
       <div id="s7-dg-final" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>build_dragon_gate_final_embed</span><span class="badge-tag">#57F287</span></div>
+          <div class="stage-label"><span>build_dragon_gate_final_container · V2 Container</span><span class="badge-tag">#57F287</span></div>
           <div class="dc-msg">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:54</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#57F287">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">♦️ 射龍門 · 2 贏 1 輸 · 淨 +12K</div>
-                    <div class="dc-embed-desc">
-                      <div class="md-h3">🏁 結束原因</div>所有玩家已離桌<br>
-                      <div class="md-h2">💰 彩金池 62.5K</div>
-                      <div class="md-h3">⏮️ 最後一手</div>Wei · 3♠ ── 7♦ ── Q♥ · 進球 +20K<br>
-                      <div class="md-h3">結算</div>
-                      <strong>Wei</strong><br>🎉 <strong>+20K</strong><span class="dc-subtext">餘額 160.4K · 已離桌</span><br>
-                      <strong>Bob</strong><br>😢 <strong>-8K</strong><span class="dc-subtext">餘額 56.5K · 已離桌</span>
-                    </div>
+              <div class="dc-v2-container" style="--v2-accent:#57F287">
+                <div class="dc-v2-section">
+                  <div class="dc-v2-details">
+                    <div class="dc-v2-heading">♦️ 射龍門 · 2 贏 1 輸 · 淨 <span class="dc-code">+12K</span></div>
+                    <div><strong>🏁 結束原因</strong>: 所有玩家已離桌</div>
+                    <div style="font-size:16px;font-weight:700;color:var(--dc-strong);margin:4px 0">💰 彩金池 <span class="dc-code">62.5K</span></div>
+                    <div><strong>⏮️ 最後一手</strong>: Wei · 3♠ ── 7♦ ── Q♥ · 進球 <span class="dc-code">+20K</span></div>
                   </div>
-                  <div class="dc-embed-thumb">W</div>
+                  <div class="dc-v2-thumb">W</div>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-details">
+                  <div class="dc-v2-heading">結算</div>
+                  <div><strong>Wei</strong> · 🎉 <strong>+20K</strong> <span class="dc-subtext" style="display:inline">餘額 160.4K · 已離桌</span></div>
+                  <div><strong>Bob</strong> · 😢 <strong>-8K</strong> <span class="dc-subtext" style="display:inline">餘額 56.5K · 已離桌</span></div>
                 </div>
               </div>
             </div>
@@ -2860,18 +2835,25 @@ Bob    -10K</div>
     loanReset.style.display = "none";
   });
 
-  // Section 07: Dragon Gate custom bet modal
-  const dgSelect = document.getElementById("dg-bet-select");
-  dgSelect.addEventListener("change", () => {
-    if (dgSelect.value === "custom") {
-      openModal(
-        "自訂下注",
-        '<label class="dc-modal-label">下注金額 <span class="req">*</span></label>' +
-          '<input type="text" class="dc-modal-input" placeholder="1,000 到 84,500" value="15,000">',
-        () => {}
-      );
-      dgSelect.value = "";
-    }
+  // Section 07: Dragon Gate Modern Label Bet Modal
+  const dgBetBtn = document.getElementById("dg-open-bet-modal");
+  dgBetBtn.addEventListener("click", () => {
+    openModal(
+      "♦️ 射龍門下注 (彩金池 84.5K)",
+      '<label class="dc-modal-label">快速籌碼預設</label>' +
+        '<span class="dc-subtext" style="margin:0 0 6px">可選預設籌碼；若下方有填金額將以輸入為準</span>' +
+        '<select class="dc-select" style="max-width:100%;margin-bottom:12px" aria-label="快速籌碼預設">' +
+          '<option value="1000">🪙 底注 (1,000)</option>' +
+          '<option value="21125">💵 1/4 彩金池 (21,125)</option>' +
+          '<option value="42250" selected>💰 半池 (42,250)</option>' +
+          '<option value="84500">🔥 全池梭哈 (84,500)</option>' +
+          '<option value="custom">✏️ 自訂精確金額</option>' +
+        '</select>' +
+        '<label class="dc-modal-label">自訂精確金額 (可選)</label>' +
+        '<span class="dc-subtext" style="margin:0 0 6px">填寫此欄會覆蓋上方預設；留空則套用上方選項</span>' +
+        '<input type="text" class="dc-modal-input" placeholder="1,000 ~ 84,500 (支援 15k / 1.5m)" value="">',
+      () => {}
+    );
   });
 })();
 </script>

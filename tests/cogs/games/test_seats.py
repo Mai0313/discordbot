@@ -30,9 +30,11 @@ from tests.helpers.games import (
     seat,
     lobby_button,
     nobody_joins,
+    container_text,
     everyone_stays,
     attached_button,
     blackjack_round,
+    payload_container,
 )
 from tests.helpers.casting import as_message, as_interaction, make_forbidden
 from tests.helpers.economy import seed_balance
@@ -246,7 +248,7 @@ async def test_a_table_frees_its_seats_after_settling_even_when_settling_raises(
 
     monkeypatch.setattr(blackjack_views, "settle_blackjack_player", refuse_settlement)
     # Raises past the per-seat handler, so only the finalize's own `finally` frees the seats.
-    monkeypatch.setattr(blackjack_views, "build_final_embeds", fail_render)
+    monkeypatch.setattr(blackjack_views, "build_final_container", fail_render)
 
     with pytest.raises(RuntimeError, match="render stubbed out"):
         await view.finalize(message=as_message(fake=FakeDiscordMessage()), interaction=None)
@@ -266,13 +268,14 @@ async def test_a_join_from_a_player_another_round_seats_is_refused() -> None:
         interaction=as_interaction(fake=press),
         wager=10,
         mode="clamp",
-        insufficient_embed_builder=cog._insufficient_balance_embed,
+        insufficient_container_builder=cog._insufficient_balance_container,
     )
 
     assert participant is None
-    assert [(sent["ephemeral"], sent["embed"].title) for sent in press.followup.sent] == [
-        (True, GamesCogs._seated_elsewhere_embed().title)
-    ]
+    assert [
+        (sent["ephemeral"], container_text(container=payload_container(payload=sent)))
+        for sent in press.followup.sent
+    ] == [(True, container_text(container=GamesCogs._seated_elsewhere_container()))]
 
 
 async def test_opening_a_table_while_seated_elsewhere_is_refused(
@@ -289,7 +292,9 @@ async def test_opening_a_table_while_seated_elsewhere_is_refused(
     await GamesCogs.blackjack.callback(cog, interaction, bet="10")
 
     assert interaction.response.sent[0]["ephemeral"] is True
-    assert interaction.response.sent[0]["embed"].title == GamesCogs._seated_elsewhere_embed().title
+    assert container_text(
+        container=payload_container(payload=interaction.response.sent[0])
+    ) == container_text(container=GamesCogs._seated_elsewhere_container())
     assert interaction.response.deferred is False
     assert interaction.followup.sent == []
 
@@ -395,7 +400,9 @@ async def test_opening_dragon_gate_while_seated_elsewhere_is_refused() -> None:
     await GamesCogs.dragon_gate.callback(cog, interaction)
 
     assert interaction.response.sent[0]["ephemeral"] is True
-    assert interaction.response.sent[0]["embed"].title == GamesCogs._seated_elsewhere_embed().title
+    assert container_text(
+        container=payload_container(payload=interaction.response.sent[0])
+    ) == container_text(container=GamesCogs._seated_elsewhere_container())
     assert interaction.response.deferred is False
 
 

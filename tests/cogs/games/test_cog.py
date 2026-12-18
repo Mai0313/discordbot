@@ -5,12 +5,12 @@ from typing import Any, cast
 
 import pytest
 import nextcord
-from nextcord import Embed
+from nextcord import MessageFlags
+from nextcord.components import Container, TextDisplay
 
 from discordbot.cogs.games.cog import GamesCogs
 from discordbot.typings.economy import MAX_SINGLE_BET
 from discordbot.cogs.games.lobby import BaseGameLobbyView
-from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, embed_spacer_url
 from discordbot.utils.message_cleanup import PendingPublicMessage, list_pending_public_messages
 from discordbot.cogs.games.dragon_gate import GAME_ID
 from discordbot.cogs.games.presentation import lobby_participant_line
@@ -18,7 +18,7 @@ from discordbot.cogs.games.blackjack_views import BlackjackLobbyView
 from discordbot.cogs.games.dragon_gate_views import DragonGateLobbyView
 from discordbot.services.economy.presentation import amount_code
 
-from tests.helpers.games import card, seat, lobby_button
+from tests.helpers.games import card, seat, lobby_button, container_text, payload_container
 from tests.helpers.casting import as_message, as_interaction
 from tests.helpers.economy import seed_balance, get_jackpot_pool
 from tests.helpers.discord_mocks import (
@@ -80,7 +80,7 @@ async def test_blackjack_history_missing_user_sends_notice() -> None:
 
 
 async def test_games_commands_open_their_lobbies() -> None:
-    """Each game command opens its lobby as a public followup carrying the width spacer.
+    """Each game command opens its lobby as a public V2 followup carrying its container.
 
     The lobby lists its owner, with the stake at Blackjack and beside the pool at 射龍門.
     """
@@ -89,33 +89,23 @@ async def test_games_commands_open_their_lobbies() -> None:
 
     blackjack_interaction = FakeInteraction(user=FakeUser(user_id=1))
     await GamesCogs.blackjack.callback(cog, blackjack_interaction, bet="10")
-    assert blackjack_interaction.followup.sent[0]["wait"] is True
-    assert isinstance(blackjack_interaction.followup.sent[0]["view"], BlackjackLobbyView)
-    assert (
-        blackjack_interaction.followup.sent[0]["files"][0].filename
-        == DEFAULT_EMBED_SPACER_FILENAME
-    )
-    assert blackjack_interaction.followup.sent[0]["embed"].image.url == embed_spacer_url()
-    assert [field.value for field in blackjack_interaction.followup.sent[0]["embed"].fields] == [
-        lobby_participant_line(index=1, display_name="Alice", bet=10)
-    ]
+    bj_sent = blackjack_interaction.followup.sent[0]
+    assert bj_sent["wait"] is True
+    assert bj_sent["flags"] == MessageFlags(is_components_v2=True)
+    assert isinstance(bj_sent["view"], BlackjackLobbyView)
+    bj_text = container_text(container=payload_container(payload=bj_sent))
+    assert lobby_participant_line(index=1, display_name="Alice", bet=10) in bj_text
 
     dragon_gate_interaction = FakeInteraction(user=FakeUser(user_id=1))
     await GamesCogs.dragon_gate.callback(cog, dragon_gate_interaction)
-    assert dragon_gate_interaction.followup.sent[-1]["wait"] is True
-    assert isinstance(dragon_gate_interaction.followup.sent[-1]["view"], DragonGateLobbyView)
-    assert (
-        dragon_gate_interaction.followup.sent[-1]["files"][0].filename
-        == DEFAULT_EMBED_SPACER_FILENAME
-    )
-    assert dragon_gate_interaction.followup.sent[-1]["embed"].image.url == embed_spacer_url()
+    dg_sent = dragon_gate_interaction.followup.sent[-1]
+    assert dg_sent["wait"] is True
+    assert dg_sent["flags"] == MessageFlags(is_components_v2=True)
+    assert isinstance(dg_sent["view"], DragonGateLobbyView)
     pool = await get_jackpot_pool(game_id=GAME_ID)
-    assert [
-        field.value for field in dragon_gate_interaction.followup.sent[-1]["embed"].fields
-    ] == [
-        lobby_participant_line(index=1, display_name="Alice"),
-        amount_code(amount=pool, compact=True),
-    ]
+    dg_text = container_text(container=payload_container(payload=dg_sent))
+    assert lobby_participant_line(index=1, display_name="Alice") in dg_text
+    assert amount_code(amount=pool, compact=True) in dg_text
 
 
 @pytest.mark.parametrize(argnames="game", argvalues=["blackjack", "dragon_gate"])
@@ -213,18 +203,18 @@ async def test_blackjack_string_bet_accepts_large_formatted_amount() -> None:
 
 
 async def test_blackjack_string_bet_rejects_invalid_text() -> None:
-    """Verifies invalid text is rejected before wager preparation."""
+    """Verifies invalid text is rejected with an ephemeral V2 notice before wager preparation."""
     cog = _cog()
 
     owner_interaction = FakeInteraction(user=FakeUser(user_id=1))
     await GamesCogs.blackjack.callback(cog, owner_interaction, bet="not a number")
 
-    assert owner_interaction.response.sent[0]["ephemeral"] is True
-    assert (
-        owner_interaction.response.sent[0]["embed"].title == GamesCogs._invalid_bet_embed().title
+    sent = owner_interaction.response.sent[0]
+    assert sent["ephemeral"] is True
+    assert sent["flags"] == MessageFlags(is_components_v2=True, ephemeral=True)
+    assert container_text(container=payload_container(payload=sent)) == container_text(
+        container=GamesCogs._invalid_bet_container()
     )
-    assert owner_interaction.response.sent[0]["files"][0].filename == DEFAULT_EMBED_SPACER_FILENAME
-    assert owner_interaction.response.sent[0]["embed"].image.url == embed_spacer_url()
     assert owner_interaction.followup.sent == []
     assert owner_interaction.response.deferred is False
 
@@ -252,36 +242,38 @@ async def test_blackjack_zero_bet_rejects_empty_balance(monkeypatch: pytest.Monk
     owner_interaction = FakeInteraction(user=FakeUser(user_id=1))
     await GamesCogs.blackjack.callback(cog, owner_interaction, bet="0")
 
-    refusal = owner_interaction.followup.sent[0]["embed"]
-    expected = cog._insufficient_balance_embed(balance=0)
-    assert owner_interaction.followup.sent[0]["wait"] is True
-    assert "view" not in owner_interaction.followup.sent[0]
-    assert (refusal.title, refusal.description) == (expected.title, expected.description)
-    assert owner_interaction.followup.sent[0]["files"][0].filename == DEFAULT_EMBED_SPACER_FILENAME
-    assert owner_interaction.followup.sent[0]["embed"].image.url == embed_spacer_url()
+    sent = owner_interaction.followup.sent[0]
+    expected = cog._insufficient_balance_container(balance=0)
+    assert sent["wait"] is True
+    assert sent["flags"] == MessageFlags(is_components_v2=True)
+    assert "view" not in sent
+    assert container_text(container=payload_container(payload=sent)) == container_text(
+        container=expected
+    )
 
 
-async def test_dragon_gate_rejects_empty_balance_with_spacer(
+async def test_dragon_gate_rejects_empty_balance_with_v2_container(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verifies the Dragon Gate insufficient-balance response keeps uniform width."""
+    """Verifies the Dragon Gate insufficient-balance response renders a V2 container."""
     record_scheduled_deletes(monkeypatch=monkeypatch)
     cog = _cog()
 
     owner_interaction = FakeInteraction(user=FakeUser(user_id=1))
     await GamesCogs.dragon_gate.callback(cog, owner_interaction)
 
-    refusal = owner_interaction.followup.sent[0]["embed"]
-    expected = cog._dragon_gate_insufficient_balance_embed(balance=0)
-    assert owner_interaction.followup.sent[0]["wait"] is True
-    assert "view" not in owner_interaction.followup.sent[0]
-    assert (refusal.title, refusal.description) == (expected.title, expected.description)
-    assert owner_interaction.followup.sent[0]["files"][0].filename == DEFAULT_EMBED_SPACER_FILENAME
-    assert owner_interaction.followup.sent[0]["embed"].image.url == embed_spacer_url()
+    sent = owner_interaction.followup.sent[0]
+    expected = cog._dragon_gate_insufficient_balance_container(balance=0)
+    assert sent["wait"] is True
+    assert sent["flags"] == MessageFlags(is_components_v2=True)
+    assert "view" not in sent
+    assert container_text(container=payload_container(payload=sent)) == container_text(
+        container=expected
+    )
 
 
-async def test_prepare_participant_insufficient_balance_applies_embed_spacer() -> None:
-    """Insufficient-balance lobby join reply carries the shared embed spacer."""
+async def test_prepare_participant_insufficient_balance_sends_v2_container() -> None:
+    """Insufficient-balance lobby join reply sends an ephemeral V2 container."""
     interaction = FakeInteraction(user=FakeUser(user_id=7))
 
     async def fake_participant_from_user(**_kwargs: object) -> SimpleNamespace:
@@ -295,16 +287,16 @@ async def test_prepare_participant_insufficient_balance_applies_embed_spacer() -
         interaction=as_interaction(fake=interaction),
         wager=100,
         mode="clamp",
-        insufficient_embed_builder=lambda balance: Embed(
-            title="餘額不足", description=str(balance)
+        insufficient_container_builder=lambda balance: Container(
+            components=[TextDisplay(content=f"餘額不足 {balance}")]
         ),
     )
 
     assert len(interaction.followup.sent) == 1
     sent = interaction.followup.sent[0]
     assert sent["ephemeral"] is True
-    assert sent["embed"].image.url == embed_spacer_url()
-    assert sent["files"][0].filename == DEFAULT_EMBED_SPACER_FILENAME
+    assert sent["flags"] == MessageFlags(is_components_v2=True, ephemeral=True)
+    assert "餘額不足 0" in container_text(container=payload_container(payload=sent))
 
 
 async def test_refresh_participants_batches_balance_lookups_into_one_query(

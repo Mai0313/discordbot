@@ -10,14 +10,19 @@ import sqlite3
 
 import pytest
 import nextcord
-from nextcord import ButtonStyle, Interaction
+from nextcord import ButtonStyle, Interaction, SelectOption
 from sqlalchemy import select
-from nextcord.ui import View, Button
+from nextcord.ui import View, Button, TextInput, StringSelect
 from nextcord.ext import commands
 from sqlalchemy.exc import OperationalError
 
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
-from discordbot.utils.logged_ui import LoggedView
+from discordbot.utils.logged_ui import (
+    LABEL_COMPONENT_TYPE,
+    LoggedView,
+    ModernModal,
+    walk_modal_component_data,
+)
 from discordbot.cogs.memory.views import MemoryPagesView
 from discordbot.cogs.economy.views import CreditLoanDecisionView
 from discordbot.utils.sqlite_config import open_reply_session
@@ -261,3 +266,155 @@ async def test_logged_view_and_modal_block_banned_users_and_allow_cooldown() -> 
         (6101, "ui_component", "ephemeral", "_CustomCheckView:probe:go"),
         (6101, "modal_submit", "ephemeral", "DragonGateBetModal"),
     ]
+
+
+class _ProbeModernModal(ModernModal):
+    """Test modal combining a Label StringSelect and a Label TextInput."""
+
+    def __init__(self, should_fail: bool = False) -> None:
+        super().__init__(title="Probe Modern Modal", timeout=60.0)
+        self.should_fail = should_fail
+        self.received: list[tuple[list[str], str | None]] = []
+        self.preset: StringSelect[Any] = StringSelect(
+            custom_id="probe:preset",
+            placeholder="Pick one",
+            options=[
+                SelectOption(label="Option A", value="a"),
+                SelectOption(label="Option B", value="b"),
+            ],
+        )
+        self.note: TextInput[Any] = TextInput(
+            label="Ignored inner label",
+            custom_id="probe:note",
+            placeholder="Optional note",
+            required=False,
+        )
+        self.add_label(
+            label="Quick Choice",
+            description="Select one preset",
+            component=self.preset,
+            required=False,
+        )
+        self.add_label(label="Custom Input", component=self.note)
+
+    async def callback(self, interaction: Interaction[commands.Bot]) -> None:
+        if self.should_fail:
+            raise RuntimeError("modern modal boom")
+        self.received.append((list(self.preset.values), self.note.value))
+        await interaction.response.defer()
+
+
+async def test_modern_modal_serializes_label_payloads_per_discord_spec() -> None:
+    """`ModernModal.to_dict()` emits Label (type 18) wrappers stripping legacy TextInput.label and StringSelect.disabled."""
+    modal = _ProbeModernModal()
+    payload = modal.to_dict()
+
+    assert payload["title"] == "Probe Modern Modal"
+    components = payload["components"]
+    assert len(components) == 2
+
+    label_select, label_input = components
+    assert label_select["type"] == LABEL_COMPONENT_TYPE
+    assert label_select["label"] == "Quick Choice"
+    assert label_select["description"] == "Select one preset"
+    assert label_select["component"]["type"] == 3
+    assert label_select["component"]["custom_id"] == "probe:preset"
+    assert label_select["component"]["required"] is False
+    assert "disabled" not in label_select["component"]
+
+    assert label_input["type"] == LABEL_COMPONENT_TYPE
+    assert label_input["label"] == "Custom Input"
+    assert "description" not in label_input
+    assert label_input["component"]["type"] == 4
+    assert label_input["component"]["custom_id"] == "probe:note"
+    assert label_input["component"]["required"] is False
+    assert "label" not in label_input["component"]
+
+
+async def test_modern_modal_falls_back_to_action_row_when_no_labels_added() -> None:
+    """A `ModernModal` populated via `add_item` keeps legacy ActionRow serialization."""
+    modal = ModernModal(title="Legacy Fallback")
+    modal.add_item(item=TextInput(label="Amount", custom_id="legacy:amount"))
+
+    components = modal.to_components()
+    assert len(components) == 1
+    assert components[0]["type"] == 1
+    assert components[0]["components"][0]["custom_id"] == "legacy:amount"
+
+
+async def test_modern_modal_dispatches_label_and_action_row_submit_payloads() -> None:
+    """Submitted values inside Discord `Label` (`component`) and `ActionRow` (`components`) populate child items."""
+    modal = _ProbeModernModal()
+    label_interaction = FakeInteraction(user=FakeUser(user_id=71))
+    label_interaction.data = cast(
+        "Any",
+        {
+            "custom_id": modal.custom_id,
+            "components": [
+                {
+                    "type": LABEL_COMPONENT_TYPE,
+                    "id": 1,
+                    "component": {
+                        "type": 3,
+                        "id": 2,
+                        "custom_id": "probe:preset",
+                        "values": ["b"],
+                    },
+                },
+                {
+                    "type": LABEL_COMPONENT_TYPE,
+                    "id": 3,
+                    "component": {
+                        "type": 4,
+                        "id": 4,
+                        "custom_id": "probe:note",
+                        "value": "15,000",
+                    },
+                },
+            ],
+        },
+    )
+
+    await modal._scheduled_task(interaction=as_interaction(fake=label_interaction))
+
+    assert modal.received == [(["b"], "15,000")]
+    assert modal.preset.values == ["b"]
+    assert modal.note.value == "15,000"
+    assert label_interaction.response.deferred is True
+
+    # Legacy ActionRow payloads are walked cleanly too.
+    walked = list(
+        walk_modal_component_data(
+            components=[
+                {"type": 1, "components": [{"type": 4, "custom_id": "a", "value": "1"}]},
+                {"type": 18, "component": {"type": 3, "custom_id": "b", "values": ["x"]}},
+            ]
+        )
+    )
+    assert [item["custom_id"] for item in walked] == ["a", "b"]
+
+
+async def test_modern_modal_inherits_ban_gate_and_error_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ModernModal` enforces bot-wide bans and routes callback errors to `on_error`."""
+    await record_user_restriction(
+        target_user_id=7201, kind="ban", source="operator", reason="全站封鎖", expires_at=None
+    )
+    banned_modal = _ProbeModernModal()
+    banned_interaction = FakeInteraction(user=FakeUser(user_id=7201, name="banned"))
+    banned_interaction.data = cast("Any", {"components": []})
+
+    await banned_modal._scheduled_task(interaction=as_interaction(fake=banned_interaction))
+    assert banned_modal.received == []
+    assert banned_interaction.response.sent[0]["ephemeral"] is True
+
+    logged = capture_logs(monkeypatch=monkeypatch, level="error")
+    failing_modal = _ProbeModernModal(should_fail=True)
+    ok_interaction = FakeInteraction(user=FakeUser(user_id=7202, name="ok"))
+    ok_interaction.data = cast("Any", {"components": []})
+
+    await failing_modal._scheduled_task(interaction=as_interaction(fake=ok_interaction))
+    assert len(logged) == 1
+    assert logged[0][1]["modal"] == "_ProbeModernModal"
+    assert logged[0][1]["user_id"] == 7202

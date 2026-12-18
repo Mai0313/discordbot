@@ -5,16 +5,21 @@
 subclass also rejects bot-banned users ephemerally before any control or modal submit runs.
 """
 
-from typing import Any, Self, ClassVar
+import time
+from typing import Any, Self, Final, ClassVar, cast
 from functools import wraps
-from collections.abc import Mapping, Callable, Coroutine
+from collections.abc import Mapping, Callable, Iterator, Sequence, Coroutine
 
 import logfire
 from nextcord import Interaction
-from nextcord.ui import Item, View, Modal
+from pydantic import Field, BaseModel, ConfigDict
+from nextcord.ui import Item, View, Modal, TextInput, StringSelect
 from nextcord.ext import commands
+from nextcord.utils import MISSING
 
 from discordbot.utils.ai_ban import reject_banned_interaction
+
+LABEL_COMPONENT_TYPE: Final[int] = 18
 
 
 def _component_audit_label(view: "LoggedView", interaction: Interaction[Any]) -> str:
@@ -169,3 +174,164 @@ def _ban_checked_modal_callback(
         return await callback(modal, interaction)
 
     return checked
+
+
+class ModalLabel(BaseModel):
+    """One Discord Modal `Label` (`type: 18`) wrapping a single `TextInput` or `StringSelect`."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    label: str = Field(
+        ..., description="Visible label heading shown above the modal control (1-45 characters)."
+    )
+    component: TextInput[Any] | StringSelect[Any] = Field(
+        ..., description="Wrapped modal control serialized under the Label's `component` key."
+    )
+    description: str | None = Field(
+        default=None,
+        description="Optional helper text rendered beneath the label heading (up to 100 characters).",
+    )
+    required: bool | None = Field(
+        default=None,
+        description="Optional `required` flag emitted on wrapped modal `StringSelect` controls.",
+    )
+
+    def to_component_dict(self) -> dict[str, Any]:
+        """Serializes this label entry to a Discord Modal `Label` (`type: 18`) payload."""
+        inner = dict(self.component.to_component_dict())
+        if isinstance(self.component, TextInput):
+            # Inside a Label (type 18), Discord deprecates and rejects `TextInput.label`.
+            inner.pop("label", None)
+        elif isinstance(self.component, StringSelect):
+            # Discord rejects `disabled` on modal StringSelects and accepts `required` instead.
+            inner.pop("disabled", None)
+            if self.required is not None:
+                inner["required"] = self.required
+        payload: dict[str, Any] = {
+            "type": LABEL_COMPONENT_TYPE,
+            "label": self.label,
+            "component": inner,
+        }
+        if self.description is not None:
+            payload["description"] = self.description
+        return payload
+
+
+def walk_modal_component_data(
+    components: Sequence[Mapping[str, Any]],
+) -> Iterator[Mapping[str, Any]]:
+    """Yields submitted modal controls from both `Label` (`component`) and `ActionRow` (`components`).
+
+    Args:
+        components (Sequence[Mapping[str, Any]]): Raw `interaction.data["components"]` sequence.
+    """
+    for item in components:
+        nested_single = item.get("component")
+        if isinstance(nested_single, Mapping):
+            yield from walk_modal_component_data(components=(nested_single,))
+            continue
+        nested_many = item.get("components")
+        if isinstance(nested_many, Sequence) and not isinstance(nested_many, (str, bytes)):
+            yield from walk_modal_component_data(components=nested_many)
+            continue
+        yield item
+
+
+class ModernModal(LoggedModal):
+    """A `LoggedModal` supporting Discord `Label` (`type: 18`) layouts with `StringSelect` and `TextInput`.
+
+    `nextcord 3.2.0`'s `Modal.to_components()` only emits `ActionRow` (`type: 1`) wrappers and its
+    `_walk_component_interaction_data` only traverses `"components"` (plural), raising `KeyError` on
+    `Label`'s `"component"` (singular). Subclasses add controls with `add_label()` and read
+    `TextInput.value` / `StringSelect.values` normally inside `callback()`.
+    """
+
+    def __init__(
+        self,
+        title: str,
+        timeout: float | None = None,
+        custom_id: str | None = None,
+        auto_defer: bool = True,
+    ) -> None:
+        """Initializes the modal with an empty list of `Label` entries.
+
+        Args:
+            title (str): Modal dialog title (1-45 characters).
+            timeout (float | None): Optional timeout in seconds before ignoring submissions.
+            custom_id (str | None): Optional stable custom_id for the modal.
+            auto_defer (bool): Whether to defer automatically if `callback` does not respond.
+        """
+        super().__init__(
+            title=title,
+            timeout=timeout,
+            custom_id=MISSING if custom_id is None else custom_id,
+            auto_defer=auto_defer,
+        )
+        self._labels: list[ModalLabel] = []
+
+    def add_label(
+        self,
+        label: str,
+        component: TextInput[Any] | StringSelect[Any],
+        description: str | None = None,
+        required: bool | None = None,
+    ) -> Self:
+        """Registers `component` wrapped in a Discord `Label` (`type: 18`) and returns `self`.
+
+        Args:
+            label (str): Label heading shown above the control (1-45 characters).
+            component (TextInput[Any] | StringSelect[Any]): Modal control to wrap.
+            description (str | None): Optional helper text below `label`.
+            required (bool | None): Optional `required` flag for wrapped `StringSelect` controls.
+        """
+        self.add_item(item=component)
+        self._labels.append(
+            ModalLabel(
+                label=label, component=component, description=description, required=required
+            )
+        )
+        return self
+
+    def to_components(self) -> list[Any]:
+        """Serializes registered `Label` entries, or falls back to legacy `ActionRow` layout."""
+        if self._labels:
+            return [entry.to_component_dict() for entry in self._labels]
+        return super().to_components()
+
+    def _refresh_submitted_children(self, interaction: Interaction[Any]) -> None:
+        """Populates `TextInput.value` and `StringSelect.values` from `interaction.data`."""
+        data = interaction.data
+        if not isinstance(data, Mapping):
+            return
+        raw_components = data.get("components")
+        if not isinstance(raw_components, Sequence) or isinstance(raw_components, (str, bytes)):
+            return
+        by_custom_id: dict[str, Mapping[str, Any]] = {}
+        for component_data in walk_modal_component_data(components=raw_components):
+            custom_id = component_data.get("custom_id")
+            if isinstance(custom_id, str):
+                by_custom_id[custom_id] = component_data
+        state = cast("Any", getattr(interaction, "_state", None))
+        guild = getattr(interaction, "guild", None)
+        for child in self.children:
+            child_custom_id = getattr(child, "custom_id", None)
+            if isinstance(child_custom_id, str) and child_custom_id in by_custom_id:
+                child.refresh_state(cast("Any", by_custom_id[child_custom_id]), state, guild)
+
+    async def _scheduled_task(self, interaction: Interaction[Any]) -> None:
+        """Refreshes Label/ActionRow children, runs `callback`, auto-defers, and logs errors."""
+        self._refresh_submitted_children(interaction=interaction)
+        try:
+            if self.timeout:
+                # Mirror `Modal._scheduled_task`'s timeout renewal on its private expiry slot.
+                setattr(self, "_Modal__timeout_expiry", time.monotonic() + self.timeout)  # noqa: B010 -- base Modal keeps timeout expiry in a name-mangled attribute
+            await cast("Any", self.callback)(interaction)
+            if (
+                not interaction.response.is_done()
+                and not interaction.is_expired()
+                and self.auto_defer
+            ):
+                await interaction.response.defer()
+        # Broad on purpose: mirrors `Modal._scheduled_task`, routing every failure into `on_error`.
+        except Exception as error:
+            await self.on_error(error=error, interaction=interaction)

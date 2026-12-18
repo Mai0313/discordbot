@@ -7,7 +7,6 @@ import sqlite3
 import contextlib
 
 import pytest
-from nextcord import Embed
 from sqlalchemy.exc import OperationalError
 
 from discordbot.typings.economy import JackpotSnapshot, JackpotSettlementResult
@@ -20,6 +19,7 @@ from discordbot.cogs.games.dragon_gate import (
     DragonGateBetRangeError,
 )
 from discordbot.services.economy.holds import spending, held_amount
+from discordbot.cogs.games.interactions import StaticContainerView
 from discordbot.services.economy.database import (
     transfer,
     top_losers,
@@ -30,7 +30,13 @@ from discordbot.services.economy.database import (
 from discordbot.cogs.games.dragon_gate_views import DragonGateView
 from discordbot.services.economy.presentation import amount_code, currency_text
 
-from tests.helpers.games import component_ids, attached_button, attached_select
+from tests.helpers.games import (
+    component_ids,
+    container_text,
+    attached_button,
+    container_texts,
+    payload_container,
+)
 from tests.helpers.casting import as_message, as_interaction, make_forbidden
 from tests.helpers.economy import seed_balance, get_jackpot_pool
 from tests.helpers.dragon_gate import (
@@ -46,6 +52,20 @@ from tests.helpers.economy_invariants import assert_wallet_consistent, assert_da
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+
+async def _place_preset_bet(
+    view: DragonGateView, choice: str, interaction: FakeInteraction
+) -> None:
+    """Places a min or max preset bet through `DragonGateView.submit_custom_bet`."""
+    amount = (
+        view.round_state.current_min_bet(jackpot=view._jackpot_snapshot)
+        if choice == "min"
+        else view._active_max_bet()
+    )
+    await view.submit_custom_bet(
+        interaction=as_interaction(fake=interaction), raw_amount=None, preset_value=str(amount)
+    )
 
 
 async def test_dragon_gate_view_pair_choice_bet_settles_immediately(
@@ -80,13 +100,12 @@ async def test_dragon_gate_view_pair_choice_bet_settles_immediately(
     assert round_state.active_turn is not None
     assert round_state.active_turn.direction == "higher"
     assert component_ids(view=view) == {"dg:bet", "dg:leave"}
-    assert attached_select(view=view, custom_id="dg:bet").disabled is False
+    assert attached_button(view=view, custom_id="dg:bet").disabled is False
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
 
     # 7-pair, higher, third = 8 → pair_win at +bet (MIN_BET = 20)
@@ -117,11 +136,10 @@ async def test_dragon_gate_view_max_bet_is_bounded_by_player_balance(
     # The pool is bounded down to the player's 100 balance.
     assert view._active_max_bet() == 100
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="max",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
 
     # Gate win pays only the balance-bounded 100, closing the free-option.
@@ -155,7 +173,7 @@ async def test_dragon_gate_view_sub_min_balance_cannot_bet_above_wallet(
     assert component_ids(view=view) == {"dg:leave"}
 
     interaction = FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-    await view._handle_bet_choice(choice="min", interaction=as_interaction(fake=interaction))
+    await _place_preset_bet(view=view, choice="min", interaction=interaction)
     assert settlements == []
     notice = view._rule_error_notice(error=DragonGateBetRangeError("short"))
     assert interaction.followup.sent == [{"content": notice, "ephemeral": True}]
@@ -186,11 +204,10 @@ async def test_dragon_gate_view_pool_emptied_replenishes_and_finalises_without_c
     view.message = as_message(fake=message)
     view.sync_controls()
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="max",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
 
     # gate_win for the full pot → pool replenished, table finalised, no refund follow-up
@@ -203,10 +220,8 @@ async def test_dragon_gate_view_pool_emptied_replenishes_and_finalises_without_c
     # The pool state above is the invariant, and the closing render has to say WHY the table
     # ended: the reason rides the final embed's description, and an emptied pool that was
     # topped back up reads differently from one that simply emptied.
-    embeds = message.edits[-1]["embeds"]
-    assert isinstance(embeds, list)
-    assert isinstance(embeds[0], Embed)
-    assert "系統已自動補池" in str(embeds[0].description)
+    final_text = container_text(container=payload_container(payload=message.edits[-1]))
+    assert "系統已自動補池" in final_text
 
 
 async def test_dragon_gate_view_uses_capped_jackpot_settlement_delta(
@@ -242,23 +257,18 @@ async def test_dragon_gate_view_uses_capped_jackpot_settlement_delta(
     view.message = as_message(fake=message)
     view.sync_controls()
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="max",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
 
     assert round_state.player_delta(user_id=1) == 7_000
     await assert_wallet_consistent(user_id=1, expected_balance=507_000)
     assert view._settled is True
-    embeds = message.edits[-1]["embeds"]
-    assert isinstance(embeds, list)
-    history = embeds[1]
-    assert isinstance(history, Embed)
-    assert isinstance(history.description, str)
-    assert compact_amount(amount=7_000, signed=True) in history.description
-    assert compact_amount(amount=10_000, signed=True) not in history.description
+    history_text = container_texts(container=payload_container(payload=message.edits[-1]))[-1]
+    assert compact_amount(amount=7_000, signed=True) in history_text
+    assert compact_amount(amount=10_000, signed=True) not in history_text
     assert view._jackpot_generation == (await get_jackpot_snapshot(game_id=GAME_ID)).generation
 
 
@@ -282,11 +292,10 @@ async def test_dragon_gate_view_single_player_zero_balance_finalizes(
     view.message = as_message(fake=message)
     view.sync_controls()
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
 
     # MIN_BET 20 pillar hit (-40) clamps to the 30 balance, busting the player.
@@ -298,13 +307,9 @@ async def test_dragon_gate_view_single_player_zero_balance_finalizes(
     assert view._settled is True
     # The end-state above is the invariant; what the render has to carry is the clamped delta,
     # which the history embed below holds.
-    embeds = message.edits[-1]["embeds"]
-    assert isinstance(embeds, list)
-    history_embed = embeds[-1]
-    assert isinstance(history_embed, Embed)
-    assert isinstance(history_embed.description, str)
-    assert compact_amount(amount=-30, signed=True) in history_embed.description
-    assert compact_amount(amount=-40, signed=True) not in history_embed.description
+    history_text = container_texts(container=payload_container(payload=message.edits[-1]))[-1]
+    assert compact_amount(amount=-30, signed=True) in history_text
+    assert compact_amount(amount=-40, signed=True) not in history_text
 
 
 async def test_dragon_gate_view_zero_balance_withdraws_only_that_player(
@@ -329,11 +334,10 @@ async def test_dragon_gate_view_zero_balance_withdraws_only_that_player(
     view.message = as_message(fake=message)
     view.sync_controls()
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
 
     # MIN_BET 20 pillar hit (-40) clamps to the 30 balance, busting only Alice.
@@ -371,11 +375,10 @@ async def test_dragon_gate_view_leave_refunds_running_winnings(
     view.message = as_message(fake=message)
     view.sync_controls()
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
     assert round_state.player_delta(user_id=1) == 20
 
@@ -453,11 +456,10 @@ async def test_dragon_gate_view_leave_without_winnings_does_not_refund(
     view.message = as_message(fake=message)
     view.sync_controls()
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
     assert round_state.player_delta(user_id=1) == -20
 
@@ -522,7 +524,7 @@ async def test_a_bet_whose_settlement_raises_counts_nowhere_at_the_table(
     refused = FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
     # Called directly, the press skips the view's on_error, so the raise reaches the test.
     with pytest.raises(OperationalError):
-        await view._handle_bet_choice(choice="min", interaction=as_interaction(fake=refused))
+        await _place_preset_bet(view=view, choice="min", interaction=refused)
 
     assert [sent["ephemeral"] for sent in refused.followup.sent] == [True]
     assert round_state.player_delta(user_id=1) == 0
@@ -531,10 +533,11 @@ async def test_a_bet_whose_settlement_raises_counts_nowhere_at_the_table(
     assert view._history == []
 
     for _ in range(paid_bets):
-        await view._handle_bet_choice(
+        await _place_preset_bet(
+            view=view,
             choice="min",
-            interaction=as_interaction(
-                fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
+            interaction=FakeInteraction(
+                user=FakeUser(user_id=1), message=message, custom_id="dg:bet"
             ),
         )
     await attached_button(view=view, custom_id="dg:leave").callback(
@@ -588,11 +591,10 @@ async def test_a_leave_whose_refund_raises_keeps_the_player_seated_until_one_lan
     )
     view.message = as_message(fake=message)
     view.sync_controls()
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
     assert round_state.player_delta(user_id=1) == 20
     leave_button = attached_button(view=view, custom_id="dg:leave")
@@ -661,12 +663,11 @@ async def test_a_timeout_whose_refund_raises_for_one_seat_still_settles_the_tabl
     view.message = as_message(fake=message)
     view.sync_controls()
     for user_id in (1, 2):
-        await view._handle_bet_choice(
+        await _place_preset_bet(
+            view=view,
             choice="min",
-            interaction=as_interaction(
-                fake=FakeInteraction(
-                    user=FakeUser(user_id=user_id), message=message, custom_id="dg:bet"
-                )
+            interaction=FakeInteraction(
+                user=FakeUser(user_id=user_id), message=message, custom_id="dg:bet"
             ),
         )
     assert [round_state.player_delta(user_id=user_id) for user_id in (1, 2)] == [20, 20]
@@ -674,14 +675,14 @@ async def test_a_timeout_whose_refund_raises_for_one_seat_still_settles_the_tabl
     await view.on_timeout()
 
     assert view._settled
-    assert message.edits[-1]["view"] is None, "the final table landed"
+    assert isinstance(message.edits[-1]["view"], StaticContainerView), "the final table landed"
     assert scheduled.messages == [message]
     assert view._refunded_to_pool == {2: 20}
     assert await get_jackpot_pool(game_id=GAME_ID) == pool_before - 20
     assert [fields["user_id"] for _, fields in errors] == [1]
     # Only Bob's seat shows a refund; Alice's never landed, so she keeps her winnings.
-    final = message.edits[-1]["embeds"][0]
-    assert str(final.description).count(amount_code(amount=20, compact=True)) == 1
+    settlement_text = container_texts(container=payload_container(payload=message.edits[-1]))[1]
+    assert settlement_text.count(amount_code(amount=20, compact=True)) == 1
 
 
 async def test_dragon_gate_holds_net_winnings_until_lost_or_refunded_and_blocks_transfer(
@@ -735,11 +736,10 @@ async def test_dragon_gate_holds_net_winnings_until_lost_or_refunded_and_blocks_
     view.sync_controls()
     assert held_amount(user_id=1) == 0
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="max",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
     assert round_state.player_delta(user_id=1) == 100
     assert held_amount(user_id=1) == 100
@@ -751,17 +751,15 @@ async def test_dragon_gate_holds_net_winnings_until_lost_or_refunded_and_blocks_
         is None
     )
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=2), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=2), message=message, custom_id="dg:bet"),
     )
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
     assert round_state.player_delta(user_id=1) == 80
     assert held_amount(user_id=1) == 80
@@ -822,11 +820,10 @@ async def test_dragon_gate_bet_reads_balance_and_settles_inside_spending_lock(
     view.message = as_message(fake=message)
     view.sync_controls()
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
 
     assert len(in_spending) == 2
@@ -861,11 +858,10 @@ async def test_dragon_gate_does_not_falsely_clear_pool_when_pool_grew_past_snaps
     view.message = as_message(fake=message)
     view.sync_controls()
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="max",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
 
     assert view._settled is False
@@ -905,7 +901,7 @@ async def test_dragon_gate_stale_generation_win_notifies_and_resyncs_without_rec
     view.sync_controls()
 
     press = FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-    await view._handle_bet_choice(choice="min", interaction=as_interaction(fake=press))
+    await _place_preset_bet(view=view, choice="min", interaction=press)
 
     assert view._settled is False
     assert view._history == []
@@ -943,7 +939,7 @@ async def test_dragon_gate_auto_withdraws_player_left_with_positive_balance_belo
     assert held_amount(user_id=1) == 0
 
     press = FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-    await view._handle_bet_choice(choice="min", interaction=as_interaction(fake=press))
+    await _place_preset_bet(view=view, choice="min", interaction=press)
 
     assert await get_balance(user_id=1) == 5
     assert 1 in round_state.withdrawn_user_ids
@@ -980,11 +976,10 @@ async def test_dragon_gate_early_leave_clawback_does_not_inflate_daily_loss(
     view.sync_controls()
     assert held_amount(user_id=1) == 0
 
-    await view._handle_bet_choice(
+    await _place_preset_bet(
+        view=view,
         choice="min",
-        interaction=as_interaction(
-            fake=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet")
-        ),
+        interaction=FakeInteraction(user=FakeUser(user_id=1), message=message, custom_id="dg:bet"),
     )
     await assert_daily_casino_stats(user_id=1, loss=0, win=MIN_BET, net=MIN_BET)
 

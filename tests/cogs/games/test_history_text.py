@@ -1,4 +1,4 @@
-"""Tests for the Blackjack history text renderer."""
+"""Tests for the Blackjack history Components V2 renderer."""
 
 from datetime import datetime
 
@@ -10,9 +10,13 @@ from discordbot.typings.games import (
 )
 from discordbot.utils.timezone import TAIWAN_TIMEZONE
 from discordbot.utils.number_text import grouped_amount
-from discordbot.cogs.games.history_text import _summarize, build_blackjack_history_embed
+from discordbot.cogs.games.history_text import _summarize, build_blackjack_history_container
+from discordbot.cogs.games.interactions import (
+    DISCORD_V2_TEXT_TOTAL_LIMIT,
+    container_text_utf16_length,
+)
 
-from tests.helpers.games import card
+from tests.helpers.games import card, container_text
 
 _DEALER_CARDS = [card(rank="9", suit="♦"), card(rank="7", suit="♣")]
 _DEALER_TOTAL = 16
@@ -91,14 +95,15 @@ def test_summary_counts_by_delta_sign() -> None:
     assert summary.rounds == 3
 
 
-def test_history_embed_renders_code_block_table() -> None:
-    """The history embed packs rounds into a fenced monospace table."""
+def test_history_container_renders_code_block_table() -> None:
+    """The history container packs rounds into a fenced monospace table."""
     records = tuple(
         _record_view(delta=delta, outcome=outcome)
         for delta, outcome in ((1_500, "blackjack"), (-2_000, "player_bust"), (0, "push"))
     )
-    embed = build_blackjack_history_embed(player_name="長名字測試玩家", records=records)
-    summary, table, _ = (embed.description or "").split("```")
+    container = build_blackjack_history_container(player_name="長名字測試玩家", records=records)
+    text = container_text(container=container)
+    summary, table, _ = text.split("```")
     rows = table.strip("\n").splitlines()
     assert grouped_amount(amount=-500, signed=True) in summary, "the net over every round"
     assert len(rows) == 3
@@ -108,29 +113,30 @@ def test_history_embed_renders_code_block_table() -> None:
     assert len({row.split()[-1] for row in rows}) == 3, "each outcome tagged differently"
 
 
-def test_history_embed_empty() -> None:
-    """An empty history yields a plain notice embed with no code block."""
-    embed = build_blackjack_history_embed(player_name="someone", records=())
-    assert embed.description
-    assert "```" not in embed.description
+def test_history_container_empty() -> None:
+    """An empty history yields a plain notice container with no code block."""
+    container = build_blackjack_history_container(player_name="someone", records=())
+    text = container_text(container=container)
+    assert text
+    assert "```" not in text
 
 
-def test_history_embed_shows_an_ordinary_full_history_whole() -> None:
+def test_history_container_shows_an_ordinary_full_history_whole() -> None:
     """Fifty ordinary rounds, the most the command fetches, all fit, so none is dropped."""
     records = tuple(_record_view(delta=1_000, outcome="win") for _ in range(50))
-    embed = build_blackjack_history_embed(player_name="alice", records=records)
-    _, table, after = (embed.description or "").split("```")
+    container = build_blackjack_history_container(player_name="alice", records=records)
+    _, table, after = container_text(container=container).split("```")
     assert len(table.strip("\n").splitlines()) == 50
     assert not after.strip(), "no omission note"
 
 
-def test_history_embed_truncates_oversized_history() -> None:
-    """A worst-case history trims older rounds and notes the omission within the limit."""
+def test_history_container_truncates_oversized_history() -> None:
+    """A worst-case history trims older rounds and notes the omission within the V2 limit."""
     records = tuple(_wide_record_view() for _ in range(50))
-    embed = build_blackjack_history_embed(player_name="alice", records=records)
-    description = embed.description or ""
-    _, table, after = description.split("```")
+    container = build_blackjack_history_container(player_name="alice", records=records)
+    text = container_text(container=container)
+    _, table, after = text.split("```")
     shown = len(table.strip("\n").splitlines())
-    assert len(description) <= 4096
+    assert container_text_utf16_length(container=container) <= DISCORD_V2_TEXT_TOTAL_LIMIT
     assert shown < 50
     assert str(50 - shown) in after, "the note counts the rounds it left out"
