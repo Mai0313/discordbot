@@ -148,7 +148,7 @@ class InlineRenderer(AttachmentRenderer):
     def _inline_file_part(
         self, filename: str, data: bytes, mime_type: str, cache_key: int | str
     ) -> RenderedAttachment | None:
-        """Returns a base64 PDF or UTF-8 text part, recording non-UTF-8 keys in `_unreadable`."""
+        """Returns a base64 PDF or UTF-8 text part, recording oversized/non-UTF-8 keys in `_unreadable`."""
         if len(data) > MAX_INLINE_ATTACHMENT_BYTES:
             logfire.warn(
                 "dropping file attachment exceeding inline size limit",
@@ -156,7 +156,9 @@ class InlineRenderer(AttachmentRenderer):
                 mime_type=mime_type,
                 bytes=len(data),
                 max_bytes=MAX_INLINE_ATTACHMENT_BYTES,
+                cache_key=loggable_cache_key(cache_key=cache_key),
             )
+            self._unreadable.set(key=cache_key, value=None)
             return None
         if mime_type == "application/pdf":
             pdf_part = ResponseInputFileParam(

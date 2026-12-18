@@ -1645,7 +1645,8 @@ async def test_components_v2_human_keeps_spacer_and_inline_drops_oversize_url_fi
     accepted = builder.accepted_sources(message=as_message(fake=human_msg))
     assert [s.cache_key for s in accepted] == [901, 903]
 
-    # When the URL-backed FileDisplay exceeds MAX_INLINE_ATTACHMENT_BYTES, InlineRenderer drops it.
+    # When the URL-backed FileDisplay exceeds MAX_INLINE_ATTACHMENT_BYTES, InlineRenderer drops it
+    # and records it as unreadable so later turns do not re-download it.
     monkeypatch.setattr(
         "discordbot.cogs.gen_reply.attachment.loaders.requests.get",
         lambda url, timeout: SimpleNamespace(
@@ -1654,5 +1655,10 @@ async def test_components_v2_human_keeps_spacer_and_inline_drops_oversize_url_fi
             raise_for_status=lambda: None,
         ),
     )
+    assert builder.attachment_handler.carries(source=accepted[1]) is True
     rendered = await builder.attachment_handler.render_file(source=accepted[1])
     assert rendered is None
+    assert builder.attachment_handler.carries(source=accepted[1]) is False
+    assert [s.cache_key for s in builder.accepted_sources(message=as_message(fake=human_msg))] == [
+        901
+    ]
