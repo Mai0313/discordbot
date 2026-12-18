@@ -32,6 +32,7 @@ from discordbot.utils.ai_ban import (
     allow_public_ban_notice,
 )
 from discordbot.typings.colors import DISCORD_RED
+from discordbot.utils.ai_quota import check_ai_quota_denial, allow_public_quota_notice
 from discordbot.utils.mentions import is_addressed_to_bot
 from discordbot.utils.timezone import database_now
 from discordbot.utils.reactions import ReactionStatusChain
@@ -614,14 +615,23 @@ class ReplyGeneratorCogs(commands.Cog):
             return
 
         denial = await check_ai_access_denial(user_id=message.author.id, config=self.config)
+        if denial is None:
+            denial = await check_ai_quota_denial(user_id=message.author.id)
         if denial is not None:
-            should_post = allow_public_ban_notice(
-                channel_id=message.channel.id, user_id=message.author.id
+            should_post = (
+                allow_public_quota_notice(channel_id=message.channel.id, user_id=message.author.id)
+                if denial.kind == "quota"
+                else allow_public_ban_notice(
+                    channel_id=message.channel.id, user_id=message.author.id
+                )
             )
+            log_event = {
+                "ban": "gen_reply blocked banned user",
+                "cooldown": "gen_reply blocked cooled-down user",
+                "quota": "gen_reply blocked quota-exceeded user",
+            }[denial.kind]
             logfire.info(
-                "gen_reply blocked banned user"
-                if denial.kind == "ban"
-                else "gen_reply blocked cooled-down user",
+                log_event,
                 restriction=denial.kind,
                 remaining_seconds=denial.remaining_seconds,
                 user_id=message.author.id,
@@ -641,7 +651,11 @@ class ReplyGeneratorCogs(commands.Cog):
                     )
                     notice_sent = "public"
                 except HTTPException as exc:
-                    notice_label = "ban notice" if denial.kind == "ban" else "cooldown notice"
+                    notice_label = {
+                        "ban": "ban notice",
+                        "cooldown": "cooldown notice",
+                        "quota": "quota notice",
+                    }[denial.kind]
                     if not isinstance(exc, NotFound) and is_reply_target_gone(error=exc):
                         logfire.info(
                             f"gen_reply {notice_label}'s message is gone",

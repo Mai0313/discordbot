@@ -108,6 +108,7 @@ Blue steps run on the OpenAI-compatible proxy; orange ones call the provider dir
 | `/memory server show`                       | Privately shows what the bot remembers about this server's community; only inside a server the bot is in.                                                                      |
 | `/memory server catchup`                    | Reads this channel's chat since the last catchup into the server's community memory, then posts the result publicly; once per server every 10 minutes.                         |
 | `/settings`                                 | Privately opens the per-server toggle panel for automatic link expansion (Twitter, Threads, Facebook, Instagram, Douyin); server administrators only.                          |
+| `/usage`                                    | Publicly shows your current AI usage quota progress, token usage in the current window, and reset time.                                                                        |
 | `/ping`                                     | Checks bot latency.                                                                                                                                                            |
 
 ## Quick Start

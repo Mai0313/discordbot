@@ -14,6 +14,8 @@ Replies include 👍 and 👎 feedback buttons (👎 takes an optional private r
 
 Banned accounts are blocked from all bot features (commands, buttons, link expansion, economy rewards, reactions, and AI); only the operator can lift a ban. Spam, disruption, or button abuse can trigger an AI-only cooldown (timed or permanent) with a cooldown notice while non-AI features remain available; repeat AI cooldown offenses escalate and persistent repeat offenders are banned from the bot automatically.
 
+AI features may also enforce a per-user AI usage quota over a timed window (non-AI features such as games, economy, link expansion, `/usage`, and viewing or clearing memory stay available). Near-limit replies show a subtle progress warning footer, and reaching the limit pauses AI replies until the window resets; use `/usage` to check current progress and reset time, or contact the operator (via my Discord profile description) if you need a higher quota.
+
 Slow replies or temporary high-demand errors come from upstream AI model congestion during global peak hours (typically Taiwan afternoon through late night, especially 20:00 to 01:00 Asia/Taipei, as Europe and North America start their workday), not an invalid API key, billing or quota issue, or operator hardware problem; Taiwan morning through midday is usually fastest.
 
 ### Links I open on my own
@@ -75,6 +77,7 @@ The central bank shares one global pool (grown by interest) sized per server by 
 
 - `/settings`: server administrators only: toggle link auto-expansion per platform (member servers only)
 - `/download_video`: download a video or Douyin photo post (up to Nitro or server upload limit)
+- `/usage`: check your current AI usage quota progress and reset time (public)
 - `/ping`: response latency
 
 ## Contacting the developer

@@ -25,6 +25,10 @@ from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import reject_restricted_slash_interaction
 from discordbot.typings.colors import DISCORD_RED, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.typings.models import RuntimeModelCatalog
+from discordbot.utils.ai_quota import (
+    ensure_anchored_window_started,
+    reject_quota_exceeded_slash_interaction,
+)
 from discordbot.utils.timezone import database_now
 from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
 from discordbot.typings.timeouts import INTERACTION_DELIVERY_MARGIN_SECONDS
@@ -366,6 +370,10 @@ class MemoryCogs(commands.Cog):
             config=self.config,
             log_event="memory server catchup blocked restricted user",
             surface="memory_catchup",
+        ) or await reject_quota_exceeded_slash_interaction(
+            interaction=interaction,
+            log_event="memory server catchup blocked quota-exceeded user",
+            surface="memory_catchup",
         ):
             return
         guild = interaction.guild
@@ -446,6 +454,8 @@ class MemoryCogs(commands.Cog):
             color=MEMORY_EMBED_COLOR,
         )
         await interaction.response.send_message(embed=start)
+        if interaction.user is not None:
+            await ensure_anchored_window_started(user_id=interaction.user.id)
         if interaction.guild_id is not None:
             guild_id = interaction.guild_id
             task = asyncio.create_task(
@@ -552,6 +562,12 @@ class MemoryCogs(commands.Cog):
             surface="memory_regenerate",
         ):
             return
+        if await reject_quota_exceeded_slash_interaction(
+            interaction=interaction,
+            log_event="memory regenerate blocked quota-exceeded user",
+            surface="memory_regenerate",
+        ):
+            return
         if interaction.user is None:
             return
         scope = user_scope(user_id=interaction.user.id)
@@ -598,6 +614,7 @@ class MemoryCogs(commands.Cog):
             ),
         )
         if scheduled:
+            await ensure_anchored_window_started(user_id=interaction.user.id)
             description = "已排程重建記憶，整理完成後可以用 `/memory show` 查看。"
             color = DISCORD_GREEN
         else:

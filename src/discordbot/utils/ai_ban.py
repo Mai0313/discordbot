@@ -52,7 +52,7 @@ _NOTICE_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"\{reason\}|\{remai
 RestrictionKind = Literal["ban", "cooldown"]
 RestrictionSource = Literal["operator", "ai", "button_spam"]
 RestrictionStatus = Literal["active", "expired", "revoked"]
-AccessRestriction = RestrictionKind
+AccessRestriction = Literal["ban", "cooldown", "quota"]
 AccessDenialSurface = Literal[
     "gateway",
     "deep_research",
@@ -60,6 +60,7 @@ AccessDenialSurface = Literal[
     "memory_catchup",
     "feedback_button",
     "regen_button",
+    "scheduled",
     "slash_command",
     "ui_component",
     "modal_submit",
@@ -189,17 +190,18 @@ class ActiveRestriction(BaseModel):
 
 
 class AIAccessDenial(BaseModel):
-    """Result of checking whether a user is blocked by an active ban or cooldown."""
+    """Result of checking whether a user is blocked by an active ban, cooldown, or quota."""
 
     kind: AccessRestriction = Field(
-        ..., description="Whether the refusal came from a bot-wide ban or an AI cooldown."
+        ...,
+        description="Whether the refusal came from a bot-wide ban, an AI cooldown, or an AI spend quota.",
     )
     notice: str = Field(..., description="Rendered user-facing refusal notice.")
     remaining_seconds: int | None = Field(
         default=None,
         description=(
-            "Whole seconds remaining for a temporary ban or cooldown, or None for a permanent "
-            "restriction."
+            "Whole seconds remaining for a temporary ban, cooldown, or quota window, or None for "
+            "a permanent restriction."
         ),
     )
 

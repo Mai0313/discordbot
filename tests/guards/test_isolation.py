@@ -16,6 +16,7 @@ import requests
 
 from discordbot.utils import (
     ai_ban,
+    ai_quota,
     expansion_cog,
     model_pricing,
     sqlite_config,
@@ -72,6 +73,7 @@ def _assert_bot_config_isolated(tmp_path: Path) -> None:
     """Checks `bot_config_isolated` redirects `LOCAL_CONFIG_PATH` into `tmp_path` and clears cache."""
     assert tmp_path / "config.toml" == bot_config.LOCAL_CONFIG_PATH
     assert bot_config._cached_bot_config is None
+    assert bot_config._cached_bot_config_signature is None
     assert "DISCORDBOT_LOCAL_CONFIG_DISABLED" not in os.environ
 
 
@@ -79,6 +81,12 @@ def _assert_ban_notice_cooldown_reset(tmp_path: Path) -> None:
     """Checks `ban_notice_cooldown_reset` starts each test with an empty cooldown cache."""
     del tmp_path
     assert len(ai_ban._public_notice_cooldown._last_public_notice) == 0
+
+
+def _assert_quota_notice_cooldown_reset(tmp_path: Path) -> None:
+    """Checks `quota_notice_cooldown_reset` starts each test with an empty cooldown cache."""
+    del tmp_path
+    assert len(ai_quota._public_quota_notice_cooldown._last_public_notice) == 0
 
 
 def _assert_button_spam_tracker_reset(tmp_path: Path) -> None:
@@ -164,6 +172,7 @@ _AUTOUSE_CHECKS: dict[str, Callable[[Path], None]] = {
     "settings_isolated_db": _assert_settings_isolated,
     "bot_config_isolated": _assert_bot_config_isolated,
     "ban_notice_cooldown_reset": _assert_ban_notice_cooldown_reset,
+    "quota_notice_cooldown_reset": _assert_quota_notice_cooldown_reset,
     "button_spam_tracker_reset": _assert_button_spam_tracker_reset,
     "attachment_archive_isolated_dir": _assert_attachment_archive_isolated,
     "model_price_mirror_isolated": _assert_model_price_mirror_isolated,

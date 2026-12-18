@@ -939,6 +939,7 @@ body {
       <li><a href="#s6"><span>經濟與借貸系統</span><span class="nav-num">06</span></a></li>
       <li><a href="#s7"><span>賭場遊戲牌桌</span><span class="nav-num">07</span></a></li>
       <li><a href="#s8"><span>工具與其他指令</span><span class="nav-num">08</span></a></li>
+      <li><a href="#s9"><span>AI 額度查詢 /usage</span><span class="nav-num">09</span></a></li>
     </ul>
 
     <div class="nav-meta">
@@ -2189,6 +2190,171 @@ Bob    -10K</div>
                 <span class="dc-react me">↖️ 1</span>
               </div>
               <span class="dc-subtext">另一觸發詞：<code>debug</code> → 🤬</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════ 09 -->
+    <section id="s9" class="section" data-keywords="usage quota limit progress bar anchored rolling warning exhausted token">
+      <div class="section-head">
+        <span class="section-num">09</span>
+        <h3>AI 額度查詢 /usage</h3>
+        <span class="section-src">cogs/usage/ · utils/ai_quota.py</span>
+      </div>
+      <p class="section-desc">公開且僅查詢發起者本人的純靜態 Embed（無重新整理按鈕，不顯示任何美金金額）。支援 <code>line</code>（<code>━─</code>）與 <code>blocks</code>（<code>█░</code>）兩種 12 格進度條樣式，以及選填頁尾提示 <code>usage_footer_note</code>。</p>
+
+      <div class="tab-bar" data-tabs="s9">
+        <button class="tab-btn active" data-target="s9-active">起始計時（正常 / 預警）</button>
+        <button class="tab-btn" data-target="s9-exhausted">額度已用完</button>
+        <button class="tab-btn" data-target="s9-rolling">滾動累計模式</button>
+        <button class="tab-btn" data-target="s9-idle">尚未開始 / 未啟用</button>
+      </div>
+
+      <div id="s9-active" class="tab-panel active">
+        <div class="stage-grid">
+          <div class="stage">
+            <div class="stage-label"><span>起始計時 · 正常（line 樣式）</span><span class="badge-tag">#23A55A</span></div>
+            <div class="dc-msg">
+              <div class="dc-avatar">破</div>
+              <div class="dc-msg-body">
+                <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:20</span></div>
+                <div class="dc-embeds">
+                  <div class="dc-embed" style="--embed-color:#23A55A">
+                    <div class="dc-embed-main">
+                      <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
+                      <div class="dc-embed-desc"><span class="dc-code">━━━━━─────── 42%</span><br>已用 42% · 剩餘 58%</div>
+                      <div class="dc-fields">
+                        <div class="dc-field inline-3"><div class="dc-field-name">重置時間</div><div class="dc-field-val">明天 10:20 (20 小時後)</div></div>
+                        <div class="dc-field inline-3"><div class="dc-field-name">計算方式</div><div class="dc-field-val">20 小時起始計時</div></div>
+                        <div class="dc-field inline-3"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">18.4k tokens</div></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="stage">
+            <div class="stage-label"><span>起始計時 · 預警 ≥ 80%（blocks 樣式 + 頁尾提示）</span><span class="badge-tag">#F0B232</span></div>
+            <div class="dc-msg">
+              <div class="dc-avatar">破</div>
+              <div class="dc-msg-body">
+                <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:22</span></div>
+                <div class="dc-embeds">
+                  <div class="dc-embed" style="--embed-color:#F0B232">
+                    <div class="dc-embed-main">
+                      <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
+                      <div class="dc-embed-desc"><span class="dc-code">██████████░░ 85%</span><br>已用 85% · 剩餘 15% (快用完囉)</div>
+                      <div class="dc-fields">
+                        <div class="dc-field inline-3"><div class="dc-field-name">重置時間</div><div class="dc-field-val">明天 06:00 (15 小時後)</div></div>
+                        <div class="dc-field inline-3"><div class="dc-field-name">計算方式</div><div class="dc-field-val">20 小時起始計時</div></div>
+                        <div class="dc-field inline-3"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">1.42M tokens</div></div>
+                      </div>
+                      <div class="dc-embed-footer">額度不夠用時可私訊管理員申請調整</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="s9-exhausted" class="tab-panel">
+        <div class="stage">
+          <div class="stage-label"><span>額度已用完（100% · 起始或滾動）</span><span class="badge-tag">#DA373C</span></div>
+          <div class="dc-msg">
+            <div class="dc-avatar">破</div>
+            <div class="dc-msg-body">
+              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:25</span></div>
+              <div class="dc-embeds">
+                <div class="dc-embed" style="--embed-color:#DA373C">
+                  <div class="dc-embed-main">
+                    <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
+                    <div class="dc-embed-desc"><span class="dc-code">━━━━━━━━━━━━ 100%</span><br>已用 100% · 本輪額度已用完</div>
+                    <div class="dc-fields">
+                      <div class="dc-field inline-3"><div class="dc-field-name">預計恢復</div><div class="dc-field-val">明天 02:10 (11 小時後)</div></div>
+                      <div class="dc-field inline-3"><div class="dc-field-name">計算方式</div><div class="dc-field-val">20 小時起始計時</div></div>
+                      <div class="dc-field inline-3"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">1.85M tokens</div></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="s9-rolling" class="tab-panel">
+        <div class="stage">
+          <div class="stage-label"><span>滾動累計（&lt; 100%）</span><span class="badge-tag">#00A8FC</span></div>
+          <div class="dc-msg">
+            <div class="dc-avatar">破</div>
+            <div class="dc-msg-body">
+              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:28</span></div>
+              <div class="dc-embeds">
+                <div class="dc-embed" style="--embed-color:#00A8FC">
+                  <div class="dc-embed-main">
+                    <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
+                    <div class="dc-embed-desc"><span class="dc-code">━━━━━─────── 42%</span><br>已用 42% · 剩餘 58%</div>
+                    <div class="dc-fields">
+                      <div class="dc-field"><div class="dc-field-name">釋放預估</div><div class="dc-field-val">最早一筆將於 3 小時後 開始釋放</div></div>
+                      <div class="dc-field inline-2"><div class="dc-field-name">計算方式</div><div class="dc-field-val">過去 20 小時滾動累計</div></div>
+                      <div class="dc-field inline-2"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">842 tokens</div></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="s9-idle" class="tab-panel">
+        <div class="stage-grid">
+          <div class="stage">
+            <div class="stage-label"><span>起始計時 · 尚未開始</span><span class="badge-tag">#5865F2</span></div>
+            <div class="dc-msg">
+              <div class="dc-avatar">破</div>
+              <div class="dc-msg-body">
+                <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:30</span></div>
+                <div class="dc-embeds">
+                  <div class="dc-embed" style="--embed-color:#5865F2">
+                    <div class="dc-embed-main">
+                      <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
+                      <div class="dc-embed-desc"><span class="dc-code">──────────── 0%</span><br>已用 0% · 剩餘 100%</div>
+                      <div class="dc-fields">
+                        <div class="dc-field"><div class="dc-field-name">輪次狀態</div><div class="dc-field-val">尚未開始，下次與破貓互動起算 20 小時</div></div>
+                        <div class="dc-field inline-2"><div class="dc-field-name">本輪消耗</div><div class="dc-field-val">0 tokens</div></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="stage">
+            <div class="stage-label"><span>未啟用 / 無限制</span><span class="badge-tag">#949BA4</span></div>
+            <div class="dc-msg">
+              <div class="dc-avatar">破</div>
+              <div class="dc-msg-body">
+                <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 14:31</span></div>
+                <div class="dc-embeds">
+                  <div class="dc-embed" style="--embed-color:#949BA4">
+                    <div class="dc-embed-main">
+                      <div class="dc-embed-author"><span class="dc-embed-author-icon">W</span>Wei 的 AI 額度</div>
+                      <div class="dc-embed-desc">目前沒有啟用 AI 用量上限</div>
+                      <div class="dc-fields">
+                        <div class="dc-field"><div class="dc-field-name">額度狀態</div><div class="dc-field-val">無限制，盡情跟破貓聊吧</div></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>

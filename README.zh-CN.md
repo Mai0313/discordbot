@@ -108,6 +108,7 @@ flowchart TD
 | `/memory server show`                       | 私密查看机器人对这个服务器社群的记忆；只能在机器人所在的服务器使用。                                            |
 | `/memory server catchup`                    | 把这个频道上次整理后的聊天整理进服务器社群记忆，结果公开贴出；每个服务器 10 分钟一次。                          |
 | `/settings`                                 | 私密打开本服务器的社交链接自动展开开关面板（Twitter、Threads、Facebook、Instagram、Douyin）；仅限服务器管理员。 |
+| `/usage`                                    | 公开显示你当前的 AI 额度使用进度、本轮 token 消耗与重置时间。                                                   |
 | `/ping`                                     | 检查机器人响应延迟。                                                                                            |
 
 ## 快速开始

@@ -22,6 +22,7 @@ _SECTION_METADATA: dict[str, tuple[tuple[str, str, bool], ...]] = {
         ("discordbot.cogs.gen_reply.schedule_store", "Base", True),
         ("discordbot.cogs.gen_reply.attachment.archive", "Base", True),
         ("discordbot.utils.ai_ban", "Base", False),
+        ("discordbot.utils.ai_quota", "Base", False),
         ("discordbot.utils.reply_users", "Base", False),
         ("discordbot.utils.usage_log", "Base", False),
         ("discordbot.utils.expansion_placeholder", "Base", False),

@@ -1,16 +1,22 @@
 """Environment-backed core credentials and TOML-backed bot configuration."""
 
 import os
+import math
+import stat
 from typing import Any, Final, Literal
 from pathlib import Path
 import tomllib
 
-from pydantic import Field, BaseModel, ConfigDict, AliasChoices, field_validator
+import logfire
+from pydantic import Field, BaseModel, ConfigDict, AliasChoices, ValidationError, field_validator
 from pydantic_settings import BaseSettings
 
 AutoExpandPlatform = Literal["twitter", "threads", "facebook", "instagram", "douyin"]
+QuotaWindowMode = Literal["anchored", "rolling"]
+QuotaProgressBarStyle = Literal["line", "blocks"]
 ReasoningEffortGrade = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 SlowEffortGrade = Literal["low", "medium", "high"]
+LocalConfigSignature = tuple[str | None, bool, int, int]
 
 DEFAULT_CONFIG_PATH: Final[Path] = Path(__file__).resolve().parents[1] / "config.toml"
 LOCAL_CONFIG_PATH: Path = Path("./data/config.toml")
@@ -23,8 +29,12 @@ DEFAULT_TEMP_BANNED_USER_NOTICE: Final[str] = (
 DEFAULT_COOLDOWN_NOTICE: Final[str] = (
     "下去冷靜冷靜 冷靜時間還沒到\n\n-# 原因: {reason}\n-# 還剩 {remaining}"
 )
+DEFAULT_QUOTA_NOTICE: Final[str] = (
+    "你這輪的 AI 額度用完了 休息一下再來\n\n-# 距離重置還剩 {remaining}"
+)
 
 _cached_bot_config: "BotConfig | None" = None
+_cached_bot_config_signature: LocalConfigSignature | None = None
 
 
 class DiscordConfig(BaseSettings):
@@ -312,6 +322,54 @@ def validate_positive_int_list(value: object) -> list[int]:
     return [validate_positive_int(value=item) for item in value]
 
 
+def _validate_positive_float(value: object) -> float:
+    """Rejects booleans, non-numbers, non-finite floats, and values <= 0."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("must be a positive number")
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError("must be a positive finite number")
+    return parsed
+
+
+def _validate_unit_ratio(value: object) -> float:
+    """Rejects booleans, non-numbers, non-finite floats, and values outside [0.0, 1.0]."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("must be a number between 0.0 and 1.0")
+    parsed = float(value)
+    if not math.isfinite(parsed) or not (0.0 <= parsed <= 1.0):
+        raise ValueError("must be a finite number between 0.0 and 1.0")
+    return parsed
+
+
+def _validate_positive_user_id_key(raw_key: object, field_name: str) -> int:
+    """Parses a positive Discord user ID from an `int` or canonical ASCII digit string."""
+    if isinstance(raw_key, bool):
+        raise ValueError(f"{field_name} keys must be positive Discord user IDs")
+    if isinstance(raw_key, int):
+        if raw_key < 1:
+            raise ValueError(f"{field_name} keys must be positive Discord user IDs")
+        return raw_key
+    if isinstance(raw_key, str) and raw_key.isascii() and raw_key.isdigit():
+        parsed = int(raw_key)
+        if parsed >= 1 and str(parsed) == raw_key:
+            return parsed
+    raise ValueError(f"{field_name} keys must be positive Discord user IDs")
+
+
+def _validate_user_id_dict(value: object, field_name: str) -> object:
+    """Parses TOML string keys to positive Discord user IDs and rejects invalid or duplicate keys."""
+    if not isinstance(value, dict):
+        return value
+    parsed: dict[int, object] = {}
+    for raw_key, entry in value.items():
+        user_id = _validate_positive_user_id_key(raw_key=raw_key, field_name=field_name)
+        if user_id in parsed:
+            raise ValueError(f"duplicate {field_name} entry for user ID {user_id}")
+        parsed[user_id] = entry
+    return parsed
+
+
 class CooldownConfig(BaseModel):
     """AI cooldown, strike ladder, and automatic bot-ban settings loaded from `[global.reply.cooldown]`."""
 
@@ -393,6 +451,260 @@ class CooldownConfig(BaseModel):
         return _require_non_blank(value=value)
 
 
+class ResolvedQuotaPolicy(BaseModel):
+    """Effective per-user AI spend quota policy after merging user overrides over global defaults."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(..., description="Whether quota enforcement applies to this user.")
+    window_hours: float = Field(..., description="Quota window length in hours.")
+    window_mode: QuotaWindowMode = Field(
+        ..., description="Quota window mode (`anchored` or `rolling`)."
+    )
+    max_cost_usd: float = Field(..., description="Maximum AI spend in USD allowed per window.")
+    warning_threshold: float = Field(
+        ...,
+        description="Fraction of `max_cost_usd` in `[0.0, 1.0]` that triggers the near-limit footer (`0.0` disables it).",
+    )
+    progress_bar_style: QuotaProgressBarStyle = Field(
+        ..., description="Progress bar style for `/usage` (`line` or `blocks`)."
+    )
+    usage_footer_note: str = Field(
+        ..., description="Optional short footer note shown in `/usage` (empty disables it)."
+    )
+    notice: str = Field(..., description="Notice template rendered when this user exceeds quota.")
+
+
+class QuotaUserOverrideConfig(BaseModel):
+    """Per-user AI spend quota override loaded from `[global.reply.quota.users.<user_id>]`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = Field(
+        default=None,
+        strict=True,
+        description="Optional per-user override for whether AI spend quota is enforced.",
+    )
+    window_hours: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Optional per-user quota window length in hours (> 0).",
+    )
+    window_mode: QuotaWindowMode | None = Field(
+        default=None, description="Optional per-user quota window mode (`anchored` or `rolling`)."
+    )
+    max_cost_usd: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Optional per-user maximum AI spend in USD per window (> 0).",
+    )
+    warning_threshold: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Optional per-user warning threshold fraction in `[0.0, 1.0]` (`0.0` disables the footer).",
+    )
+    progress_bar_style: QuotaProgressBarStyle | None = Field(
+        default=None,
+        description="Optional per-user progress bar style for `/usage` (`line` or `blocks`).",
+    )
+    usage_footer_note: str | None = Field(
+        default=None,
+        description=(
+            "Optional per-user short footer note for `/usage`; None inherits the global value, "
+            "and empty string explicitly clears it."
+        ),
+    )
+    notice: str | None = Field(
+        default=None,
+        description="Optional per-user quota-exceeded notice template (outer whitespace is stripped).",
+    )
+
+    @field_validator("window_hours", "max_cost_usd", mode="before")
+    @classmethod
+    def _validate_optional_positive_float(cls, value: object) -> float | None:
+        """Rejects booleans, non-finite numbers, and non-positive values when set."""
+        if value is None:
+            return None
+        return _validate_positive_float(value=value)
+
+    @field_validator("warning_threshold", mode="before")
+    @classmethod
+    def _validate_optional_warning_threshold(cls, value: object) -> float | None:
+        """Rejects booleans, non-finite numbers, and values outside `[0.0, 1.0]` when set."""
+        if value is None:
+            return None
+        return _validate_unit_ratio(value=value)
+
+    @field_validator("usage_footer_note")
+    @classmethod
+    def _validate_optional_usage_footer_note(cls, value: str | None) -> str | None:
+        """Strips surrounding whitespace and enforces single-line footer notes when set."""
+        if value is None:
+            return None
+        if "\n" in value or "\r" in value:
+            raise ValueError("usage_footer_note must be a single line")
+        return value.strip()
+
+    @field_validator("notice")
+    @classmethod
+    def _validate_optional_notice(cls, value: str | None) -> str | None:
+        """Strips surrounding whitespace and rejects blank notices when set."""
+        if value is None:
+            return None
+        return _require_non_blank(value=value)
+
+
+class QuotaConfig(BaseModel):
+    """Per-user AI spend quota settings loaded from `[global.reply.quota]`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Whether per-user AI spend quota is enforced by default; individual users can opt in "
+            "or out via `[global.reply.quota.users.<user_id>].enabled`."
+        ),
+    )
+    window_hours: float = Field(
+        default=20.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Default quota window length in hours (> 0).",
+        examples=[20.0],
+    )
+    window_mode: QuotaWindowMode = Field(
+        default="anchored",
+        description=(
+            "Default quota window mode: `anchored` starts on a user's first AI turn after "
+            "inactivity/expiry, while `rolling` sums spend over the trailing `window_hours`."
+        ),
+        examples=["anchored", "rolling"],
+    )
+    max_cost_usd: float = Field(
+        default=10.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Default maximum AI spend in USD allowed per window (> 0).",
+        examples=[10.0],
+    )
+    warning_threshold: float = Field(
+        default=0.8,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Fraction of `max_cost_usd` in `[0.0, 1.0]` at which QA replies append a subtle "
+            "near-limit footer (`0.0` disables the footer)."
+        ),
+        examples=[0.8, 0.0],
+    )
+    progress_bar_style: QuotaProgressBarStyle = Field(
+        default="line",
+        description="Default progress bar style for `/usage` (`line` or `blocks`).",
+        examples=["line", "blocks"],
+    )
+    usage_footer_note: str = Field(
+        default="",
+        description="Optional short single-line footer note shown in `/usage` (empty disables it).",
+        examples=[""],
+    )
+    notice: str = Field(
+        default=DEFAULT_QUOTA_NOTICE,
+        description=(
+            "Notice sent when a user reaches their AI spend quota (`{remaining}`, `{reset_at}`, "
+            "and `{used_pct}` are substituted safely without exposing USD amounts)."
+        ),
+    )
+    users: dict[int, QuotaUserOverrideConfig] = Field(
+        default_factory=dict,
+        description=(
+            "Optional per-user quota overrides keyed by positive Discord user ID; omitted fields "
+            "inherit from `[global.reply.quota]`."
+        ),
+    )
+
+    @field_validator("window_hours", "max_cost_usd", mode="before")
+    @classmethod
+    def _validate_positive_float_field(cls, value: object) -> float:
+        """Rejects booleans, non-finite numbers, and non-positive values."""
+        return _validate_positive_float(value=value)
+
+    @field_validator("warning_threshold", mode="before")
+    @classmethod
+    def _validate_warning_threshold(cls, value: object) -> float:
+        """Rejects booleans, non-finite numbers, and values outside `[0.0, 1.0]`."""
+        return _validate_unit_ratio(value=value)
+
+    @field_validator("usage_footer_note")
+    @classmethod
+    def _validate_usage_footer_note(cls, value: str) -> str:
+        """Strips surrounding whitespace and enforces a single-line footer note."""
+        if "\n" in value or "\r" in value:
+            raise ValueError("usage_footer_note must be a single line")
+        return value.strip()
+
+    @field_validator("notice")
+    @classmethod
+    def _validate_notice(cls, value: str) -> str:
+        """Strips surrounding whitespace/newlines and rejects a blank notice."""
+        return _require_non_blank(value=value)
+
+    @field_validator("users", mode="before")
+    @classmethod
+    def _validate_users(cls, value: object) -> object:
+        """Parses TOML string keys to positive Discord user IDs and rejects invalid or duplicate keys."""
+        return _validate_user_id_dict(value=value, field_name="quota.users")
+
+    def for_user(self, user_id: int) -> ResolvedQuotaPolicy:
+        """Returns the effective quota policy for `user_id` with any per-user overrides applied."""
+        override = self.users.get(user_id)
+        if override is None:
+            return ResolvedQuotaPolicy(
+                enabled=self.enabled,
+                window_hours=self.window_hours,
+                window_mode=self.window_mode,
+                max_cost_usd=self.max_cost_usd,
+                warning_threshold=self.warning_threshold,
+                progress_bar_style=self.progress_bar_style,
+                usage_footer_note=self.usage_footer_note,
+                notice=self.notice,
+            )
+        return ResolvedQuotaPolicy(
+            enabled=self.enabled if override.enabled is None else override.enabled,
+            window_hours=(
+                self.window_hours if override.window_hours is None else override.window_hours
+            ),
+            window_mode=(
+                self.window_mode if override.window_mode is None else override.window_mode
+            ),
+            max_cost_usd=(
+                self.max_cost_usd if override.max_cost_usd is None else override.max_cost_usd
+            ),
+            warning_threshold=(
+                self.warning_threshold
+                if override.warning_threshold is None
+                else override.warning_threshold
+            ),
+            progress_bar_style=(
+                self.progress_bar_style
+                if override.progress_bar_style is None
+                else override.progress_bar_style
+            ),
+            usage_footer_note=(
+                self.usage_footer_note
+                if override.usage_footer_note is None
+                else override.usage_footer_note
+            ),
+            notice=self.notice if override.notice is None else override.notice,
+        )
+
+
 class ReplyGlobalConfig(BaseModel):
     """Operator-only AI reply switches loaded from `[global.reply]`."""
 
@@ -448,6 +760,9 @@ class ReplyGlobalConfig(BaseModel):
     cooldown: CooldownConfig = Field(
         default_factory=CooldownConfig,
         description="AI cooldown, strike ladder, and automatic bot-ban settings.",
+    )
+    quota: QuotaConfig = Field(
+        default_factory=QuotaConfig, description="Per-user AI spend quota settings."
     )
 
     @field_validator("banned_user_notice", "temp_banned_user_notice")
@@ -518,21 +833,6 @@ def _validate_slow_candidates(value: list[SlowModelCandidate]) -> list[SlowModel
     if sum(candidate.weight for candidate in value) <= 0:
         raise ValueError("slow.candidates must have a positive total weight")
     return value
-
-
-def _validate_positive_user_id_key(raw_key: object) -> int:
-    """Parses a positive Discord user ID from an `int` or canonical ASCII digit string."""
-    if isinstance(raw_key, bool):
-        raise ValueError("slow.users keys must be positive Discord user IDs")
-    if isinstance(raw_key, int):
-        if raw_key < 1:
-            raise ValueError("slow.users keys must be positive Discord user IDs")
-        return raw_key
-    if isinstance(raw_key, str) and raw_key.isascii() and raw_key.isdigit():
-        parsed = int(raw_key)
-        if parsed >= 1 and str(parsed) == raw_key:
-            return parsed
-    raise ValueError("slow.users keys must be positive Discord user IDs")
 
 
 class SlowUserOverrideConfig(BaseModel):
@@ -647,15 +947,7 @@ class SlowModelsConfig(BaseModel):
     @classmethod
     def _validate_users(cls, value: object) -> object:
         """Parses TOML string keys to positive Discord user IDs and rejects invalid or duplicate keys."""
-        if not isinstance(value, dict):
-            return value
-        parsed: dict[int, object] = {}
-        for raw_key, entry in value.items():
-            user_id = _validate_positive_user_id_key(raw_key=raw_key)
-            if user_id in parsed:
-                raise ValueError(f"duplicate slow.users entry for user ID {user_id}")
-            parsed[user_id] = entry
-        return parsed
+        return _validate_user_id_dict(value=value, field_name="slow.users")
 
 
 class ModelsConfig(BaseModel):
@@ -822,27 +1114,39 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def _local_config_signature(override_path: Path | None) -> LocalConfigSignature:
+    """Returns `(path, is_file, st_mtime_ns, st_size)` for hot-reload change detection."""
+    if override_path is None:
+        return (None, False, 0, 0)
+    try:
+        st = override_path.stat()
+    except OSError:
+        return (str(override_path), False, 0, 0)
+    if not stat.S_ISREG(st.st_mode):
+        return (str(override_path), False, 0, 0)
+    return (str(override_path), True, st.st_mtime_ns, st.st_size)
+
+
 def clear_bot_config_cache() -> None:
     """Clears the process-wide cached `BotConfig` so the next load re-reads TOML files."""
-    global _cached_bot_config  # noqa: PLW0603 -- process-wide config cache reset seam
+    global _cached_bot_config, _cached_bot_config_signature  # noqa: PLW0603 -- process-wide config cache reset seam
     _cached_bot_config = None
+    _cached_bot_config_signature = None
 
 
 def load_bot_config(local_path: Path | None = None) -> BotConfig:
     """Loads `src/discordbot/config.toml` deep-merged with optional local overrides.
 
     When `local_path` is omitted, reads `LOCAL_CONFIG_PATH` (`./data/config.toml`) if present
-    (unless `DISCORDBOT_LOCAL_CONFIG_DISABLED=1`) and caches the validated result for the process.
-    Passing `local_path` bypasses the cache and reads that path directly when it exists.
+    (unless `DISCORDBOT_LOCAL_CONFIG_DISABLED=1`), caches the validated result, and hot-reloads
+    whenever the local file's `(exists, st_mtime_ns, st_size)` signature changes. If a hot-reload
+    fails after a valid config is already cached, logs a warning and keeps serving the last good
+    config. Passing `local_path` bypasses the cache and reads that path directly when it exists.
 
     Args:
         local_path (Path | None): Explicit override TOML file path, or None for `LOCAL_CONFIG_PATH`.
     """
-    global _cached_bot_config  # noqa: PLW0603 -- process-wide config cache
-    if local_path is None and _cached_bot_config is not None:
-        return _cached_bot_config
-
-    raw: dict[str, Any] = tomllib.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+    global _cached_bot_config, _cached_bot_config_signature  # noqa: PLW0603 -- process-wide config cache
     override_path: Path | None
     if local_path is not None:
         override_path = local_path
@@ -851,11 +1155,31 @@ def load_bot_config(local_path: Path | None = None) -> BotConfig:
     else:
         override_path = LOCAL_CONFIG_PATH
 
-    if override_path is not None and override_path.is_file():
-        override = tomllib.loads(override_path.read_text(encoding="utf-8"))
-        raw = _deep_merge(base=raw, override=override)
+    current_signature: LocalConfigSignature | None = None
+    if local_path is None:
+        current_signature = _local_config_signature(override_path=override_path)
+        if _cached_bot_config is not None and _cached_bot_config_signature == current_signature:
+            return _cached_bot_config
 
-    config = BotConfig.model_validate(obj=raw)
+    try:
+        raw: dict[str, Any] = tomllib.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+        if override_path is not None and override_path.is_file():
+            override = tomllib.loads(override_path.read_text(encoding="utf-8"))
+            raw = _deep_merge(base=raw, override=override)
+        config = BotConfig.model_validate(obj=raw)
+    except (tomllib.TOMLDecodeError, ValidationError, OSError) as exc:
+        if local_path is None and _cached_bot_config is not None:
+            logfire.warn(
+                "Failed to hot-reload local bot config; keeping last valid config",
+                path=str(override_path) if override_path is not None else "",
+                error=str(exc),
+                _exc_info=exc,
+            )
+            _cached_bot_config_signature = current_signature
+            return _cached_bot_config
+        raise
+
     if local_path is None:
         _cached_bot_config = config
+        _cached_bot_config_signature = current_signature
     return config
