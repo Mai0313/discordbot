@@ -10,7 +10,7 @@ I learn personal preferences and server community memory (📖 shows recalled me
 
 In server mentions or DMs, ask me in plain language to set one-time or recurring reminders and tasks in `Asia/Taipei` time (up to 3 active per user; minimum 1-hour interval; pause, resume, modify, or delete your own schedules anytime; ⏰ marks schedule updates).
 
-Replies include 👍 and 👎 feedback buttons (👎 takes an optional private reason). Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to regenerate the answer in place.
+Replies include 👍 and 👎 feedback buttons (👎 opens a private feedback form to pick a reason category with optional details; non-askers provide brief details). Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to regenerate the answer in place.
 
 Banned accounts are blocked from all bot features (commands, buttons, link expansion, economy rewards, reactions, and AI); only the operator can lift a ban. Spam, disruption, or button abuse can trigger an AI-only cooldown (timed or permanent) with a cooldown notice while non-AI features remain available; repeat AI cooldown offenses escalate and persistent repeat offenders are banned from the bot automatically.
 

@@ -23,6 +23,7 @@ from discordbot.typings.media import (
 from discordbot.typings.models import RuntimeModelCatalog
 from discordbot.utils.mentions import bot_mention_pattern, bot_managed_role_ids
 from discordbot.utils.model_pricing import get_supported_modalities
+from discordbot.cogs.gen_reply.v2_ui import extract_component_text_without_usage_footer
 from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, is_embed_spacer_url
 from discordbot.utils.llm_transcript import (
     FORWARDED_MESSAGE_MARKER,
@@ -329,7 +330,7 @@ class MessageInputBuilder(BaseModel):
         if not content_present and snapshot.embeds:
             text = MessageInputBuilder.extract_embed_text(embeds=list(snapshot.embeds))
         if not content_present and not text and snapshot.components:
-            text = extract_component_text(components=snapshot.components)
+            text = extract_component_text_without_usage_footer(components=snapshot.components)
         return text
 
     def _forwarded_snapshot_text(self, message: Message) -> str:
@@ -366,13 +367,18 @@ class MessageInputBuilder(BaseModel):
         """
         content = message.content
         content_present = bool(content.strip())
-        if content and self.bot.user and message.author.id == self.bot.user.id:
+        is_own_message = bool(self.bot.user and message.author.id == self.bot.user.id)
+        if content and is_own_message:
             content = without_usage_footer(text=content)
         content = content.strip()
         if not content_present and message.embeds:
             content = self.extract_embed_text(embeds=list(message.embeds))
         if not content_present and not content and message.components:
-            content = extract_component_text(components=message.components)
+            content = (
+                extract_component_text_without_usage_footer(components=message.components)
+                if is_own_message
+                else extract_component_text(components=message.components)
+            )
         if not content and message.is_system():
             content = message.system_content
         # A forward can also carry the forwarder's own comment, so append rather than replace.

@@ -8,6 +8,7 @@ from nextcord import Message
 
 from discordbot.utils.urls import PostLink
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
+from discordbot.cogs.gen_reply.v2_ui import extract_component_text_without_usage_footer
 from discordbot.utils.llm_transcript import without_usage_footer
 from discordbot.utils.discord_components import extract_component_text
 from discordbot.services.platforms.youtube import YOUTUBE_URL_RE
@@ -50,7 +51,11 @@ def message_link_texts(message: Message, strip_usage_footer: bool) -> list[str]:
         if embed_text:
             texts.append(embed_text)
         elif message.components:
-            texts.append(extract_component_text(components=message.components))
+            texts.append(
+                extract_component_text_without_usage_footer(components=message.components)
+                if strip_usage_footer
+                else extract_component_text(components=message.components)
+            )
         else:
             texts.append("")
     for snapshot in message.snapshots:

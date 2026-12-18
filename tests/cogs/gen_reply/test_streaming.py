@@ -13,6 +13,11 @@ import requests
 
 from discordbot.typings.memory import MemoryCredits
 from discordbot.utils.model_pricing import ModelPriceEntry
+from discordbot.cogs.gen_reply.v2_ui import (
+    DISCORD_V2_TEXT_LIMIT,
+    container_text_utf16_length,
+    extract_component_text_without_usage_footer,
+)
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
@@ -24,6 +29,7 @@ from discordbot.cogs.gen_reply.streaming import (
     REASONING_PREVIEW_MAX_LINES,
     ResponseStreamer,
 )
+from discordbot.utils.discord_components import extract_component_text
 from discordbot.cogs.gen_reply.status_marks import ANSWER_EMOJI
 from discordbot.cogs.gen_reply.feedback_views import FEEDBACK_POLICY_NOTE, ReplyFeedbackView
 
@@ -268,10 +274,25 @@ async def test_handle_streaming_continues_long_reply_as_reply_chain() -> None:
 
     assert USAGE_FOOTER_RE.sub("", result) == body
     chain = _reply_chain(head=message.replies[0])
-    assert len(chain) > 1
-    assert "".join(str(link.content) for link in chain) == result
-    assert all(len(str(link.content)) <= DISCORD_MESSAGE_LIMIT for link in chain)
-    assert USAGE_FOOTER_RE.search(str(chain[-1].content)) is not None
+    assert len(chain) == 2
+    assert all(
+        link.content is None and link.flags and link.flags.is_components_v2 for link in chain
+    )
+    assert (
+        "".join(
+            extract_component_text_without_usage_footer(components=link.components)
+            for link in chain
+        )
+        == body
+    )
+    assert all(
+        container_text_utf16_length(
+            container=cast("nextcord.components.Container", link.components[0])
+        )
+        <= DISCORD_V2_TEXT_LIMIT
+        for link in chain
+    )
+    assert TEST_LLM_MODEL in extract_component_text(components=chain[-1].components)
 
 
 @pytest.mark.parametrize("error", [make_invalid_form_body(), make_not_found()])
@@ -302,10 +323,17 @@ async def test_streaming_followup_chain_intact_after_channel_send_fallback() -> 
     )
 
     assert message.replies == []
-    # The chain continues off the channel-sent parent, not the deleted source.
+    # The chain continues off the channel-sent V2 parent, not the deleted source.
     chain = _reply_chain(head=message.channel.sent[0])
-    assert len(chain) > 1
-    assert USAGE_FOOTER_RE.sub("", "".join(str(link.content) for link in chain)) == body
+    assert len(chain) == 2
+    assert all(link.flags and link.flags.is_components_v2 for link in chain)
+    assert (
+        "".join(
+            extract_component_text_without_usage_footer(components=link.components)
+            for link in chain
+        )
+        == body
+    )
 
 
 async def test_streaming_reraises_non_deletion_http_errors() -> None:
@@ -651,9 +679,10 @@ async def test_land_failure_uses_report_discord_failure_policy(
     reply = FakeReply()
     reply.edit_error = failure
     streamer = _streamer(message=message, reply=as_message(fake=reply))
+    streamer._is_v2_reply = True
     records = capture_levels(monkeypatch=monkeypatch, levels=("info", "warn"))
 
-    landed = await streamer.land_failure(embed=nextcord.Embed(title="err"))
+    landed = await streamer.land_failure(friendly_error="err", error_type="RuntimeError")
 
     assert landed is False
     assert len(records) == 1
@@ -780,13 +809,13 @@ async def test_a_slow_answer_explains_itself_in_the_footer_and_strips_from_histo
 
 
 async def test_a_slow_answer_keeps_its_notice_on_the_last_chunk_within_the_limit() -> None:
-    """An answer that overflows still carries the notice on its last chunk, under the cap."""
+    """A long answer that splits across V2 cards carries the slow notice on its final card under 4,000."""
     message = FakeMessage()
     streamer = _streamer(message=message, feedback_view=ReplyFeedbackView(allow_regen=False))
     await streamer.consume(
         responses=_stream_events_from(
             events=[
-                _text_event(delta="x" * (DISCORD_MESSAGE_LIMIT - 60)),
+                _text_event(delta="x" * 4300),
                 _completed_event(input_tokens=1, output_tokens=1),
             ]
         )
@@ -797,6 +826,12 @@ async def test_a_slow_answer_keeps_its_notice_on_the_last_chunk_within_the_limit
 
     chain = _reply_chain(head=message.replies[0])
     assert len(chain) == 2
-    assert all(len(cast("str", reply.content)) <= DISCORD_MESSAGE_LIMIT for reply in chain)
-    assert SLOW_REPLY_NOTICE in cast("str", chain[-1].content)
-    assert USAGE_FOOTER_RE.sub("", cast("str", chain[-1].content)).strip() == ""
+    assert all(
+        container_text_utf16_length(
+            container=cast("nextcord.components.Container", reply.components[0])
+        )
+        <= DISCORD_V2_TEXT_LIMIT
+        for reply in chain
+    )
+    assert SLOW_REPLY_NOTICE not in extract_component_text(components=chain[0].components)
+    assert SLOW_REPLY_NOTICE in extract_component_text(components=chain[-1].components)

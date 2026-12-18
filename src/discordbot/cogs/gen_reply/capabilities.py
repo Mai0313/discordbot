@@ -60,7 +60,8 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "",
         ),
         (
-            "Replies include 👍 and 👎 feedback buttons (👎 takes an optional private reason). "
+            "Replies include 👍 and 👎 feedback buttons (👎 opens a private feedback form to "
+            "pick a reason category with optional details; non-askers provide brief details). "
             "Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to "
             "regenerate the answer in place.\n\n",
             config.feedback_enabled,

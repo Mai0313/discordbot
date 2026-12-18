@@ -1,7 +1,7 @@
 """Tests for `🔄` reply regeneration: permissions, locks, blind-test exclusion, deletion, rollback."""
 
 from types import SimpleNamespace
-from typing import Any, Unpack
+from typing import Any
 import asyncio
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
@@ -11,6 +11,7 @@ import pytest
 from nextcord import ChannelType, PartialMessageable
 from sqlalchemy import select
 from nextcord.ui import Button
+from nextcord.components import Container
 from openai.types.responses import ResponseStreamEvent
 
 from discordbot.utils.ai_ban import (
@@ -20,8 +21,11 @@ from discordbot.utils.ai_ban import (
     record_user_restriction,
     persist_button_spam_cooldown,
 )
+from discordbot.typings.colors import DISCORD_RED
 from discordbot.typings.config import CooldownConfig, clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings, RouteClassification
+from discordbot.cogs.gen_reply.v2_ui import SYSTEM_WARN_COLOR
+from discordbot.utils.discord_components import extract_component_text
 from discordbot.cogs.gen_reply.turn_state import current_answer_streamer
 from discordbot.cogs.gen_reply.feedback_store import (
     ReplyTurnRow,
@@ -29,12 +33,16 @@ from discordbot.cogs.gen_reply.feedback_store import (
     open_session,
     load_reply_turn,
     record_reply_turn,
-    set_feedback_reason,
-    toggle_feedback_vote,
     load_regen_chain_state,
     parse_reply_message_ids,
+    record_downvote_with_reason,
 )
-from discordbot.cogs.gen_reply.feedback_views import FEEDBACK_REGEN_CUSTOM_ID, ReplyFeedbackView
+from discordbot.cogs.gen_reply.feedback_views import (
+    FEEDBACK_UP_CUSTOM_ID,
+    FEEDBACK_DOWN_CUSTOM_ID,
+    FEEDBACK_REGEN_CUSTOM_ID,
+    ReplyFeedbackView,
+)
 
 from tests.helpers.casting import as_interaction, make_forbidden, make_not_found, make_server_error
 from tests.helpers.reply_fakes import (
@@ -47,12 +55,7 @@ from tests.helpers.reply_fakes import (
     _stream_events_from,
     _stream_events_then_raise,
 )
-from tests.helpers.discord_mocks import (
-    FakeUser,
-    FakeInteraction,
-    FakeDiscordMessage,
-    OriginalEditPayload,
-)
+from tests.helpers.discord_mocks import FakeUser, FakeInteraction, FakeDiscordMessage
 
 
 class _FakePartialMessage:
@@ -454,10 +457,9 @@ async def test_regen_preserves_prior_explicit_downvote_reason() -> None:
         answer="bad answer",
         reply_message_ids=[2501],
     )
-    await toggle_feedback_vote(
-        reply_message_id=2501, user_id=100, user_name="user100", vote="down"
+    await record_downvote_with_reason(
+        reply_message_id=2501, user_id=100, user_name="user100", reason_tag="inaccurate"
     )
-    await set_feedback_reason(reply_message_id=2501, user_id=100, reason_tag="inaccurate")
 
     completed = _completed_event(input_tokens=5, output_tokens=5)
     completed.response.model = "gemini-4-neon"
@@ -848,7 +850,16 @@ async def test_regen_rejects_banned_user_before_db_lock_or_llm(
 
     assert click.response.deferred is True
     assert click.response.deferred_ephemeral is True
-    assert [edit["content"] for edit in click.edits] == ["banned from regen"]
+    assert len(click.followup.sent) == 1
+    ban_payload = click.followup.sent[0]
+    assert ban_payload["ephemeral"] is True
+    assert ban_payload["flags"] is not None
+    assert ban_payload["flags"].is_components_v2
+    ban_components = ban_payload["components"]
+    assert ban_components is not None
+    assert isinstance(ban_components[0], Container)
+    assert ban_components[0].accent_color == DISCORD_RED
+    assert "banned from regen" in extract_component_text(components=ban_components)
     assert _recorded(cog).responses.create_models == []
 
     async with open_session() as session:
@@ -895,8 +906,16 @@ async def test_regen_rejects_cooled_down_user_ephemerally_without_db_lock_or_llm
 
     assert click.response.deferred is True
     assert click.response.deferred_ephemeral is True
-    assert len(click.edits) == 1
-    assert "冷靜一下" in click.edits[0]["content"]
+    assert len(click.followup.sent) == 1
+    cd_payload = click.followup.sent[0]
+    assert cd_payload["ephemeral"] is True
+    assert cd_payload["flags"] is not None
+    assert cd_payload["flags"].is_components_v2
+    cd_components = cd_payload["components"]
+    assert cd_components is not None
+    assert isinstance(cd_components[0], Container)
+    assert cd_components[0].accent_color == SYSTEM_WARN_COLOR
+    assert "冷靜一下" in extract_component_text(components=cd_components)
     assert _recorded(cog).responses.create_models == []
 
     async with open_session() as session:
@@ -928,17 +947,17 @@ async def test_regen_denial_edits_ephemeral_notice_before_recording(
 
     monkeypatch.setattr("discordbot.cogs.gen_reply.regen.record_access_denial", _record_spy)
     click = _regen_interaction(reply_message_id=3103, user_id=100)
-    original_edit = click.edit_original_message
+    original_followup = click.followup.send
 
-    async def _edit_spy(**kwargs: Unpack[OriginalEditPayload]) -> None:
-        events.append("edit")
-        await original_edit(**kwargs)
+    async def _followup_spy(**kwargs: Any) -> object:  # noqa: ANN401 -- test spy forwarding kwargs
+        events.append("followup")
+        return await original_followup(**kwargs)
 
-    monkeypatch.setattr(click, "edit_original_message", _edit_spy)
+    monkeypatch.setattr(click.followup, "send", _followup_spy)
 
     await cog.regenerator.handle(interaction=as_interaction(fake=click))
-    # order-contract: ephemeral refusal edit must precede SQLite audit write.
-    assert events == ["edit", "record"]
+    # order-contract: ephemeral V2 refusal followup must precede SQLite audit write.
+    assert events == ["followup", "record"]
 
 
 async def test_regen_button_spam_triggers_cooldown_before_regen_and_exempts_owner(
@@ -976,24 +995,28 @@ async def test_regen_button_spam_triggers_cooldown_before_regen_and_exempts_owne
 
     now = 8010.0
     seventh = _regen_interaction(reply_message_id=3201, user_id=100)
-    original_edit = seventh.edit_original_message
+    original_followup = seventh.followup.send
 
-    async def _edit_spy(**kwargs: Unpack[OriginalEditPayload]) -> None:
-        events.append("edit")
-        await original_edit(**kwargs)
+    async def _followup_spy(**kwargs: Any) -> object:  # noqa: ANN401 -- test spy forwarding kwargs
+        events.append("followup")
+        return await original_followup(**kwargs)
 
     with monkeypatch.context() as scoped:
         scoped.setattr(cog.regenerator, "_validate_access", _fail_validate)
         scoped.setattr(
             "discordbot.cogs.gen_reply.regen.persist_button_spam_cooldown", _persist_spy
         )
-        scoped.setattr(seventh, "edit_original_message", _edit_spy)
+        scoped.setattr(seventh.followup, "send", _followup_spy)
         await cog.regenerator.handle(interaction=as_interaction(fake=seventh))
 
-    # order-contract: ephemeral refusal edit must precede SQLite cooldown and audit writes.
-    assert events == ["edit", "persist"]
-    assert BUTTON_SPAM_COOLDOWN_REASON in seventh.edits[0]["content"]
-    assert "15 分" in seventh.edits[0]["content"]
+    # order-contract: ephemeral V2 refusal followup must precede SQLite cooldown and audit writes.
+    assert events == ["followup", "persist"]
+    assert len(seventh.followup.sent) == 1
+    spam_components = seventh.followup.sent[0]["components"]
+    assert spam_components is not None
+    spam_text = extract_component_text(components=spam_components)
+    assert BUTTON_SPAM_COOLDOWN_REASON in spam_text
+    assert "15 分" in spam_text
     assert _recorded(cog).responses.create_models == []
 
     active = await get_active_restriction(user_id=100)
@@ -1158,3 +1181,47 @@ async def test_regen_single_override_candidate_never_escapes_to_multi_candidate_
     assert _recorded(cog).responses.create_models == ["gemini-4-hydrogen"]
     assert _recorded(cog).responses.create_reasonings == [{"effort": "medium", "summary": "auto"}]
     assert _has_regen_button(view=source.replies[0].view) is False
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_regen_works_on_v2_long_reply_and_replaces_with_v2_card() -> None:
+    """Clicking `🔄` on a long Components V2 reply deletes old V2 cards and delivers a new V2 card."""
+    cog = _cog()
+    source = FakeMessage(content="<@999> write a long essay", author=FakeAuthor(user_id=100))
+    channel = _FakeRegenChannel(messages={source.id: source})
+    await record_reply_turn(
+        reply_message_id=4202,
+        source_message_id=source.id,
+        guild_id=1,
+        channel_id=channel.id,
+        author_id=100,
+        surface="gateway",
+        route="QA",
+        model="gemini-4-neon",
+        effort="medium",
+        backend="responses",
+        question="write a long essay",
+        answer="A" * 4300,
+        reply_message_ids=[4201, 4202],
+    )
+
+    completed = _completed_event(input_tokens=15, output_tokens=500)
+    completed.response.model = "gemini-4-neon"
+    _recorded(cog).responses.stream_queue = [[_text_event(delta="B" * 2600), completed]]
+
+    click = _regen_interaction(reply_message_id=4202, user_id=100, channel=channel)
+    await cog.regenerator.handle(interaction=as_interaction(fake=click))
+
+    assert click.edits[-1]["content"] == "已重新生成回覆"
+    # order-contract: old multi-card V2 reply chunks are deleted in reverse order after replacement lands.
+    assert channel.deleted_ids == [4202, 4201]
+    assert len(source.replies) == 1
+    replacement = source.replies[0]
+    assert replacement.flags is not None
+    assert replacement.flags.is_components_v2
+    assert isinstance(replacement.components[0], Container)
+    assert "B" * 100 in extract_component_text(components=replacement.components)
+    serialized = str([component.to_dict() for component in replacement.components])
+    assert FEEDBACK_UP_CUSTOM_ID in serialized
+    assert FEEDBACK_DOWN_CUSTOM_ID in serialized
+    assert FEEDBACK_REGEN_CUSTOM_ID not in serialized

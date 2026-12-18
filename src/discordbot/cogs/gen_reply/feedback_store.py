@@ -244,35 +244,6 @@ class FeedbackVoteResult(BaseModel):
     )
 
 
-class FeedbackReasonResult(BaseModel):
-    """Outcome of selecting a downvote reason tag or submitting free-text reason details."""
-
-    updated: bool = Field(
-        ..., description="False when the user no longer holds an active downvote on this reply."
-    )
-    reason_tag: DownvoteReasonTag | None = Field(
-        default=None, description="Resulting reason tag on the downvote row, or None when cleared."
-    )
-    reason_text: str | None = Field(
-        default=None, description="Resulting free-text detail for `other`, or None."
-    )
-    source_message_id: int | None = Field(
-        default=None, description="Triggering Discord message id when the turn exists."
-    )
-    model: str | None = Field(
-        default=None, description="Actual model recorded on the reply turn, when found."
-    )
-    effort: str | None = Field(
-        default=None, description="Reasoning effort recorded on the reply turn, when found."
-    )
-    route: str | None = Field(
-        default=None, description="Pipeline route recorded on the reply turn, when found."
-    )
-    is_asker: bool = Field(
-        default=False, description="Whether the voter is the original author of the prompt."
-    )
-
-
 class RegenChainState(BaseModel):
     """Target turn metadata and ancestry state for one regeneration check."""
 
@@ -734,12 +705,13 @@ async def record_downvote_with_reason(  # noqa: PLR0913 -- maps downvote modal f
     reply_message_id: int,
     user_id: int,
     user_name: str,
-    reason_text: str,
+    reason_tag: DownvoteReasonTag = "other",
+    reason_text: str | None = None,
     user_display_name: str | None = None,
     user_global_name: str | None = None,
     user_avatar_url: str | None = None,
 ) -> FeedbackVoteResult | None:
-    """Upserts an explicit `"down"` vote with `reason_tag="other"` and `reason_text`.
+    """Upserts an explicit `"down"` vote with `reason_tag` and optional `reason_text`.
 
     Returns None when no `reply_turn` row exists for `reply_message_id`.
 
@@ -747,12 +719,14 @@ async def record_downvote_with_reason(  # noqa: PLR0913 -- maps downvote modal f
         reply_message_id (int): Discord message id carrying the feedback buttons.
         user_id (int): Discord user id submitting the downvote modal.
         user_name (str): Write-time username snapshot for reports.
-        reason_text (str): Validated non-empty free-text downvote explanation.
+        reason_tag (DownvoteReasonTag): Selected primary downvote reason category.
+        reason_text (str | None): Optional free-text downvote explanation (stripped; empty becomes
+            None).
         user_display_name (str | None): Write-time display name or guild nick of the voter.
         user_global_name (str | None): Write-time global display name of the voter, if available.
         user_avatar_url (str | None): Write-time global or default avatar URL of the voter.
     """
-    cleaned = reason_text.strip()
+    cleaned = reason_text.strip() or None if reason_text else None
     async with open_session() as session, session.begin():
         turn = await session.get(entity=ReplyTurnRow, ident=reply_message_id)
         if turn is None:
@@ -768,7 +742,7 @@ async def record_downvote_with_reason(  # noqa: PLR0913 -- maps downvote modal f
                     user_name=user_name,
                     user_display_name=user_display_name,
                     vote="down",
-                    reason_tag="other",
+                    reason_tag=reason_tag,
                     reason_text=cleaned,
                     created_at=now,
                     updated_at=now,
@@ -780,7 +754,7 @@ async def record_downvote_with_reason(  # noqa: PLR0913 -- maps downvote modal f
             existing.vote = "down"
             existing.user_name = user_name
             existing.user_display_name = user_display_name
-            existing.reason_tag = "other"
+            existing.reason_tag = reason_tag
             existing.reason_text = cleaned
             existing.updated_at = now
         await upsert_reply_user_in_session(
@@ -1138,55 +1112,6 @@ async def clear_feedback_vote(
         return FeedbackVoteResult(
             action="clear",
             vote=None,
-            source_message_id=turn.source_message_id,
-            model=turn.model,
-            effort=turn.effort,
-            route=turn.route,
-            is_asker=user_id == turn.author_id,
-        )
-
-
-async def set_feedback_reason(
-    reply_message_id: int,
-    user_id: int,
-    reason_tag: DownvoteReasonTag,
-    reason_text: str | None = None,
-) -> FeedbackReasonResult:
-    """Sets, switches, or toggles off the downvote reason on an active downvote row.
-
-    Re-clicking the already selected preset tag clears it; submitting `"other"` always stores
-    `reason_text`. Returns `updated=False` when the user no longer holds a `"down"` vote.
-
-    Args:
-        reply_message_id (int): Discord message id carrying the feedback buttons.
-        user_id (int): Discord user id supplying the reason.
-        reason_tag (DownvoteReasonTag): Selected reason category.
-        reason_text (str | None): Optional free-text detail when `reason_tag == "other"`.
-    """
-    async with open_session() as session, session.begin():
-        turn = await session.get(entity=ReplyTurnRow, ident=reply_message_id)
-        existing = await session.get(entity=ReplyFeedbackRow, ident=(reply_message_id, user_id))
-        if turn is None or existing is None or existing.vote != "down":
-            return FeedbackReasonResult(updated=False)
-        cleaned_text = reason_text.strip() if reason_text else None
-        resulting_tag: DownvoteReasonTag | None
-        resulting_text: str | None
-        if reason_tag != "other" and existing.reason_tag == reason_tag:
-            resulting_tag = None
-            resulting_text = None
-        elif reason_tag == "other":
-            resulting_tag = "other"
-            resulting_text = cleaned_text
-        else:
-            resulting_tag = reason_tag
-            resulting_text = None
-        existing.reason_tag = resulting_tag
-        existing.reason_text = resulting_text
-        existing.updated_at = _database_now()
-        return FeedbackReasonResult(
-            updated=True,
-            reason_tag=resulting_tag,
-            reason_text=resulting_text,
             source_message_id=turn.source_message_id,
             model=turn.model,
             effort=turn.effort,

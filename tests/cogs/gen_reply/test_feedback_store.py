@@ -20,7 +20,6 @@ from discordbot.cogs.gen_reply.feedback_store import (
     record_reply_turn,
     add_reply_turn_cost,
     clear_feedback_vote,
-    set_feedback_reason,
     record_reply_failure,
     toggle_feedback_vote,
     record_regen_feedback,
@@ -81,9 +80,19 @@ async def test_vote_toggle_switch_and_cancel_leave_a_single_clean_row() -> None:
     assert initial_row is not None
     assert initial_row.user_display_name == "Old Nick"
 
-    reason = await set_feedback_reason(reply_message_id=9001, user_id=100, reason_tag="inaccurate")
-    assert reason.updated is True
-    assert reason.reason_tag == "inaccurate"
+    reason = await record_downvote_with_reason(
+        reply_message_id=9001,
+        user_id=100,
+        user_name="asker",
+        user_display_name="Old Nick",
+        reason_tag="inaccurate",
+    )
+    assert reason is not None
+    assert reason.vote == "down"
+    async with open_session() as session:
+        tagged_row = await session.get(entity=ReplyFeedbackRow, ident=(9001, 100))
+    assert tagged_row is not None
+    assert tagged_row.reason_tag == "inaccurate"
 
     switched = await toggle_feedback_vote(
         reply_message_id=9001,
@@ -125,34 +134,70 @@ async def test_vote_returns_none_for_unknown_reply_message() -> None:
     assert result is None
 
 
-async def test_reason_selection_switches_clears_and_rejects_non_downvotes() -> None:
-    """Preset tags switch or toggle off; `other` stores text; upvotes ignore stale reason clicks."""
+async def test_downvote_with_reason_records_tags_optional_text_and_overwrites_in_place() -> None:
+    """Single-step downvote stores any preset tag with optional details and overwrites cleanly."""
     await _seed_turn(reply_message_id=9002, author_id=100)
-    await toggle_feedback_vote(reply_message_id=9002, user_id=200, user_name="viewer", vote="down")
 
-    tagged = await set_feedback_reason(reply_message_id=9002, user_id=200, reason_tag="verbose")
-    assert tagged.updated is True
-    assert tagged.is_asker is False
-    assert tagged.reason_tag == "verbose"
-
-    cleared = await set_feedback_reason(reply_message_id=9002, user_id=200, reason_tag="verbose")
-    assert cleared.updated is True
-    assert cleared.reason_tag is None
-
-    other = await set_feedback_reason(
-        reply_message_id=9002, user_id=200, reason_tag="other", reason_text="  missed the image  "
+    tagged = await record_downvote_with_reason(
+        reply_message_id=9002,
+        user_id=200,
+        user_name="viewer",
+        reason_tag="verbose",
+        reason_text=None,
     )
-    assert other.updated is True
-    assert other.reason_tag == "other"
-    assert other.reason_text == "missed the image"
+    assert tagged is not None
+    assert tagged.action == "set"
+    assert tagged.vote == "down"
+    assert tagged.is_asker is False
+    async with open_session() as session:
+        tagged_row = await session.get(entity=ReplyFeedbackRow, ident=(9002, 200))
+    assert tagged_row is not None
+    assert tagged_row.reason_tag == "verbose"
+    assert tagged_row.reason_text is None
 
-    switched = await set_feedback_reason(reply_message_id=9002, user_id=200, reason_tag="tone")
-    assert switched.reason_tag == "tone"
-    assert switched.reason_text is None
+    other = await record_downvote_with_reason(
+        reply_message_id=9002,
+        user_id=200,
+        user_name="viewer",
+        reason_tag="other",
+        reason_text="  missed the image  ",
+    )
+    assert other is not None
+    assert other.action == "set"
+    async with open_session() as session:
+        other_row = await session.get(entity=ReplyFeedbackRow, ident=(9002, 200))
+    assert other_row is not None
+    assert other_row.reason_tag == "other"
+    assert other_row.reason_text == "missed the image"
 
+    switched = await record_downvote_with_reason(
+        reply_message_id=9002,
+        user_id=200,
+        user_name="viewer",
+        reason_tag="tone",
+        reason_text="   ",
+    )
+    assert switched is not None
+    assert switched.action == "set"
+
+    async with open_session() as session:
+        row = await session.get(entity=ReplyFeedbackRow, ident=(9002, 200))
+    assert row is not None
+    assert row.vote == "down"
+    assert row.reason_tag == "tone"
+    assert row.reason_text is None
+
+    # Switching from an existing upvote to a downvote reports action="change".
     await toggle_feedback_vote(reply_message_id=9002, user_id=200, user_name="viewer", vote="up")
-    stale = await set_feedback_reason(reply_message_id=9002, user_id=200, reason_tag="off_topic")
-    assert stale.updated is False
+    changed = await record_downvote_with_reason(
+        reply_message_id=9002,
+        user_id=200,
+        user_name="viewer",
+        reason_tag="off_topic",
+        reason_text="switched from up",
+    )
+    assert changed is not None
+    assert changed.action == "change"
 
 
 async def test_record_reply_turn_is_idempotent_on_reply_message_id() -> None:
@@ -354,9 +399,12 @@ async def test_record_regen_feedback_inserts_overwrites_up_and_preserves_explici
 
     # Prior explicit downvote and its reason are preserved untouched.
     await _seed_turn(reply_message_id=9203, author_id=100)
-    await toggle_feedback_vote(reply_message_id=9203, user_id=100, user_name="asker", vote="down")
-    await set_feedback_reason(
-        reply_message_id=9203, user_id=100, reason_tag="other", reason_text="wrong code"
+    await record_downvote_with_reason(
+        reply_message_id=9203,
+        user_id=100,
+        user_name="asker",
+        reason_tag="other",
+        reason_text="wrong code",
     )
     await record_regen_feedback(
         reply_message_id=9203, user_id=100, user_name="asker", user_display_name="Asker Nick"
@@ -584,11 +632,12 @@ async def test_participant_feedback_summaries_isolate_scope_exclude_regen_and_ca
         (9705, "other", "r3"),
         (9707, "tone", None),
     ):
-        await toggle_feedback_vote(
-            reply_message_id=msg_id, user_id=100, user_name="u100", vote="down"
-        )
-        await set_feedback_reason(
-            reply_message_id=msg_id, user_id=100, reason_tag=tag, reason_text=text
+        await record_downvote_with_reason(
+            reply_message_id=msg_id,
+            user_id=100,
+            user_name="u100",
+            reason_tag=tag,
+            reason_text=text,
         )
 
     # Member 200 casts 3 explicit downvotes with reasons (capped at 2 for non-speaker).

@@ -9,9 +9,9 @@ import contextlib
 from collections.abc import AsyncIterator
 
 import pytest
-from nextcord import ButtonStyle
 from sqlalchemy import select
 from nextcord.ui import Button
+from nextcord.components import Container
 from openai.types.responses import ResponseStreamEvent
 
 from discordbot.typings.llm import LLMConfig
@@ -22,12 +22,16 @@ from discordbot.utils.ai_ban import (
     record_user_restriction,
     persist_button_spam_cooldown,
 )
+from discordbot.typings.colors import DISCORD_RED
 from discordbot.typings.config import CooldownConfig, clear_bot_config_cache
 from discordbot.typings.models import SlowModelSettings
+from discordbot.utils.logged_ui import LABEL_COMPONENT_TYPE
+from discordbot.cogs.gen_reply.v2_ui import SYSTEM_WARN_COLOR
 from discordbot.cogs.gen_reply.answer import AnswerTurn, RegenOptions
 from discordbot.cogs.gen_reply.context import ReplyContext
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.cogs.gen_reply.streaming import ResponseStreamer
+from discordbot.utils.discord_components import extract_component_text
 from discordbot.cogs.gen_reply.feedback_store import (
     ReplyTurnRow,
     ReplyFeedbackRow,
@@ -36,17 +40,17 @@ from discordbot.cogs.gen_reply.feedback_store import (
     toggle_feedback_vote,
 )
 from discordbot.cogs.gen_reply.feedback_views import (
+    DOWNVOTE_REASONS,
     FEEDBACK_POLICY_NOTE,
     FEEDBACK_UP_CUSTOM_ID,
     FEEDBACK_DOWN_CUSTOM_ID,
     FEEDBACK_REGEN_CUSTOM_ID,
+    DOWNVOTE_REASON_TAG_CUSTOM_ID,
+    DOWNVOTE_REASON_TEXT_CUSTOM_ID,
+    DownvoteModal,
     ReplyFeedbackView,
     UpvoteConfirmView,
-    DownvoteReasonView,
     DownvoteConfirmView,
-    DownvoteReasonModal,
-    MandatoryDownvoteModal,
-    _ReasonButton,
     _CancelVoteButton,
 )
 
@@ -107,8 +111,34 @@ def _button_by_id(view: ReplyFeedbackView, custom_id: str) -> Button[ReplyFeedba
     raise AssertionError(f"missing button {custom_id}")
 
 
+def _populate_downvote_modal(
+    modal: DownvoteModal, tag: str | None = None, details: str = ""
+) -> None:
+    """Simulates a Discord modal submission refreshing `Label` select/text children."""
+    components: list[dict[str, object]] = [
+        {
+            "type": LABEL_COMPONENT_TYPE,
+            "component": {
+                "type": 3,
+                "custom_id": DOWNVOTE_REASON_TAG_CUSTOM_ID,
+                "values": [] if tag is None else [tag],
+            },
+        },
+        {
+            "type": LABEL_COMPONENT_TYPE,
+            "component": {
+                "type": 4,
+                "custom_id": DOWNVOTE_REASON_TEXT_CUSTOM_ID,
+                "value": details,
+            },
+        },
+    ]
+    fake_submit = SimpleNamespace(data={"components": components}, _state=None, guild=None)
+    modal._refresh_submitted_children(interaction=cast("Any", fake_submit))
+
+
 async def test_feedback_view_records_switches_and_cancels_votes() -> None:
-    """Thumbs-up/down defer ephemerally with a message, update `reply.db`, and toggle cleanly."""
+    """`👍` toggles directly; `👎` opens single-step modal, switches cleanly, and re-click cancels."""
     await _seed_turn(reply_message_id=7001)
     view = ReplyFeedbackView()
     up_btn = _button_by_id(view=view, custom_id=FEEDBACK_UP_CUSTOM_ID)
@@ -130,21 +160,34 @@ async def test_feedback_view_records_switches_and_cancels_votes() -> None:
     assert up_row.user_name == "user100"
     assert up_row.user_display_name == "First Nick"
 
+    # Clicking `👎` opens the single-step `DownvoteModal` directly without mutating DB yet.
     down = _feedback_interaction(reply_message_id=7001, display_name="Second Nick")
     await down_btn.callback(as_interaction(fake=down))
-    assert "已改為 👎" in down.edits[-1]["content"]
-    assert FEEDBACK_POLICY_NOTE in down.edits[-1]["content"]
-    reason_view = down.edits[-1].get("view")
-    assert isinstance(reason_view, DownvoteReasonView)
-    assert len(reason_view.children) == 6
+    assert down.response.deferred is False
+    modal = down.response.opened_modal
+    assert isinstance(modal, DownvoteModal)
+    assert modal.is_asker is True
+
+    _populate_downvote_modal(modal=modal, tag="inaccurate")
+    submit = _feedback_interaction(reply_message_id=7001, display_name="Second Nick")
+    await modal.callback(as_interaction(fake=submit))
+    assert submit.edits[-1]["content"] == f"已改為 👎（資訊錯誤）\n{FEEDBACK_POLICY_NOTE}"
+    confirm_view = submit.edits[-1].get("view")
+    assert isinstance(confirm_view, DownvoteConfirmView)
+    assert len(confirm_view.children) == 1
 
     async with open_session() as session:
         down_row = await session.get(entity=ReplyFeedbackRow, ident=(7001, 100))
     assert down_row is not None
+    assert down_row.vote == "down"
+    assert down_row.reason_tag == "inaccurate"
+    assert down_row.reason_text is None
     assert down_row.user_display_name == "Second Nick"
 
+    # Re-clicking `👎` while already holding vote="down" cancels immediately without reopening modal.
     cancel = _feedback_interaction(reply_message_id=7001)
     await down_btn.callback(as_interaction(fake=cancel))
+    assert cancel.response.opened_modal is None
     assert cancel.edits[-1]["content"] == "已取消評分"
     assert FEEDBACK_POLICY_NOTE not in cancel.edits[-1]["content"]
 
@@ -161,65 +204,69 @@ async def test_feedback_view_handles_unknown_reply_without_error() -> None:
     assert interaction.edits[-1]["content"] == "這則回覆已超過可評分範圍"
 
 
-async def test_downvote_reason_picker_highlights_switches_and_opens_modal() -> None:
-    """Preset tags update in place; `其他` opens the modal without writing until submitted."""
+async def test_downvote_modal_single_step_label_schema_and_submit() -> None:
+    """Single-step `DownvoteModal` emits `Label` (`type: 18`) with no default option and saves in one step."""
     await _seed_turn(reply_message_id=7002)
     feedback_view = ReplyFeedbackView()
     down = _feedback_interaction(reply_message_id=7002)
     await _button_by_id(view=feedback_view, custom_id=FEEDBACK_DOWN_CUSTOM_ID).callback(
         as_interaction(fake=down)
     )
-    reason_view = cast("DownvoteReasonView", down.edits[-1]["view"])
-    buttons = {
-        btn.reason_tag: btn for btn in reason_view.children if isinstance(btn, _ReasonButton)
-    }
+    modal = down.response.opened_modal
+    assert isinstance(modal, DownvoteModal)
 
-    # Select a preset tag -> highlights in primary style and updates the ephemeral copy.
-    pick = _feedback_interaction(reply_message_id=7002)
-    await buttons["inaccurate"].callback(as_interaction(fake=pick))
-    assert pick.response.deferred is True
-    assert pick.response.deferred_with_message is False
-    assert buttons["inaccurate"].style is ButtonStyle.primary
-    assert buttons["tone"].style is ButtonStyle.secondary
-    assert pick.edits[-1]["content"] == f"已記錄 👎（資訊錯誤）\n{FEEDBACK_POLICY_NOTE}"
+    wire = modal.to_components()
+    assert len(wire) == 2
+    assert [entry["type"] for entry in wire] == [LABEL_COMPONENT_TYPE, LABEL_COMPONENT_TYPE]
 
-    # Click `其他` -> opens modal immediately without deferring or mutating DB.
-    open_other = _feedback_interaction(reply_message_id=7002)
-    await buttons["other"].callback(as_interaction(fake=open_other))
-    assert open_other.response.deferred is False
-    assert isinstance(open_other.response.opened_modal, DownvoteReasonModal)
+    select_payload = wire[0]["component"]
+    assert select_payload["type"] == 3
+    assert select_payload["custom_id"] == DOWNVOTE_REASON_TAG_CUSTOM_ID
+    assert select_payload["required"] is True
+    assert select_payload["min_values"] == 1
+    assert select_payload["max_values"] == 1
+    assert "disabled" not in select_payload
+    assert [(opt["value"], opt["label"], opt["default"]) for opt in select_payload["options"]] == [
+        (tag, label, False) for tag, label in DOWNVOTE_REASONS
+    ]
 
-    # Submit modal -> persists free-text reason and edits ephemeral message.
-    modal = open_other.response.opened_modal
-    modal.reason_input._inputed_value = "沒有看我附的圖片"
+    input_payload = wire[1]["component"]
+    assert input_payload["type"] == 4
+    assert input_payload["custom_id"] == DOWNVOTE_REASON_TEXT_CUSTOM_ID
+    assert input_payload["required"] is False
+    assert input_payload["max_length"] == 300
+    assert "label" not in input_payload
+
+    # Missing category selection is rejected ephemerally with zero DB writes.
+    _populate_downvote_modal(modal=modal, tag=None, details="沒有選分類")
+    missing_tag = _feedback_interaction(reply_message_id=7002)
+    await modal.callback(as_interaction(fake=missing_tag))
+    assert missing_tag.response.deferred is False
+    assert missing_tag.response.sent[0]["content"] == "請先選擇一個主要問題分類"
+    assert missing_tag.response.sent[0]["ephemeral"] is True
+    async with open_session() as session:
+        assert await session.get(entity=ReplyFeedbackRow, ident=(7002, 100)) is None
+
+    # Valid single-step submit persists both category tag and free-text details in one shot.
+    _populate_downvote_modal(modal=modal, tag="other", details="  沒有看我附的圖片  ")
     submit = _feedback_interaction(reply_message_id=7002)
     await modal.callback(as_interaction(fake=submit))
     assert (
         submit.edits[-1]["content"]
         == f"已記錄 👎（其他：沒有看我附的圖片）\n{FEEDBACK_POLICY_NOTE}"
     )
-    assert buttons["other"].style is ButtonStyle.primary
-    assert buttons["inaccurate"].style is ButtonStyle.secondary
+    assert isinstance(submit.edits[-1]["view"], DownvoteConfirmView)
 
     async with open_session() as session:
         row = await session.get(entity=ReplyFeedbackRow, ident=(7002, 100))
     assert row is not None
+    assert row.vote == "down"
     assert row.reason_tag == "other"
     assert row.reason_text == "沒有看我附的圖片"
 
-    # Switching vote to 👍 makes a stale reason click clear the reason buttons cleanly.
-    switch = _feedback_interaction(reply_message_id=7002)
-    await _button_by_id(view=feedback_view, custom_id=FEEDBACK_UP_CUSTOM_ID).callback(
-        as_interaction(fake=switch)
-    )
-    stale = _feedback_interaction(reply_message_id=7002)
-    await buttons["tone"].callback(as_interaction(fake=stale))
-    assert stale.edits[-1]["content"] == "你已變更或取消這則評分"
-    assert stale.edits[-1]["view"] is None
-
 
 async def test_streamer_attaches_feedback_view_only_on_final_chunk() -> None:
-    """On a chunked reply, the feedback buttons land on the last chunk, never earlier ones."""
+    """On a multi-card V2 reply, embedded feedback buttons land only on the final card."""
     message = FakeMessage(content="long question")
     view = ReplyFeedbackView()
     streamer = _streamer(message=message, feedback_view=view)
@@ -228,15 +275,22 @@ async def test_streamer_attaches_feedback_view_only_on_final_chunk() -> None:
 
     await _stream(
         streamer=streamer,
-        responses=_stream_events_from(events=[_text_event(delta="A" * 2400), completed]),
+        responses=_stream_events_from(events=[_text_event(delta="A" * 4300), completed]),
     )
 
     assert len(message.replies) == 1
     parent = message.replies[0]
-    assert parent.view is None
+    assert parent.flags is not None
+    assert parent.flags.is_components_v2
+    assert FEEDBACK_UP_CUSTOM_ID not in str([c.to_dict() for c in parent.components])
     assert len(parent.replies) == 1
-    assert parent.replies[0].view is view
-    assert streamer.last_reply is parent.replies[0]
+    tail = parent.replies[0]
+    assert tail.flags is not None
+    assert tail.flags.is_components_v2
+    tail_serialized = str([c.to_dict() for c in tail.components])
+    assert FEEDBACK_UP_CUSTOM_ID in tail_serialized
+    assert FEEDBACK_DOWN_CUSTOM_ID in tail_serialized
+    assert streamer.last_reply is tail
 
 
 async def test_answer_turn_records_real_post_fallback_model_and_respects_kill_switch(
@@ -626,6 +680,33 @@ async def test_reply_turn_persists_before_inline_media_attaches(
     assert vote_during_media[0] is not None
 
 
+def _assert_v2_ephemeral_card(payload: DiscordPayload, accent_color: int | None = None) -> str:
+    """Asserts an ephemeral V2 Container payload and returns its extracted component text."""
+    assert payload["ephemeral"] is True
+    flags = payload["flags"]
+    assert flags is not None
+    assert flags.is_components_v2
+    components = payload["components"]
+    assert components is not None
+    assert isinstance(components[0], Container)
+    if accent_color is not None:
+        assert components[0].accent_color == accent_color
+    return extract_component_text(components=components)
+
+
+async def _submit_downvote_via_button(
+    down_btn: Button[ReplyFeedbackView], reply_message_id: int, tag: str
+) -> FakeInteraction:
+    """Clicks `👎`, selects `tag` in `DownvoteModal`, submits, and returns the submit interaction."""
+    down = _feedback_interaction(reply_message_id=reply_message_id)
+    await down_btn.callback(as_interaction(fake=down))
+    modal = cast("DownvoteModal", down.response.opened_modal)
+    _populate_downvote_modal(modal=modal, tag=tag)
+    submit = _feedback_interaction(reply_message_id=reply_message_id)
+    await modal.callback(as_interaction(fake=submit))
+    return submit
+
+
 async def test_cancel_vote_button_clears_matching_vote_and_rejects_stale_clicks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -647,42 +728,36 @@ async def test_cancel_vote_button_clears_matching_vote_and_rejects_stale_clicks(
     await up_btn.callback(as_interaction(fake=up))
     up_view = cast("UpvoteConfirmView", up.edits[-1]["view"])
     up_cancel = next(c for c in up_view.children if isinstance(c, _CancelVoteButton))
-    assert up_cancel.row == 0
-    assert up_cancel.label == "取消評分"
+    assert (up_cancel.row, up_cancel.label) == (0, "取消評分")
     cancel_up = _feedback_interaction(reply_message_id=7010)
     await up_cancel.callback(as_interaction(fake=cancel_up))
     assert cancel_up.response.deferred is True
-    assert cancel_up.edits[-1]["content"] == "已取消評分"
-    assert cancel_up.edits[-1]["view"] is None
-    assert feedback_logs[-1]["action"] == "clear"
-    assert feedback_logs[-1]["vote"] == "up"
+    assert cancel_up.edits[-1] == {"content": "已取消評分", "view": None}
+    assert (feedback_logs[-1]["action"], feedback_logs[-1]["vote"]) == ("clear", "up")
     async with open_session() as session:
         assert await session.get(entity=ReplyFeedbackRow, ident=(7010, 100)) is None
 
-    # Downvote -> click `取消評分` on row 1 clears the downvote.
-    down = _feedback_interaction(reply_message_id=7010)
-    await down_btn.callback(as_interaction(fake=down))
-    down_view = cast("DownvoteReasonView", down.edits[-1]["view"])
+    # Downvote via single-step modal -> click `取消評分` on row 0 clears the downvote.
+    down_submit = await _submit_downvote_via_button(
+        down_btn=down_btn, reply_message_id=7010, tag="tone"
+    )
+    down_view = cast("DownvoteConfirmView", down_submit.edits[-1]["view"])
     down_cancel = next(c for c in down_view.children if isinstance(c, _CancelVoteButton))
-    assert down_cancel.row == 1
+    assert down_cancel.row == 0
     cancel_down = _feedback_interaction(reply_message_id=7010)
     await down_cancel.callback(as_interaction(fake=cancel_down))
-    assert cancel_down.edits[-1]["content"] == "已取消評分"
-    assert cancel_down.edits[-1]["view"] is None
-    assert feedback_logs[-1]["action"] == "clear"
-    assert feedback_logs[-1]["vote"] == "down"
+    assert cancel_down.edits[-1] == {"content": "已取消評分", "view": None}
+    assert (feedback_logs[-1]["action"], feedback_logs[-1]["vote"]) == ("clear", "down")
 
     # Stale cancel button after switching from 👍 to 👎 must not delete the new 👎 vote.
     up2 = _feedback_interaction(reply_message_id=7010)
     await up_btn.callback(as_interaction(fake=up2))
     stale_up_view = cast("UpvoteConfirmView", up2.edits[-1]["view"])
     stale_up_cancel = next(c for c in stale_up_view.children if isinstance(c, _CancelVoteButton))
-    switch_down = _feedback_interaction(reply_message_id=7010)
-    await down_btn.callback(as_interaction(fake=switch_down))
+    await _submit_downvote_via_button(down_btn=down_btn, reply_message_id=7010, tag="verbose")
     stale_click = _feedback_interaction(reply_message_id=7010)
     await stale_up_cancel.callback(as_interaction(fake=stale_click))
-    assert stale_click.edits[-1]["content"] == "你已變更或取消這則評分"
-    assert stale_click.edits[-1]["view"] is None
+    assert stale_click.edits[-1] == {"content": "你已變更或取消這則評分", "view": None}
     async with open_session() as session:
         row = await session.get(entity=ReplyFeedbackRow, ident=(7010, 100))
     assert row is not None
@@ -727,9 +802,9 @@ async def test_feedback_buttons_always_reject_banned_user_ephemerally_without_db
                 await task
 
     registered_view = cast("ReplyFeedbackView", getattr(cog.bot, "added_views", [])[0])
-    for view, banned_id, expected_notice in (
-        (registered_view, 555, "banned via cog config\n-# 原因: 洗頻"),
-        (ReplyFeedbackView(), 666, "banned via live config\n-# 原因: 洗頻"),
+    for view, banned_id, expected_lines in (
+        (registered_view, 555, ("banned via cog config", "-# 原因: 洗頻")),
+        (ReplyFeedbackView(), 666, ("banned via live config", "-# 原因: 洗頻")),
     ):
         for custom_id in (FEEDBACK_UP_CUSTOM_ID, FEEDBACK_DOWN_CUSTOM_ID):
             click = _feedback_interaction(reply_message_id=7020, user_id=banned_id)
@@ -738,8 +813,11 @@ async def test_feedback_buttons_always_reject_banned_user_ephemerally_without_db
             )
             assert click.response.deferred is False
             assert len(click.response.sent) == 1
-            assert click.response.sent[0]["content"] == expected_notice
-            assert click.response.sent[0]["ephemeral"] is True
+            rendered = _assert_v2_ephemeral_card(
+                payload=click.response.sent[0], accent_color=DISCORD_RED
+            )
+            for expected_line in expected_lines:
+                assert expected_line in rendered
 
     async with open_session() as session:
         rows = list((await session.execute(select(ReplyFeedbackRow))).scalars())
@@ -778,20 +856,21 @@ async def test_bystander_downvote_opens_mandatory_modal_without_writing_until_va
     prior_up = _feedback_interaction(reply_message_id=7030, user_id=200, display_name="Bob")
     await up_btn.callback(as_interaction(fake=prior_up))
 
-    # Bystander clicks `👎`: immediately opens modal with exact neutral copy, ZERO DB write.
+    # Bystander clicks `👎`: opens single-step modal with mandatory details (>= 4 chars), 0 DB write.
     click_down = _feedback_interaction(reply_message_id=7030, user_id=200, display_name="Bob")
     await down_btn.callback(as_interaction(fake=click_down))
     assert click_down.response.deferred is False
     modal = click_down.response.opened_modal
-    assert isinstance(modal, MandatoryDownvoteModal)
-    assert modal.title == "補充倒讚原因"
-    assert modal.reason_input.label == "哪裡覺得不好?"
+    assert isinstance(modal, DownvoteModal)
+    assert modal.is_asker is False
+    assert modal.title == "回饋這則回覆 (👎)"
+    assert all(opt.default is False for opt in modal.reason_select.options)
     assert modal.reason_input.min_length == 4
     assert modal.reason_input.max_length == 300
     assert modal.reason_input.required is True
 
     # Submitting < 4 non-whitespace chars rejects ephemerally with ZERO DB write (prior up intact).
-    modal.reason_input._inputed_value = "  abc  "
+    _populate_downvote_modal(modal=modal, tag="inaccurate", details="  abc  ")
     too_short = _feedback_interaction(reply_message_id=7030, user_id=200, display_name="Bob")
     await modal.callback(as_interaction(fake=too_short))
     assert too_short.response.deferred is False
@@ -806,7 +885,7 @@ async def test_bystander_downvote_opens_mandatory_modal_without_writing_until_va
 async def test_bystander_downvote_modal_submit_persists_logs_and_toggles_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Valid modal submit upserts downvote + reason, logs both events, and re-click toggles off."""
+    """Valid bystander modal submit upserts downvote + tag + reason, logs both, and re-click cancels."""
     await _seed_turn(reply_message_id=7031, author_id=100)
     logged: list[tuple[str, dict[str, object]]] = []
     monkeypatch.setattr(
@@ -819,15 +898,16 @@ async def test_bystander_downvote_modal_submit_persists_logs_and_toggles_off(
     click_down = _feedback_interaction(reply_message_id=7031, user_id=200, display_name="Bob")
     await down_btn.callback(as_interaction(fake=click_down))
     modal = click_down.response.opened_modal
-    assert isinstance(modal, MandatoryDownvoteModal)
+    assert isinstance(modal, DownvoteModal)
+    assert modal.is_asker is False
 
-    modal.reason_input._inputed_value = "  程式碼有錯而且漏看圖片  "
+    _populate_downvote_modal(modal=modal, tag="inaccurate", details="  程式碼有錯而且漏看圖片  ")
     valid_submit = _feedback_interaction(reply_message_id=7031, user_id=200, display_name="Bob")
     await modal.callback(as_interaction(fake=valid_submit))
     assert valid_submit.response.deferred is True
     assert valid_submit.response.deferred_ephemeral is True
     assert valid_submit.edits[-1]["content"] == (
-        f"已記錄 👎（原因：程式碼有錯而且漏看圖片）\n{FEEDBACK_POLICY_NOTE}"
+        f"已記錄 👎（資訊錯誤：程式碼有錯而且漏看圖片）\n{FEEDBACK_POLICY_NOTE}"
     )
     confirm_view = valid_submit.edits[-1].get("view")
     assert isinstance(confirm_view, DownvoteConfirmView)
@@ -836,7 +916,7 @@ async def test_bystander_downvote_modal_submit_persists_logs_and_toggles_off(
         down_row = await session.get(entity=ReplyFeedbackRow, ident=(7031, 200))
     assert down_row is not None
     assert down_row.vote == "down"
-    assert down_row.reason_tag == "other"
+    assert down_row.reason_tag == "inaccurate"
     assert down_row.reason_text == "程式碼有錯而且漏看圖片"
     logged_names = [name for name, _fields in logged]
     assert "gen_reply feedback" in logged_names
@@ -853,7 +933,7 @@ async def test_bystander_downvote_modal_submit_persists_logs_and_toggles_off(
 
 
 async def test_feedback_buttons_reject_cooled_down_user_ephemerally_without_db_writes() -> None:
-    """Active cooldown refuses `👍`/`👎` (and modal submits) ephemerally with zero DB writes."""
+    """Active cooldown refuses `👍`/`👎` (and modal submits) with V2 ephemeral cards and 0 DB writes."""
     await _seed_turn(reply_message_id=7040, author_id=100)
     now = datetime.now(tz=UTC)
     await record_user_restriction(
@@ -880,17 +960,17 @@ async def test_feedback_buttons_reject_cooled_down_user_ephemerally_without_db_w
         await _button_by_id(view=view, custom_id=custom_id).callback(as_interaction(fake=click))
         assert click.response.deferred is False
         assert click.response.opened_modal is None
-        assert click.response.sent[0]["ephemeral"] is True
-        assert "下去冷靜" in (click.response.sent[0]["content"] or "")
+        assert "下去冷靜" in _assert_v2_ephemeral_card(
+            payload=click.response.sent[0], accent_color=SYSTEM_WARN_COLOR
+        )
 
     # Submitting an already-open modal after being placed on cooldown also refuses with 0 DB writes.
-    modal = MandatoryDownvoteModal(reply_message_id=7040, config=cfg)
-    modal.reason_input._inputed_value = "這是一段超過四個字的理由"
+    modal = DownvoteModal(reply_message_id=7040, is_asker=False, config=cfg)
+    _populate_downvote_modal(modal=modal, tag="other", details="這是一段超過四個字的理由")
     submit = _feedback_interaction(reply_message_id=7040, user_id=200)
     await modal.callback(as_interaction(fake=submit))
     assert submit.response.deferred is False
-    assert submit.response.sent[0]["ephemeral"] is True
-    assert "下去冷靜" in (submit.response.sent[0]["content"] or "")
+    assert "下去冷靜" in _assert_v2_ephemeral_card(payload=submit.response.sent[0])
 
     async with open_session() as session:
         rows = list((await session.execute(select(ReplyFeedbackRow))).scalars())
@@ -995,12 +1075,14 @@ async def test_feedback_button_spam_triggers_cooldown_acks_before_write_and_exem
     monkeypatch.setattr(seventh.response, "send_message", _ack_spy)
     await up_btn.callback(as_interaction(fake=seventh))
 
-    # order-contract: Discord ephemeral ack must precede SQLite cooldown and audit writes.
+    # order-contract: Discord ephemeral V2 ack must precede SQLite cooldown and audit writes.
     assert events == ["ack", "persist"]
     assert seventh.response.deferred is False
-    assert seventh.response.sent[0]["ephemeral"] is True
-    assert BUTTON_SPAM_COOLDOWN_REASON in (seventh.response.sent[0]["content"] or "")
-    assert "15 分" in (seventh.response.sent[0]["content"] or "")
+    spam_text = _assert_v2_ephemeral_card(
+        payload=seventh.response.sent[0], accent_color=SYSTEM_WARN_COLOR
+    )
+    assert BUTTON_SPAM_COOLDOWN_REASON in spam_text
+    assert "15 分" in spam_text
 
     active = await get_active_restriction(user_id=100)
     assert active is not None

@@ -17,6 +17,7 @@ from discordbot.utils.ai_ban import (
     _button_spam_tracker,
     record_user_restriction,
 )
+from discordbot.typings.colors import DISCORD_RED
 from discordbot.utils.ai_quota import UserQuotaWindowRow, ensure_anchored_window_started
 from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
 from discordbot.cogs.memory.cog import MemoryCogs
@@ -24,6 +25,7 @@ from discordbot.cogs.memory.views import MemoryClearConfirmView
 from discordbot.cogs.research.cog import ResearchCogs
 from discordbot.utils.model_pricing import ModelPriceEntry, _LoadedTable
 from discordbot.utils.sqlite_config import open_reply_session
+from discordbot.cogs.gen_reply.v2_ui import SYSTEM_WARN_COLOR
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.cogs.gen_reply.context import ReplyContext
@@ -31,6 +33,7 @@ from discordbot.cogs.gen_reply.prompts import REPLY_PROMPT
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.scheduler import TaskScheduler
 from discordbot.cogs.gen_reply.streaming import ResponseStreamer
+from discordbot.utils.discord_components import extract_component_text
 from discordbot.cogs.gen_reply.feedback_store import ReplyTurnRow
 from discordbot.cogs.gen_reply.schedule_store import list_user_schedules, apply_schedule_batch
 from discordbot.cogs.gen_reply.research_bridge import maybe_launch_research
@@ -120,8 +123,13 @@ async def test_gateway_blocks_quota_throttles_flood_and_respects_ban_precedence(
     first_msg.channel.id = 501
     await cog.on_message(message=as_message(fake=first_msg))
     assert len(first_msg.replies) == 1
-    first_content = first_msg.replies[0].content
-    assert first_content is not None
+    assert first_msg.replies[0].content is None
+    assert first_msg.replies[0].flags is not None
+    assert first_msg.replies[0].flags.is_components_v2
+    assert isinstance(first_msg.replies[0].components[0], Container)
+    assert first_msg.replies[0].components[0].accent_color is not None
+    assert first_msg.replies[0].components[0].accent_color == SYSTEM_WARN_COLOR
+    first_content = extract_component_text(components=first_msg.replies[0].components)
     assert "額度用完了" in first_content
     assert "5.0" not in first_content
     assert "6.0" not in first_content
@@ -162,8 +170,11 @@ async def test_gateway_blocks_quota_throttles_flood_and_respects_ban_precedence(
     banned_msg.channel.id = 502
     await cog.on_message(message=as_message(fake=banned_msg))
     assert len(banned_msg.replies) == 1
-    assert banned_msg.replies[0].content is not None
-    assert "test ban" in banned_msg.replies[0].content
+    assert banned_msg.replies[0].content is None
+    assert isinstance(banned_msg.replies[0].components[0], Container)
+    assert banned_msg.replies[0].components[0].accent_color is not None
+    assert banned_msg.replies[0].components[0].accent_color == DISCORD_RED
+    assert "test ban" in extract_component_text(components=banned_msg.replies[0].components)
     async with open_reply_session() as session:
         last_denial = (
             (
@@ -219,8 +230,14 @@ async def test_regen_button_blocks_quota_ephemerally_without_button_spam_strike(
     )
     await cog.regenerator.handle(interaction=as_interaction(fake=interaction))
 
-    assert interaction.edits
-    assert "額度用完了" in str(interaction.edits[-1].get("content", ""))
+    assert interaction.followup.sent
+    sent_payload = interaction.followup.sent[-1]
+    assert sent_payload["ephemeral"] is True
+    assert sent_payload["flags"] is not None
+    assert sent_payload["flags"].is_components_v2
+    sent_components = sent_payload["components"]
+    assert sent_components is not None
+    assert "額度用完了" in extract_component_text(components=sent_components)
     assert len(_button_spam_tracker._press_times) == 0
     async with open_reply_session() as session:
         denials = (await session.execute(statement=select(AccessDenialRow))).scalars().all()
@@ -486,23 +503,43 @@ async def test_streamer_set_quota_note_respects_2000_char_limit_and_handles_chun
     await streamer_full.set_quota_note(line="-# 本輪 AI 額度已用 90% (可用 /usage 查看重置時間)")
     assert msg_full.replies[0].content == before_content
 
-    # 2. Chunked reply (> 2000 chars): `set_quota_note` appends onto `last_reply` (the footer chunk).
-    msg_chunked = FakeMessage(content="<@999> very long", author=FakeAuthor(user_id=7010))
+    # 2. Long reply (> 2,000 chars, <= 3,750 chars): single V2 card carries quota warning on edit.
+    msg_v2 = FakeMessage(content="<@999> long v2", author=FakeAuthor(user_id=7010))
+    surface_v2 = TurnSurface.for_message(message=as_message(fake=msg_v2))
+    streamer_v2 = ResponseStreamer(
+        message=as_message(fake=msg_v2), surface=surface_v2, media_delivery=cog.media_delivery
+    )
+    streamer_v2.stored_content = "a" * 2100
+    streamer_v2.model_name = "gemini-4-neon"
+    streamer_v2.input_tokens = 10
+    streamer_v2.output_tokens = 5
+    await streamer_v2.finalize_reply()
+    assert len(streamer_v2.reply_messages) == 1
+    assert streamer_v2.last_reply is streamer_v2.reply
+    warning = "-# 本輪 AI 額度已用 88% (可用 /usage 查看重置時間)"
+    await streamer_v2.set_quota_note(line=warning)
+    assert msg_v2.replies[-1].flags is not None
+    assert msg_v2.replies[-1].flags.is_components_v2
+    assert warning in extract_component_text(components=msg_v2.replies[-1].components)
+    assert warning not in streamer_v2.final_answer_text()
+
+    # 3. Multi-card V2 reply (> 4,000 chars): `set_quota_note` edits `last_reply` (the tail card).
+    msg_chunked = FakeMessage(content="<@999> very long", author=FakeAuthor(user_id=7011))
     surface_chunked = TurnSurface.for_message(message=as_message(fake=msg_chunked))
     streamer_chunked = ResponseStreamer(
         message=as_message(fake=msg_chunked),
         surface=surface_chunked,
         media_delivery=cog.media_delivery,
     )
-    streamer_chunked.stored_content = "a" * 2100
+    streamer_chunked.stored_content = "b" * 4300
     streamer_chunked.model_name = "gemini-4-neon"
     streamer_chunked.input_tokens = 10
     streamer_chunked.output_tokens = 5
     await streamer_chunked.finalize_reply()
     assert len(streamer_chunked.reply_messages) >= 2
     assert streamer_chunked.last_reply is not streamer_chunked.reply
-    warning = "-# 本輪 AI 額度已用 88% (可用 /usage 查看重置時間)"
     await streamer_chunked.set_quota_note(line=warning)
-    assert streamer_chunked.last_reply is not None
-    assert streamer_chunked.last_reply.content.endswith(f"\n{warning}")
+    tail_reply = msg_chunked.replies[-1].replies[-1]
+    assert warning in extract_component_text(components=tail_reply.components)
+    assert warning not in extract_component_text(components=msg_chunked.replies[-1].components)
     assert warning not in streamer_chunked.final_answer_text()

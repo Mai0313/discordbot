@@ -1073,25 +1073,25 @@ body {
     </header>
 
     <!-- ═══════════════════════════════════════════════════ 01 -->
-    <section id="s1" class="section" data-keywords="gen_reply ai qa streaming feedback upvote downvote reason modal regen blind test error">
+    <section id="s1" class="section" data-keywords="gen_reply ai qa streaming components v2 container feedback upvote downvote modern modal label stringselect regen blind test error cooldown ban quota">
       <div class="section-head">
         <span class="section-num">01</span>
         <h3>AI 回覆與回饋互動</h3>
         <span class="section-src">cogs/gen_reply/</span>
       </div>
-      <p class="section-desc">涵蓋串流思考預覽、一般 / 盲測完稿回覆、用量與記憶頁尾、常駐評分按鈕（可實際點擊體驗 👍 / 👎 / 原因選單 / 彈出 Modal），以及冷卻表單與錯誤 Embed。</p>
+      <p class="section-desc">涵蓋串流思考預覽、長短分流回覆（<code>&le; 2,000</code> 字維持自然純文字，<code>&gt; 2,000</code> 字完稿升級為 Components V2 <code>Container</code> 卡片，每張上限 4,000 UTF-16 字元）、單步現代 Label 倒讚 Modal（可實際點擊 👍 / 👎 / 🔄 體驗），以及錯誤、冷靜期、停權與額度耗盡的 V2 系統通知卡。</p>
 
       <div class="tab-bar" data-tabs="s1">
-        <button class="tab-btn active" data-target="s1-qa">QA 完稿 + 互動評分</button>
+        <button class="tab-btn active" data-target="s1-qa">短回覆 + 互動評分</button>
+        <button class="tab-btn" data-target="s1-long-v2">長回覆 V2 卡片</button>
         <button class="tab-btn" data-target="s1-thinking">串流思考預覽</button>
         <button class="tab-btn" data-target="s1-blind">盲測遮蔽模式</button>
-        <button class="tab-btn" data-target="s1-cooldown">冷卻與表單</button>
-        <button class="tab-btn" data-target="s1-error">錯誤 Embed</button>
+        <button class="tab-btn" data-target="s1-notices">錯誤與限制 V2 卡</button>
       </div>
 
       <div id="s1-qa" class="tab-panel active">
         <div class="stage">
-          <div class="stage-label"><span>公開回覆（Guild / DM）· 可點擊下方 👍 / 👎 / 🔄 試玩回饋流程</span><span class="badge-tag">ReplyFeedbackView</span></div>
+          <div class="stage-label"><span>公開回覆（&le; 2,000 字維持自然純文字）· 點擊下方 👍 / 👎 / 🔄 試玩單步現代 Label 倒讚 Modal</span><span class="badge-tag">ReplyFeedbackView + ModernModal</span></div>
           <div class="dc-msg">
             <div class="dc-reply-ref"><span class="dc-mention">@Wei</span> 破貓幫我查一下 TOML 跟 YAML 差在哪</div>
             <div class="dc-avatar">破</div>
@@ -1129,16 +1129,52 @@ body {
         </div>
       </div>
 
+      <div id="s1-long-v2" class="tab-panel">
+        <div class="stage">
+          <div class="stage-label"><span>streaming.py + v2_ui.py · 回覆超過 2,000 字時完稿自動升級為 V2 Container 卡片（每卡 4,000 UTF-16 上限，超過自動分卡，評分按鈕與頁尾內嵌於末卡）</span><span class="badge-tag">Container #5865F2</span></div>
+          <div class="dc-msg">
+            <div class="dc-reply-ref"><span class="dc-mention">@Wei</span> 幫我整理 SQLite WAL、journal mode 與 Python asyncio 的效能調校清單</div>
+            <div class="dc-avatar">破</div>
+            <div class="dc-msg-body">
+              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:17</span></div>
+              <div class="dc-v2-container" style="--v2-accent:#5865F2">
+                <div class="dc-v2-details">
+                  <div class="dc-v2-heading">SQLite WAL 與 asyncio 並發調校重點</div>
+                  <p>1. <strong>開啟 WAL + NORMAL 同步</strong>：把寫入從 rollback journal 改成 append-only，讀取端完全不擋寫入端，單機 bot 吞吐可拉高數倍。</p>
+                  <p>2. <strong>獨立連線與 busy_timeout</strong>：搭配 <span class="dc-code">PRAGMA busy_timeout = 5000</span> 與短交易，避免背景任務與互動回呼互踩 <span class="dc-code">database is locked</span>。</p>
+                  <p>3. <strong>內嵌媒體與後續備註</strong>：長回覆附加圖片或音訊時直接以 <span class="dc-code">MediaGallery</span> / <span class="dc-code">FileDisplay</span> 寫入同一張 V2 卡片，後續記憶整理與額度提醒就地重繪不跑版⋯⋯（&gt; 2,000 字長篇完稿）</p>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-row">
+                  <button class="dc-btn secondary" type="button" id="demo-v2-vote-up">👍</button>
+                  <button class="dc-btn secondary" type="button" id="demo-v2-vote-down">👎</button>
+                  <button class="dc-btn secondary" type="button" id="demo-v2-vote-regen">🔄</button>
+                </div>
+                <div class="dc-v2-footer">
+                  <span class="dc-subtext" style="margin-top:0">✏️ 記下了：專案使用 SQLite WAL 模式處理 bot 持久化</span>
+                  <span class="dc-subtext">gemini-4-neon · ⬆ 6,820 ⬇ 1,420 · $0.0114</span>
+                  <span class="dc-subtext">📖 讀了 Wei 的記憶</span>
+                  <span class="dc-subtext">評分將用於架構改進，請依實際體驗選擇，惡意刷評將禁止使用</span>
+                </div>
+              </div>
+              <div class="dc-reactions">
+                <span class="dc-react me">✅ 1</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div id="s1-thinking" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>streaming.py · 第一個思考 delta 抵達後建立，每秒由 CadencePreviewEditor 更新 · 伺服器頻道裡若已被新訊息洗上去，正文開始時改在底部重發並刪除舊預覽</span><span class="badge-tag">stream_answer</span></div>
+          <div class="stage-label"><span>streaming.py · 第一個思考 delta 抵達後建立，每秒由 CadencePreviewEditor 更新 · 伺服器頻道裡若已被新訊息洗上去，正文開始時改在底部重發並刪除舊預覽；長回覆完稿同樣採先發後刪升級 V2 卡片</span><span class="badge-tag">stream_answer</span></div>
           <div class="dc-msg">
             <div class="dc-reply-ref"><span class="dc-mention">@Wei</span> 幫我比對這兩段程式碼的效能差異</div>
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:16</span></div>
               <div class="dc-text">
-                <span class="dc-subtext">💬 正在思考⋯</span>
+                <span class="dc-subtext">💬 Thinking...</span>
                 <span class="dc-subtext">比對兩段迴圈的時間複雜度與記憶體配置，先確認 SQLite 連線池是否每次重開，再整理基準數據差異⋯</span>
               </div>
               <div class="dc-reactions">
@@ -1174,61 +1210,89 @@ body {
         </div>
       </div>
 
-      <div id="s1-cooldown" class="tab-panel">
+      <div id="s1-notices" class="tab-panel">
         <div class="stage">
-          <div class="stage-label"><span>utils/ai_ban.py &amp; cogs/gen_reply/feedback_views.py · 封鎖／暫時冷卻提示與旁觀者倒讚表單確認</span><span class="badge-tag">restriction &amp; modal</span></div>
+          <div class="stage-label"><span>cogs/gen_reply/v2_ui.py + cog.py + feedback_views.py + regen.py · 錯誤、冷靜期、停權與超額均改以 V2 Container 系統卡呈現（完整保留 config.toml 模板文案）</span><span class="badge-tag">#ED4245 / #F0B232</span></div>
           <div class="dc-msg">
-            <div class="dc-reply-ref"><span class="dc-mention">@Troll</span> 破貓破貓破貓破貓</div>
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
-              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:11</span></div>
-              <div class="dc-text">
-                <p>又來 跳針跳成這樣 下去冷靜冷靜</p>
-                <span class="dc-subtext">🧊 已套用 AI 冷靜 1 天（30 天內第 2 次，累犯加重）</span>
+              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:22</span></div>
+              <div class="dc-v2-container" style="--v2-accent:#ED4245">
+                <div class="dc-v2-details">
+                  <div class="dc-v2-heading">⚠️ 暫時無法產生回覆</div>
+                  <p>目前上游 AI 模型伺服器尖峰負載過高或暫時異常，請稍後再試一次。</p>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-footer">錯誤類型: <span class="dc-code">APIStatusError</span></div>
+              </div>
+              <div class="dc-reactions">
+                <span class="dc-react me">❌ 1</span>
               </div>
             </div>
           </div>
-          <div class="dc-msg">
-            <div class="dc-reply-ref"><span class="dc-mention">@Spammer</span> 破貓破貓破貓破貓破貓</div>
-            <div class="dc-avatar">破</div>
-            <div class="dc-msg-body">
-              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:15</span></div>
-              <div class="dc-text">
-                <p>講不聽欸 好了啦下去</p>
-                <span class="dc-subtext">⛔ 已達累犯上限（30 天內第 3 次），永久禁止使用機器人功能</span>
-              </div>
-            </div>
-          </div>
+
           <div class="dc-msg">
             <div class="dc-reply-ref"><span class="dc-mention">@Troll</span> 破貓破貓破貓</div>
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:21</span></div>
-              <div class="dc-text">
-                <p>下去冷靜冷靜 冷靜時間還沒到</p>
-                <span class="dc-subtext">原因: 跳針鬼打牆浪費算力</span>
-                <span class="dc-subtext">還剩 23 小時 52 分</span>
+              <div class="dc-v2-container" style="--v2-accent:#F0B232">
+                <div class="dc-v2-details">
+                  <div class="dc-v2-heading">🧊 AI 冷靜期生效中</div>
+                  <p>下去冷靜冷靜 冷靜時間還沒到</p>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-footer">
+                  <span class="dc-subtext" style="margin-top:0">原因: 跳針鬼打牆浪費算力</span>
+                  <span class="dc-subtext">還剩 23 小時 52 分</span>
+                </div>
               </div>
             </div>
           </div>
+
           <div class="dc-msg">
             <div class="dc-reply-ref"><span class="dc-mention">@Blocked</span> 破貓幫我查一下</div>
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:22</span></div>
-              <div class="dc-text">
-                <p>好了啦下去 你已被暫時禁止使用機器人功能</p>
-                <span class="dc-subtext">原因: 惡意刷評洗頻</span>
-                <span class="dc-subtext">還剩 6 小時 30 分</span>
+              <div class="dc-v2-container" style="--v2-accent:#ED4245">
+                <div class="dc-v2-details">
+                  <div class="dc-v2-heading">⛔ 帳號已被停權</div>
+                  <p>好了啦下去 你已被暫時禁止使用機器人功能</p>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-footer">
+                  <span class="dc-subtext" style="margin-top:0">原因: 惡意刷評洗頻</span>
+                  <span class="dc-subtext">還剩 6 小時 30 分</span>
+                </div>
               </div>
             </div>
           </div>
+
+          <div class="dc-msg">
+            <div class="dc-reply-ref"><span class="dc-mention">@HeavyUser</span> 破貓幫我寫一份長報告</div>
+            <div class="dc-avatar">破</div>
+            <div class="dc-msg-body">
+              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:23</span></div>
+              <div class="dc-v2-container" style="--v2-accent:#F0B232">
+                <div class="dc-v2-details">
+                  <div class="dc-v2-heading">⏳ 本輪 AI 額度已用完</div>
+                  <p>你這輪的 AI 額度已經用完，先休息一下等額度重置吧。</p>
+                </div>
+                <div class="dc-v2-sep"></div>
+                <div class="dc-v2-footer">
+                  <span class="dc-subtext" style="margin-top:0">預計重置時間：今天 08:00（可用 /usage 查看詳細進度）</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="dc-msg ephemeral">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
               <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">剛剛</span></div>
               <div class="dc-text">
-                <p>已記錄 👎（原因：沒有看我附的圖就直接亂猜）</p>
+                <p>已記錄 👎（資訊錯誤：沒有看我附的圖就直接亂猜）</p>
                 <span class="dc-subtext">評分將用於架構改進，請依實際體驗選擇，惡意刷評將禁止使用</span>
               </div>
               <div class="dc-rows">
@@ -1237,30 +1301,6 @@ body {
                 </div>
               </div>
               <div class="dc-ephemeral-note">👁️ 只有你看得到這些訊息 · 關閉訊息</div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div id="s1-error" class="tab-panel">
-        <div class="stage">
-          <div class="stage-label"><span>cogs/gen_reply/cog.py · 內部錯誤一律經 extract_friendly_error 遮蔽後呈現在紅框</span><span class="badge-tag">#ED4245</span></div>
-          <div class="dc-msg">
-            <div class="dc-avatar">破</div>
-            <div class="dc-msg-body">
-              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:22</span></div>
-              <div class="dc-embeds">
-                <div class="dc-embed" style="--embed-color:#ED4245">
-                  <div class="dc-embed-main">
-                    <div class="dc-embed-title">Something went wrong</div>
-                    <div class="dc-embed-desc"><div class="dc-pre">目前上游 AI 模型伺服器尖峰負載過高或暫時異常，請稍後再試一次。</div></div>
-                    <div class="dc-embed-footer">APIStatusError</div>
-                  </div>
-                </div>
-              </div>
-              <div class="dc-reactions">
-                <span class="dc-react me">❌ 1</span>
-              </div>
             </div>
           </div>
         </div>
@@ -2706,7 +2746,7 @@ Bob    -10K</div>
   });
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop) closeModal(); });
 
-  // Section 01: Interactive feedback buttons (ReplyFeedbackView / DownvoteReasonView / Modal)
+  // Section 01: Interactive feedback buttons (ReplyFeedbackView + single-step Modern Label DownvoteModal)
   const drawer = document.getElementById("demo-feedback-drawer");
   const fbText = document.getElementById("demo-feedback-text");
   const fbBtns = document.getElementById("demo-feedback-buttons");
@@ -2724,58 +2764,8 @@ Bob    -10K</div>
     if (!fbState.vote) { drawer.style.display = "none"; return; }
     drawer.style.display = "grid";
     fbBtns.innerHTML = "";
-    if (fbState.vote === "up") {
-      fbText.innerHTML = "<p>已記錄 👍</p>" + policy;
-      const row = document.createElement("div");
-      row.className = "dc-row";
-      const cancel = document.createElement("button");
-      cancel.className = "dc-btn secondary";
-      cancel.textContent = "取消評分";
-      cancel.addEventListener("click", () => {
-        fbState = { vote: null, reasonTag: null, reasonText: "" };
-        fbText.innerHTML = "<p>已取消評分</p>";
-        fbBtns.innerHTML = "";
-      });
-      row.appendChild(cancel);
-      fbBtns.appendChild(row);
-      return;
-    }
-    let headline = "已記錄 👎，想順手點個原因嗎?（選填）";
-    if (fbState.reasonTag === "other" && fbState.reasonText) {
-      headline = "已記錄 👎（其他：" + escapeHtml(fbState.reasonText) + "）";
-    } else if (fbState.reasonTag) {
-      const found = reasons.find(([k]) => k === fbState.reasonTag);
-      if (found) headline = "已記錄 👎（" + found[1] + "）";
-    }
-    fbText.innerHTML = "<p>" + headline + "</p>" + policy;
-    const row0 = document.createElement("div");
-    row0.className = "dc-row";
-    reasons.forEach(([tag, label]) => {
-      const b = document.createElement("button");
-      b.className = "dc-btn " + (fbState.reasonTag === tag ? "primary" : "secondary");
-      b.textContent = label;
-      b.addEventListener("click", () => {
-        if (tag === "other") {
-          openModal(
-            "補充倒讚原因",
-            '<label class="dc-modal-label">哪裡覺得不好? <span class="req">*</span></label>' +
-              '<textarea id="modal-reason-input" class="dc-modal-textarea" maxlength="300" placeholder="例如：忘記前面的記憶、程式碼有錯、沒有看我附的圖...">' +
-              escapeHtml(fbState.reasonText || "") + "</textarea>",
-            () => {
-              const val = (document.getElementById("modal-reason-input").value || "").trim();
-              if (val) { fbState.reasonTag = "other"; fbState.reasonText = val; renderFeedbackDrawer(); }
-            }
-          );
-        } else {
-          fbState.reasonTag = tag;
-          fbState.reasonText = "";
-          renderFeedbackDrawer();
-        }
-      });
-      row0.appendChild(b);
-    });
-    const row1 = document.createElement("div");
-    row1.className = "dc-row";
+    const row = document.createElement("div");
+    row.className = "dc-row";
     const cancel = document.createElement("button");
     cancel.className = "dc-btn secondary";
     cancel.textContent = "取消評分";
@@ -2784,24 +2774,73 @@ Bob    -10K</div>
       fbText.innerHTML = "<p>已取消評分</p>";
       fbBtns.innerHTML = "";
     });
-    row1.appendChild(cancel);
-    fbBtns.appendChild(row0);
-    fbBtns.appendChild(row1);
+    row.appendChild(cancel);
+    if (fbState.vote === "up") {
+      fbText.innerHTML = "<p>已記錄 👍</p>" + policy;
+      fbBtns.appendChild(row);
+      return;
+    }
+    const found = reasons.find(([k]) => k === fbState.reasonTag);
+    const label = found ? found[1] : "其他";
+    const detail = fbState.reasonText ? label + "：" + escapeHtml(fbState.reasonText) : label;
+    fbText.innerHTML = "<p>已記錄 👎（" + detail + "）</p>" + policy;
+    fbBtns.appendChild(row);
   }
 
-  document.getElementById("demo-vote-up").addEventListener("click", () => {
-    fbState = { vote: "up", reasonTag: null, reasonText: "" };
-    renderFeedbackDrawer();
-  });
-  document.getElementById("demo-vote-down").addEventListener("click", () => {
-    fbState = { vote: "down", reasonTag: null, reasonText: "" };
-    renderFeedbackDrawer();
-  });
-  document.getElementById("demo-vote-regen").addEventListener("click", () => {
-    drawer.style.display = "grid";
-    fbText.innerHTML = "<p>🔄 已觸發原發問者就地重新生成（完成後舊回覆會被替換並自動記錄隱含倒讚）。</p>";
-    fbBtns.innerHTML = "";
-  });
+  function openDownvoteModal() {
+    if (fbState.vote === "down") {
+      fbState = { vote: null, reasonTag: null, reasonText: "" };
+      drawer.style.display = "grid";
+      fbText.innerHTML = "<p>已取消評分</p>";
+      fbBtns.innerHTML = "";
+      return;
+    }
+    const opts = '<option value="" selected disabled>請選擇主要問題分類...</option>' +
+      reasons.map(([tag, label]) => '<option value="' + tag + '">' + label + "</option>").join("");
+    openModal(
+      "回饋這則回覆 (👎)",
+      '<label class="dc-modal-label">主要問題分類 <span class="req">*</span></label>' +
+        '<span class="dc-subtext" style="margin:0 0 6px">選擇最符合這則回覆的狀況（不預設選項，防誤觸刷評）</span>' +
+        '<select id="modal-reason-tag" class="dc-select" style="max-width:100%;margin-bottom:12px" aria-label="主要問題分類">' + opts + "</select>" +
+        '<label class="dc-modal-label">補充說明</label>' +
+        '<span class="dc-subtext" style="margin:0 0 6px">原發問者選填；旁觀者倒讚時必填至少 4 字</span>' +
+        '<textarea id="modal-reason-input" class="dc-modal-textarea" maxlength="300" placeholder="例如：忘記前面的記憶、程式碼有錯、沒有看我附的圖..."></textarea>',
+      () => {
+        const tag = document.getElementById("modal-reason-tag").value;
+        const val = (document.getElementById("modal-reason-input").value || "").trim();
+        if (!tag) {
+          drawer.style.display = "grid";
+          fbText.innerHTML = "<p>請先選擇一個主要問題分類</p>";
+          fbBtns.innerHTML = "";
+          return;
+        }
+        fbState = { vote: "down", reasonTag: tag, reasonText: val };
+        renderFeedbackDrawer();
+      }
+    );
+  }
+
+  function wireFeedbackControls(upId, downId, regenId) {
+    const up = document.getElementById(upId);
+    const down = document.getElementById(downId);
+    const regen = document.getElementById(regenId);
+    if (up) {
+      up.addEventListener("click", () => {
+        fbState = { vote: "up", reasonTag: null, reasonText: "" };
+        renderFeedbackDrawer();
+      });
+    }
+    if (down) down.addEventListener("click", openDownvoteModal);
+    if (regen) {
+      regen.addEventListener("click", () => {
+        drawer.style.display = "grid";
+        fbText.innerHTML = "<p>🔄 已觸發原發問者就地重新生成（支援純文字與 V2 卡片，完成後替換舊回覆並自動記錄隱含倒讚）。</p>";
+        fbBtns.innerHTML = "";
+      });
+    }
+  }
+  wireFeedbackControls("demo-vote-up", "demo-vote-down", "demo-vote-regen");
+  wireFeedbackControls("demo-v2-vote-up", "demo-v2-vote-down", "demo-v2-vote-regen");
 
   // Section 04: Interactive /settings V2 panel
   const platforms = [

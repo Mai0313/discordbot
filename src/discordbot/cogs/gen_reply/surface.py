@@ -11,7 +11,15 @@ from datetime import datetime
 from collections.abc import Callable
 
 import logfire
-from nextcord import File, Embed, Message, DMChannel, ClientUser, HTTPException, AllowedMentions
+from nextcord import (
+    File,
+    Message,
+    DMChannel,
+    ClientUser,
+    MessageFlags,
+    HTTPException,
+    AllowedMentions,
+)
 from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from nextcord.ui import View
 
@@ -45,20 +53,20 @@ class ScheduledTurnTrigger(BaseModel):
 
 def _payload(  # noqa: PLR0913 -- mirrors Discord send/edit payload fields
     content: str | None,
-    embed: Embed | None,
     file: File | None,
     files: list[File] | None,
     allowed_mentions: AllowedMentions | None,
     view: View | None = None,
+    flags: MessageFlags | None = None,
 ) -> dict[str, Any]:
     """Drops every unset argument, so nothing hands Discord a None it reads as "clear this"."""
     given = {
         "content": content,
-        "embed": embed,
         "file": file,
         "files": files,
         "allowed_mentions": allowed_mentions,
         "view": view,
+        "flags": flags,
     }
     return {key: value for key, value in given.items() if value is not None}
 
@@ -183,29 +191,29 @@ class TurnSurface(BaseModel):
     async def send(  # noqa: PLR0913 -- mirrors Discord send/edit fields
         self,
         content: str | None = None,
-        embed: Embed | None = None,
         file: File | None = None,
         files: list[File] | None = None,
         allowed_mentions: AllowedMentions | None = None,
         view: View | None = None,
+        flags: MessageFlags | None = None,
     ) -> Message:
         """Returns the sent message, replying on gateway or posting unparented on scheduled turns.
 
         Args:
             content (str | None): Message text content.
-            embed (Embed | None): Single embed to attach.
             file (File | None): Single file attachment.
             files (list[File] | None): Multiple file attachments.
             allowed_mentions (AllowedMentions | None): Mention policy for the send.
             view (View | None): Optional component view to attach.
+            flags (MessageFlags | None): Optional Discord message flags (e.g. `is_components_v2`).
         """
         payload = _payload(
             content=content,
-            embed=embed,
             file=file,
             files=files,
             allowed_mentions=self._effective_allowed_mentions(allowed_mentions=allowed_mentions),
             view=view,
+            flags=flags,
         )
         if self.is_scheduled:
             return await self.message.channel.send(**payload)
@@ -214,40 +222,40 @@ class TurnSurface(BaseModel):
     async def send_unparented(  # noqa: PLR0913 -- mirrors Discord send fields
         self,
         content: str | None = None,
-        embed: Embed | None = None,
         file: File | None = None,
         files: list[File] | None = None,
         allowed_mentions: AllowedMentions | None = None,
         view: View | None = None,
+        flags: MessageFlags | None = None,
     ) -> Message:
         """Returns a message sent to the channel without a reply reference when the source was deleted.
 
         Args:
             content (str | None): Message text content.
-            embed (Embed | None): Single embed to attach.
             file (File | None): Single file attachment.
             files (list[File] | None): Multiple file attachments.
             allowed_mentions (AllowedMentions | None): Mention policy for the send.
             view (View | None): Optional component view to attach.
+            flags (MessageFlags | None): Optional Discord message flags (e.g. `is_components_v2`).
         """
         payload = _payload(
             content=content,
-            embed=embed,
             file=file,
             files=files,
             allowed_mentions=self._effective_allowed_mentions(allowed_mentions=allowed_mentions),
             view=view,
+            flags=flags,
         )
         return await self.message.channel.send(**payload)
 
     async def send_or_unparented(  # noqa: PLR0913 -- mirrors Discord send fields plus fallback log
         self,
         content: str | None = None,
-        embed: Embed | None = None,
         file: Callable[[], File] | None = None,
         files: Callable[[], list[File] | None] | None = None,
         allowed_mentions: AllowedMentions | None = None,
         view: View | None = None,
+        flags: MessageFlags | None = None,
         unparented_log: str | None = None,
     ) -> Message:
         """Sends a reply, falling back to an unparented channel send when the source was deleted.
@@ -257,22 +265,22 @@ class TurnSurface(BaseModel):
 
         Args:
             content (str | None): Message text content.
-            embed (Embed | None): Single embed to attach.
             file (Callable[[], File] | None): Zero-argument factory for a single file attachment.
             files (Callable[[], list[File] | None] | None): Zero-argument factory for multiple file
                 attachments.
             allowed_mentions (AllowedMentions | None): Mention policy for the send.
             view (View | None): Optional component view to attach.
+            flags (MessageFlags | None): Optional Discord message flags (e.g. `is_components_v2`).
             unparented_log (str | None): Optional info log emitted when falling back unparented.
         """
         try:
             return await self.send(
                 content=content,
-                embed=embed,
                 file=file() if file is not None else None,
                 files=files() if files is not None else None,
                 allowed_mentions=allowed_mentions,
                 view=view,
+                flags=flags,
             )
         except HTTPException as exc:
             if not is_reply_target_gone(error=exc):
@@ -281,35 +289,37 @@ class TurnSurface(BaseModel):
                 logfire.info(unparented_log, message_id=self.message.id)
             return await self.send_unparented(
                 content=content,
-                embed=embed,
                 file=file() if file is not None else None,
                 files=files() if files is not None else None,
                 allowed_mentions=allowed_mentions,
                 view=view,
+                flags=flags,
             )
 
     async def follow_up(
         self,
         previous: Message,
-        content: str,
+        content: str | None = None,
         allowed_mentions: AllowedMentions | None = None,
         view: View | None = None,
+        flags: MessageFlags | None = None,
     ) -> Message:
         """Returns the message sent as the next overflow chunk after `previous`.
 
         Args:
             previous (Message): Preceding chunk's message.
-            content (str): Text content for this overflow chunk.
+            content (str | None): Text content for this overflow chunk (None for Components V2).
             allowed_mentions (AllowedMentions | None): Mention policy for the send.
             view (View | None): Optional component view to attach.
+            flags (MessageFlags | None): Optional Discord message flags (e.g. `is_components_v2`).
         """
         payload = _payload(
             content=content,
-            embed=None,
             file=None,
             files=None,
             allowed_mentions=self._effective_allowed_mentions(allowed_mentions=allowed_mentions),
             view=view,
+            flags=flags,
         )
         return await previous.reply(**payload)
 

@@ -17,6 +17,7 @@ from discordbot.cogs.gen_reply.answer import (
 )
 from discordbot.cogs.gen_reply.prompts import inline_tags_section
 from discordbot.cogs.gen_reply.streaming import MEMORY_PENDING_NOTE
+from discordbot.utils.discord_components import extract_component_text
 from discordbot.cogs.gen_reply.references import message_link_texts, authored_link_texts
 from discordbot.cogs.gen_reply.inline_media import InlineMediaAttacher
 
@@ -277,33 +278,32 @@ async def test_an_outcome_too_long_to_splice_withdraws_the_pending_note() -> Non
     assert USAGE_FOOTER_RE.search(content) is not None
 
 
-async def test_no_pending_note_on_a_reply_that_chunks() -> None:
-    """A chunked reply's footer lives on a follow-up while the note would edit the parent.
-
-    So the outcome could never replace it: `set_memory_note` edits `self.reply`, and the note
-    it is looking for is on another message entirely.
-    """
+async def test_pending_and_final_memory_notes_land_on_v2_card_and_multi_card_tail() -> None:
+    """Long replies upgrade to Components V2 cards whose final card carries and replaces memory notes."""
     message = FakeMessage()
     streamer = _streamer(message=message)
     await _stream(
         streamer=streamer,
         responses=_stream_events_from(
             events=[
-                _text_event(delta="x" * DISCORD_MESSAGE_LIMIT),
+                _text_event(delta="x" * 4300),
                 _text_event(delta="<write-memory>他喜歡繁體中文</write-memory>"),
                 _completed_event(input_tokens=3, output_tokens=4),
             ]
         ),
     )
 
-    # Each overflow chunk is a reply to the previous chunk, so the whole chain has to be walked:
-    # `message.replies` alone holds the parent, and the note would be on the tail chunk with the
-    # footer, where checking only the parent would never see it.
-    chunks = [message.replies[0]]
-    while chunks[-1].replies:
-        chunks.append(chunks[-1].replies[-1])
-    assert len(chunks) > 1, "the reply did not chunk, so this test proves nothing"
-    assert all(MEMORY_PENDING_NOTE not in (chunk.content or "") for chunk in chunks)
+    cards = [message.replies[-1]]
+    while cards[-1].replies:
+        cards.append(cards[-1].replies[-1])
+    assert len(cards) >= 2, "the V2 reply did not split across cards, so this test proves nothing"
+    assert MEMORY_PENDING_NOTE not in extract_component_text(components=cards[0].components)
+    assert MEMORY_PENDING_NOTE in extract_component_text(components=cards[-1].components)
+
+    await streamer.set_memory_note(line="-# ✏️ 記下了 他喜歡繁體中文")
+    tail_text = extract_component_text(components=cards[-1].components)
+    assert MEMORY_PENDING_NOTE not in tail_text
+    assert "-# ✏️ 記下了 他喜歡繁體中文" in tail_text
 
 
 async def test_memory_note_replacement_preserves_matching_body_text() -> None:

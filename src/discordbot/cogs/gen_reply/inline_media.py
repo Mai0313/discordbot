@@ -2,11 +2,12 @@
 
 from typing import Final, TypedDict
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import logfire
 from nextcord import File, Message, AllowedMentions
 from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
+from nextcord.ui import View
 
 from discordbot.typings.media import (
     VOICE_REPLY_FILENAME,
@@ -55,7 +56,11 @@ class _MediaEditKwargs(TypedDict, total=False):
 
     content: str
     files: list[File]
+    view: View
     allowed_mentions: AllowedMentions
+
+
+type V2MediaViewRenderer = Callable[[Sequence[str], str], tuple[View, bool]]
 
 
 class InlineMediaResult(BaseModel):
@@ -74,6 +79,10 @@ class InlineMediaResult(BaseModel):
     updated_content: str | None = Field(
         default=None,
         description="Full reply text after splicing `hosted_block`, or None when unchanged.",
+    )
+    attached_filenames: list[str] = Field(
+        default_factory=list,
+        description="Native Discord filenames landed onto the reply (for V2 container tracking).",
     )
     follow_up_message: SkipValidation[Message | None] = Field(
         default=None,
@@ -413,40 +422,67 @@ class InlineMediaAttacher(BaseModel):
             self._record_failure(notice=MEDIA_ATTACH_FAILURE_NOTICE)
             return None
 
+    @staticmethod
+    def _plan_media_edit_payload(
+        filenames: Sequence[str],
+        hosted_urls: Sequence[str],
+        render_with_hosted: Callable[[str], str],
+        render_v2_view: V2MediaViewRenderer | None,
+    ) -> tuple[str | None, View | None, str | None, str | None]:
+        """Computes `(content, v2_view, spliced_hosted, follow_up)` for one media attachment edit."""
+        hosted_block = "-# 媒體過大，改用連結\n" + "\n".join(hosted_urls) if hosted_urls else ""
+        if render_v2_view is not None:
+            if hosted_block:
+                candidate_view, fits = render_v2_view(filenames, hosted_block)
+                if fits:
+                    return None, candidate_view, hosted_block, None
+                fallback_view = render_v2_view(filenames, "")[0] if filenames else None
+                return None, fallback_view, None, hosted_block
+            return None, (render_v2_view(filenames, "")[0] if filenames else None), None, None
+        if not hosted_block:
+            return None, None, None, None
+        candidate = render_with_hosted(hosted_block)
+        if len(candidate) <= DISCORD_MESSAGE_LIMIT:
+            return candidate, None, hosted_block, None
+        return None, None, None, hosted_block
+
     async def apply_media_edit(
         self,
         reply: Message,
         files: list[File],
         hosted_urls: list[str],
         render_with_hosted: Callable[[str], str],
+        render_v2_view: V2MediaViewRenderer | None = None,
     ) -> InlineMediaResult:
         """Edits `files` and `hosted_urls` onto `reply` (or follow-up), returning state updates.
 
         Args:
-            reply (Message): Primary Discord reply message to attach media onto.
+            reply (Message): Target Discord reply message to attach media onto.
             files (list[File]): Native Discord file attachments to upload.
             hosted_urls (list[str]): Hosted media URLs for oversized items.
-            render_with_hosted (Callable[[str], str]): Renders the full reply text with a candidate
-                hosted-URL block spliced above failure notices, schedule/memory notes, and footer.
+            render_with_hosted (Callable[[str], str]): Renders the full plain-text reply with a
+                candidate hosted-URL block spliced above notes and footer.
+            render_v2_view (V2MediaViewRenderer | None): When `reply` is a Components V2 card,
+                builds `(view, fits)` for candidate native filenames and hosted-URL block.
         """
         if not files and not hosted_urls:
             return InlineMediaResult(
                 failure_notices=list(self._failure_notices), telemetry=self._combined_telemetry()
             )
-        hosted_block = ""
-        content: str | None = None
-        follow_up: str | None = None
-        if hosted_urls:
-            hosted_block = "-# 媒體過大，改用連結\n" + "\n".join(hosted_urls)
-            candidate = render_with_hosted(hosted_block)
-            if len(candidate) <= DISCORD_MESSAGE_LIMIT:
-                content = candidate
-            else:
-                follow_up = hosted_block
-        if files or content is not None:
+        filenames = [file.filename for file in files if file.filename is not None]
+        content, v2_view, spliced_hosted, follow_up = self._plan_media_edit_payload(
+            filenames=filenames,
+            hosted_urls=hosted_urls,
+            render_with_hosted=render_with_hosted,
+            render_v2_view=render_v2_view,
+        )
+
+        if files or content is not None or v2_view is not None:
             edit_kwargs: _MediaEditKwargs = {"allowed_mentions": AllowedMentions.none()}
             if content is not None:
                 edit_kwargs["content"] = content
+            if v2_view is not None:
+                edit_kwargs["view"] = v2_view
             if files:
                 edit_kwargs["files"] = files
             try:
@@ -486,22 +522,29 @@ class InlineMediaAttacher(BaseModel):
                 )
         return InlineMediaResult(
             landed=True,
-            hosted_block=hosted_block if content is not None else None,
+            hosted_block=spliced_hosted,
             updated_content=content,
+            attached_filenames=filenames if files else [],
             follow_up_message=follow_up_message,
             failure_notices=list(self._failure_notices),
             telemetry=self._combined_telemetry(),
         )
 
     async def attach(
-        self, reply: Message | None, reply_deleted: bool, render_with_hosted: Callable[[str], str]
+        self,
+        reply: Message | None,
+        reply_deleted: bool,
+        render_with_hosted: Callable[[str], str],
+        render_v2_view: V2MediaViewRenderer | None = None,
     ) -> InlineMediaResult:
         """Builds inline media and attaches or hosts them in one edit.
 
         Args:
-            reply (Message | None): Primary reply message, or None when no reply landed.
+            reply (Message | None): Target reply message, or None when no reply landed.
             reply_deleted (bool): Whether the user deleted `reply` mid-stream.
             render_with_hosted (Callable[[str], str]): Renders reply content with a hosted-URL block.
+            render_v2_view (V2MediaViewRenderer | None): Optional Components V2 view renderer when
+                `reply` is a V2 card.
         """
         self._failure_notices.clear()
         self._media_telemetry.clear()
@@ -533,6 +576,7 @@ class InlineMediaAttacher(BaseModel):
             files=files,
             hosted_urls=plan.hosted_urls,
             render_with_hosted=render_with_hosted,
+            render_v2_view=render_v2_view,
         )
         if not result.landed:
             return result

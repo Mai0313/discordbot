@@ -10,9 +10,10 @@ import asyncio
 import httpx2
 from openai import APIError, AsyncOpenAI, APITimeoutError, BadRequestError
 import pytest
-from nextcord import Embed
+from nextcord.components import Container
 
 from discordbot.cogs.gen_reply import streaming as streaming_module
+from discordbot.typings.colors import DISCORD_RED
 from discordbot.utils.llm_errors import (
     HIGH_DEMAND_ERROR_NOTICE,
     InteractionsTimeoutError,
@@ -26,6 +27,7 @@ from discordbot.cogs.gen_reply.streaming import (
     IncompleteAnswerError,
     stream_answer,
 )
+from discordbot.utils.discord_components import extract_component_text
 from discordbot.cogs.gen_reply.generation import MediaRenderTelemetry
 from discordbot.cogs.gen_reply.status_marks import ANSWER_EMOJI
 
@@ -129,41 +131,43 @@ async def test_a_failed_answer_lands_its_error_on_the_reply_it_was_streaming_int
     await cog.on_message(message=as_message(fake=message))
 
     assert opened == 1
-    # No second message beside the half-written one...
-    assert message.replies == []
-    # ...which keeps what the model managed to say, with the embed under it saying it is
-    # incomplete -- the truncated text alone reads as an answer that simply stopped.
-    assert reply.content == "half a sentence"
-    assert reply.embed is not None
-    assert reply.embed.footer.text == "APIError"
+    # The plain-text preview is replaced by a single red V2 failure card carrying the partial text.
+    assert reply.deleted is True
+    assert len(message.replies) == 1
+    failed_card = message.replies[0]
+    assert failed_card.embed is None
+    assert failed_card.flags is not None
+    assert failed_card.flags.is_components_v2
+    assert isinstance(failed_card.components[0], Container)
+    assert failed_card.components[0].accent_color is not None
+    assert failed_card.components[0].accent_color == DISCORD_RED
+    card_text = extract_component_text(components=failed_card.components)
+    assert "half a sentence" in card_text
+    assert "APIError" in card_text
 
 
 async def test_a_failure_over_a_thinking_preview_clears_it() -> None:
-    """The preview is a live glance at a model that has now stopped thinking, so it goes.
-
-    Frozen above the error it reads as work still in flight, and unlike a partial answer there
-    is nothing in it the user was reading. The empty string is the load-bearing half: the
-    error embed rides a spacer file, and nextcord drops a `content=None` out of a multipart
-    edit instead of clearing it, which would leave the preview exactly where it was.
-    """
+    """The preview is a live glance at a model that has now stopped thinking, so it is replaced."""
     message = FakeMessage()
     reply = FakeReply()
     reply.content = f"-# {ANSWER_EMOJI} Thinking..."
     streamer = _streamer(message=message, reply=as_message(fake=reply))
     streamer.reasoning_content = "weighing the options"
 
-    assert await streamer.land_failure(embed=Embed(title="Something went wrong")) is True
+    assert (
+        await streamer.land_failure(friendly_error="Upstream down", error_type="APIError") is True
+    )
 
-    assert reply.content == ""
-    assert reply.embed is not None
+    assert reply.deleted is True
+    assert len(message.replies) == 1
+    card_text = extract_component_text(components=message.replies[0].components)
+    assert "Thinking" not in card_text
+    assert "Upstream down" in card_text
+    assert "APIError" in card_text
 
 
 async def test_a_failure_keeps_a_partial_answer_longer_than_one_message() -> None:
-    """Text past one message continues in follow-ups, with the error under the last of them.
-
-    The preview only ever showed one message's worth, so landing just that would drop the rest of
-    what the model wrote without a word.
-    """
+    """Partial text past one V2 card continues in follow-up cards, with the red error on the last."""
     message = FakeMessage()
     reply = FakeReply()
     streamer = _streamer(message=message, reply=as_message(fake=reply))
@@ -171,24 +175,38 @@ async def test_a_failure_keeps_a_partial_answer_longer_than_one_message() -> Non
     streamer.stored_content = partial
     streamer.content_started = True
 
-    assert await streamer.land_failure(embed=Embed(title="Something went wrong")) is True
+    assert (
+        await streamer.land_failure(friendly_error="Connection reset", error_type="APIError")
+        is True
+    )
 
-    chain = [reply]
+    assert reply.deleted is True
+    chain = [message.replies[0]]
     while chain[-1].replies:
         chain.append(chain[-1].replies[0])
     assert len(chain) > 1
-    assert "".join(sent.content or "" for sent in chain) == partial
-    assert [sent.embed is not None for sent in chain] == [False] * (len(chain) - 1) + [True]
+    assert all(sent.embed is None and sent.flags and sent.flags.is_components_v2 for sent in chain)
+    accents = [
+        cast("Container", sent.components[0]).accent_color
+        for sent in chain
+        if cast("Container", sent.components[0]).accent_color is not None
+    ]
+    assert accents[-1] == DISCORD_RED
+    assert all(accent != DISCORD_RED for accent in accents[:-1])
+    tail_text = extract_component_text(components=chain[-1].components)
+    assert "Connection reset" in tail_text
+    assert "APIError" in tail_text
 
 
 async def test_a_reply_that_refuses_the_edit_sends_the_caller_back_to_a_fresh_message() -> None:
-    """Discord turning the edit down must not cost the user the error entirely."""
+    """Discord turning the V2 failure edit/send down must not cost the user the error entirely."""
     message = FakeMessage()
     reply = FakeReply()
     reply.edit_error = make_not_found()
     streamer = _streamer(message=message, reply=as_message(fake=reply))
+    streamer._is_v2_reply = True
 
-    assert await streamer.land_failure(embed=Embed(title="Something went wrong")) is False
+    assert await streamer.land_failure(friendly_error="boom", error_type="RuntimeError") is False
 
 
 async def test_a_delivered_answer_stops_being_the_failure_paths_target() -> None:
@@ -382,11 +400,16 @@ async def test_a_cut_off_answer_says_why_under_the_text_it_managed(
     monkeypatch.setattr(ReplyPipeline, "run", cut_off_answer)
     await cog.on_message(message=as_message(fake=message))
 
-    assert message.replies == []
-    assert reply.content == "half a sentence"
-    assert reply.embed is not None
-    assert reply.embed.footer.text == "IncompleteAnswerError"
-    assert "內容審查" in (reply.embed.description or "")
+    assert reply.deleted is True
+    assert len(message.replies) == 1
+    failed_card = message.replies[0]
+    assert failed_card.embed is None
+    assert failed_card.flags is not None
+    assert failed_card.flags.is_components_v2
+    card_text = extract_component_text(components=failed_card.components)
+    assert "half a sentence" in card_text
+    assert "IncompleteAnswerError" in card_text
+    assert "內容審查" in card_text
 
 
 async def test_response_failed_server_error_retries_once_then_surfaces_friendly_message() -> None:
