@@ -75,7 +75,7 @@ REASONING_PREVIEW_MAX_CHARS = 320
 
 # An answer that took at least this long gets `SLOW_REPLY_NOTICE` in its footer.
 SLOW_REPLY_NOTICE_SECONDS: Final[float] = 120.0
-SLOW_REPLY_NOTICE = "-# ⏳ 這次回覆比較久，可能是上游 AI 模型尖峰時段負載較高"
+SLOW_REPLY_NOTICE = "-# ⏳ 當前為尖峰時段, 回應慢屬正常現象"
 
 
 class _EditKwargs(TypedDict, total=False):
