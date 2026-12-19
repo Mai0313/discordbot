@@ -25,6 +25,7 @@ from nextcord.components import (
 )
 
 from discordbot.utils.ai_ban import AccessDenialRow, record_user_restriction
+from discordbot.typings.emojis import LINK_SOURCE_EMOJIS
 from discordbot.utils.link_errors import LinkRetryableError
 from discordbot.utils.expansion_cog import (
     TRUNCATION_NOTICE,
@@ -53,7 +54,6 @@ from discordbot.services.platforms.base import PlatformOutput, PlatformConversat
 from discordbot.cogs.parse_instagram.cog import InstagramCogs
 from discordbot.services.platforms.threads import ThreadsOutput
 from discordbot.services.platforms.facebook import FacebookOutput, FacebookConversation
-from discordbot.utils.expansion_placeholder import EXPANSION_DONE_EMOJI
 from discordbot.services.platforms.instagram import InstagramOutput
 
 from tests.helpers.casting import as_message, make_not_found, make_server_error
@@ -566,7 +566,7 @@ async def test_target_video_is_attached_omitting_video_button_and_cleaned_up(
     )
     assert "另有" not in "\n".join(component_texts(components=components))
     assert not calls[0]["filepath"].exists()
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [LINK_SOURCE_EMOJIS[cog_type.SOURCE]]
 
 
 @video_cards
@@ -611,7 +611,7 @@ async def test_oversize_video_falls_back_to_link_and_logs_info(
     assert any(
         label == "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
     )
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [LINK_SOURCE_EMOJIS[cog_type.SOURCE]]
     assert any("byte cap" in msg and "_exc_info" not in fields for msg, fields in infos)
 
 
@@ -860,7 +860,7 @@ async def test_video_download_timeout_degrades_to_link_without_failing_post(
     assert any(
         label == "🎬 觀看影片 ↗" for label, _url in component_link_buttons(components=components)
     )
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
     assert any("timed out" in msg for msg, _ in warns)
 
 
@@ -1037,4 +1037,4 @@ async def test_banned_user_link_expansion_is_silently_skipped_while_cooldown_sti
     await cog.on_message(message=as_message(fake=cooled_msg))
     assert reader.seen == [url]
     assert len(cooled_msg.replies) == 1
-    assert EXPANSION_DONE_EMOJI in cooled_msg.reactions
+    assert cooled_msg.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]

@@ -10,6 +10,7 @@ import re
 import pytest
 from nextcord.components import Container, Separator
 
+from discordbot.typings.emojis import TWITTER_EMOJI
 from discordbot.utils.expansion_cog import (
     TRUNCATION_NOTICE,
     DISCORD_V2_TEXT_LIMIT,
@@ -24,7 +25,6 @@ from discordbot.services.platforms.twitter import (
     TwitterDownloader,
     TwitterConversation,
 )
-from discordbot.utils.expansion_placeholder import EXPANSION_DONE_EMOJI
 
 from tests.helpers.link_sources import (
     TWITTER_URL,
@@ -55,7 +55,7 @@ async def test_a_pasted_link_is_expanded_into_a_card() -> None:
     assert ("在 X 開啟 ↗", TWITTER_URL) in component_link_buttons(components=components)
     assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
     assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
-    assert EXPANSION_DONE_EMOJI in message.reactions
+    assert message.reactions == [TWITTER_EMOJI]
 
 
 async def test_author_avatar_renders_top_right_thumbnail_only_when_present() -> None:

@@ -39,7 +39,6 @@ from discordbot.utils.link_errors import LinkRetryableError, LinkUnavailableErro
 from discordbot.utils.expansion_cog import (
     ExpansionCog,
     ConversationExpansionCog,
-    expansion_failure_emoji,
     report_expansion_read_failure,
     report_expansion_delivery_failure,
 )
@@ -48,14 +47,7 @@ from discordbot.services.platforms.base import PlatformConversation
 from discordbot.services.platforms.threads import ThreadsOutput
 from discordbot.services.platforms.twitter import TwitterConversation
 from discordbot.services.platforms.facebook import FacebookConversation
-from discordbot.utils.expansion_placeholder import (
-    EXPANSION_DONE_EMOJI,
-    EXPANSION_FAILED_EMOJI,
-    EXPANSION_WORKING_EMOJI,
-    EXPANSION_UNREADABLE_EMOJI,
-    EXPANSION_RETRY_LATER_EMOJI,
-    ExpansionPlaceholder,
-)
+from discordbot.utils.expansion_placeholder import ExpansionPlaceholder
 from discordbot.services.platforms.instagram import InstagramConversation
 
 from tests.helpers.casting import as_message, make_forbidden, make_server_error
@@ -84,23 +76,12 @@ from tests.helpers.logfire_capture import capture_logs, capture_levels
 
 _COGS_DIR = PACKAGE / "cogs"
 
-# Every status mark an expansion may answer with lives in one module, so a literal left in a cog
-# is the drift this file exists to catch: it is what lets one platform quietly answer ⚠️ where the
-# others answer ⏱️. The platform markers in `typings/emojis.py` are not status marks and stay
-# where they are.
-_STATUS_LITERALS = (
-    EXPANSION_WORKING_EMOJI,
-    EXPANSION_DONE_EMOJI,
-    EXPANSION_RETRY_LATER_EMOJI,
-    EXPANSION_UNREADABLE_EMOJI,
-    EXPANSION_FAILED_EMOJI,
-)
+# Auto-expansion uses only the persistent platform marker; no cog may reintroduce status marks.
+_STATUS_LITERALS = ("🔗", "✅", "⏱️", "⚠️", "❌")
 
 # Calls that decide an outcome for every platform at once. A cog making one of them is deciding
-# for itself again, which is how the marks and the log levels stopped agreeing before the shell
-# existed.
+# for itself again, which is how the log levels stopped agreeing before the shell existed.
 _SHARED_DECISIONS = (
-    "expansion_failure_emoji(",
     "report_expansion_read_failure(",
     "report_expansion_delivery_failure(",
     "send_expansion_placeholder(",
@@ -340,7 +321,6 @@ def test_an_expansion_cog_keeps_the_shared_listener(cog: type[ExpansionCog[Any]]
     assert cog.on_message is ExpansionCog.on_message
     assert cog.on_ready is ExpansionCog.on_ready
     assert cog._expand is ExpansionCog._expand
-    assert cog._mark_failed is ExpansionCog._mark_failed
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
@@ -378,15 +358,10 @@ def test_an_expansion_cog_decides_no_shared_outcome_of_its_own(
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
-async def test_a_slot_claim_that_breaks_reads_nothing_and_still_names_the_platform(
+async def test_a_slot_claim_that_breaks_reads_nothing_and_leaves_no_reactions(
     cog: type[ExpansionCog[Any]],
 ) -> None:
-    """A cross on its own cannot say which link died, and a message can carry two.
-
-    A Discord 5xx on the placeholder raises past the refusal handling into the listener's outer
-    handler before anything is on the message. A refused channel reaches the same mark through
-    `test_a_refused_slot_reads_nothing_and_still_names_the_platform`.
-    """
+    """A Discord 5xx on the placeholder raises into the outer handler without reading or reacting."""
     staged = _stage(cog=cog, outcome="readable")
 
     async def break_down(**kwargs: object) -> object:
@@ -399,7 +374,7 @@ async def test_a_slot_claim_that_breaks_reads_nothing_and_still_names_the_platfo
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
     assert staged.reads == []
-    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE], EXPANSION_FAILED_EMOJI]
+    assert staged.message.reactions == []
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
@@ -472,7 +447,8 @@ async def test_a_link_the_cog_refuses_does_not_hide_a_post_after_it(
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
     assert urls == [post]
-    assert staged.message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
+    assert not placeholder_withdrawn(message=staged.message)
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
@@ -524,7 +500,8 @@ async def test_a_hidden_link_does_not_hide_the_open_one_after_it(
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
     assert urls == [post]
-    assert staged.message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
+    assert not placeholder_withdrawn(message=staged.message)
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
@@ -582,36 +559,27 @@ async def test_the_reply_slot_is_claimed_before_the_reactions_and_the_read(
 
     assert reactions_when_claimed == []
     assert staged.reads == [1]
-    assert staged.message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
+    assert not placeholder_withdrawn(message=staged.message)
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
-async def test_the_platform_marker_rides_beside_the_status_chain(
-    cog: type[ExpansionCog[Any]],
-) -> None:
-    """The marker says WHICH link was read, which the status mark alone cannot.
-
-    The chain only ever removes its own reaction, so the marker outlives every step of it.
-    """
+async def test_the_platform_marker_is_the_only_reaction(cog: type[ExpansionCog[Any]]) -> None:
+    """Auto-expansion adds only the persistent platform marker and never removes it."""
     staged = _stage(cog=cog, outcome="readable")
     marker = LINK_SOURCE_EMOJIS[cog.SOURCE]
 
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
-    assert staged.message.reactions == [marker, EXPANSION_WORKING_EMOJI, EXPANSION_DONE_EMOJI]
-    assert all(emoji != marker for emoji, _ in staged.message.removed)
+    assert staged.message.reactions == [marker]
+    assert staged.message.removed == []
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
-async def test_a_refused_slot_reads_nothing_and_still_names_the_platform(
+async def test_a_refused_slot_reads_nothing_and_leaves_no_reactions(
     cog: type[ExpansionCog[Any]],
 ) -> None:
-    """A channel that will not take the placeholder will not take the card either.
-
-    Finding that out before the read costs no request, which matters most on a platform that bans
-    on request volume. The marker still goes on, because a channel granting Add Reactions but not
-    Send Messages is exactly where someone has to work out which of two links died.
-    """
+    """A channel that will not take the placeholder will not take the card either."""
     staged = _stage(cog=cog, outcome="readable")
 
     async def refuse(**kwargs: object) -> object:
@@ -624,87 +592,46 @@ async def test_a_refused_slot_reads_nothing_and_still_names_the_platform(
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
     assert staged.reads == []
-    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE], EXPANSION_FAILED_EMOJI]
+    assert staged.message.reactions == []
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
 @pytest.mark.parametrize(
-    argnames=("outcome", "expected"),
-    argvalues=[
-        ("unreadable", EXPANSION_UNREADABLE_EMOJI),
-        (LinkRetryableError("429"), EXPANSION_RETRY_LATER_EMOJI),
-        (RuntimeError("the parser blew up"), EXPANSION_FAILED_EMOJI),
-    ],
+    argnames="outcome",
+    argvalues=["unreadable", LinkRetryableError("429"), RuntimeError("the parser blew up")],
     ids=["unshowable", "refused", "broke"],
 )
-async def test_an_expansion_that_delivers_nothing_leaves_only_its_mark(
-    cog: type[ExpansionCog[Any]], outcome: _Outcome, expected: str
+async def test_an_expansion_that_delivers_nothing_withdraws_placeholder_and_keeps_platform_mark(
+    cog: type[ExpansionCog[Any]], outcome: _Outcome
 ) -> None:
-    """The reaction is the whole report: the placeholder is taken back and nothing is said.
-
-    Which mark is the point. A deleted or private post is the post's own state and a platform
-    under load is a link that works in a minute, so neither may earn the cross, which says the bot
-    broke: telling someone a working link is dead is the worst outcome this feature has.
-    """
+    """A failed read withdraws the placeholder, leaves no status emoji, and keeps the link preview."""
     staged = _stage(cog=cog, outcome=outcome)
 
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
-    assert staged.message.reactions == [
-        LINK_SOURCE_EMOJIS[cog.SOURCE],
-        EXPANSION_WORKING_EMOJI,
-        expected,
-    ]
+    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
     assert placeholder_withdrawn(message=staged.message)
     assert not staged.message.suppressed  # nothing was delivered, so the link keeps its preview
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
-async def test_a_failure_outside_the_read_still_marks_the_message(
+async def test_a_failure_outside_the_read_is_caught_and_withdraws_placeholder(
     cog: type[ExpansionCog[Any]],
 ) -> None:
-    """The listener's outer handler is the last line of defence, so nothing escapes unmarked."""
+    """The listener's outer handler catches unexpected errors and withdraws the placeholder."""
     staged = _stage(cog=cog, outcome="readable")
 
-    async def explode(
-        message: Message, url: str, current_emoji: str, placeholder: ExpansionPlaceholder
-    ) -> None:
+    async def explode(message: Message, url: str, placeholder: ExpansionPlaceholder) -> None:
         """Fails the way a Discord API error outside the read and the send does."""
-        del message, url, current_emoji, placeholder
+        del message, url, placeholder
         raise RuntimeError("discord exploded")
 
     staged.cog.__dict__["_expand"] = explode
 
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
-    assert staged.message.reactions == [
-        LINK_SOURCE_EMOJIS[cog.SOURCE],
-        EXPANSION_WORKING_EMOJI,
-        EXPANSION_FAILED_EMOJI,
-    ]
+    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
     assert placeholder_withdrawn(message=staged.message)
-
-
-@pytest.mark.parametrize(
-    argnames=("error", "expected"),
-    argvalues=[
-        (LinkRetryableError("429"), EXPANSION_RETRY_LATER_EMOJI),
-        (TimeoutError(), EXPANSION_RETRY_LATER_EMOJI),
-        (LinkUnavailableError("410"), EXPANSION_UNREADABLE_EMOJI),
-        (RuntimeError("the parser blew up"), EXPANSION_FAILED_EMOJI),
-    ],
-    ids=["refused", "stalled", "gone", "broke"],
-)
-def test_one_failure_earns_the_same_mark_on_every_platform(
-    error: Exception, expected: str
-) -> None:
-    """The vocabulary is only worth anything if the same failure reads the same everywhere.
-
-    This pins the mapping itself; `test_an_expansion_cog_decides_no_shared_outcome_of_its_own` is
-    what says every cog actually goes through it. Parametrizing this one over the cogs too would
-    have looked like every platform was checked while testing one function repeatedly.
-    """
-    assert expansion_failure_emoji(error=error) == expected
 
 
 @pytest.mark.parametrize(
@@ -782,7 +709,8 @@ async def test_a_guild_that_refuses_the_preview_suppress_still_gets_the_card(
 
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
-    assert staged.message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
+    assert not placeholder_withdrawn(message=staged.message)
     ((_message, fields),) = _preview_warns(warns=warns)
     assert (fields["message_id"], fields["guild_id"]) == (staged.message.id, 100)
     assert "_exc_info" not in fields
@@ -814,11 +742,7 @@ async def test_a_card_that_fails_to_land_gives_the_link_its_preview_back(
 
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
-    assert staged.message.reactions == [
-        LINK_SOURCE_EMOJIS[cog.SOURCE],
-        EXPANSION_WORKING_EMOJI,
-        EXPANSION_FAILED_EMOJI,
-    ]
+    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
     assert placeholder_withdrawn(message=staged.message)
     # Hidden while the card was on its way, and given back once it was not coming.
     assert {"suppress": True} in staged.message.edits
@@ -826,13 +750,13 @@ async def test_a_card_that_fails_to_land_gives_the_link_its_preview_back(
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
-async def test_a_refused_preview_restore_names_its_ids_and_the_cross_still_lands(
+async def test_a_refused_preview_restore_names_its_ids_and_withdraws_placeholder(
     cog: type[ExpansionCog[Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A permission the bot had while hiding the preview is not one it still has.
 
     That refusal's stack is the same every time, so the ids are the whole finding
-    (`.github/CONTRIBUTING.md#logging`), and the expansion's own mark goes on regardless.
+    (`.github/CONTRIBUTING.md#logging`), and the placeholder is withdrawn regardless.
     """
     staged = _stage(cog=cog, outcome="readable")
     _fail_the_delivery(staged=staged)
@@ -849,7 +773,7 @@ async def test_a_refused_preview_restore_names_its_ids_and_the_cross_still_lands
 
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
-    assert staged.message.reactions[-1] == EXPANSION_FAILED_EMOJI
+    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
     assert placeholder_withdrawn(message=staged.message)
     # The hide went through here, so the one refusal on record is the restore's.
     ((_message, fields),) = _preview_warns(warns=warns)
@@ -869,7 +793,8 @@ async def test_a_guild_that_refused_the_hide_is_not_asked_to_undo_it(
 
     await staged.cog.on_message(message=as_message(fake=staged.message))
 
-    assert staged.message.reactions[-1] == EXPANSION_FAILED_EMOJI
+    assert staged.message.reactions == [LINK_SOURCE_EMOJIS[cog.SOURCE]]
+    assert placeholder_withdrawn(message=staged.message)
     # The refused hide is the one warning; asking for the restore would draw the same refusal.
     assert len(_preview_warns(warns=warns)) == 1
 

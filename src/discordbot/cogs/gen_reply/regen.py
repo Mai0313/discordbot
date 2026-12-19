@@ -35,7 +35,6 @@ from discordbot.utils.ai_ban import (
 )
 from discordbot.typings.models import SlowModelSettings
 from discordbot.utils.ai_quota import check_ai_quota_denial
-from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.llm_errors import extract_friendly_error
 from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.asyncio_locks import KeyedLockManager
@@ -51,7 +50,6 @@ from discordbot.cogs.gen_reply.turn_state import (
     turn_diagnostics,
     current_answer_streamer,
 )
-from discordbot.cogs.gen_reply.status_marks import FAILED_EMOJI
 from discordbot.cogs.gen_reply.feedback_store import (
     RegenChainState,
     load_reply_turn,
@@ -100,11 +98,7 @@ class StartRegenTurn(Protocol):
     """Callback that executes one replacement QA turn on a resolved `TurnSurface`."""
 
     async def __call__(
-        self,
-        surface: TurnSurface,
-        content: str,
-        reactions: ReactionStatusChain,
-        regen: RegenOptions | None = None,
+        self, surface: TurnSurface, content: str, regen: RegenOptions | None = None
     ) -> int | None:
         """Runs the turn and returns the replacement reply message id, or None when empty."""
         ...
@@ -359,7 +353,6 @@ class ReplyRegenerator(BaseModel):
             await interaction.edit_original_message(content=progress)
 
         surface = TurnSurface.for_message(message=source_message)
-        reactions = surface.status_chain(bot_user=self.bot.user)
         forced_effort: Literal["low", "medium", "high"] | None = (
             cast("Literal['low', 'medium', 'high']", state.effort)
             if state.effort in ("low", "medium", "high")
@@ -376,7 +369,7 @@ class ReplyRegenerator(BaseModel):
         turn_diagnostics.set(None)
         try:
             new_reply_message_id = await self.start_turn(
-                surface=surface, content=source_message.content, reactions=reactions, regen=regen
+                surface=surface, content=source_message.content, regen=regen
             )
         except Exception as exc:
             message = surface.message
@@ -396,7 +389,6 @@ class ReplyRegenerator(BaseModel):
                 _exc_info=True,
             )
             await _delete_dangling_reply()
-            reactions.advance(emoji=FAILED_EMOJI)
             with contextlib.suppress(HTTPException):
                 await interaction.edit_original_message(
                     content=f"重新生成失敗：{extract_friendly_error(exc=exc)}"
@@ -405,7 +397,6 @@ class ReplyRegenerator(BaseModel):
         finally:
             dispatched_model.set(None)
             current_answer_streamer.set(None)
-            await reactions.flush()
         if new_reply_message_id is None:
             with contextlib.suppress(HTTPException):
                 await interaction.edit_original_message(

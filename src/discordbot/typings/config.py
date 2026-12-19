@@ -245,21 +245,6 @@ class EmojiConfig(BaseModel):
         description="Reaction emoji marking a Bilibili link.",
         examples=["📺", "<:bilibili:1234567890123456789>"],
     )
-    done: str = Field(
-        default="✅",
-        description="Reaction emoji marking a completed reply or link expansion.",
-        examples=["✅", "<:greencheck:1234567890123456789>"],
-    )
-    failed: str = Field(
-        default="❌",
-        description="Reaction emoji marking a failed reply or link expansion.",
-        examples=["❌", "<:redcross:1234567890123456789>"],
-    )
-    routing: str = Field(
-        default="🔀",
-        description="Reaction emoji shown while routing a reply turn.",
-        examples=["🔀", "<:flowchart:1234567890123456789>"],
-    )
     image: str = Field(
         default="🖼️",
         description="Reaction emoji shown when generating an image.",

@@ -20,8 +20,6 @@ from discordbot.typings.emojis import LinkSourceName
 from discordbot.utils.timezone import database_now
 from discordbot.cogs.parse_threads.cog import ThreadsCogs
 from discordbot.utils.expansion_placeholder import (
-    EXPANSION_FAILED_EMOJI,
-    EXPANSION_WORKING_EMOJI,
     StaticV2View,
     ExpansionPlaceholder,
     _load_pending,
@@ -279,10 +277,10 @@ class _RecordingExpand:
         self.deliver = deliver
 
     async def __call__(
-        self, message: Message, url: str, current_emoji: str, placeholder: ExpansionPlaceholder
+        self, message: Message, url: str, placeholder: ExpansionPlaceholder
     ) -> None:
         """Records what it was handed, then delivers or returns as a real `_expand` does."""
-        self.calls.append({"message": message, "url": url, "current_emoji": current_emoji})
+        self.calls.append({"message": message, "url": url})
         if self.deliver:
             await placeholder.deliver(components=[TextDisplay(content="the card")])
 
@@ -312,9 +310,6 @@ async def test_a_restart_runs_the_interrupted_expansion_again() -> None:
 
     assert len(expand.calls) == 1
     assert expand.calls[0]["url"] == _URL
-    # The reaction the listener already put on the source, so the resumed expansion replaces
-    # that one rather than leaving a second working ring behind.
-    assert expand.calls[0]["current_emoji"] == EXPANSION_WORKING_EMOJI
     assert placeholder_message.edits, "the resumed expansion never reached its placeholder"
     assert source.deleted is False
 
@@ -447,21 +442,13 @@ async def test_a_channel_the_bot_can_no_longer_reach_drops_the_row() -> None:
     assert expand.calls == []
 
 
-async def test_a_resumed_expansion_that_raises_still_marks_the_source() -> None:
-    """The sweep is the listener's outer handler on this path, so it owes the same cross.
-
-    `_expand` reports its own failures and returns, but not every step is inside its guards —
-    a rendered plan blowing up is staged in the Threads suite. Without the mark the source
-    keeps the working ring for good, which is the never-resolving state the sweep exists to
-    clear, moved off the placeholder and onto the reaction.
-    """
+async def test_a_resumed_expansion_that_raises_still_discards_placeholder() -> None:
+    """An unexpected `_expand` failure during resume still discards the placeholder and drops the row."""
     source, placeholder_message, channel = await _interrupted()
 
-    async def explode(
-        message: Message, url: str, current_emoji: str, placeholder: ExpansionPlaceholder
-    ) -> None:
+    async def explode(message: Message, url: str, placeholder: ExpansionPlaceholder) -> None:
         """Fails the way a step outside `_expand`'s own guards does."""
-        del message, url, current_emoji, placeholder
+        del message, url, placeholder
         raise RuntimeError("the embed plan blew up")
 
     await resume_expansion_placeholders(
@@ -471,7 +458,7 @@ async def test_a_resumed_expansion_that_raises_still_marks_the_source() -> None:
         created_before=database_now(),
     )
 
-    assert source.reactions[-1] == EXPANSION_FAILED_EMOJI
+    assert source.reactions == []
     assert placeholder_message.deleted is True
     assert await _load_pending(source=_SOURCE, created_before=database_now()) == []
 

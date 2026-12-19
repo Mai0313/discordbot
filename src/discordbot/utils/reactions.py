@@ -1,10 +1,8 @@
 """Shared helpers for status reactions on a Discord message."""
 
-import asyncio
 import contextlib
 
 from nextcord import Message, ClientUser
-from pydantic import Field, BaseModel, ConfigDict, PrivateAttr, SkipValidation
 
 from discordbot.utils.discord_errors import report_discord_failure
 
@@ -41,60 +39,3 @@ async def update_reaction(
             emoji=emoji,
         )
     return emoji
-
-
-class ReactionStatusChain(BaseModel):
-    """Schedules ordered, best-effort status reactions without blocking the caller.
-
-    Each `advance` chains a background task that waits for the previous update
-    before swapping in the new emoji, so the visible order matches the schedule
-    order while the reply pipeline never waits on Discord reaction REST calls.
-    """
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    message: SkipValidation[Message] = Field(
-        ..., description="The user message receiving status reactions."
-    )
-    bot_user: SkipValidation[ClientUser | None] = Field(
-        ..., description="The bot user that scopes removal of the previous reaction."
-    )
-    enabled: bool = Field(
-        default=True,
-        description=(
-            "Whether the message can be reacted to at all. False for a turn whose source "
-            "message is synthesized rather than posted, where every add would be a REST round "
-            "trip that 404s and is then suppressed, one per phase of the turn."
-        ),
-    )
-    current_emoji: str | None = Field(
-        default=None, description="The most recently scheduled status emoji."
-    )
-    _tail: asyncio.Task[str] | None = PrivateAttr(default=None)
-
-    def advance(self, emoji: str) -> None:
-        """Schedules `emoji` to replace the previously scheduled status reaction.
-
-        Args:
-            emoji (str): Next status reaction emoji to apply.
-        """
-        if not self.enabled:
-            return
-        previous_task = self._tail
-        previous_emoji = self.current_emoji
-
-        async def _step() -> str:
-            if previous_task is not None:
-                await previous_task
-            return await update_reaction(
-                message=self.message, bot_user=self.bot_user, emoji=emoji, previous=previous_emoji
-            )
-
-        self.current_emoji = emoji
-        self._tail = asyncio.create_task(coro=_step())
-
-    async def flush(self) -> None:
-        """Waits for the last scheduled reaction update to finish."""
-        if self._tail is None:
-            return
-        await self._tail

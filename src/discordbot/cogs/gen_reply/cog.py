@@ -25,7 +25,6 @@ from discordbot.utils.ai_ban import (
 from discordbot.utils.ai_quota import check_ai_quota_denial, allow_public_quota_notice
 from discordbot.utils.mentions import is_addressed_to_bot
 from discordbot.utils.timezone import database_now
-from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.usage_log import UsageRecorder
 from discordbot.utils.llm_errors import llm_status_code, extract_friendly_error
 from discordbot.utils.reply_users import extract_reply_user_identity
@@ -56,7 +55,6 @@ from discordbot.cogs.gen_reply.turn_state import (
     turn_diagnostics,
     current_answer_streamer,
 )
-from discordbot.cogs.gen_reply.status_marks import FAILED_EMOJI, EMPTY_PROMPT_EMOJI
 from discordbot.services.memory.git_history import memory_git
 from discordbot.cogs.gen_reply.feedback_store import record_reply_failure
 from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView
@@ -323,12 +321,11 @@ class ReplyGeneratorCogs(commands.Cog):
         """Runs one turn and delivers a last-resort failure notice if an unhandled error escapes."""
         started_at = time.monotonic()
         message = surface.message
-        reactions = surface.status_chain(bot_user=self.bot.user)
         dispatched_model.set(None)
         current_answer_streamer.set(None)
         turn_diagnostics.set(TurnDiagnostics())
         try:
-            await self._start_turn(surface=surface, content=content, reactions=reactions)
+            await self._start_turn(surface=surface, content=content)
         except Exception as e:
             elapsed_seconds = time.monotonic() - started_at
             status_code = llm_status_code(exc=e)
@@ -348,7 +345,6 @@ class ReplyGeneratorCogs(commands.Cog):
                 _exc_info=True,
             )
             try:
-                reactions.advance(emoji=FAILED_EMOJI)
                 await self._deliver_failure_notice(
                     surface=surface,
                     friendly_error=extract_friendly_error(exc=e),
@@ -377,17 +373,15 @@ class ReplyGeneratorCogs(commands.Cog):
             dispatched_model.set(None)
             current_answer_streamer.set(None)
             turn_diagnostics.set(None)
-            await reactions.flush()
 
     async def _run_scheduled_turn(self, surface: TurnSurface, content: str, task_id: int) -> None:
         """Runs one scheduled QA turn, auto-stopping on `403`/`404` without posting error embeds."""
         started_at = time.monotonic()
-        reactions = surface.status_chain(bot_user=self.bot.user)
         dispatched_model.set(None)
         current_answer_streamer.set(None)
         turn_diagnostics.set(TurnDiagnostics())
         try:
-            await self._start_turn(surface=surface, content=content, reactions=reactions)
+            await self._start_turn(surface=surface, content=content)
         except (Forbidden, NotFound) as exc:
             report_discord_failure(
                 error=exc,
@@ -433,7 +427,6 @@ class ReplyGeneratorCogs(commands.Cog):
             dispatched_model.set(None)
             current_answer_streamer.set(None)
             turn_diagnostics.set(None)
-            await reactions.flush()
 
     @staticmethod
     async def _refuse_oversized_text_files(
@@ -478,13 +471,9 @@ class ReplyGeneratorCogs(commands.Cog):
             )
 
     async def _start_turn(
-        self,
-        surface: TurnSurface,
-        content: str,
-        reactions: ReactionStatusChain,
-        regen: RegenOptions | None = None,
+        self, surface: TurnSurface, content: str, regen: RegenOptions | None = None
     ) -> int | None:
-        """Dispatches `ReplyPipeline` on the turn's prompt, or replies with `?` when empty.
+        """Dispatches `ReplyPipeline` on the turn's prompt, or silently ignores empty prompts.
 
         Refuses a turn over `MAX_CURRENT_TURN_TEXT_FILE_BYTES` before the pipeline starts, returning
         None (a regen gets no channel notice, as its caller reports the None).
@@ -511,16 +500,8 @@ class ReplyGeneratorCogs(commands.Cog):
             if regen is not None:
                 return None
             logfire.debug(
-                "gen_reply empty prompt; replied with ?", **_message_log_fields(surface=surface)
+                "gen_reply empty prompt; ignored", **_message_log_fields(surface=surface)
             )
-            await surface.mark(emoji=EMPTY_PROMPT_EMOJI)
-            try:
-                await surface.send(content="?")
-            except HTTPException as exc:
-                # A `?` means nothing without its message, so it is not sent unparented.
-                if not is_reply_target_gone(error=exc):
-                    raise
-                logfire.info("gen_reply empty prompt's message is gone", message_id=message.id)
             return None
 
         logfire.info(
@@ -547,7 +528,6 @@ class ReplyGeneratorCogs(commands.Cog):
             toolkit=self.toolkit,
             surface=surface,
             user_prompt=user_prompt,
-            reactions=reactions,
             regen=regen,
         ).run()
 

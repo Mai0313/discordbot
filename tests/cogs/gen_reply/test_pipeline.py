@@ -22,7 +22,6 @@ from discordbot.typings.emojis import (
     INSTAGRAM_EMOJI,
 )
 from discordbot.typings.models import SlowModelSettings, RouteClassification, RuntimeModelCatalog
-from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.cogs.gen_reply.answer import AnswerTurn
 from discordbot.cogs.gen_reply.context import ReplyContext, ReplyContextBuilder
 from discordbot.cogs.gen_reply.routing import RouteClassifier
@@ -38,7 +37,7 @@ from discordbot.cogs.gen_reply.speculation import (
     drain_deadline_bound_task,
 )
 from discordbot.cogs.gen_reply.link_sources import link_context_blocks
-from discordbot.cogs.gen_reply.status_marks import DONE_EMOJI
+from discordbot.cogs.gen_reply.status_marks import IMAGE_EMOJI, VIDEO_EMOJI, ANSWER_EMOJI
 from discordbot.cogs.gen_reply.attachment.inline import InlineRenderer
 from discordbot.cogs.gen_reply.attachment.gemini_file_api import GeminiFileUploader
 
@@ -83,14 +82,8 @@ if TYPE_CHECKING:
 
 @pytest.fixture
 def quiet_turn(monkeypatch: pytest.MonkeyPatch, no_memory_review: None) -> None:
-    """A whole turn with a canned answer, no memory review and no status reactions."""
-
-    async def silent_reaction(**kwargs: object) -> object:
-        """Reports the status reaction as applied without touching the message."""
-        return kwargs["emoji"]
-
+    """A whole turn with a canned answer and no memory review."""
     _install_streamer(monkeypatch=monkeypatch)
-    monkeypatch.setattr("discordbot.utils.reactions.update_reaction", silent_reaction)
 
 
 def _failing_build(
@@ -232,17 +225,18 @@ async def test_gen_reply_on_message_dispatches_routes(  # noqa: PLR0915 -- orche
         return None
 
     monkeypatch.setattr(ReplyContextBuilder, "build", fake_prepare)
-    monkeypatch.setattr("discordbot.utils.reactions.update_reaction", fake_reaction)
+    monkeypatch.setattr("discordbot.cogs.gen_reply.surface.update_reaction", fake_reaction)
     monkeypatch.setattr(MediaReplyRoutes, "handle_image", fake_image_handler)
     monkeypatch.setattr(MediaReplyRoutes, "handle_video", fake_video_handler)
     monkeypatch.setattr(AnswerTurn, "stream_answer", fake_message_handler)
 
     message = FakeMessage(content="<@!999> hello", author=FakeAuthor(user_id=1))
     await cog.on_message(message=as_message(fake=message))
-    assert expected_call in calls
+    expected_route_emoji = {"IMAGE": IMAGE_EMOJI, "VIDEO": VIDEO_EMOJI, "QA": ANSWER_EMOJI}[route]
+    # order-contract: route mark is added before the route handler runs.
+    assert calls == [f"reaction:{expected_route_emoji}", expected_call]
     # Route, effort and recall are one triage call on every route, IMAGE and VIDEO included.
     assert len(_recorded(cog).responses.parse_models) == 1
-    assert calls[-1] == f"reaction:{DONE_EMOJI}"
     # Every route consumes the one speculative context, IMAGE/VIDEO once their media is on
     # screen, so each issues exactly one prep request and receives that very context instance.
     assert Counter(prep_requests) == Counter([HISTORY_ANCHOR_MESSAGE_LIMIT])
@@ -397,7 +391,6 @@ def test_media_route_without_an_instruction_is_answered_as_qa(
         toolkit=cog.toolkit,
         surface=TurnSurface.for_message(message=message),
         user_prompt=user_prompt,
-        reactions=ReactionStatusChain(message=message, bot_user=cog.bot.user, enabled=False),
     )
 
     resolved = pipeline._apply_route_overrides(

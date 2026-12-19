@@ -10,6 +10,7 @@ import re
 import pytest
 from nextcord.components import Container
 
+from discordbot.typings.emojis import INSTAGRAM_EMOJI
 from discordbot.utils.expansion_cog import (
     POST_CARD_MAX_IMAGES,
     DISCORD_V2_TEXT_LIMIT,
@@ -19,7 +20,6 @@ from discordbot.utils.expansion_cog import (
     omitted_images_note,
 )
 from discordbot.cogs.parse_instagram.cog import InstagramCogs
-from discordbot.utils.expansion_placeholder import EXPANSION_DONE_EMOJI
 from discordbot.services.platforms.instagram import InstagramOutput
 
 from tests.helpers.link_sources import (
@@ -51,7 +51,7 @@ async def test_a_pasted_link_is_expanded_into_a_card() -> None:
     assert ("在 Instagram 開啟 ↗", INSTAGRAM_URL) in component_link_buttons(components=components)
     assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
     assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [INSTAGRAM_EMOJI]
 
 
 async def test_the_author_line_carries_both_names() -> None:
@@ -107,7 +107,7 @@ async def test_a_comment_permalink_is_expanded_too() -> None:
     )
 
     assert stub.seen == [url]
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [INSTAGRAM_EMOJI]
 
 
 async def test_the_video_link_points_at_the_post_not_the_expiring_cdn_url() -> None:

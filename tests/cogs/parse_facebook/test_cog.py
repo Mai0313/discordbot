@@ -16,6 +16,7 @@ import pytest
 from yt_dlp.utils import DownloadError
 from nextcord.components import Container
 
+from discordbot.typings.emojis import FACEBOOK_EMOJI
 from discordbot.utils.expansion_cog import (
     DISCORD_V2_TEXT_LIMIT,
     DISCORD_V2_COMPONENT_LIMIT,
@@ -27,7 +28,6 @@ from discordbot.utils.file_downloads import DownloadTooLargeError
 from discordbot.cogs.parse_facebook.cog import FacebookCogs
 from discordbot.services.platforms.ytdlp import DownloadResult, DownloadStoppedError
 from discordbot.services.platforms.facebook import FacebookOutput
-from discordbot.utils.expansion_placeholder import EXPANSION_DONE_EMOJI
 
 from tests.helpers.casting import as_message
 from tests.helpers.link_sources import (
@@ -111,7 +111,7 @@ async def test_a_pasted_link_is_expanded_into_a_card() -> None:
     assert ("在 Facebook 開啟 ↗", FACEBOOK_URL) in component_link_buttons(components=components)
     assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
     assert v2_component_count(components=components) <= DISCORD_V2_COMPONENT_LIMIT
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [FACEBOOK_EMOJI]
 
 
 async def test_the_footer_names_the_group_and_the_counters() -> None:
@@ -200,7 +200,7 @@ async def test_a_video_post_downloads_attaches_and_cleans_up(
     assert uploads["video_0.mp4"] == clip.encode()
     assert component_media_urls(components=components) == ["attachment://video_0.mp4"]
     assert all(url != clip for _label, url in component_link_buttons(components=components))
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [FACEBOOK_EMOJI]
 
     assert len(calls) == 1
     call = calls[0]
@@ -232,7 +232,7 @@ async def test_an_oversize_video_falls_back_to_link_and_logs_info(
     components = expansion_components(message=message)
     assert _media_uploads(message=message) == {}
     assert ("🎬 觀看影片 ↗", clip) in component_link_buttons(components=components)
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [FACEBOOK_EMOJI]
     assert any(
         level == "info" and "byte cap" in msg and "_exc_info" not in fields
         for level, msg, fields in records
@@ -256,7 +256,7 @@ async def test_an_oversize_video_with_a_long_url_overflows_from_link_button_to_t
     components = expansion_components(message=message)
     assert all(len(url) <= 512 for _label, url in component_link_buttons(components=components))
     assert any(clip in text for text in component_texts(components=components))
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [FACEBOOK_EMOJI]
 
 
 async def test_a_ytdlp_download_error_falls_back_to_link_without_refusing_post(
@@ -276,7 +276,7 @@ async def test_a_ytdlp_download_error_falls_back_to_link_without_refusing_post(
     components = expansion_components(message=message)
     assert _media_uploads(message=message) == {}
     assert ("🎬 觀看影片 ↗", clip) in component_link_buttons(components=components)
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [FACEBOOK_EMOJI]
     assert any(
         fields.get("error_type") == "DownloadError" and "_exc_info" in fields
         for _, fields in warns
@@ -373,7 +373,7 @@ async def test_video_download_timeout_propagates_cancellation_and_signals_stop(
     assert ("🎬 觀看影片 ↗", clip) in component_link_buttons(
         components=expansion_components(message=message)
     )
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [FACEBOOK_EMOJI]
     assert any("timed out" in msg for msg, _ in warns)
 
 
@@ -395,7 +395,7 @@ async def test_direct_timeout_error_propagates_out_of_video_download_loop(
     assert ("🎬 觀看影片 ↗", clips[0]) in component_link_buttons(
         components=expansion_components(message=message)
     )
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [FACEBOOK_EMOJI]
     assert any("timed out" in msg for msg, _ in warns)
 
 

@@ -18,7 +18,6 @@ from openai.types.responses.response_input_param import EasyInputMessageParam
 from discordbot.typings.llm import LLMConfig
 from discordbot.typings.memory import MemoryOwner, MemorySection, MemoryDurability
 from discordbot.typings.models import RouteClassification, RuntimeModelCatalog
-from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.cogs.gen_reply.cog import ReplyGeneratorCogs
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.cogs.gen_reply.answer import AnswerTurn
@@ -917,7 +916,6 @@ async def _run_pipeline(
         toolkit=cog.toolkit,
         surface=surface or TurnSurface.for_message(message=msg),
         user_prompt=message.content,
-        reactions=ReactionStatusChain(message=msg, bot_user=cog.bot.user, enabled=False),
     ).run()
 
 
