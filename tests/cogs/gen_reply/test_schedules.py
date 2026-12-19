@@ -680,6 +680,7 @@ async def test_scheduler_fires_full_qa_turn_forces_qa_and_excludes_recursive_tag
         REMOVE_SCHEDULE_OPEN,
         "<deep-research>",
         "<cooldown>",
+        "<react>",
         "<write-memory>",
         "<forget-memory>",
         "<write-server-memory>",

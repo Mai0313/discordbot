@@ -616,6 +616,7 @@ def test_capabilities_doc_accounts_for_every_inline_marker() -> None:
         "<stop-schedule>",
         "<remove-schedule>",
         "<cooldown>",
+        "<react>",
     }, "the inline markers changed: say so in capabilities.md, then pin the new set here"
 
 

@@ -325,3 +325,94 @@ def test_scrub_markers_for_preview_and_defuse_markers_handle_cooldown_attributes
         == "(cooldown)spam(cooldown)"
     )
     assert defuse_markers(text="<COOLDOWN>spam</COOLDOWN>") == "(COOLDOWN)spam(COOLDOWN)"
+
+
+@pytest.mark.parametrize(
+    "emoji",
+    [
+        "😂",
+        "💀",
+        "🤨",
+        "❤️",
+        "❤",
+        "🔥",
+        "✨",
+        "👍🏽",
+        "👨‍👩‍👧‍👦",
+        "👩‍💻",
+        "🏳️‍🌈",
+        "❤️‍🔥",
+        "🐦‍🔥",
+        "🇹🇼",
+        "🇺🇸",
+        "🏴󠁧󠁢󠁥󠁮󠁧󠁿",
+        "1️⃣",
+        "#️⃣",
+        "*️⃣",
+    ],
+)
+def test_react_marker_accepts_single_standard_unicode_emoji(emoji: str) -> None:
+    """`<react>` accepts one standard Unicode emoji (including VS16, skin tone, ZWJ, flags, keycaps)."""
+    markers = extract_inline_markers(text=f"笑死<react> {emoji} </react>")
+    assert markers.reaction_emoji == emoji
+    assert markers.cleaned_text == "笑死"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "<:pepe:123456789>",
+        "<a:dance:123456789>",
+        ":joy:",
+        "haha",
+        "123",
+        "1",
+        "#",
+        "*",
+        "!",
+        "好",
+        "   ",
+        "",
+        "😂😂",
+        "😂 💀",
+        "🇹🇼🇺🇸",
+        "🇹",
+        "🏽",
+        "😂\u200d",
+        "\u200d😂",
+        "❤\ufe0e",
+    ],
+)
+def test_react_marker_rejects_non_single_standard_unicode_emoji(invalid: str) -> None:
+    """Custom Discord emoji, shortcodes, plain text, whitespace, and multi-emoji are ignored cleanly."""
+    markers = extract_inline_markers(text=f"普通回覆<react>{invalid}</react>")
+    assert markers.reaction_emoji is None
+    assert markers.cleaned_text == "普通回覆"
+
+
+def test_react_marker_keeps_first_valid_and_strips_all_including_unclosed() -> None:
+    """Multiple `<react>` blocks keep the first valid emoji; unclosed trailing opens never leak."""
+    both_valid = extract_inline_markers(text="好笑<react>😂</react><react>💀</react>")
+    assert both_valid.reaction_emoji == "😂"
+    assert both_valid.cleaned_text == "好笑"
+
+    invalid_then_valid = extract_inline_markers(text="好笑<react>:joy:</react><react>🤨</react>")
+    assert invalid_then_valid.reaction_emoji == "🤨"
+    assert invalid_then_valid.cleaned_text == "好笑"
+
+    unclosed_valid = extract_inline_markers(text="太扯<react>💀")
+    assert unclosed_valid.reaction_emoji == "💀"
+    assert unclosed_valid.cleaned_text == "太扯"
+
+    unclosed_invalid = extract_inline_markers(text="太扯<react>not an emoji")
+    assert unclosed_invalid.reaction_emoji is None
+    assert unclosed_invalid.cleaned_text == "太扯"
+
+
+def test_scrub_markers_for_preview_and_defuse_markers_handle_react() -> None:
+    """Live preview hides partial/unclosed/complete `<react>` tags and `defuse_markers` neutralizes them."""
+    for partial in ("笑死 <re", "笑死 <react", "笑死 <react>😂", "笑死 <react>😂</react>"):
+        assert scrub_markers_for_preview(text=partial) == "笑死"
+
+    assert defuse_markers(text="<react>😂</react>") == "(react)😂(react)"
+    assert defuse_markers(text="<REACT>💀</REACT>") == "(REACT)💀(REACT)"
