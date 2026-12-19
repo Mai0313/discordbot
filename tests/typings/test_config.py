@@ -94,7 +94,7 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
         config.global_config.models.triage.effort,
     ) == ("gemini-3.5-flash-lite", "minimal")
     assert (config.global_config.models.fast.name, config.global_config.models.fast.effort) == (
-        "gemini-4-hydrogen",
+        "gemini-helium",
         "low",
     )
     assert (
@@ -164,7 +164,7 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
     assert config.global_config.models.image == "gemini-image-override"
     assert config.global_config.models.video == "gemini-omni-1.2-flash"
     assert (config.global_config.models.fast.name, config.global_config.models.fast.effort) == (
-        "gemini-4-hydrogen",
+        "gemini-helium",
         "medium",
     )
     assert config.global_config.models.slow.display_name == "Gemini Next"

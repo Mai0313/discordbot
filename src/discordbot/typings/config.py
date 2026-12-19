@@ -975,7 +975,7 @@ class ModelsConfig(BaseModel):
         description="Model and effort for fixed-schema route/effort/recall triage calls.",
     )
     fast: ReasoningModelConfig = Field(
-        default_factory=lambda: ReasoningModelConfig(name="gemini-4-hydrogen", effort="low"),
+        default_factory=lambda: ReasoningModelConfig(name="gemini-helium", effort="low"),
         description="Model and effort for prompt refinement and media persona replies.",
     )
     memory: ReasoningModelConfig = Field(
