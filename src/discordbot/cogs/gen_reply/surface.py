@@ -11,19 +11,11 @@ from datetime import datetime
 from collections.abc import Callable
 
 import logfire
-from nextcord import (
-    File,
-    Message,
-    DMChannel,
-    ClientUser,
-    MessageFlags,
-    HTTPException,
-    AllowedMentions,
-)
+from nextcord import File, Message, DMChannel, MessageFlags, HTTPException, AllowedMentions
 from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from nextcord.ui import View
 
-from discordbot.utils.reactions import ReactionStatusChain, update_reaction
+from discordbot.utils.reactions import update_reaction
 from discordbot.utils.discord_errors import is_reply_target_gone
 
 TurnSurfaceKind = Literal["gateway", "scheduled"]
@@ -333,16 +325,6 @@ class TurnSurface(BaseModel):
         history = [m async for m in self.message.channel.history(limit=limit, before=self.message)]
         history.reverse()
         return history
-
-    def status_chain(self, bot_user: ClientUser | None) -> ReactionStatusChain:
-        """Returns the turn's status-reaction chain, enabled only on real gateway messages.
-
-        Args:
-            bot_user (ClientUser | None): The bot's own user for removing prior status reactions.
-        """
-        return ReactionStatusChain(
-            message=self.message, bot_user=bot_user, enabled=self.kind == "gateway"
-        )
 
     async def mark(self, emoji: str) -> None:
         """Adds a status or provenance reaction `emoji` to `message` on the gateway path.

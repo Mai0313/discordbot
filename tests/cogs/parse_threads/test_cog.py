@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 
 from nextcord.components import Component, Container
 
+from discordbot.typings.emojis import THREADS_EMOJI
 from discordbot.cogs.parse_threads import cog as parse_threads
 from discordbot.utils.expansion_cog import (
     VIDEO_HINT,
@@ -26,12 +27,6 @@ from discordbot.utils.expansion_cog import (
 )
 from discordbot.cogs.parse_threads.cog import ThreadsCogs
 from discordbot.services.platforms.threads import ThreadsOutput
-from discordbot.utils.expansion_placeholder import (
-    EXPANSION_DONE_EMOJI,
-    EXPANSION_FAILED_EMOJI,
-    EXPANSION_UNREADABLE_EMOJI,
-    EXPANSION_RETRY_LATER_EMOJI,
-)
 
 from tests.helpers.casting import as_message
 from tests.helpers.link_sources import (
@@ -158,7 +153,7 @@ async def test_threads_cog_builds_components_and_handles_messages(tmp_path: Path
     delivered_components = expansion_components(message=success_message)
     assert [file.filename for file in delivered["files"]] == ["clip.mp4"]
     assert component_media_urls(components=delivered_components) == ["attachment://clip.mp4"]
-    assert success_message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert success_message.reactions == [THREADS_EMOJI]
     # The parse carries the comments too, but the expansion shows the chain only.
     assert all(
         THREADS_STUB_COMMENT_TEXT not in text
@@ -179,7 +174,8 @@ async def test_threads_cog_takes_the_scratch_dir_of_a_walk_it_gave_up_on(
     message = guild_message(content=_URL)
     await cog.on_message(message=as_message(fake=message))
 
-    assert message.reactions[-1] == EXPANSION_RETRY_LATER_EMOJI
+    assert message.reactions == [THREADS_EMOJI]
+    assert placeholder_withdrawn(message=message)
     scratch = Path(downloader.output_folders[0])
     assert not await asyncio.to_thread(scratch.exists)
     assert await asyncio.to_thread(downloader.finished.wait, 5.0)
@@ -288,7 +284,7 @@ async def test_threads_cog_delivers_a_trimmed_chain_in_one_message() -> None:
     shown = sum(1 for post in chain if post.author_name in full_text)
     (note,) = parse_threads._remainder_notes(omitted_posts=len(chain) - shown, omitted_images=0)
     assert note in component_texts(components=components)[-1]
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [THREADS_EMOJI]
 
 
 async def test_threads_cog_states_the_images_the_gallery_cap_left_behind() -> None:
@@ -329,7 +325,7 @@ async def test_threads_cog_logs_a_failed_step_with_its_own_cause(
     await cog.on_message(message=as_message(fake=message))
 
     assert placeholder_withdrawn(message=message)
-    assert message.reactions[-1] == EXPANSION_FAILED_EMOJI
+    assert message.reactions == [THREADS_EMOJI]
     assert any(
         fields.get("error_type") == "RuntimeError" and fields.get("message_id") == message.id
         for _text, fields in errors
@@ -454,7 +450,7 @@ async def test_threads_cog_refuses_a_quote_post_over_the_v2_text_limit() -> None
     message = guild_message(content=_URL)
     await cog.on_message(message=as_message(fake=message))
 
-    assert message.reactions[-1] == EXPANSION_UNREADABLE_EMOJI
+    assert message.reactions == [THREADS_EMOJI]
     assert placeholder_withdrawn(message=message)
 
 
@@ -482,7 +478,7 @@ async def test_threads_cog_hosts_oversized_video(tmp_path: Path) -> None:
         for label, url in buttons
     )
     assert not video_file.exists()
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [THREADS_EMOJI]
 
 
 async def test_threads_cog_mixes_native_and_hosted_videos(tmp_path: Path) -> None:
@@ -517,7 +513,7 @@ async def test_threads_cog_mixes_native_and_hosted_videos(tmp_path: Path) -> Non
     assert small.exists() is True
     assert "small.mp4" in [file.filename for file in delivered["files"]]
     assert "attachment://small.mp4" in component_media_urls(components=components)
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [THREADS_EMOJI]
 
 
 async def test_threads_cog_refuses_oversized_video_when_hosting_off(tmp_path: Path) -> None:
@@ -536,7 +532,7 @@ async def test_threads_cog_refuses_oversized_video_when_hosting_off(tmp_path: Pa
 
     await cog.on_message(message=as_message(fake=message))
 
-    assert message.reactions[-1] == EXPANSION_UNREADABLE_EMOJI
+    assert message.reactions == [THREADS_EMOJI]
     assert placeholder_withdrawn(message=message)
     assert video_file.exists() is True
 
@@ -557,7 +553,7 @@ async def test_threads_cog_delivers_the_clips_one_message_can_attach(tmp_path: P
 
     await cog.on_message(message=as_message(fake=message))
 
-    assert message.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert message.reactions == [THREADS_EMOJI]
     delivered = expansion_payload(message=message)
     components = expansion_components(message=message)
     assert [file.filename for file in delivered["files"]] == [clip.name for clip in clips[:10]]
@@ -670,7 +666,7 @@ async def test_threads_cog_honors_attach_files_permission_for_videos(
     )
     denied_off = guild_message(content=_URL)
     await cog_off.on_message(message=as_message(fake=denied_off))
-    assert denied_off.reactions[-1] == EXPANSION_UNREADABLE_EMOJI
+    assert denied_off.reactions == [THREADS_EMOJI]
     assert placeholder_withdrawn(message=denied_off)
 
     clip_on = tmp_path / "clip_on.mp4"
@@ -689,4 +685,4 @@ async def test_threads_cog_honors_attach_files_permission_for_videos(
     buttons = component_link_buttons(components=expansion_components(message=denied_on))
     assert any(url.startswith("https://media.test/") for _label, url in buttons)
     assert "clip_on.mp4" not in [file.filename for file in delivered.get("files", [])]
-    assert denied_on.reactions[-1] == EXPANSION_DONE_EMOJI
+    assert denied_on.reactions == [THREADS_EMOJI]

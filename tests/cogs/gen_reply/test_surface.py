@@ -69,13 +69,14 @@ async def test_channel_history_ends_at_the_message_just_before_past_one_page() -
     assert history == channel_ids
 
 
-def test_turn_surface_kind_and_reactions_distinguish_gateway_from_scheduled() -> None:
-    """Gateway turns enable status reactions; scheduled turns disable them and report `scheduled`."""
+async def test_turn_surface_kind_and_reactions_distinguish_gateway_from_scheduled() -> None:
+    """Gateway turns add persistent marks; scheduled turns skip them and report `scheduled`."""
     message = FakeMessage(content="hi", author=FakeAuthor(user_id=1))
     gateway = TurnSurface.for_message(message=as_message(fake=message))
     assert gateway.kind == "gateway"
     assert gateway.is_scheduled is False
-    assert gateway.status_chain(bot_user=None).enabled is True
+    await gateway.mark(emoji="💬")
+    assert message.added_reactions == ["💬"]
 
     trigger = ScheduledTurnTrigger(
         task_id=1,
@@ -83,13 +84,18 @@ def test_turn_surface_kind_and_reactions_distinguish_gateway_from_scheduled() ->
         schedule_summary="daily at 09:00",
         scheduled_for=datetime(2026, 12, 14, 9, 0, tzinfo=UTC),
     )
+    scheduled_msg = FakeMessage(content="hi", author=FakeAuthor(user_id=1))
     scheduled = TurnSurface.for_scheduled(
-        message=as_message(fake=message), trigger=trigger, guild_id=None, is_direct_message=True
+        message=as_message(fake=scheduled_msg),
+        trigger=trigger,
+        guild_id=None,
+        is_direct_message=True,
     )
     assert scheduled.kind == "scheduled"
     assert scheduled.is_scheduled is True
     assert scheduled.is_direct_message is True
-    assert scheduled.status_chain(bot_user=None).enabled is False
+    await scheduled.mark(emoji="💬")
+    assert scheduled_msg.added_reactions == []
 
 
 def test_turn_surface_extracts_valid_guild_member_count_and_ignores_invalid() -> None:

@@ -38,7 +38,7 @@ from discordbot.cogs.gen_reply.turn_state import (
     turn_diagnostics,
     current_answer_streamer,
 )
-from discordbot.cogs.gen_reply.status_marks import FAILED_EMOJI, EMPTY_PROMPT_EMOJI
+from discordbot.cogs.gen_reply.status_marks import IMAGE_EMOJI
 from discordbot.cogs.gen_reply.feedback_store import ReplyFailureRow
 
 from tests.helpers.casting import (
@@ -116,7 +116,8 @@ async def test_gen_reply_on_message_early_returns_and_errors(
     dm_empty = FakeMessage(content="<@999>", author=FakeAuthor(user_id=1))
     dm_empty.guild = None
     await cog.on_message(message=as_message(fake=dm_empty))
-    assert dm_empty.replies[0].embed is None
+    assert dm_empty.replies == []
+    assert dm_empty.added_reactions == []
     assert _recorded(cog).responses.parse_models == []
 
     monkeypatch.setattr(RouteClassifier, "classify", _classify_stub(route=RuntimeError("boom")))
@@ -166,7 +167,7 @@ async def test_image_turn_fails_cleanly_when_prompt_refine_raises() -> None:
     assert reply.flags.is_components_v2
     assert "RuntimeError" in extract_component_text(components=reply.components)
     assert reply.file is None
-    assert message.added_reactions[-1] == FAILED_EMOJI
+    assert message.added_reactions == [IMAGE_EMOJI]
     assert _recorded(cog).images.generate_calls == 0
     assert dispatched_model.get() is None
     async with open_reply_session() as session:
@@ -196,30 +197,18 @@ async def test_a_turn_without_a_proxy_key_still_reports_its_failure() -> None:
     assert reply.flags is not None
     assert reply.flags.is_components_v2
     assert "OpenAIError" in extract_component_text(components=reply.components)
-    assert message.added_reactions == [FAILED_EMOJI]
+    assert message.added_reactions == []
 
 
-async def test_an_empty_mention_is_marked_as_well_as_answered() -> None:
-    """A mention with nothing else in it gets marked on the message beside its plain reply."""
+async def test_an_empty_mention_is_silently_ignored() -> None:
+    """A mention with nothing else in it is silently ignored with no reaction and no reply."""
     cog = _cog()
     message = FakeMessage(content="<@999>", author=FakeAuthor(user_id=1))
 
     await cog.on_message(message=as_message(fake=message))
 
-    assert message.added_reactions == [EMPTY_PROMPT_EMOJI]
-    assert len(message.replies) == 1
-    assert message.replies[0].embed is None
-
-
-async def test_an_empty_mention_deleted_before_its_answer_gets_nothing() -> None:
-    """An empty mention answers nothing once its message is gone, so no error notice lands."""
-    cog = _cog()
-    message = FakeMessage(content="<@999>", author=FakeAuthor(user_id=1))
-    message.reply_error = make_invalid_form_body()
-
-    await cog.on_message(message=as_message(fake=message))
-
-    assert message.added_reactions == [EMPTY_PROMPT_EMOJI]
+    assert message.added_reactions == []
+    assert message.replies == []
     assert message.channel.sent == []
 
 
@@ -954,10 +943,8 @@ async def test_on_message_triggers_on_bot_managed_role_and_strips_prompt(
     await cog.on_message(message=as_message(fake=bare))
 
     assert prompts == ["hello <@&503>"]
-    assert bare.added_reactions == [EMPTY_PROMPT_EMOJI]
-    assert len(bare.replies) == 1
-    assert bare.replies[0].content == "?"
-    assert bare.replies[0].embed is None
+    assert bare.added_reactions == []
+    assert bare.replies == []
 
 
 async def test_start_turn_resolves_guild_roles_via_bot_get_guild_fallback(
@@ -988,11 +975,7 @@ async def test_start_turn_resolves_guild_roles_via_bot_get_guild_fallback(
     message.guild = cast("Any", SimpleNamespace(id=77, name="Partial Guild"))
     surface = TurnSurface.for_message(message=as_message(fake=message))
 
-    await cog._start_turn(
-        surface=surface,
-        content=message.content,
-        reactions=surface.status_chain(bot_user=cog.bot.user),
-    )
+    await cog._start_turn(surface=surface, content=message.content)
 
     assert prompts == ["answer this"]
 
@@ -1165,7 +1148,6 @@ async def test_a_regen_of_oversized_text_files_posts_nothing(
     result = await cog._start_turn(
         surface=surface,
         content=message.content,
-        reactions=surface.status_chain(bot_user=cog.bot.user),
         regen=RegenOptions(regen_of_reply_message_id=1, regen_count=1),
     )
 

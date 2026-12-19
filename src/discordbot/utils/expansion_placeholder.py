@@ -6,7 +6,7 @@ deleted on failure; rows left by a restart are resumed on `on_ready` via
 `resume_expansion_placeholders`.
 """
 
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from datetime import datetime
 from collections.abc import Sequence
 
@@ -26,25 +26,15 @@ from nextcord.ext import commands
 from sqlalchemy.orm import Mapped, DeclarativeBase, mapped_column
 from nextcord.components import Component, TextDisplay
 
-from discordbot.typings.emojis import DONE_EMOJI, FAILED_EMOJI, LinkSourceName
+from discordbot.typings.emojis import LinkSourceName
 from discordbot.utils.timezone import as_taipei as _as_taipei
 from discordbot.utils.timezone import database_now as _database_now
 from discordbot.utils.logged_ui import LoggedView
-from discordbot.utils.reactions import update_reaction
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.utils.discord_errors import is_reply_target_gone, report_discord_failure
 
 if TYPE_CHECKING:
     from nextcord.types.components import ActionRow as ActionRowPayload
-
-# Shared auto-expansion reaction outcomes (independent of reply-turn marks):
-# WORKING: in progress; DONE: card delivered; RETRY_LATER: transient fetch/timeout failure;
-# UNREADABLE: gone, private, or over Discord limits; FAILED: unexpected bot error.
-EXPANSION_WORKING_EMOJI: Final[str] = "🔗"
-EXPANSION_DONE_EMOJI: Final[str] = DONE_EMOJI
-EXPANSION_RETRY_LATER_EMOJI: Final[str] = "⏱️"
-EXPANSION_UNREADABLE_EMOJI: Final[str] = "⚠️"
-EXPANSION_FAILED_EMOJI: Final[str] = FAILED_EMOJI
 
 
 class Base(DeclarativeBase):
@@ -90,14 +80,13 @@ class ExpansionRetry(Protocol):
     """A cog's own `_expand`, called with exactly what its listener passes it."""
 
     async def __call__(
-        self, message: Message, url: str, current_emoji: str, placeholder: "ExpansionPlaceholder"
+        self, message: Message, url: str, placeholder: "ExpansionPlaceholder"
     ) -> None:
         """Runs the expansion and reports its own failures; never raises for a bad post.
 
         Args:
             message (Message): The message carrying the link.
             url (str): The post to expand.
-            current_emoji (str): The mark already on the message, which each outcome replaces.
             placeholder (ExpansionPlaceholder): The reply slot to deliver onto.
         """
         ...
@@ -236,8 +225,8 @@ class ExpansionPlaceholder(BaseModel):
             return
         try:
             await self.message.delete()
-        # Broad on purpose: the expansion has already failed and the reaction says so, so
-        # nothing here can improve the outcome or is worth reaching the listener's handler.
+        # Broad on purpose: the expansion has already failed and been logged, so nothing here
+        # can improve the outcome or is worth reaching the listener's handler.
         except Exception as error:
             logfire.debug(
                 "Could not remove an expansion placeholder",
@@ -334,22 +323,7 @@ async def _resume_one(bot: commands.Bot, record: PendingExpansion, expand: Expan
         return
 
     try:
-        await expand(
-            message=source_message,
-            url=record.url,
-            current_emoji=EXPANSION_WORKING_EMOJI,
-            placeholder=placeholder,
-        )
-    # Broad on purpose: mark unexpected _expand failures on the source message before re-raising
-    # so the working reaction does not remain stuck.
-    except Exception:
-        await update_reaction(
-            message=source_message,
-            bot_user=bot.user,
-            emoji=EXPANSION_FAILED_EMOJI,
-            previous=EXPANSION_WORKING_EMOJI,
-        )
-        raise
+        await expand(message=source_message, url=record.url, placeholder=placeholder)
     finally:
         # Cleans up the placeholder on early returns; no-op once delivered.
         await placeholder.discard()

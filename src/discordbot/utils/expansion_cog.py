@@ -4,7 +4,7 @@
 `ConversationExpansionCog` adds blocking conversation reads and the default 3B frameless card.
 `utils/expansion_placeholder.py` owns the persisted placeholder and restart-resume half.
 
-Failures leave no message in the channel; the reaction on the source message is the sole report.
+Failures withdraw the placeholder silently and log at the severity earned by the error class.
 Per-server overrides in `settings.db` (falling back to `[server.auto_expand]` in `config.toml`)
 gate `on_message`.
 """
@@ -52,7 +52,6 @@ from discordbot.typings.timeouts import (
 )
 from discordbot.utils.link_errors import (
     LinkReadError,
-    LinkRetryableError,
     LinkUnavailableError,
     is_retryable_fetch_failure,
 )
@@ -77,11 +76,6 @@ from discordbot.utils.media_delivery import (
 )
 from discordbot.utils.server_settings import is_auto_expand_enabled
 from discordbot.utils.expansion_placeholder import (
-    EXPANSION_DONE_EMOJI,
-    EXPANSION_FAILED_EMOJI,
-    EXPANSION_WORKING_EMOJI,
-    EXPANSION_UNREADABLE_EMOJI,
-    EXPANSION_RETRY_LATER_EMOJI,
     ExpansionPlaceholder,
     send_expansion_placeholder,
     resume_expansion_placeholders,
@@ -465,24 +459,6 @@ def omitted_posts_note(count: int) -> str:
     return f"📝 另有 {count} 篇未展開"
 
 
-def expansion_failure_emoji(error: Exception) -> str:
-    """Returns the outcome reaction emoji for a failed read.
-
-    Selected from `error`'s class rather than its message: a retryable fetch failure or timeout
-    earns `EXPANSION_RETRY_LATER_EMOJI`, any other `LinkReadError` earns
-    `EXPANSION_UNREADABLE_EMOJI`, and anything outside that hierarchy earns
-    `EXPANSION_FAILED_EMOJI`.
-
-    Args:
-        error (Exception): Exception raised by the read.
-    """
-    if isinstance(error, LinkRetryableError | TimeoutError):
-        return EXPANSION_RETRY_LATER_EMOJI
-    if isinstance(error, LinkReadError):
-        return EXPANSION_UNREADABLE_EMOJI
-    return EXPANSION_FAILED_EMOJI
-
-
 def report_expansion_read_failure(
     error: Exception, platform: str, url: str, message_id: int
 ) -> None:
@@ -603,9 +579,9 @@ class ExpansionCog[ParsedT](commands.Cog):
     async def read(self, message: Message, url: str, stack: contextlib.AsyncExitStack) -> ParsedT:
         """Returns the parsed post read from `url` under this platform's wall-clock bound.
 
-        Raises rather than reporting: the caller turns the exception into the reaction and the
-        log line its class earns. Anything that must outlive the read and be cleaned up after
-        delivery goes on `stack`, which unwinds once the card is on screen.
+        Raises rather than reporting: the caller turns the exception into the log line its class
+        earns. Anything that must outlive the read and be cleaned up after delivery goes on
+        `stack`, which unwinds once the card is on screen.
 
         Args:
             message (Message): The message carrying the link, so a log line here can be joined to
@@ -625,8 +601,8 @@ class ExpansionCog[ParsedT](commands.Cog):
         """Returns the finished card for `parsed`, or None when there is nothing showable.
 
         None means the platform answered and there is nothing showable — a deleted or private
-        post, or one past a limit no retry gets under. It earns the unreadable mark rather than
-        the cross, so a cog returning None logs its own reason first.
+        post, or one past a limit no retry gets under — so a cog returning None logs its own
+        reason first.
 
         Args:
             message (Message): The message carrying the link.
@@ -646,19 +622,6 @@ class ExpansionCog[ParsedT](commands.Cog):
         self._resume_started = True
         await resume_expansion_placeholders(
             bot=self.bot, source=self.SOURCE, expand=self._expand, created_before=self._started_at
-        )
-
-    async def _mark_failed(self, message: Message, current_emoji: str | None) -> None:
-        """Reacts with the failure cross, adding the platform mark if `current_emoji` is None."""
-        if current_emoji is None:
-            await update_reaction(
-                message=message, bot_user=self.bot.user, emoji=LINK_SOURCE_EMOJIS[self.SOURCE]
-            )
-        await update_reaction(
-            message=message,
-            bot_user=self.bot.user,
-            emoji=EXPANSION_FAILED_EMOJI,
-            previous=current_emoji,
         )
 
     async def _is_banned_author(self, message: Message, guild_id: int | None, url: str) -> bool:
@@ -722,32 +685,24 @@ class ExpansionCog[ParsedT](commands.Cog):
         ) or await self._is_banned_author(message=message, guild_id=guild_id, url=url):
             return
 
-        # None until a working reaction is added so _mark_failed only removes an existing mark.
-        current_emoji: str | None = None
         try:
             placeholder = await send_expansion_placeholder(
                 message=message, text=self.PLACEHOLDER_TEXT, source=self.SOURCE, url=url
             )
             if placeholder is None:
                 # A channel refusing the placeholder will also refuse the card; skip reading.
-                await self._mark_failed(message=message, current_emoji=current_emoji)
                 return
-            # Reactions follow placeholder send: reactions share a separate per-channel rate limit.
+            # Reaction follows placeholder send: reactions share a separate per-channel rate limit.
             await update_reaction(
                 message=message, bot_user=self.bot.user, emoji=LINK_SOURCE_EMOJIS[self.SOURCE]
             )
-            current_emoji = await update_reaction(
-                message=message, bot_user=self.bot.user, emoji=EXPANSION_WORKING_EMOJI
-            )
             try:
-                await self._expand(
-                    message=message, url=url, current_emoji=current_emoji, placeholder=placeholder
-                )
+                await self._expand(message=message, url=url, placeholder=placeholder)
             finally:
                 # No-op once delivered; cleans up the placeholder on any early return.
                 await placeholder.discard()
         # Broad on purpose: the listener's last line of defence, so nothing escapes into the
-        # dispatcher and every failure still reaches the user as a reaction.
+        # dispatcher.
         except Exception as error:
             logfire.error(
                 f"{self.PLATFORM} expansion failed outside the read and the send",
@@ -756,50 +711,30 @@ class ExpansionCog[ParsedT](commands.Cog):
                 error_type=type(error).__name__,
                 _exc_info=error,
             )
-            await self._mark_failed(message=message, current_emoji=current_emoji)
 
-    async def _expand(
-        self, message: Message, url: str, current_emoji: str, placeholder: ExpansionPlaceholder
-    ) -> None:
-        """Reads `url`, uploads card images, delivers onto `placeholder`, and updates reactions.
+    async def _expand(self, message: Message, url: str, placeholder: ExpansionPlaceholder) -> None:
+        """Reads `url`, uploads card images, and delivers onto `placeholder`.
 
         Signature matches `resume_expansion_placeholders`'s `ExpansionRetry` protocol.
         """
         async with contextlib.AsyncExitStack() as stack:
             try:
                 parsed = await self.read(message=message, url=url, stack=stack)
-            # Broad on purpose: a read failure must not escape into the listener. Which mark it
-            # earns comes off the error's class rather than a check here, so every platform
-            # answers a refusal the same way.
+            # Broad on purpose: a read failure must not escape into the listener. Log severity
+            # comes off the error's class so every platform answers a refusal the same way.
             except Exception as error:
                 report_expansion_read_failure(
                     error=error, platform=self.PLATFORM, url=url, message_id=message.id
-                )
-                await update_reaction(
-                    message=message,
-                    bot_user=self.bot.user,
-                    emoji=expansion_failure_emoji(error=error),
-                    previous=current_emoji,
                 )
                 return
 
             delivery = await self.build_delivery(message=message, url=url, parsed=parsed)
             if delivery is None:
-                await update_reaction(
-                    message=message,
-                    bot_user=self.bot.user,
-                    emoji=EXPANSION_UNREADABLE_EMOJI,
-                    previous=current_emoji,
-                )
                 return
 
             await self._attach_card_images(message=message, url=url, delivery=delivery)
             await self._deliver(
-                message=message,
-                url=url,
-                delivery=delivery,
-                current_emoji=current_emoji,
-                placeholder=placeholder,
+                message=message, url=url, delivery=delivery, placeholder=placeholder
             )
 
     async def _attach_card_images(
@@ -898,7 +833,6 @@ class ExpansionCog[ParsedT](commands.Cog):
         message: Message,
         url: str,
         delivery: ExpansionDelivery,
-        current_emoji: str,
         placeholder: ExpansionPlaceholder,
     ) -> None:
         """Suppresses source preview, delivers the card, and restores the preview on failure."""
@@ -934,15 +868,8 @@ class ExpansionCog[ParsedT](commands.Cog):
             )
             if preview_hidden:
                 await self._set_source_embed_suppressed(message=message, suppress=False)
-            await self._mark_failed(message=message, current_emoji=current_emoji)
             return
 
-        await update_reaction(
-            message=message,
-            bot_user=self.bot.user,
-            emoji=EXPANSION_DONE_EMOJI,
-            previous=current_emoji,
-        )
         await self.usage_recorder.record(
             kind="expand",
             name=self.SOURCE,

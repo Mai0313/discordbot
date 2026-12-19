@@ -22,7 +22,6 @@ from discordbot.typings.models import (
     clamp_slow_effort,
 )
 from discordbot.utils.ai_quota import ensure_anchored_window_started
-from discordbot.utils.reactions import ReactionStatusChain
 from discordbot.utils.usage_log import UsageRecorder
 from discordbot.typings.timeouts import LINK_CONTEXT_GRACE_SECONDS
 from discordbot.utils.media_delivery import MediaDeliveryPlanner
@@ -42,13 +41,7 @@ from discordbot.cogs.gen_reply.speculation import (
     run_until_deadline,
     await_deadline_bound_task,
 )
-from discordbot.cogs.gen_reply.status_marks import (
-    DONE_EMOJI,
-    IMAGE_EMOJI,
-    VIDEO_EMOJI,
-    ANSWER_EMOJI,
-    ROUTING_EMOJI,
-)
+from discordbot.cogs.gen_reply.status_marks import IMAGE_EMOJI, VIDEO_EMOJI, ANSWER_EMOJI
 from discordbot.cogs.gen_reply.research_bridge import can_launch_research
 from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
@@ -85,9 +78,6 @@ class ReplyPipeline(BaseModel):
     )
     user_prompt: str = Field(
         ..., description="Mention-stripped request text the media routes render from."
-    )
-    reactions: ReactionStatusChain = Field(
-        ..., description="Ordered status-reaction chain on the source message."
     )
     regen: RegenOptions | None = Field(
         default=None,
@@ -422,7 +412,6 @@ class ReplyPipeline(BaseModel):
             with logfire.span("gen_reply pipeline", message_id=message.id) as pipeline_span:
                 pipeline_started = time.monotonic()
                 await ensure_anchored_window_started(user_id=message.author.id)
-                self.reactions.advance(emoji=ROUTING_EMOJI)
                 # Upload attachments and build context speculatively in parallel with routing.
                 parts_task = asyncio.create_task(coro=context_builder.render_parts())
                 text_reference, text_current = await context_builder.render_parts(text_only=True)
@@ -460,7 +449,7 @@ class ReplyPipeline(BaseModel):
                 route_decision = route.decision
                 pipeline_span.set_attribute(key="route", value=route.decision)
                 if route.decision in ("IMAGE", "VIDEO"):
-                    self.reactions.advance(
+                    await self.surface.mark(
                         emoji=IMAGE_EMOJI if route.decision == "IMAGE" else VIDEO_EMOJI
                     )
                     # Transfer prep ownership to the media handler; keep active parts_task for
@@ -484,7 +473,7 @@ class ReplyPipeline(BaseModel):
                         selected=set(route.link_context_sources), slow_model=chosen_slow_model
                     )
                     await self._mark_link_sources(link_builds=link_builds)
-                    self.reactions.advance(emoji=ANSWER_EMOJI)
+                    await self.surface.mark(emoji=ANSWER_EMOJI)
                     context = await prep_task
                     prep_task = None
                     parts_task = None
@@ -502,7 +491,6 @@ class ReplyPipeline(BaseModel):
                         slow_model=chosen_slow_model,
                         triage=triage,
                     )
-                self.reactions.advance(emoji=DONE_EMOJI)
                 # Log turn total explicitly because logfire's console exporter prints no span end.
                 logfire.info(
                     "gen_reply pipeline done",

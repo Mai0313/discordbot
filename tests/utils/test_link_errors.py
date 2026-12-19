@@ -19,7 +19,6 @@ from discordbot.utils.link_errors import (
     LinkUnavailableError,
     link_fetch_error,
 )
-from discordbot.utils.expansion_cog import expansion_failure_emoji
 from discordbot.services.platforms.douyin import (
     DouyinError,
     DouyinBlockedError,
@@ -27,10 +26,6 @@ from discordbot.services.platforms.douyin import (
 )
 from discordbot.services.platforms.threads import ThreadsDownloader
 from discordbot.services.platforms.facebook import FacebookDownloader
-from discordbot.utils.expansion_placeholder import (
-    EXPANSION_UNREADABLE_EMOJI,
-    EXPANSION_RETRY_LATER_EMOJI,
-)
 from discordbot.services.platforms.instagram import InstagramDownloader
 
 
@@ -153,16 +148,16 @@ def test_a_refused_page_leaves_each_reader_as_a_retryable_error(
 
 
 @pytest.mark.parametrize(
-    argnames=("error", "expected"),
+    argnames=("error", "expected_base"),
     argvalues=[
-        (DouyinBlockedError("bot wall"), EXPANSION_RETRY_LATER_EMOJI),
-        (DouyinUnavailableError("filtered"), EXPANSION_UNREADABLE_EMOJI),
-        (DouyinError("unreadable"), EXPANSION_UNREADABLE_EMOJI),
+        (DouyinBlockedError("bot wall"), LinkRetryableError),
+        (DouyinUnavailableError("filtered"), LinkUnavailableError),
+        (DouyinError("unreadable"), LinkReadError),
     ],
     ids=["blocked", "gone", "unreadable"],
 )
-def test_each_douyin_error_earns_the_mark_of_the_shared_class_it_sits_under(
-    error: DouyinError, expected: str
+def test_each_douyin_error_sits_under_its_shared_link_error_class(
+    error: DouyinError, expected_base: type[LinkReadError]
 ) -> None:
-    """Douyin raises its own classes, so where each sits in the shared tree is its reaction."""
-    assert expansion_failure_emoji(error=error) == expected
+    """Douyin raises its own classes, so where each sits in the shared tree determines its handling."""
+    assert isinstance(error, expected_base)

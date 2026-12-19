@@ -525,7 +525,7 @@ footer.end{
           <!-- entry -->
           <a class="n bg" href="#s4"><rect class="box" x="40" y="16" width="280" height="56" rx="6"/><rect class="pill" x="42" y="24" width="3" height="40" rx="1.5"/><text class="t" x="58" y="40">🔄 重新生成</text><text class="d" x="58" y="59">原發問者 · 固定 QA · 成功才刪舊</text></a>
           <a class="n" href="#s1"><rect class="box" x="360" y="16" width="280" height="56" rx="6"/><rect class="pill" x="362" y="24" width="3" height="40" rx="1.5"/><text class="t" x="378" y="40">收到訊息</text><text class="d" x="378" y="59">伺服器 @提及 · 私訊 · 排程</text></a>
-          <a class="n flag" href="#s1"><rect class="box" x="680" y="16" width="280" height="56" rx="6"/><rect class="pill" x="682" y="24" width="3" height="40" rx="1.5"/><text class="t" x="698" y="40">不回應，固定提示，或只回 ?</text><text class="d" x="698" y="59">bot 發話 · 封鎖名單 · 沒有 @ · 研究佔用 · 空訊息</text></a>
+          <a class="n flag" href="#s1"><rect class="box" x="680" y="16" width="280" height="56" rx="6"/><rect class="pill" x="682" y="24" width="3" height="40" rx="1.5"/><text class="t" x="698" y="40">不回應，或回固定提示</text><text class="d" x="698" y="59">bot 發話 · 封鎖名單 · 沒有 @ · 研究佔用 · 空訊息</text></a>
 
           <!-- parallel -->
           <a class="n dx" href="#s11"><rect class="box" x="40" y="128" width="280" height="56" rx="6"/><rect class="pill" x="42" y="136" width="3" height="40" rx="1.5"/><text class="t" x="58" y="152">附件上傳</text><text class="d" x="58" y="171">Files API · 用到時才等</text></a>
@@ -554,7 +554,7 @@ footer.end{
           <a class="n px" href="#s7"><rect class="box" x="680" y="512" width="280" height="56" rx="6"/><rect class="pill" x="682" y="520" width="3" height="40" rx="1.5"/><text class="t" x="698" y="536">送出影片，看過再回話</text><text class="d" x="698" y="555">影片先直連上傳 Files 才看得到</text></a>
 
           <!-- end + background -->
-          <a class="n" href="#s15"><rect class="box" x="360" y="624" width="280" height="56" rx="6"/><rect class="pill" x="362" y="632" width="3" height="40" rx="1.5"/><text class="t" x="378" y="648">收尾</text><text class="d" x="378" y="667">✅ 或 ❌ · 👍👎🔄 · 記一筆使用紀錄</text></a>
+          <a class="n" href="#s15"><rect class="box" x="360" y="624" width="280" height="56" rx="6"/><rect class="pill" x="362" y="632" width="3" height="40" rx="1.5"/><text class="t" x="378" y="648">收尾</text><text class="d" x="378" y="667">👍👎🔄 · 記一筆使用紀錄</text></a>
           <a class="n px bg" href="#s12"><rect class="box" x="40" y="624" width="280" height="56" rx="6"/><rect class="pill" x="42" y="632" width="3" height="40" rx="1.5"/><text class="t" x="58" y="648">記憶審查與整併</text><text class="d" x="58" y="667">有記憶標記才跑</text></a>
           <a class="n dx bg" href="#s9"><rect class="box" x="40" y="700" width="280" height="56" rx="6"/><rect class="pill" x="42" y="708" width="3" height="40" rx="1.5"/><text class="t" x="58" y="724">深度研究</text><text class="d" x="58" y="743">有研究標記，另開討論串</text></a>
         </svg>
@@ -637,7 +637,7 @@ footer.end{
           <ul><li><span class="a">是 →</span> <span class="out no">跳過</span>，研究討論串在報告落地前是它自己的工作區；報告一落地就解除</li></ul>
         </li>
         <li><span class="q">去掉提及後還有字，或有附件、貼圖、轉發嗎？</span>
-          <ul><li><span class="a">都沒有 →</span> 加一個 ❓ 然後回一個 <span class="out">?</span></li></ul>
+          <ul><li><span class="a">都沒有 →</span> <span class="out no">靜默忽略</span>（僅記錄 debug log，不加表情也不回覆）</li></ul>
         </li>
         <li><span class="q">這則訊息、它回覆的訊息與轉發快照裡的文字／程式碼檔合計超過 200 KB 嗎？</span>
           <ul><li><span class="a">是 →</span> <span class="out no">拒絕</span>，只看附件中繼資料就判斷，不下載、不走路由、不呼叫任何模型，直接回一段說明請使用者拆檔或只貼相關段落；圖片、PDF、音訊、影片不算在內</li></ul>
@@ -658,7 +658,7 @@ footer.end{
 
     <ol class="flow">
       <li>
-        <span class="st">上 🔀 流程圖表情，同時開三條線</span>
+        <span class="st">同時開三條線</span>
         <span class="sd">三條線幾乎是同一瞬間啟動的。第一次讀歷史也在這裡，整輪只讀這一次。</span>
       </li>
     </ol>
@@ -691,12 +691,12 @@ footer.end{
         <span class="sd">分類同時吐出這一輪的形狀：走哪條路、思考強度、要不要看 YouTube、要不要讀哪些連結貼文，有候選人時再加上要讀誰的記憶（開啟 <code>triage_tool_selection_enabled</code> 時才由它挑選內建工具；預設關閉時每輪 QA 統一掛載當輪模型支援的全套工具）。解析失敗、暫時性錯誤或超過 15 秒沒回就退回 QA 與全套內建工具。若有選中的連結來源，此刻固定一個共用的 180 秒截止時間。</span>
       </li>
       <li>
-        <span class="st">換表情，分派</span>
-        <span class="sd">QA 上 💬 訊息表情，IMAGE 上 🖼️，VIDEO 上 🎬。IMAGE / VIDEO <strong>永遠不會啟動連結貼文的抓取</strong>。</span>
+        <span class="st">加上路線表情，分派</span>
+        <span class="sd">QA 上常駐 💬 訊息表情，IMAGE 上 🖼️，VIDEO 上 🎬。IMAGE / VIDEO <strong>永遠不會啟動連結貼文的抓取</strong>。</span>
       </li>
       <li>
-        <span class="st">路線各自完成，最後上 ✅</span>
-        <span class="sd">失敗則上 ❌ 並貼出錯誤 embed。如果答案已經開始串流了，錯誤會蓋在那則半成品回覆上，而不是另開一則——半成品沒有用量頁尾，單獨看會被誤讀成「答案答完了只是被砍掉」。</span>
+        <span class="st">路線各自完成</span>
+        <span class="sd">失敗則貼出錯誤通知卡片。如果答案已經開始串流了，錯誤會蓋在那則半成品回覆上，而不是另開一則——半成品沒有用量頁尾，單獨看會被誤讀成「答案答完了只是被砍掉」。</span>
       </li>
       <li>
         <span class="st">寫一筆使用紀錄</span>
@@ -921,7 +921,7 @@ footer.end{
         <span class="nbody">思路摘要、正文 delta、用量、完成事件全部改名成 Responses 的欄位，所以預覽、頁尾、標記抽取、記憶排程整套一行都不用改。用量只在完成時發一次（否則會重複累加）。接地引用回報成 <strong>「未回報」而不是 0</strong>——這個後端根本不用那個形狀報接地，寫 0 會被誤讀成沒接地。串流在 interaction 結束前就乾淨地斷掉時，會帶著最後一個 event id 接回同一個 interaction，後續事件照樣走這套翻譯。</span>
       </div>
     </div>
-    <p>來源訊息上會多一個常駐的 ▶️ YouTube 表情（在最後那個 ✅ 之後仍然留著），表示這則回覆是真的看過影片才寫的。這個表情刻意在建立串流器<strong>之前</strong>加上，否則這一趟 REST 往返會被算進「答案延遲」，讓唯一付這個成本的後端數字難看。</p>
+    <p>來源訊息上會多一個常駐的 ▶️ YouTube 表情，表示這則回覆是真的看過影片才寫的。這個表情刻意在建立串流器<strong>之前</strong>加上，否則這一趟 REST 往返會被算進「答案延遲」，讓唯一付這個成本的後端數字難看。</p>
   </section>
 
   <!-- ══════════════════════════════════════════════ 09 -->
@@ -1183,19 +1183,16 @@ footer.end{
   <!-- ══════════════════════════════════════════════ 15 -->
   <section id="s15">
     <div class="s-head"><span class="s-num">15</span><h2>使用者在畫面上會看到的訊號</h2></div>
-    <p class="lede">狀態表情是有序的一條鏈，後面的會取代前面的。常駐標記則是額外加的，不會被鏈清掉，所以 ✅ 之後仍然留在那裡。狀態鏈、連結來源、YouTube（▶️）、研究（🔬）與語音（🗣️）預設為 Unicode，部署時可透過 <code>./data/config.toml</code> 的 <code>[global.emojis]</code> 覆寫為自訂應用程式表情；其餘提示標記（音樂 🎵、❓）為固定 Unicode。</p>
+    <p class="lede">所有來源訊息上的表情皆為常駐標記，進入路線或觸發對應功能時直接加上，不再有會互相取代的狀態鏈（路由／完成／失敗表情已移除）。路線、連結來源、YouTube（▶️）、研究（🔬）與語音（🗣️）預設為 Unicode，部署時可透過 <code>./data/config.toml</code> 的 <code>[global.emojis]</code> 覆寫為自訂應用程式表情；音樂（🎵）為固定 Unicode。</p>
 
-    <h4>狀態鏈（會被下一個取代）</h4>
+    <h4>路線標記（進入路線時常駐）</h4>
     <div class="signals">
-      <div class="sig"><span class="ic">🔀</span><span><span class="sn">流程圖</span><span class="sx">收到了，開始跑</span></span></div>
       <div class="sig"><span class="ic">💬</span><span><span class="sn">訊息</span><span class="sx">走 QA，要寫字了</span></span></div>
       <div class="sig"><span class="ic">🖼️</span><span><span class="sn">圖片</span><span class="sx">走 IMAGE，在生圖</span></span></div>
       <div class="sig"><span class="ic">🎬</span><span><span class="sn">影片</span><span class="sx">走 VIDEO，在生片</span></span></div>
-      <div class="sig"><span class="ic">✅</span><span><span class="sn">綠勾</span><span class="sx">整輪順利結束</span></span></div>
-      <div class="sig"><span class="ic">❌</span><span><span class="sn">紅叉</span><span class="sx">失敗，旁邊會有錯誤 embed</span></span></div>
     </div>
 
-    <h4>常駐標記（會一直留著）</h4>
+    <h4>來源與功能標記（常駐）</h4>
     <div class="signals">
       <div class="sig"><span class="ic">🧵</span><span><span class="sn">Threads</span><span class="sx">讀過那則 Threads 貼文了</span></span></div>
       <div class="sig"><span class="ic">📘</span><span><span class="sn">Facebook</span><span class="sx">讀過那則 Facebook 貼文了</span></span></div>
@@ -1206,7 +1203,6 @@ footer.end{
       <div class="sig"><span class="ic">▶️</span><span><span class="sn">YouTube</span><span class="sx">這則回覆是真的看過影片</span></span></div>
       <div class="sig"><span class="ic">🔬</span><span><span class="sn">研究</span><span class="sx">開了一條深度研究討論串</span></span></div>
       <div class="sig"><span class="ic">🗣️🖼️🎬🎵</span><span><span class="sn">生成中</span><span class="sx">語音、圖、片、音樂正在算</span></span></div>
-      <div class="sig"><span class="ic">❓</span><span><span class="sn">問號</span><span class="sx">訊息是空的，只回了一個 <code>?</code></span></span></div>
     </div>
 
     <h4>回覆底下的小字</h4>
@@ -1221,7 +1217,7 @@ footer.end{
 
     <div class="note">
       <span class="tag">排程回合沒有表情</span>
-      <p>排程觸發的合成訊息在 Discord 上不存在，所以整條狀態鏈與所有常駐標記全部無聲跳過；至於內嵌媒體的<strong>失敗與逾時提示</strong>，統一以純文字小字寫在回覆文末（不依賴來源訊息表情）。</p>
+      <p>排程觸發的合成訊息在 Discord 上不存在，所以所有常駐標記全部無聲跳過；至於內嵌媒體的<strong>失敗與逾時提示</strong>，統一以純文字小字寫在回覆文末（不依賴來源訊息表情）。</p>
     </div>
   </section>
 

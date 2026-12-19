@@ -23,9 +23,6 @@ TWITTER_EMOJI: Final[str] = _emojis.twitter
 DOUYIN_EMOJI: Final[str] = _emojis.douyin
 BILIBILI_EMOJI: Final[str] = _emojis.bilibili
 
-DONE_EMOJI: Final[str] = _emojis.done
-FAILED_EMOJI: Final[str] = _emojis.failed
-ROUTING_EMOJI: Final[str] = _emojis.routing
 IMAGE_EMOJI: Final[str] = _emojis.image
 VIDEO_EMOJI: Final[str] = _emojis.video
 ANSWER_EMOJI: Final[str] = _emojis.answer

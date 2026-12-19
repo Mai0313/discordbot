@@ -64,4 +64,4 @@ def test_emoji_config_reads_toml_overrides(bot_config_isolated: Path) -> None:
 
     assert config.facebook == "<:facebook:1546179601288396810>"
     assert config.research == "<:dino:1517560319281594570>"
-    assert config.done == "✅"
+    assert config.answer == "💬"

@@ -1,15 +1,11 @@
 """Tests for the shared status-reaction helper."""
 
-from types import SimpleNamespace
-import asyncio
-
 import pytest
 from nextcord import HTTPException
 
-from discordbot.utils.reactions import ReactionStatusChain, update_reaction
+from discordbot.utils.reactions import update_reaction
 
 from tests.helpers.casting import as_message, make_forbidden, make_not_found, make_server_error
-from tests.helpers.reply_fakes import FakeMessage
 from tests.helpers.discord_mocks import FakeDiscordMessage
 from tests.helpers.logfire_capture import capture_logs
 
@@ -90,31 +86,3 @@ async def test_update_reaction_logs_unexpected_errors_at_warn(
     if isinstance(failure, HTTPException):
         expected["code"] = failure.code
     assert [fields for _message, fields in warns] == [expected]
-
-
-async def test_reaction_status_chain_orders_and_replaces(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Advance schedules ordered swaps without blocking; flush waits for the tail."""
-    events: list[tuple[str, str | None]] = []
-
-    async def fake_reaction(
-        message: FakeMessage, bot_user: object, emoji: str, previous: str | None = None
-    ) -> str:
-        """Records each scheduled reaction swap, yielding on the first so ordering is tested."""
-        del message, bot_user
-        if emoji == "🔀":
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-        events.append((emoji, previous))
-        return emoji
-
-    monkeypatch.setattr("discordbot.utils.reactions.update_reaction", fake_reaction)
-    chain = ReactionStatusChain(
-        message=FakeMessage(content="hi"), bot_user=SimpleNamespace(id=999)
-    )
-    chain.advance(emoji="🔀")
-    chain.advance(emoji="❓")
-    chain.advance(emoji="🆗")
-    assert events == []  # nothing awaited yet: scheduling never blocks the caller
-    await chain.flush()
-    # order-contract: ReactionStatusChain promises FIFO reaction swaps.
-    assert events == [("🔀", None), ("❓", "🔀"), ("🆗", "❓")]
