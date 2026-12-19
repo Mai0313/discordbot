@@ -349,5 +349,5 @@ def test_runtime_model_catalog_resolves_per_user_slow_overrides(bot_config_isola
 
     # Non-QA tiers remain unaffected by slow user overrides.
     assert catalog.triage_model.name == "gemini-3.5-flash-lite"
-    assert catalog.fast_model.name == "gemini-4-hydrogen"
+    assert catalog.fast_model.name == "gemini-helium"
     assert catalog.memory_model.name == "gemini-4-neon"

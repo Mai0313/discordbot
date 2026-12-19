@@ -142,7 +142,7 @@ antigravity_reasoning = "gemini-4-hydrogen"
 
 # Conversational and reasoning tiers (`name` + Responses API reasoning `effort`).
 triage = { name = "gemini-3.5-flash-lite", effort = "minimal" }
-fast = { name = "gemini-4-hydrogen", effort = "low" }
+fast = { name = "gemini-helium", effort = "low" }
 memory = { name = "gemini-4-neon", effort = "medium" }
 
 [global.models.slow]
