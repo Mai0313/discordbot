@@ -1,10 +1,10 @@
-"""Inline reply markers for spoken segments, media generation, research, memory, schedules, and cooldowns.
+"""Inline reply markers for spoken segments, media generation, research, memory, schedules, cooldowns, and reactions.
 
 `<generate-voice>` strips only its tags and keeps inner text visible in the reply. Every other
 marker (`<voice-style>`, `<generate-image>`, `<generate-music>`, `<generate-video>`,
 `<deep-research>`, `<write-memory>`, `<forget-memory>`, `<write-server-memory>`, `<set-schedule>`,
-`<stop-schedule>`, `<remove-schedule>`, and `<cooldown>`) is pulled in full from the visible reply. Tags are
-hyphenated (or non-HTML) to avoid HTML, SVG, and SSML collisions.
+`<stop-schedule>`, `<remove-schedule>`, `<cooldown>`, and `<react>`) is pulled in full from the
+visible reply. Tags are hyphenated (or non-HTML) to avoid HTML, SVG, and SSML collisions.
 """
 
 import re
@@ -100,6 +100,7 @@ _WRITE_SERVER_MEMORY = _declare(name="write-server-memory")
 _SET_SCHEDULE = _declare(name="set-schedule")
 _STOP_SCHEDULE = _declare(name="stop-schedule")
 _REMOVE_SCHEDULE = _declare(name="remove-schedule")
+_REACT = _declare(name="react")
 
 COOLDOWN_TAG_NAME: Final[str] = "cooldown"
 COOLDOWN_OPEN: Final[str] = f"<{COOLDOWN_TAG_NAME}>"
@@ -135,6 +136,8 @@ STOP_SCHEDULE_OPEN = _STOP_SCHEDULE.open
 STOP_SCHEDULE_CLOSE = _STOP_SCHEDULE.close
 REMOVE_SCHEDULE_OPEN = _REMOVE_SCHEDULE.open
 REMOVE_SCHEDULE_CLOSE = _REMOVE_SCHEDULE.close
+REACT_OPEN = _REACT.open
+REACT_CLOSE = _REACT.close
 
 _PULLED = tuple(marker for marker in _MARKERS if marker is not _VOICE)
 
@@ -162,6 +165,41 @@ _COOLDOWN_ATTR_RE = re.compile(
 )
 
 _COLLAPSE_BLANK_LINES_RE = re.compile(r"\n{3,}")
+
+# Standard Unicode emoji base ranges (BMP emoji + SMP pictographs, excluding Fitzpatrick
+# skin-tone modifiers 1F3FB-1F3FF which are matched only as trailing modifiers).
+_EMOJI_BASE = (
+    r"[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u2199\u21A9-\u21AA"
+    r"\u231A-\u231B\u2328\u23CF\u23E9-\u23F3\u23F8-\u23FA\u24C2"
+    r"\u25AA-\u25AB\u25B6\u25C0\u25FB-\u25FE\u2600-\u27BF\u2934-\u2935"
+    r"\u2B05-\u2B07\u2B1B-\u2B1C\u2B50\u2B55\u3030\u303D\u3297\u3299"
+    r"\U0001F004\U0001F0CF\U0001F170-\U0001F171\U0001F17E-\U0001F17F\U0001F18E"
+    r"\U0001F191-\U0001F19A\U0001F201-\U0001F202\U0001F21A\U0001F22F"
+    r"\U0001F232-\U0001F23A\U0001F250-\U0001F251"
+    r"\U0001F300-\U0001F3FA\U0001F400-\U0001F5FF"
+    r"\U0001F600-\U0001F64F\U0001F680-\U0001F6FF"
+    r"\U0001F7E0-\U0001F7EB\U0001F7F0"
+    r"\U0001F900-\U0001F9FF\U0001FA70-\U0001FAFF]"
+)
+_EMOJI_ATOM = rf"{_EMOJI_BASE}(?:\uFE0F|[\U0001F3FB-\U0001F3FF])?"
+_SINGLE_UNICODE_EMOJI_RE = re.compile(
+    pattern=(
+        r"[0-9#*]\uFE0F?\u20E3"
+        r"|[\U0001F1E6-\U0001F1FF]{2}"
+        r"|\U0001F3F4[\U000E0020-\U000E007E]{1,30}\U000E007F"
+        rf"|{_EMOJI_ATOM}(?:\u200D{_EMOJI_ATOM}){{0,7}}"
+    )
+)
+
+
+def is_single_unicode_emoji(text: str) -> bool:
+    """Returns whether `text` is exactly one standard Unicode emoji sequence.
+
+    Accepts standard pictographs, VS16/skin-tone modifiers, ZWJ sequences, regional-indicator
+    flags, subdivision tag flags, and keycap sequences; rejects custom Discord emoji,
+    `:shortcodes:`, plain text/digits/punctuation, and multi-emoji strings.
+    """
+    return _SINGLE_UNICODE_EMOJI_RE.fullmatch(string=text) is not None
 
 
 class CooldownRequest(BaseModel):
@@ -294,6 +332,12 @@ class InlineMarkers(BaseModel):
             "Raw `<remove-schedule>` payloads in order, up to `MAX_SCHEDULE_OPS`; empty when none."
         ),
     )
+    reaction_emoji: str | None = Field(
+        default=None,
+        description=(
+            "First valid single standard Unicode emoji from `<react>`, or None when absent or invalid."
+        ),
+    )
 
     @property
     def media_requested(self) -> bool:
@@ -307,10 +351,10 @@ def extract_inline_markers(text: str) -> InlineMarkers:
     """Returns `text` split into visible reply text and extracted inline marker payloads.
 
     Pulled blocks (`<voice-style>`, `<generate-image>`, `<generate-music>`, `<generate-video>`,
-    `<deep-research>`, `<cooldown>`, and the memory tags) are removed completely, including
-    unclosed trailing opens. Image prompts are capped at `MAX_INLINE_IMAGES`, memory notes at
-    `MAX_MEMORY_NOTES` per kind, and voice style, music, video, research, and cooldown keep only
-    their first valid non-empty block.
+    `<deep-research>`, `<cooldown>`, `<react>`, and the memory/schedule tags) are removed
+    completely, including unclosed trailing opens. Image prompts are capped at `MAX_INLINE_IMAGES`,
+    memory notes at `MAX_MEMORY_NOTES` per kind, and voice style, music, video, research, cooldown,
+    and reaction keep only their first valid non-empty block.
     `<generate-voice>` tags are stripped while leaving their inner text in place, and only
     complete voice blocks are concatenated into `voice_text`. Stray unpaired tags are scrubbed.
 
@@ -354,6 +398,9 @@ def extract_inline_markers(text: str) -> InlineMarkers:
         set_schedules=pulled[SET_SCHEDULE_OPEN][:MAX_SCHEDULE_OPS],
         stop_schedules=pulled[STOP_SCHEDULE_OPEN][:MAX_SCHEDULE_OPS],
         remove_schedules=pulled[REMOVE_SCHEDULE_OPEN][:MAX_SCHEDULE_OPS],
+        reaction_emoji=next(
+            (emoji for emoji in pulled[REACT_OPEN] if is_single_unicode_emoji(text=emoji)), None
+        ),
     )
 
 

@@ -41,7 +41,7 @@ from discordbot.cogs.gen_reply.answer import (
 from discordbot.services.memory.store import user_scope, server_scope
 from discordbot.cogs.gen_reply.context import ReplyContext, render_turn_context_block
 from discordbot.cogs.gen_reply.prompts import COOLDOWN_INSTRUCTION
-from discordbot.cogs.gen_reply.surface import TurnSurface
+from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.services.memory.writer import MemoryWriterAI, RawMemoryDraft, MemoryObservation
 from discordbot.services.memory.prompts import PHASE1_EVALUATOR_PROMPT
 from discordbot.cogs.gen_reply.streaming import MEMORY_PENDING_NOTE, IncompleteAnswerError
@@ -53,7 +53,7 @@ from discordbot.cogs.gen_reply.generation import (
     VoiceGenerator,
     MediaRenderTelemetry,
 )
-from discordbot.cogs.gen_reply.status_marks import YOUTUBE_EMOJI
+from discordbot.cogs.gen_reply.status_marks import ANSWER_EMOJI, YOUTUBE_EMOJI
 from discordbot.cogs.gen_reply.feedback_store import load_reply_turn
 from discordbot.services.memory.server_prompts import SERVER_PHASE1_EVALUATOR_PROMPT
 
@@ -194,9 +194,9 @@ async def test_answer_passes_inline_generators_for_configured_backends(
     assert (built[0]["video_generator"] is not None) is has_key
     dispatch = next(fields for text, fields in logged if text == "gen_reply answer dispatch")
     assert dispatch["markers"] == (
-        "generate-voice,voice-style,generate-image,generate-music,generate-video,deep-research,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown"
+        "generate-voice,voice-style,generate-image,generate-music,generate-video,deep-research,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown,react"
         if has_key
-        else "generate-voice,voice-style,generate-image,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown"
+        else "generate-voice,voice-style,generate-image,write-memory,forget-memory,write-server-memory,set-schedule,stop-schedule,remove-schedule,cooldown,react"
     )
 
 
@@ -1061,7 +1061,7 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
     assert len(unavail_parts) == 1
     assert len(none_parts) == 1
     assert (
-        "Available tags: <generate-voice>, <voice-style>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
+        "Available tags: <generate-voice>, <voice-style>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>, <react>"
         in avail_parts[0]["text"]
     )
     assert "Active AI restrictions for relevant participants:" in avail_parts[0]["text"]
@@ -1070,7 +1070,7 @@ async def test_deep_research_instructions_stay_static_while_turn_context_signals
         < avail_parts[0]["text"].index("Available tools:")
         < avail_parts[0]["text"].index("Available tags:")
     )
-    expected_without_research = "Available tags: <generate-voice>, <voice-style>, <generate-image>, <generate-music>, <generate-video>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
+    expected_without_research = "Available tags: <generate-voice>, <voice-style>, <generate-image>, <generate-music>, <generate-video>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>, <react>"
     assert expected_without_research in unavail_parts[0]["text"]
     assert "<deep-research>" not in unavail_parts[0]["text"]
     assert expected_without_research in none_parts[0]["text"]
@@ -1493,7 +1493,7 @@ async def test_answer_turn_omits_empty_tools_and_injects_available_tools_into_tu
             "list[dict[str, str]]",
             cast("EasyInputMessageParam", rec.create_inputs[idx][-2])["content"],
         )
-        expected_tags = "Available tags: <generate-voice>, <voice-style>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>"
+        expected_tags = "Available tags: <generate-voice>, <voice-style>, <generate-image>, <generate-music>, <generate-video>, <deep-research>, <write-memory>, <forget-memory>, <write-server-memory>, <set-schedule>, <stop-schedule>, <remove-schedule>, <cooldown>, <react>"
         assert f"{expected_line}\n{expected_tags}" in tc_parts[0]["text"]
 
 
@@ -1901,3 +1901,67 @@ async def test_qa_with_inline_media_persists_combined_cost_onto_reply_turn(
     row2 = await load_reply_turn(reply_message_id=reply_id2)
     assert row2 is not None
     assert row2.cost_usd == pytest.approx(0.08)
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_react_marker_coexists_with_answer_emoji_and_ignores_invalid() -> None:
+    """Valid `<react>` adds a reaction alongside `ANSWER_EMOJI`; invalid `<react>` adds nothing."""
+    cog = _cog()
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="笑死你真的假的<react>😂</react>"),
+            _completed_event(input_tokens=10, output_tokens=5),
+        ],
+        [
+            _text_event(delta="正常回你<react>:joy:</react>"),
+            _completed_event(input_tokens=10, output_tokens=5),
+        ],
+    ]
+
+    msg_valid = FakeMessage(content="<@999> 我今天把咖啡倒進鍵盤了", author=FakeAuthor(user_id=71))
+    await _run_pipeline(cog=cog, message=msg_valid)
+    assert msg_valid.added_reactions == [ANSWER_EMOJI, "😂"]
+    assert msg_valid.removed_reactions == []
+    valid_content = msg_valid.replies[0].content
+    assert valid_content is not None
+    assert "笑死你真的假的" in valid_content
+    assert "<react>" not in valid_content
+
+    msg_invalid = FakeMessage(content="<@999> 幫我查個東西", author=FakeAuthor(user_id=72))
+    await _run_pipeline(cog=cog, message=msg_invalid)
+    assert msg_invalid.added_reactions == [ANSWER_EMOJI]
+    invalid_content = msg_invalid.replies[0].content
+    assert invalid_content is not None
+    assert "正常回你" in invalid_content
+    assert "<react>" not in invalid_content
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_react_marker_omitted_and_ignored_on_scheduled_turn() -> None:
+    """Scheduled turns omit `<react>` from `Available tags` and ignore `<react>` if emitted."""
+    cog = _cog()
+    _recorded(cog).responses.stream_queue = [
+        [
+            _text_event(delta="早安提醒<react>☀️</react>"),
+            _completed_event(input_tokens=10, output_tokens=5),
+        ]
+    ]
+    msg = FakeMessage(content="早安提醒", author=FakeAuthor(user_id=73))
+    surface = TurnSurface.for_scheduled(
+        message=as_message(fake=msg),
+        trigger=ScheduledTurnTrigger(
+            task_id=1,
+            owner_id=73,
+            schedule_summary="daily at 09:00 Asia/Taipei",
+            scheduled_for=datetime(2026, 12, 20, 1, 0, tzinfo=UTC),
+        ),
+        guild_id=10,
+        is_direct_message=False,
+    )
+    await _answer(cog=cog, message=as_message(fake=msg), surface=surface).stream_answer(
+        system_prompt="SYS", context=ReplyContext(), allow_research=False
+    )
+
+    assert msg.added_reactions == []
+    tc_item = cast("EasyInputMessageParam", _recorded(cog).responses.create_inputs[0][-2])
+    assert "<react>" not in str(tc_item["content"])

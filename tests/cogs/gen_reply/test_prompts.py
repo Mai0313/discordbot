@@ -8,6 +8,7 @@ from discordbot.cogs.gen_reply.recall import RecallCandidate
 from discordbot.cogs.gen_reply.markers import (
     IMAGE_OPEN,
     MUSIC_OPEN,
+    REACT_OPEN,
     VIDEO_OPEN,
     VOICE_OPEN,
     COOLDOWN_OPEN,
@@ -21,6 +22,7 @@ from discordbot.cogs.gen_reply.prompts import (
     REPLY_PROMPT,
     VIDEO_PROMPT,
     PERSONA_CHOICES,
+    REACT_INSTRUCTION,
     ROUTE_RECALL_SECTION,
     INLINE_IMAGE_INSTRUCTION,
     route_prompt,
@@ -191,6 +193,7 @@ def test_inline_tags_section_gates_deployment_switches_statically() -> None:
         WRITE_MEMORY_OPEN,
         FORGET_MEMORY_OPEN,
         WRITE_SERVER_MEMORY_OPEN,
+        REACT_OPEN,
     )
     gemini_tags = (MUSIC_OPEN, VIDEO_OPEN, DEEP_RESEARCH_OPEN)
 
@@ -241,3 +244,12 @@ def test_reply_prompt_treats_speaker_quota_context_as_ground_truth_without_naggi
     assert "never invent dollar/USD limits" in REPLY_PROMPT
     assert "never nag unprompted" in REPLY_PROMPT
     assert "never cite `Current Turn Context`, databases, or internal mechanics" in REPLY_PROMPT
+
+
+def test_react_instruction_enforces_restrained_single_unicode_emoji_policy() -> None:
+    """`<react>` instruction enforces restrained triggering, single standard Unicode emoji, and full reply."""
+    assert REACT_INSTRUCTION in inline_tags_section()
+    assert "Default to omitting it" in REACT_INSTRUCTION
+    assert "single standard Unicode emoji" in REACT_INSTRUCTION
+    assert "custom Discord emoji" in REACT_INSTRUCTION
+    assert "never omit your reply" in REACT_INSTRUCTION

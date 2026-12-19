@@ -9,10 +9,12 @@ from discordbot.typings.models import ANSWER_TOOL_NAMES, AnswerToolName
 from discordbot.cogs.gen_reply.markers import (
     IMAGE_OPEN,
     MUSIC_OPEN,
+    REACT_OPEN,
     VIDEO_OPEN,
     VOICE_OPEN,
     IMAGE_CLOSE,
     MUSIC_CLOSE,
+    REACT_CLOSE,
     VIDEO_CLOSE,
     VOICE_CLOSE,
     COOLDOWN_OPEN,
@@ -94,6 +96,8 @@ DEEP_RESEARCH_INSTRUCTION = f'    * `{DEEP_RESEARCH_OPEN}...{DEEP_RESEARCH_CLOSE
 
 COOLDOWN_INSTRUCTION = f'    * `{COOLDOWN_OPEN}reason{COOLDOWN_CLOSE}` (or `{COOLDOWN_OPEN[:-1]} user_id="USER_ID">reason{COOLDOWN_CLOSE}` for another participant whose `[id: USER_ID]` is in context or memory): temporary AI timeout (max 1 per reply) for clear compute waste or disruption (repeated filler/crude spam, nagging loops, unprovoked verbal abuse/harassment, bogus feedback spam). NEVER trigger for normal questions, genuine downvotes/critiques of your mistakes, disagreement, or ordinary server banter. Write `reason` as short, blunt Traditional Chinese shown publicly (e.g. `跟風洗頻喊鮑魚`, `跳針鬼打牆浪費算力`), and tell them off briefly in your natural voice (e.g. `下去冷靜冷靜`) without lecturing or citing rules. Its length escalates automatically on repeat offenses (persistent repeat offenders get banned automatically) and the system appends the actual duration to your reply, so never state or guess a duration yourself.'
 
+REACT_INSTRUCTION = f"    * `{REACT_OPEN}emoji{REACT_CLOSE}`: optional emoji reaction added to the user's message (at most 1 per reply, only when `{REACT_OPEN}` is in `Available tags`). Default to omitting it on ordinary questions, lookups, technical help, and neutral exchanges; emit only when the user's message genuinely sparks a clear emotional reaction (funny, absurd, banter/roast, shocking, affectionate/whiny, praise, celebratory). Emit ONLY a single standard Unicode emoji (e.g. `😂`, `💀`, `🤨`, `❤️`, `🔥`), never text, `:shortcodes:`, custom Discord emoji, or multiple emojis, and always write your normal reply (never omit your reply just to emit `{REACT_OPEN}`)."
+
 SCHEDULE_INSTRUCTION = "\n".join((
     f'    * `{SET_SCHEDULE_OPEN}JSON{SET_SCHEDULE_CLOSE}`: create a scheduled reminder/task for the current speaker (all times in `Asia/Taipei`, max 3 active per user; stopped schedules do not count; minimum recurring interval is 1 hour) or resume one of their stopped schedules (`{{"resume_id": 2}}`). Supported create shapes (all include a standalone `prompt` string executed when due; mentioning another user `<@USER_ID>` inside `prompt` is allowed):',
     '        * One-time: `{"kind":"once","run_at":"2026-12-21T10:00:00+08:00","prompt":"..."}` (`run_at` must be in the future).',
@@ -130,6 +134,7 @@ def inline_tags_section(
         lines.append(SCHEDULE_INSTRUCTION)
     if cooldown_enabled:
         lines.append(COOLDOWN_INSTRUCTION)
+    lines.append(REACT_INSTRUCTION)
     return "\n".join(lines)
 
 

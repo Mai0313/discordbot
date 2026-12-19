@@ -842,6 +842,7 @@ footer.end{
         <tr><td class="nowrap"><code>stop-schedule</code></td><td>暫停發話者自己的某個進行中排程（保留資料供檢視、恢復或刪除，不佔 3 個進行中額度）</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>僅能操作發話者本人擁有的排程，結果以 <code>-# ⏰</code> 頁尾回報</td></tr>
         <tr><td class="nowrap"><code>remove-schedule</code></td><td>永久刪除發話者自己的排程</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>僅能操作發話者本人擁有的排程；與 <code>set-schedule</code> 同輪修改時先驗證新排程再刪除舊筆，避免驗證失敗遺失原排程</td></tr>
         <tr><td class="nowrap"><code>cooldown</code></td><td>對明顯浪費時間、跳針洗頻或亂刷回饋者套用暫時 AI 冷卻，時長依 30 天內累犯次數自動加重（第 1 次 10 分、第 2 次 1 天）並以 🧊 小字附在回覆尾端，30 天內第 3 次改為永久封鎖並附 ⛔ 小字（支援選填 <code>user_id</code> 屬性，標記內原因為公開顯示的繁體中文短因）</td><td>整段刪掉</td><td><span class="chip local">本地</span> reply.db</td><td>每則最多 1 筆；受 <code>cooldown.enabled</code> 與本輪參與者白名單把關，且豁免 bot 自己、擁有者、已封鎖或已在冷卻中的帳號</td></tr>
+        <tr><td class="nowrap"><code>react</code></td><td>在對話者的訊息上額外加上一顆合適的標準 Unicode 表情反應（與路線標記 💬 並存）</td><td>整段刪掉</td><td><span class="chip local">Discord</span> 訊息反應</td><td>每則最多 1 顆，僅接受單一標準 Unicode emoji（過濾自訂表情、shortcode、純文字或多顆表情）；排程回合省略</td></tr>
       </tbody>
     </table></div>
 

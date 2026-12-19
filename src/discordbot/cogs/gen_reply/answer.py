@@ -56,6 +56,7 @@ from discordbot.cogs.gen_reply.context import ReplyContext
 from discordbot.cogs.gen_reply.markers import (
     IMAGE_OPEN,
     MUSIC_OPEN,
+    REACT_OPEN,
     VIDEO_OPEN,
     VOICE_OPEN,
     COOLDOWN_OPEN,
@@ -932,6 +933,7 @@ class AnswerTurn(BaseModel):
         server_memory_enabled: bool,
         schedules_offered: bool,
         cooldown_offered: bool,
+        react_offered: bool,
     ) -> tuple[str, ...]:
         """Returns the ordered `Available tags:` list for one QA turn."""
         return tuple(
@@ -950,6 +952,7 @@ class AnswerTurn(BaseModel):
                 (STOP_SCHEDULE_OPEN, schedules_offered),
                 (REMOVE_SCHEDULE_OPEN, schedules_offered),
                 (COOLDOWN_OPEN, cooldown_offered),
+                (REACT_OPEN, react_offered),
             )
             if offered
         )
@@ -1008,12 +1011,10 @@ class AnswerTurn(BaseModel):
         # Keep `instructions` 100% deployment-static across DM, scheduled turns, threads,
         # private channels, and public guild channels for prefix caching; per-turn tool and tag
         # eligibility ride in `turn_context_block`.
-        tags_section = inline_tags_section(
-            gemini_key_configured=self.config.gemini_key_configured,
-            cooldown_enabled=self.config.cooldown.enabled,
-            schedules_enabled=self.config.schedules_enabled,
+        system_prompt = (
+            f"{system_prompt}\n"
+            f"{inline_tags_section(gemini_key_configured=self.config.gemini_key_configured, cooldown_enabled=self.config.cooldown.enabled, schedules_enabled=self.config.schedules_enabled)}"
         )
-        system_prompt = f"{system_prompt}\n{tags_section}"
         available_tags = self._qa_available_tags(
             music_enabled=music_generator is not None,
             video_enabled=video_generator is not None,
@@ -1022,6 +1023,7 @@ class AnswerTurn(BaseModel):
             server_memory_enabled=server_memory_enabled,
             schedules_offered=schedules_offered,
             cooldown_offered=cooldown_offered,
+            react_offered=not is_scheduled,
         )
         regen_count = regen.regen_count if regen is not None else 0
         regen_of_reply_message_id = regen.regen_of_reply_message_id if regen is not None else None
@@ -1211,6 +1213,8 @@ class AnswerTurn(BaseModel):
                 selected_tools=resolved_tools,
             )
         await self._sync_post_stream_reply(streamer=streamer)
+        if not is_scheduled and streamer.markers.reaction_emoji:
+            await self.surface.mark(emoji=streamer.markers.reaction_emoji)
         if schedules_offered:
             await self._apply_schedule_markers(streamer=streamer)
         if cooldown_offered:
