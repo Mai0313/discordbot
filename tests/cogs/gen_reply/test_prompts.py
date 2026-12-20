@@ -215,12 +215,26 @@ def test_inline_tags_section_gates_deployment_switches_statically() -> None:
 
 
 def test_route_prompt_covers_terse_image_edits_and_format_conversions() -> None:
-    """Terse image-edit follow-ups route to IMAGE; format conversions route to QA; animations to VIDEO."""
+    """Tightened IMAGE/VIDEO rules scope terse edits to bot images and keep non-media turns in QA."""
     prompt = route_prompt()
 
     assert "[attachment: image]" in prompt
-    assert "terse visual adjustment or refinement follow-ups" in prompt
+    assert (
+        "Without `[attachment: image]` on the current or Reference Message, NEVER route to IMAGE"
+        in prompt
+    )
+    assert "explicitly asks to visually modify, edit, alter, transform" in prompt
+    assert "Terse visual adjustment or refinement follow-ups" in prompt
+    assert "qualify ONLY when directly replying to a Reference Message from the bot" in prompt
+    assert "never when replying to another user's message" in prompt
     assert "Mixed turns that also ask a substantive text question" in prompt
+    assert (
+        "software, OS, game, or app UI how-to and troubleshooting questions on a screenshot"
+        in prompt
+    )
+    assert "finding or searching for an existing image" in prompt
+    assert "fetch, download, or repost an existing video from a URL" in prompt
+    assert "music/audio/accompaniment/sheet-music requests" in prompt
     assert "轉成gif" in prompt
     assert "must NEVER route to VIDEO" in prompt
     assert "cannot transcode formats" in prompt
