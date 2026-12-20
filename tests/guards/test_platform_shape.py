@@ -185,6 +185,7 @@ def test_the_sweep_finds_every_source() -> None:
         "FacebookConversation",
         "InstagramConversation",
         "TwitterConversation",
+        "XiaohongshuConversation",
     }
     assert _generic_conversation_classes() == {"PlatformConversation"}
 
@@ -261,6 +262,7 @@ _EXPECTED_DOWNLOADERS = frozenset({
     "TwitterDownloader",
     "DouyinDownloader",
     "VideoDownloader",
+    "XiaohongshuDownloader",
 })
 
 

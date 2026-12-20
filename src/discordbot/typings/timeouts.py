@@ -158,6 +158,12 @@ FACEBOOK_PAGE_TIMEOUT_SECONDS: Final[int] = 20
 # Bound on fetching one Instagram post page (~800 KB HTML).
 INSTAGRAM_PAGE_TIMEOUT_SECONDS: Final[int] = 20
 
+# Bound on resolving a single `xhslink.com` redirect hop.
+XIAOHONGSHU_SHORT_LINK_TIMEOUT_SECONDS: Final[int] = 10
+
+# Bound on fetching one Xiaohongshu/RedNote post page (~150 KB mobile HTML).
+XIAOHONGSHU_PAGE_TIMEOUT_SECONDS: Final[int] = 20
+
 # Bound on fetching one Twitter syndication JSON payload.
 TWITTER_PAGE_TIMEOUT_SECONDS: Final[int] = 10
 
