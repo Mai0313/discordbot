@@ -433,7 +433,7 @@ class TaskScheduler(BaseModel):
             )
             return
 
-        denial = await check_ai_access_denial(user_id=task.user_id, config=self.config)
+        denial = await check_ai_access_denial(user_id=task.user_id, config=self.config, now=now)
         if denial is None:
             denial = await check_ai_quota_denial(user_id=task.user_id, now=now)
         if denial is not None:
