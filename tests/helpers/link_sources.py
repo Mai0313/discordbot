@@ -40,6 +40,7 @@ from discordbot.utils.expansion_cog import ConversationExpansionCog
 from discordbot.utils.file_downloads import DownloadTooLargeError
 from discordbot.utils.media_delivery import MediaHostingService, MediaDeliveryPlanner
 from discordbot.services.platforms.base import PlatformDownloader, PlatformConversation
+from discordbot.services.platforms.ytdlp import VideoMetadata, DownloadResult
 from discordbot.cogs.gen_reply.attachment import base as attachment_base
 from discordbot.cogs.gen_reply.attachment import inline as attachment_inline
 from discordbot.cogs.gen_reply.attachment import gemini_file_api as attachment_gemini
@@ -60,6 +61,7 @@ FACEBOOK_URL = "https://www.facebook.com/groups/1176671326743489/posts/173077481
 INSTAGRAM_URL = "https://www.instagram.com/p/Dc5eNjYkoZE/"
 XIAOHONGSHU_NOTE_ID = "6b06d1f0000000001803ba6f"
 XIAOHONGSHU_URL = f"https://www.rednote.com/discovery/item/{XIAOHONGSHU_NOTE_ID}"
+TIKTOK_URL = "https://www.tiktok.com/@alice/video/7123456789012345678"
 
 # One post URL per registered link source, keyed by registry name, each accepted by its source's
 # URL pattern and post filter.
@@ -70,6 +72,7 @@ SAMPLE_POST_URLS: dict[str, str] = {
     "twitter": TWITTER_URL,
     "xiaohongshu": XIAOHONGSHU_URL,
     "douyin": "https://v.douyin.com/tLgj3lCAnds",
+    "tiktok": TIKTOK_URL,
     # A real BV id: a short one matches no pattern, so an assertion about it would hold for the
     # wrong reason.
     "bilibili": "https://www.bilibili.com/video/BV1jpK86hEc8",
@@ -558,6 +561,88 @@ def stub_douyin_downloads(
     def factory(output_folder: str) -> StubDouyinDownloader:
         """Builds the stub one read gets."""
         stub = StubDouyinDownloader(output_folder=output_folder, **canned)
+        made.append(stub)
+        return stub
+
+    return factory
+
+
+class StubVideoDownloader:
+    """Stands in for yt-dlp `VideoDownloader`, serving canned metadata and video files."""
+
+    def __init__(
+        self,
+        output_folder: str,
+        metadata: VideoMetadata | None = None,
+        files: list[tuple[str, bytes]] | None = None,
+        parse_error: Exception | None = None,
+        download_error: Exception | None = None,
+    ) -> None:
+        """Records the scratch dir and the canned outcome for each stage."""
+        self.output_folder = output_folder
+        self.metadata = metadata or VideoMetadata(
+            title="video caption",
+            uploader="alice",
+            description="video caption",
+            duration_seconds=15.0,
+            webpage_url=TIKTOK_URL,
+        )
+        self.files = files if files is not None else [("7123456789012345678.mp4", b"video-bytes")]
+        self.parse_error = parse_error
+        self.download_error = download_error
+        self.parse_calls: list[str] = []
+        self.download_calls: list[dict[str, Any]] = []
+
+    def parse_metadata(self, url: str) -> VideoMetadata:
+        """Records `url` and returns the canned metadata, or raises the canned parse failure."""
+        self.parse_calls.append(url)
+        if self.parse_error is not None:
+            raise self.parse_error
+        return self.metadata
+
+    def download(
+        self,
+        url: str,
+        quality: str = "best",
+        stop_signal: threading.Event | None = None,
+        max_items: int = 1,
+        max_bytes: int | None = None,
+    ) -> DownloadResult:
+        """Records the request, then writes the canned files into the scratch dir or raises."""
+        self.download_calls.append({
+            "url": url,
+            "quality": quality,
+            "stop_signal": stop_signal,
+            "max_items": max_items,
+            "max_bytes": max_bytes,
+        })
+        if self.download_error is not None:
+            raise self.download_error
+        written: list[Path] = []
+        for name, payload in self.files[:max_items]:
+            path = Path(self.output_folder) / name
+            path.write_bytes(payload)
+            written.append(path)
+        return DownloadResult(filenames=written)
+
+
+class StubVideoOptions(TypedDict, total=False):
+    """Canned per-stage outcomes for every `StubVideoDownloader` a test stages."""
+
+    metadata: VideoMetadata | None
+    files: list[tuple[str, bytes]] | None
+    parse_error: Exception | None
+    download_error: Exception | None
+
+
+def stub_video_downloads(
+    made: list[StubVideoDownloader], **canned: Unpack[StubVideoOptions]
+) -> Callable[..., StubVideoDownloader]:
+    """Stands in for `VideoDownloader`, keeping every stub it builds in `made`."""
+
+    def factory(output_folder: str) -> StubVideoDownloader:
+        """Builds the stub one read gets."""
+        stub = StubVideoDownloader(output_folder=output_folder, **canned)
         made.append(stub)
         return stub
 
