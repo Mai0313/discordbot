@@ -40,6 +40,7 @@ _PLATFORM_LABELS: Final[dict[AutoExpandPlatform, str]] = {
     "instagram": "Instagram",
     "douyin": "Douyin",
     "xiaohongshu": "小紅書",
+    "tiktok": "TikTok",
 }
 
 

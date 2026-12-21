@@ -285,12 +285,12 @@ async def test_toggle_arriving_after_timeout_does_not_reenable_buttons(
 
 
 async def test_xiaohongshu_toggle_persists_and_stays_under_component_limit() -> None:
-    """All six platform toggles (including Xiaohongshu) register cleanly and persist overrides."""
+    """All seven platform toggles (including Xiaohongshu and TikTok) register cleanly and persist overrides."""
     initial = await get_guild_auto_expand(guild_id=79)
     view = ServerSettingsView(guild_id=79, guild_name="測試群", state=initial)
     container = view.build_container()
     assert "📕 **小紅書**" in _collect_text(container=container)
-    assert len(view._platform_buttons) == 6
+    assert len(view._platform_buttons) == 7
     assert v2_component_count(components=[container]) <= DISCORD_V2_COMPONENT_LIMIT
 
     click = FakeInteraction(in_guild=True, guild_id=79, administrator=True)
@@ -299,3 +299,20 @@ async def test_xiaohongshu_toggle_persists_and_stays_under_component_limit() -> 
     assert await is_auto_expand_enabled(guild_id=79, platform="xiaohongshu") is False
     assert view._platform_buttons["xiaohongshu"].label == "○ 關閉"
     assert view._platform_buttons["xiaohongshu"].style is ButtonStyle.secondary
+
+
+async def test_tiktok_toggle_persists_and_stays_under_component_limit() -> None:
+    """TikTok renders in `/settings` within Discord's 40-component V2 limit and persists overrides."""
+    initial = await get_guild_auto_expand(guild_id=80)
+    view = ServerSettingsView(guild_id=80, guild_name="測試群", state=initial)
+    container = view.build_container()
+    assert "🎶 **TikTok**" in _collect_text(container=container)
+    assert v2_component_count(components=[container]) == 28
+    assert v2_component_count(components=[container]) <= DISCORD_V2_COMPONENT_LIMIT
+
+    click = FakeInteraction(in_guild=True, guild_id=80, administrator=True)
+    await view._platform_buttons["tiktok"].callback(as_interaction(fake=click))
+
+    assert await is_auto_expand_enabled(guild_id=80, platform="tiktok") is False
+    assert view._platform_buttons["tiktok"].label == "○ 關閉"
+    assert view._platform_buttons["tiktok"].style is ButtonStyle.secondary

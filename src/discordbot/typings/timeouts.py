@@ -111,6 +111,9 @@ MEMORY_CONSOLIDATE_TIMEOUT_SECONDS: Final[float] = 1800.0
 # Bound on one Douyin auto-expansion, capping how long it holds the shared fetch slot.
 DOUYIN_EXPAND_TIMEOUT_SECONDS: Final[float] = 120.0
 
+# Bound on one TikTok auto-expansion, capping how long it holds the shared fetch slot.
+TIKTOK_EXPAND_TIMEOUT_SECONDS: Final[float] = DOUYIN_EXPAND_TIMEOUT_SECONDS
+
 # Bound on one Threads auto-expansion (full conversation walk + target video download).
 THREADS_EXPAND_TIMEOUT_SECONDS: Final[float] = LINK_CONTEXT_GRACE_SECONDS
 
