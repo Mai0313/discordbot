@@ -152,6 +152,9 @@ THREADS_MEDIA_READ_TIMEOUT_SECONDS: Final[int] = 15
 # Per-chunk read bound for streamed expansion video downloads (kept separate from page fetch).
 EXPANSION_VIDEO_READ_TIMEOUT_SECONDS: Final[int] = 15
 
+# Per-chunk read bound for streamed AI link-context video downloads.
+LINK_VIDEO_READ_TIMEOUT_SECONDS: Final[int] = 15
+
 # Bound on fetching one Facebook post page (~950 KB HTML).
 FACEBOOK_PAGE_TIMEOUT_SECONDS: Final[int] = 20
 

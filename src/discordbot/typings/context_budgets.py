@@ -137,8 +137,11 @@ MAX_FACEBOOK_COMMENTS: Final[int] = 10
 # Max images uploaded from an Instagram carousel.
 MAX_INSTAGRAM_INGEST_IMAGES: Final[int] = 8
 
-# Max images uploaded from a Twitter post; Twitter videos stay as links and are not ingested.
+# Max images uploaded from a Twitter post.
 MAX_TWITTER_INGEST_IMAGES: Final[int] = 4
+
+# Max video clips uploaded from a linked social post (Twitter, Instagram, Facebook, etc.).
+MAX_LINK_INGEST_VIDEOS: Final[int] = 4
 
 # Max posts rendered from a Twitter thread, keeping the linked post and nearest ancestors.
 MAX_TWITTER_POSTS: Final[int] = MAX_THREADS_POSTS
