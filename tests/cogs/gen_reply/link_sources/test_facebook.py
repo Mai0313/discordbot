@@ -328,3 +328,59 @@ async def test_facebook_cancelled_build_signals_ytdlp_worker_to_stop(
         await build_task
 
     assert observed_stop == [True]
+
+
+async def test_facebook_mixed_image_and_video_cancellation_drains_worker_and_scratch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a mixed image+video build waits for yt-dlp stop join and scratch cleanup."""
+    serve_conversation(
+        monkeypatch,
+        downloader=FacebookDownloader,
+        post=facebook_post(image_urls=["https://scontent.example/a.jpg"], video_urls=[_VIDEO_URL]),
+    )
+    accept_image_uploads(monkeypatch=monkeypatch)
+    monkeypatch.setattr(video_ingest, "upload_reusable_input_file", FakeUploads())
+    started = threading.Event()
+    worker_exited = threading.Event()
+    observed_stop: list[bool] = []
+    scratch_dirs: list[Path] = []
+
+    def blocking_download(
+        self: VideoDownloader,
+        url: str,
+        quality: str = "best",
+        stop_signal: threading.Event | None = None,
+        **_kwargs: object,
+    ) -> DownloadResult:
+        del url, quality
+        scratch_dirs.append(Path(self.output_folder))
+        started.set()
+        try:
+            observed_stop.append(stop_signal is not None and stop_signal.wait(timeout=5.0))
+            # Brief delay after stop_signal so an un-drained gather would return before exit.
+            threading.Event().wait(timeout=0.05)
+            raise RuntimeError("stopped")
+        finally:
+            worker_exited.set()
+
+    monkeypatch.setattr(target=VideoDownloader, name="download", value=blocking_download)
+
+    build_task = asyncio.create_task(
+        build_facebook_context_messages(
+            url=FACEBOOK_URL,
+            image_renderer=_fake_uploader(),
+            video_client=make_stub_gemini_client(),
+            deadline=link_build_deadline(),
+        )
+    )
+    await asyncio.to_thread(started.wait, 5.0)
+    build_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await build_task
+
+    assert observed_stop == [True]
+    assert worker_exited.is_set()
+    assert len(scratch_dirs) == 1
+    assert not await asyncio.to_thread(scratch_dirs[0].exists)
+    assert not await asyncio.to_thread(scratch_dirs[0].parent.exists)

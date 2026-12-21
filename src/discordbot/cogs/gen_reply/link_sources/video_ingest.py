@@ -16,10 +16,12 @@ from collections.abc import Callable, Sequence
 
 from google import genai
 import logfire
+import requests
 from openai.types.responses.response_input_file_param import ResponseInputFileParam
 
 from discordbot.typings.video import VideoQuality
 from discordbot.typings.timeouts import LINK_MEDIA_TIMEOUT_SECONDS, LINK_VIDEO_READ_TIMEOUT_SECONDS
+from discordbot.utils.link_errors import is_retryable_fetch_failure
 from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.utils.asyncio_locks import LoopLocalSemaphore
 from discordbot.utils.file_downloads import DownloadTooLargeError, stream_to_file
@@ -115,6 +117,16 @@ async def _ingest_direct_clips(  # noqa: PLR0913 -- platform, post identity, cli
                         index=index,
                         max_bytes=FILES_API_MAX_BYTES,
                         _exc_info=True,
+                    )
+                    return None
+                except requests.RequestException as error:
+                    logfire.warn(
+                        f"{platform} clip download failed; skipping clip",
+                        url=post_url,
+                        index=index,
+                        retryable=is_retryable_fetch_failure(error=error),
+                        error_type=type(error).__name__,
+                        _exc_info=error,
                     )
                     return None
 

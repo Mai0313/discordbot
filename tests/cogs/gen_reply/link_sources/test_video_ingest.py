@@ -16,6 +16,7 @@ from discordbot.cogs.gen_reply.link_sources.video_ingest import (
 
 from tests.helpers.casting import make_stub_gemini_client
 from tests.helpers.link_sources import FakeUploads, link_build_deadline
+from tests.helpers.logfire_capture import capture_levels
 
 
 def test_video_count_line_reports_attached_vs_unattached_counts() -> None:
@@ -77,6 +78,55 @@ async def test_one_refused_direct_clip_does_not_cost_the_other(
         "twitter:https://x.com/u/status/1:0",
         "twitter:https://x.com/u/status/1:1",
     }
+
+
+@pytest.mark.parametrize(
+    argnames=("status_code", "expected_retryable"),
+    argvalues=[(503, True), (403, False)],
+    ids=["retryable-503", "non-retryable-403"],
+)
+async def test_direct_clip_request_exception_is_classified_without_leaking_video_url(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, expected_retryable: bool
+) -> None:
+    """Direct MP4 HTTP failures log retryability and keep expiring signed CDN URLs out of logs."""
+    signed_url = "https://cdn.test/clip.mp4?oh=secret_token"
+    post_url = "https://www.instagram.com/reel/ABC/"
+
+    def failing_stream(  # noqa: PLR0913 -- mirrors stream_to_file signature
+        url: str,
+        filepath: Path,
+        headers: dict[str, str],
+        timeout: float,
+        max_bytes: int | None = None,
+        allow_empty: bool = True,
+    ) -> Path:
+        del url, filepath, headers, timeout, max_bytes, allow_empty
+        response = requests.Response()
+        response.status_code = status_code
+        raise requests.HTTPError(f"{status_code} error", response=response)
+
+    monkeypatch.setattr(video_ingest, "stream_to_file", failing_stream)
+    monkeypatch.setattr(video_ingest, "upload_reusable_input_file", FakeUploads())
+    logs = capture_levels(monkeypatch=monkeypatch, levels=("warn",))
+
+    parts = await ingest_post_videos(
+        platform="Instagram",
+        post_url=post_url,
+        video_urls=[signed_url],
+        cap=4,
+        video_client=make_stub_gemini_client(),
+        deadline=link_build_deadline(),
+    )
+
+    assert parts == []
+    assert len(logs) == 1
+    _level, _message, fields = logs[0]
+    assert fields["url"] == post_url
+    assert fields["index"] == 0
+    assert fields["retryable"] is expected_retryable
+    assert fields["error_type"] == "HTTPError"
+    assert "_exc_info" in fields
+    assert "secret_token" not in str(fields)
 
 
 async def test_empty_urls_or_zero_cap_returns_empty_without_touching_network() -> None:

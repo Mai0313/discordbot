@@ -12,7 +12,7 @@ inline-marker defusing (`defuse_markers`), comment formatting (`comment_lines`),
 import re
 from typing import Any, Protocol
 import asyncio
-from collections.abc import Callable, Sequence, Awaitable, Coroutine
+from collections.abc import Callable, Sequence, Coroutine
 
 from google import genai
 import logfire
@@ -168,7 +168,7 @@ class PostVideoIngestor[OutputT](Protocol):
 
     def __call__(
         self, post: OutputT, video_client: genai.Client, deadline: float
-    ) -> Awaitable[Sequence[RenderedPart]]: ...
+    ) -> Coroutine[Any, Any, Sequence[RenderedPart]]: ...
 
 
 async def read_post[ConversationT: PlatformConversation[Any]](
@@ -288,17 +288,29 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
             and video_client is not None
             and video_ingest is not None
         ):
-            image_parts, fetched_videos = await asyncio.gather(
-                ingest_post_images(
+            image_task = asyncio.create_task(
+                coro=ingest_post_images(
                     platform=platform,
                     post_url=target.url,
                     image_urls=target.image_urls,
                     cap=image_cap,
                     image_renderer=image_renderer,
                     deadline=deadline,
-                ),
-                video_ingest(post=target, video_client=video_client, deadline=deadline),
+                )
             )
+            video_task = asyncio.create_task(
+                coro=video_ingest(post=target, video_client=video_client, deadline=deadline)
+            )
+            try:
+                image_parts, fetched_videos = await asyncio.gather(image_task, video_task)
+            except BaseException:
+                # Drain both tasks before propagating cancellation so video cleanup (bounded yt-dlp
+                # join and scratch-directory teardown) finishes before the build returns.
+                for task in (image_task, video_task):
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
+                await asyncio.gather(image_task, video_task, return_exceptions=True)
+                raise
             video_parts = list(fetched_videos)
         elif has_images and image_renderer is not None:
             image_parts = await ingest_post_images(

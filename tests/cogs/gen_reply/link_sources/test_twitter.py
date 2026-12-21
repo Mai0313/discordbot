@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path
+import threading
 
 import pytest
 import requests
@@ -487,6 +488,76 @@ async def test_twitter_video_deadline_degrades_to_text(monkeypatch: pytest.Monke
     assert calls == []
     assert block_separator(blocks=blocks) == TWITTER_TEXT_ONLY_SEPARATOR
     assert video_count_line(carried=1, attached=0, urls=[clip_url]) in block_body(blocks=blocks)
+
+
+async def test_twitter_upload_returning_none_degrades_to_text_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `upload_reusable_input_file` returns None, the video is reported unattached."""
+    clip_url = "https://video.twimg.com/clip.mp4"
+    serve_conversation(
+        monkeypatch,
+        downloader=TwitterDownloader,
+        post=twitter_post(image_urls=[], video_urls=[clip_url]),
+    )
+    _stub_direct_videos(monkeypatch=monkeypatch, uploads=FakeUploads(fail=True))
+
+    blocks = await build_twitter_context_messages(
+        url=TWITTER_URL,
+        image_renderer=None,
+        video_client=make_stub_gemini_client(),
+        deadline=link_build_deadline(),
+    )
+
+    assert block_separator(blocks=blocks) == TWITTER_TEXT_ONLY_SEPARATOR
+    assert video_count_line(carried=1, attached=0, urls=[clip_url]) in block_body(blocks=blocks)
+
+
+async def test_twitter_mid_flight_download_timeout_degrades_to_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A direct MP4 download that stalls past the media bound still returns the post text."""
+    clip_url = "https://video.twimg.com/slow.mp4"
+    serve_conversation(
+        monkeypatch,
+        downloader=TwitterDownloader,
+        post=twitter_post(image_urls=[], video_urls=[clip_url]),
+    )
+    release = threading.Event()
+    started = threading.Event()
+
+    def slow_stream(  # noqa: PLR0913 -- mirrors stream_to_file signature
+        url: str,
+        filepath: Path,
+        headers: dict[str, str],
+        timeout: float,
+        max_bytes: int | None = None,
+        allow_empty: bool = True,
+    ) -> Path:
+        del url, headers, timeout, max_bytes, allow_empty
+        started.set()
+        release.wait(timeout=5.0)
+        filepath.write_bytes(b"late")
+        return filepath
+
+    uploads = FakeUploads()
+    monkeypatch.setattr(video_ingest, "stream_to_file", slow_stream)
+    monkeypatch.setattr(video_ingest, "upload_reusable_input_file", uploads)
+
+    try:
+        blocks = await build_twitter_context_messages(
+            url=TWITTER_URL,
+            image_renderer=None,
+            video_client=make_stub_gemini_client(),
+            deadline=link_build_deadline(media_seconds=0.05),
+        )
+    finally:
+        release.set()
+
+    assert started.is_set()
+    assert block_separator(blocks=blocks) == TWITTER_TEXT_ONLY_SEPARATOR
+    assert video_count_line(carried=1, attached=0, urls=[clip_url]) in block_body(blocks=blocks)
+    assert uploads.calls == []
 
 
 async def test_quoted_post_video_is_never_downloaded(monkeypatch: pytest.MonkeyPatch) -> None:
