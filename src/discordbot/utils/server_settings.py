@@ -27,6 +27,7 @@ AUTO_EXPAND_PLATFORMS: Final[tuple[AutoExpandPlatform, ...]] = (
     "facebook",
     "instagram",
     "douyin",
+    "xiaohongshu",
 )
 
 _COLUMN_NAMES: Final[dict[AutoExpandPlatform, str]] = {
@@ -35,6 +36,7 @@ _COLUMN_NAMES: Final[dict[AutoExpandPlatform, str]] = {
     "facebook": "auto_expand_facebook",
     "instagram": "auto_expand_instagram",
     "douyin": "auto_expand_douyin",
+    "xiaohongshu": "auto_expand_xiaohongshu",
 }
 
 _CACHE_MAX_ENTRIES: Final[int] = 1024
@@ -58,6 +60,7 @@ class GuildSettingsRow(Base):
         auto_expand_facebook (Mapped[bool | None]): Override for Facebook auto-expansion.
         auto_expand_instagram (Mapped[bool | None]): Override for Instagram auto-expansion.
         auto_expand_douyin (Mapped[bool | None]): Override for Douyin auto-expansion.
+        auto_expand_xiaohongshu (Mapped[bool | None]): Override for Xiaohongshu auto-expansion.
         updated_at (Mapped[datetime]): Last write timestamp in Asia/Taipei.
     """
 
@@ -71,6 +74,9 @@ class GuildSettingsRow(Base):
         Boolean, nullable=True, default=None
     )
     auto_expand_douyin: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
+    auto_expand_xiaohongshu: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=None
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=database_now, onupdate=database_now
     )
@@ -93,6 +99,9 @@ class AutoExpandOverrides(BaseModel):
     )
     douyin: bool | None = Field(
         default=None, description="Per-guild override for Douyin, or None to inherit default."
+    )
+    xiaohongshu: bool | None = Field(
+        default=None, description="Per-guild override for Xiaohongshu, or None to inherit default."
     )
 
     def for_platform(self, platform: AutoExpandPlatform) -> bool | None:
@@ -176,6 +185,7 @@ def _overrides_from_row(row: GuildSettingsRow | None) -> AutoExpandOverrides:
         facebook=row.auto_expand_facebook,
         instagram=row.auto_expand_instagram,
         douyin=row.auto_expand_douyin,
+        xiaohongshu=row.auto_expand_xiaohongshu,
     )
 
 

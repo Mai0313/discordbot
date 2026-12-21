@@ -16,6 +16,7 @@ from discordbot.cogs.settings import views as views_module
 from discordbot.typings.colors import DISCORD_RED
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.cogs.settings.views import ServerSettingsView
+from discordbot.utils.expansion_cog import DISCORD_V2_COMPONENT_LIMIT, v2_component_count
 from discordbot.utils.server_settings import get_guild_auto_expand, is_auto_expand_enabled
 
 from tests.helpers.casting import as_interaction
@@ -281,3 +282,20 @@ async def test_toggle_arriving_after_timeout_does_not_reenable_buttons(
     await view._platform_buttons["threads"].callback(as_interaction(fake=late_click))
     assert late_click.edits == []
     assert await is_auto_expand_enabled(guild_id=45, platform="threads") is True
+
+
+async def test_xiaohongshu_toggle_persists_and_stays_under_component_limit() -> None:
+    """All six platform toggles (including Xiaohongshu) register cleanly and persist overrides."""
+    initial = await get_guild_auto_expand(guild_id=79)
+    view = ServerSettingsView(guild_id=79, guild_name="測試群", state=initial)
+    container = view.build_container()
+    assert "📕 **小紅書**" in _collect_text(container=container)
+    assert len(view._platform_buttons) == 6
+    assert v2_component_count(components=[container]) <= DISCORD_V2_COMPONENT_LIMIT
+
+    click = FakeInteraction(in_guild=True, guild_id=79, administrator=True)
+    await view._platform_buttons["xiaohongshu"].callback(as_interaction(fake=click))
+
+    assert await is_auto_expand_enabled(guild_id=79, platform="xiaohongshu") is False
+    assert view._platform_buttons["xiaohongshu"].label == "○ 關閉"
+    assert view._platform_buttons["xiaohongshu"].style is ButtonStyle.secondary

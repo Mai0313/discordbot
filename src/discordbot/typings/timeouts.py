@@ -123,6 +123,9 @@ INSTAGRAM_EXPAND_TIMEOUT_SECONDS: Final[float] = FACEBOOK_EXPAND_TIMEOUT_SECONDS
 # Bound on one Twitter auto-expansion (matches Facebook/Instagram page-read expansions).
 TWITTER_EXPAND_TIMEOUT_SECONDS: Final[float] = FACEBOOK_EXPAND_TIMEOUT_SECONDS
 
+# Bound on one Xiaohongshu auto-expansion (short-link resolution plus mobile HTML parse).
+XIAOHONGSHU_EXPAND_TIMEOUT_SECONDS: Final[float] = FACEBOOK_EXPAND_TIMEOUT_SECONDS
+
 # Per-image download bound for expansion cards; expiry leaves the image linked instead.
 CARD_IMAGE_FETCH_TIMEOUT_SECONDS: Final[float] = 10.0
 

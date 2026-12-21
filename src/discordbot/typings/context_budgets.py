@@ -158,6 +158,12 @@ MAX_TWITTER_REPLY_CHARS: Final[int] = 2000
 # Max comments injected below an Instagram post (page carries the full comment list).
 MAX_INSTAGRAM_COMMENTS: Final[int] = 20
 
+# Max images uploaded from a Xiaohongshu note.
+MAX_XIAOHONGSHU_INGEST_IMAGES: Final[int] = 8
+
+# Max preloaded comments injected below a Xiaohongshu note across all branches.
+MAX_XIAOHONGSHU_COMMENTS: Final[int] = 30
+
 # Head chars kept from a Bilibili video description.
 MAX_BILIBILI_DESCRIPTION_CHARS: Final[int] = 1000
 
