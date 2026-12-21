@@ -311,7 +311,7 @@ def _upgrade_https(url: str) -> str:
     return url
 
 
-def _strip_url_query(url: str) -> str:
+def strip_url_query(url: str) -> str:
     """Drops query and fragment components so tokens and sharer params stay out of logs and errors."""
     try:
         parsed = urlparse(url=normalized_url(url=url.strip()))
@@ -551,7 +551,7 @@ def _check_error_landing(url: str) -> bool:
         return True
     if path.startswith("/website-login/captcha"):
         raise LinkRetryableError(
-            f"Xiaohongshu served a captcha challenge at {_strip_url_query(url=url)}"
+            f"Xiaohongshu served a captcha challenge at {strip_url_query(url=url)}"
         )
     if path.startswith("/website-login/error"):
         error_codes = parse_qs(qs=parsed.query).get("error_code")
@@ -582,7 +582,7 @@ class XiaohongshuDownloader(PlatformDownloader):
                 response.close()
                 response.raise_for_status()
         except RequestException as error:
-            raise link_fetch_error(error=error, url=_strip_url_query(url=url)) from error
+            raise link_fetch_error(error=error, url=strip_url_query(url=url)) from error
 
         if not location:
             return ""
@@ -601,15 +601,15 @@ class XiaohongshuDownloader(PlatformDownloader):
             if not is_xiaohongshu_url(url=current):
                 logfire.info(
                     "Xiaohongshu short link redirected off-domain; treating it as unreadable",
-                    url=_strip_url_query(url=url),
-                    redirect_target=_strip_url_query(url=current),
+                    url=strip_url_query(url=url),
+                    redirect_target=strip_url_query(url=current),
                 )
                 return None
             if _check_error_landing(url=current):
                 logfire.info(
                     "Xiaohongshu short link landed on an unavailable page",
-                    url=_strip_url_query(url=url),
-                    redirect_target=_strip_url_query(url=current),
+                    url=strip_url_query(url=url),
+                    redirect_target=strip_url_query(url=current),
                 )
                 return None
             candidate = XiaohongshuURL(raw_url=current)
@@ -618,8 +618,8 @@ class XiaohongshuDownloader(PlatformDownloader):
             if not candidate.is_short_link:
                 logfire.info(
                     "Xiaohongshu short link resolved to a non-note page; treating it as unreadable",
-                    url=_strip_url_query(url=url),
-                    redirect_target=_strip_url_query(url=current),
+                    url=strip_url_query(url=url),
+                    redirect_target=strip_url_query(url=current),
                 )
                 return None
             if hop == _MAX_REDIRECTS:
@@ -631,7 +631,7 @@ class XiaohongshuDownloader(PlatformDownloader):
 
         logfire.info(
             "Xiaohongshu short link exceeded redirect limit without naming a note",
-            url=_strip_url_query(url=url),
+            url=strip_url_query(url=url),
         )
         return None
 
@@ -639,7 +639,7 @@ class XiaohongshuDownloader(PlatformDownloader):
         """Validates `url`, resolves any short link, and returns a note-bearing `XiaohongshuURL`."""
         if not is_xiaohongshu_url(url=url):
             logfire.info(
-                "Not a Xiaohongshu URL; treating it as unreadable", url=_strip_url_query(url=url)
+                "Not a Xiaohongshu URL; treating it as unreadable", url=strip_url_query(url=url)
             )
             return None
 
@@ -653,7 +653,7 @@ class XiaohongshuDownloader(PlatformDownloader):
         if not parsed.note_id:
             logfire.info(
                 "A Xiaohongshu URL names no note; treating it as unreadable",
-                url=_strip_url_query(url=url),
+                url=strip_url_query(url=url),
             )
             return None
         return parsed
@@ -869,12 +869,12 @@ class XiaohongshuDownloader(PlatformDownloader):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Fetches `parsed.clean_url`, validates the landing URL, and locates the note SSR dicts."""
         fetched = self._fetch_page(url=parsed.clean_url)
-        logged_url = _strip_url_query(url=parsed.clean_url)
+        logged_url = strip_url_query(url=parsed.clean_url)
         if _check_error_landing(url=fetched.final_url):
             logfire.info(
                 "A Xiaohongshu note is unavailable; treating it as unreadable",
                 url=logged_url,
-                final_url=_strip_url_query(url=fetched.final_url),
+                final_url=strip_url_query(url=fetched.final_url),
             )
             return None, None
 
@@ -885,7 +885,7 @@ class XiaohongshuDownloader(PlatformDownloader):
             logfire.info(
                 "A Xiaohongshu note redirected away from the requested note; treating it as unreadable",
                 url=logged_url,
-                final_url=_strip_url_query(url=fetched.final_url),
+                final_url=strip_url_query(url=fetched.final_url),
             )
             return None, None
 
@@ -987,7 +987,7 @@ class XiaohongshuDownloader(PlatformDownloader):
         if not post.is_readable:
             logfire.info(
                 "A Xiaohongshu note payload carried no readable text or media; treating it as unreadable",
-                url=_strip_url_query(url=post_url),
+                url=strip_url_query(url=post_url),
             )
             return XiaohongshuConversation()
         return XiaohongshuConversation(

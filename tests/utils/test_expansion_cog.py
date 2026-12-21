@@ -57,6 +57,7 @@ from discordbot.cogs.parse_facebook.cog import FacebookCogs
 from discordbot.services.platforms.base import PlatformOutput, PlatformConversation
 from discordbot.cogs.parse_instagram.cog import InstagramCogs
 from discordbot.utils.discord_components import v2_tree_utf8_bytes
+from discordbot.cogs.parse_xiaohongshu.cog import XiaohongshuCogs
 from discordbot.services.platforms.threads import ThreadsOutput
 from discordbot.services.platforms.facebook import FacebookOutput, FacebookConversation
 from discordbot.services.platforms.instagram import InstagramOutput
@@ -75,6 +76,7 @@ from tests.helpers.link_sources import (
     instagram_post,
     component_texts,
     hosting_planner,
+    xiaohongshu_post,
     nested_containers,
     serve_card_images,
     serve_card_videos,
@@ -102,14 +104,19 @@ every_card = pytest.mark.parametrize(
         (FacebookCogs, facebook_post),
         (InstagramCogs, instagram_post),
         (TwitterCogs, twitter_post),
+        (XiaohongshuCogs, xiaohongshu_post),
     ],
-    ids=["facebook", "instagram", "twitter"],
+    ids=["facebook", "instagram", "twitter", "xiaohongshu"],
 )
 # The cogs taking the default card whole.
 default_cards = pytest.mark.parametrize(
     argnames=("cog_type", "post"),
-    argvalues=[(FacebookCogs, facebook_post), (InstagramCogs, instagram_post)],
-    ids=["facebook", "instagram"],
+    argvalues=[
+        (FacebookCogs, facebook_post),
+        (InstagramCogs, instagram_post),
+        (XiaohongshuCogs, xiaohongshu_post),
+    ],
+    ids=["facebook", "instagram", "xiaohongshu"],
 )
 # The same cogs, with the comment model each one's posts carry.
 commented_cards = pytest.mark.parametrize(
@@ -123,8 +130,12 @@ commented_cards = pytest.mark.parametrize(
 # The cogs downloading direct MP4 target videos via the base hook.
 video_cards = pytest.mark.parametrize(
     argnames=("cog_type", "post"),
-    argvalues=[(InstagramCogs, instagram_post), (TwitterCogs, twitter_post)],
-    ids=["instagram", "twitter"],
+    argvalues=[
+        (InstagramCogs, instagram_post),
+        (TwitterCogs, twitter_post),
+        (XiaohongshuCogs, xiaohongshu_post),
+    ],
+    ids=["instagram", "twitter", "xiaohongshu"],
 )
 
 
