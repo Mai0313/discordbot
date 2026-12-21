@@ -1280,6 +1280,7 @@ class AnswerTurn(BaseModel):
                 stop_raws=markers.stop_schedules,
                 set_raws=markers.set_schedules,
                 allow_all_compartments=self.surface.is_direct_message,
+                source_created_at=self.message.created_at,
             )
         except Exception as exc:
             # Broad on purpose: best-effort schedule persistence must never fail a delivered reply.
@@ -1291,6 +1292,8 @@ class AnswerTurn(BaseModel):
                 _exc_info=exc,
             )
             return
+        if any(item.ok for item in outcomes) and self.toolkit.on_schedule_change is not None:
+            self.toolkit.on_schedule_change()
         note = format_schedule_outcomes_note(outcomes=outcomes)
         if note:
             await streamer.set_schedule_note(line=note)

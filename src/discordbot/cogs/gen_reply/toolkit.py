@@ -6,6 +6,7 @@ replies. Delivery and usage services (`media_delivery`, `usage_recorder`) remain
 
 from typing import Literal
 from functools import cached_property
+from collections.abc import Callable
 
 from google import genai
 from openai import AsyncOpenAI
@@ -67,6 +68,13 @@ class ReplyToolkit(BaseModel):
         description=(
             "Runtime LLM config supplying the proxy endpoint and key for the TTS client, the "
             "direct provider API keys (Google AI Studio, Anthropic) and the Files API kill-switch."
+        ),
+    )
+    on_schedule_change: SkipValidation[Callable[[], None] | None] = Field(
+        default=None,
+        description=(
+            "Optional callback invoked after inline schedule mutations commit so the background "
+            "scheduler wakes immediately to recompute its next deadline."
         ),
     )
     _memory_writer: MemoryWriterAI | None = PrivateAttr(default=None)

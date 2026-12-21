@@ -662,6 +662,7 @@ def _cog(bot_user_id: int = 999, file_api_enabled: bool = True) -> ReplyGenerato
         config=LLMConfig.model_construct(
             gemini_api_key="test-key", file_api_enabled=file_api_enabled
         ),
+        on_schedule_change=cog._notify_scheduler,
     )
     toolkit.__dict__["gemini_client"] = FakeGeminiVideoClient()
     # Seeded into the cached_property's slot, so every path reads this one rather than

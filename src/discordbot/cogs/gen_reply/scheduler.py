@@ -4,9 +4,10 @@ Drives due `scheduled_task` rows through the full QA reply pipeline while enforc
 guild membership and channel permissions, downtime catch-up rules, and `403`/`404` auto-stops.
 """
 
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
+import contextlib
 from collections.abc import Sequence
 
 import logfire
@@ -29,7 +30,7 @@ from discordbot.typings.llm import LLMConfig
 from discordbot.utils.ai_ban import AIAccessDenial, record_access_denial, check_ai_access_denial
 from discordbot.utils.ai_quota import check_ai_quota_denial
 from discordbot.utils.timezone import as_taipei, database_now
-from discordbot.utils.asyncio_locks import LoopLocalRegistry, spawn_tracked
+from discordbot.utils.asyncio_locks import LoopLocalEvent, LoopLocalRegistry, spawn_tracked
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.cogs.gen_reply.surface import (
     TurnSurface,
@@ -50,6 +51,7 @@ from discordbot.cogs.gen_reply.schedule_store import (
     ScheduleStatus,
     ScheduleOpOutcome,
     list_due_schedules,
+    get_next_scheduled_run,
     stop_schedule_by_system,
     update_schedule_after_fire,
 )
@@ -59,8 +61,16 @@ if TYPE_CHECKING:
     from nextcord.abc import MessageableChannel
     from nextcord.types.message import Message as MessagePayload
 
-# Polling cadence for `ReplyGeneratorCogs.scheduler_task` (seconds).
-SCHEDULER_POLL_INTERVAL_SECONDS: Final[int] = 15
+# Safety sleep ceiling when idle or waiting on a distant schedule (covers clock/external drift).
+SCHEDULER_MAX_SLEEP_SECONDS: Final[float] = 300.0
+# Retry delay for temporarily deferred tasks (active research thread, guild outage, 5xx lookup).
+SCHEDULER_DEFER_RETRY_SECONDS: Final[float] = 15.0
+# Backoff after an unexpected poll/DB error so the background loop never tight-spins.
+SCHEDULER_ERROR_BACKOFF_SECONDS: Final[float] = 15.0
+
+type _ResolvedTarget = (
+    tuple[object, User | Member, int | None, bool] | Literal["deferred", "stopped"]
+)
 
 
 class ScheduledTurnRunner(Protocol):
@@ -154,7 +164,7 @@ def build_scheduled_message(
 
 
 class TaskScheduler(BaseModel):
-    """Polls due `scheduled_task` rows and dispatches them through the full QA pipeline."""
+    """Drives due `scheduled_task` rows through the full QA pipeline on an event-driven wake loop."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -172,7 +182,110 @@ class TaskScheduler(BaseModel):
     )
 
     _in_flight: LoopLocalRegistry[int, bool] = PrivateAttr(default_factory=LoopLocalRegistry)
+    _deferred_until: LoopLocalRegistry[int, datetime] = PrivateAttr(
+        default_factory=LoopLocalRegistry
+    )
+    _wake_event: LoopLocalEvent = PrivateAttr(default_factory=LoopLocalEvent)
+    _runner_task: asyncio.Task[None] | None = PrivateAttr(default=None)
+    _runner_loop: asyncio.AbstractEventLoop | None = PrivateAttr(default=None)
     _tasks: set[asyncio.Task[None]] = PrivateAttr(default_factory=set)
+
+    @property
+    def is_running(self) -> bool:
+        """Returns whether the background wake loop is active on the current event loop."""
+        if self._runner_task is None or self._runner_task.done():
+            return False
+        try:
+            return self._runner_loop is asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+    def start(self) -> asyncio.Task[None]:
+        """Starts the event-driven scheduler loop on the running event loop (idempotent)."""
+        loop = asyncio.get_running_loop()
+        if self._runner_loop is not None and self._runner_loop is not loop:
+            self._runner_task = None
+            self._runner_loop = None
+            self._tasks = set()
+        if self._runner_task is not None and not self._runner_task.done():
+            return self._runner_task
+        self._runner_loop = loop
+        self._runner_task = asyncio.create_task(coro=self._run_loop(), name="scheduled-task-loop")
+        return self._runner_task
+
+    def stop(self) -> asyncio.Task[None] | None:
+        """Cancels the background scheduler loop if running on the current loop and returns it."""
+        task = self._runner_task
+        task_loop = self._runner_loop
+        self._runner_task = None
+        self._runner_loop = None
+        if task is None or task.done():
+            return None
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        if task_loop is current_loop:
+            task.cancel()
+            return task
+        return None
+
+    def notify(self) -> None:
+        """Wakes the scheduler loop immediately to recompute its next wake deadline."""
+        self._wake_event.set()
+
+    def _prune_active_deferred(self, now: datetime) -> dict[int, datetime]:
+        """Drops expired deferral entries and returns currently active `{task_id: retry_at}`."""
+        active: dict[int, datetime] = {}
+        for task_id, retry_at in self._deferred_until.items():
+            if retry_at <= now:
+                self._deferred_until.pop(key=task_id)
+            else:
+                active[task_id] = retry_at
+        return active
+
+    async def _compute_wait_seconds(self, now: datetime | None = None) -> float:
+        """Computes seconds to sleep until the next active or deferred task is due."""
+        if not self.config.schedules_enabled:
+            return SCHEDULER_MAX_SLEEP_SECONDS
+        now_taipei = as_taipei(dt=now) if now is not None else database_now()
+        active_deferred = self._prune_active_deferred(now=now_taipei)
+        skip_ids = tuple(set(self._in_flight.keys()) | set(active_deferred))
+        next_db_run = await get_next_scheduled_run(exclude_ids=skip_ids, engine=self.engine)
+        candidates: list[datetime] = list(active_deferred.values())
+        if next_db_run is not None:
+            candidates.append(next_db_run)
+        if not candidates:
+            return SCHEDULER_MAX_SLEEP_SECONDS
+        remaining = (min(candidates) - now_taipei).total_seconds()
+        if remaining <= 0:
+            return 0.0
+        return min(remaining, SCHEDULER_MAX_SLEEP_SECONDS)
+
+    async def _run_loop(self) -> None:
+        """Polls due tasks and sleeps until the next deadline or wake notification."""
+        while True:
+            wake_event = self._wake_event.get()
+            # Clear before querying SQLite so any concurrent commit + `notify()` wakes immediately.
+            wake_event.clear()
+            try:
+                await self.poll_once()
+                delay = await self._compute_wait_seconds()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Broad on purpose: transient DB/runtime errors must back off rather than stop the
+                # background scheduler for the lifetime of the process.
+                logfire.error(
+                    "scheduled task poll failed; retrying after backoff",
+                    error_type=type(exc).__name__,
+                    _exc_info=exc,
+                )
+                delay = SCHEDULER_ERROR_BACKOFF_SECONDS
+            if delay <= 0:
+                continue
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(fut=wake_event.wait(), timeout=delay)
 
     async def poll_once(self, now: datetime | None = None, await_tasks: bool = False) -> int:
         """Polls due schedules once and dispatches every eligible task not already in flight.
@@ -187,7 +300,11 @@ class TaskScheduler(BaseModel):
         if not self.config.schedules_enabled:
             return 0
         now_taipei = as_taipei(dt=now) if now is not None else database_now()
-        due_tasks = await list_due_schedules(now=now_taipei, engine=self.engine)
+        active_deferred = self._prune_active_deferred(now=now_taipei)
+        skip_ids = tuple(set(self._in_flight.keys()) | set(active_deferred))
+        due_tasks = await list_due_schedules(
+            now=now_taipei, exclude_ids=skip_ids, engine=self.engine
+        )
         dispatched = 0
         pending: list[asyncio.Task[None]] = []
         for task in due_tasks:
@@ -213,11 +330,24 @@ class TaskScheduler(BaseModel):
         return dispatched
 
     async def _run_guarded(self, task: ScheduledTask, now: datetime) -> None:
-        """Processes `task` and always releases its in-flight guard."""
+        """Processes `task`, records defer backoff when untouched, and releases in-flight state."""
+        deferred = False
         try:
-            await self._process_due_task(task=task, now=now)
+            deferred = await self._process_due_task(task=task, now=now)
+        except Exception:
+            # Treat unexpected pre-claim failures as deferred so the loop backs off instead of
+            # hot-spinning on an unchanged due row.
+            deferred = True
+            raise
         finally:
+            if deferred:
+                self._deferred_until.set(
+                    key=task.id, value=now + timedelta(seconds=SCHEDULER_DEFER_RETRY_SECONDS)
+                )
+            else:
+                self._deferred_until.pop(key=task.id)
             self._in_flight.pop(key=task.id)
+            self.notify()
 
     async def _member_can_post_in_guild_channel(
         self, channel: object, member: Member
@@ -251,9 +381,7 @@ class TaskScheduler(BaseModel):
             return None
         return bool(perms.view_channel and perms.send_messages)
 
-    async def _resolve_guild_target(
-        self, task: ScheduledTask, now: datetime
-    ) -> tuple[object, User | Member, int | None, bool] | None:
+    async def _resolve_guild_target(self, task: ScheduledTask, now: datetime) -> _ResolvedTarget:
         """Resolves guild channel, member, and permissions; defers on outage, auto-stops on revoke."""
         channel = self.bot.get_channel(task.channel_id)
         if channel is None:
@@ -275,7 +403,7 @@ class TaskScheduler(BaseModel):
                 guild_id=task.guild_id,
                 channel_id=task.channel_id,
             )
-            return None
+            return "deferred"
         if guild.id != task.guild_id:
             logfire.warn(
                 "gen_reply scheduled task auto-stopped: guild mismatch",
@@ -287,7 +415,7 @@ class TaskScheduler(BaseModel):
             await stop_schedule_by_system(
                 task_id=task.id, status="stopped", updated_at=now, engine=self.engine
             )
-            return None
+            return "stopped"
         member = guild.get_member(task.user_id)
         if member is None:
             member = await guild.fetch_member(task.user_id)
@@ -303,7 +431,7 @@ class TaskScheduler(BaseModel):
             await stop_schedule_by_system(
                 task_id=task.id, status="stopped", updated_at=now, engine=self.engine
             )
-            return None
+            return "stopped"
         if not allowed:
             logfire.warn(
                 "gen_reply scheduled task auto-stopped: owner lost channel permissions",
@@ -315,13 +443,11 @@ class TaskScheduler(BaseModel):
             await stop_schedule_by_system(
                 task_id=task.id, status="stopped", updated_at=now, engine=self.engine
             )
-            return None
+            return "stopped"
         return channel, member, guild.id, False
 
-    async def _resolve_target(
-        self, task: ScheduledTask, now: datetime
-    ) -> tuple[object, User | Member, int | None, bool] | None:
-        """Resolves `(channel, author, guild_id, is_direct_message)` or auto-stops on 403/404."""
+    async def _resolve_target(self, task: ScheduledTask, now: datetime) -> _ResolvedTarget:
+        """Resolves `(channel, author, guild_id, is_direct_message)` or returns `"deferred"`/`"stopped"`."""
         try:
             if task.guild_id is not None:
                 return await self._resolve_guild_target(task=task, now=now)
@@ -346,7 +472,7 @@ class TaskScheduler(BaseModel):
             await stop_schedule_by_system(
                 task_id=task.id, status="stopped", updated_at=now, engine=self.engine
             )
-            return None
+            return "stopped"
         except HTTPException as exc:
             logfire.warn(
                 "gen_reply scheduled task target lookup hit transient Discord error",
@@ -358,7 +484,7 @@ class TaskScheduler(BaseModel):
                 code=exc.code,
                 _exc_info=exc,
             )
-            return None
+            return "deferred"
 
     async def _handle_due_task_denial(
         self, task: ScheduledTask, denial: AIAccessDenial, now: datetime
@@ -407,8 +533,12 @@ class TaskScheduler(BaseModel):
                 remaining_seconds=denial.remaining_seconds,
             )
 
-    async def _process_due_task(self, task: ScheduledTask, now: datetime) -> None:
-        """Applies staleness, research-thread, ban, permission, and claim checks before firing."""
+    async def _process_due_task(self, task: ScheduledTask, now: datetime) -> bool:
+        """Applies staleness, research-thread, ban, permission, and claim checks before firing.
+
+        Returns:
+            bool: True when the task was temporarily deferred without updating SQLite.
+        """
         due_at = task.next_run_at or now
         if (
             isinstance(task.spec, OnceSchedule)
@@ -423,7 +553,7 @@ class TaskScheduler(BaseModel):
                 user_id=task.user_id,
                 scheduled_for=due_at.isoformat(timespec="seconds"),
             )
-            return
+            return False
 
         if in_active_research_thread(bot=self.bot, channel_id=task.channel_id):
             logfire.debug(
@@ -431,18 +561,18 @@ class TaskScheduler(BaseModel):
                 task_id=task.id,
                 channel_id=task.channel_id,
             )
-            return
+            return True
 
         denial = await check_ai_access_denial(user_id=task.user_id, config=self.config, now=now)
         if denial is None:
             denial = await check_ai_quota_denial(user_id=task.user_id, now=now)
         if denial is not None:
             await self._handle_due_task_denial(task=task, denial=denial, now=now)
-            return
+            return False
 
         resolved = await self._resolve_target(task=task, now=now)
-        if resolved is None:
-            return
+        if isinstance(resolved, str):
+            return resolved == "deferred"
         channel, author, guild_id, is_direct_message = resolved
 
         next_run_count = task.run_count + 1
@@ -466,7 +596,7 @@ class TaskScheduler(BaseModel):
             engine=self.engine,
         )
         if not claimed:
-            return
+            return False
 
         delayed = (
             isinstance(task.spec, OnceSchedule)
@@ -507,3 +637,4 @@ class TaskScheduler(BaseModel):
             next_status=post_status,
         )
         await self.run_scheduled_turn(surface=surface, content=task.prompt, task_id=task.id)
+        return False

@@ -47,7 +47,7 @@ from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
 from discordbot.typings.context_budgets import MAX_CURRENT_TURN_TEXT_FILE_BYTES
-from discordbot.cogs.gen_reply.scheduler import SCHEDULER_POLL_INTERVAL_SECONDS, TaskScheduler
+from discordbot.cogs.gen_reply.scheduler import TaskScheduler
 from discordbot.services.memory.pipeline import resume_after_restart
 from discordbot.cogs.gen_reply.turn_state import (
     TurnDiagnostics,
@@ -122,7 +122,12 @@ class ReplyGeneratorCogs(commands.Cog):
     @cached_property
     def toolkit(self) -> ReplyToolkit:
         """Returns the process-wide `ReplyToolkit` shared across turns."""
-        return ReplyToolkit(bot=self.bot, openai_client=self.openai_client, config=self.config)
+        return ReplyToolkit(
+            bot=self.bot,
+            openai_client=self.openai_client,
+            config=self.config,
+            on_schedule_change=self._notify_scheduler,
+        )
 
     @cached_property
     def media_delivery(self) -> MediaDeliveryPlanner:
@@ -143,10 +148,15 @@ class ReplyGeneratorCogs(commands.Cog):
 
     @cached_property
     def scheduler(self) -> TaskScheduler:
-        """Returns the process-wide `TaskScheduler` polling due inline scheduled tasks."""
+        """Returns the process-wide `TaskScheduler` driving due inline scheduled tasks."""
         return TaskScheduler(
             bot=self.bot, config=self.config, run_scheduled_turn=self._run_scheduled_turn
         )
+
+    def _notify_scheduler(self) -> None:
+        """Wakes the background scheduler loop if it has been constructed."""
+        if "scheduler" in self.__dict__:
+            self.scheduler.notify()
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -165,8 +175,8 @@ class ReplyGeneratorCogs(commands.Cog):
         memory_git.start()
         if not self.price_table_task.is_running():
             self.price_table_task.start()
-        if not self.scheduler_task.is_running():
-            self.scheduler_task.start()
+        if not self.scheduler.is_running:
+            self.scheduler.start()
         self._resume_started = True
         spawn_tracked(
             coro=resume_after_restart(
@@ -181,24 +191,11 @@ class ReplyGeneratorCogs(commands.Cog):
     def cog_unload(self) -> None:
         """Stops background loops and stops git history if no memory cog remains."""
         self.price_table_task.cancel()
-        self.scheduler_task.cancel()
+        if "scheduler" in self.__dict__:
+            self.scheduler.stop()
         get_cog = getattr(self.bot, "get_cog", None)
         if memory_git.is_running and (get_cog is None or get_cog("MemoryCogs") is None):
             spawn_tracked(coro=memory_git.stop(), tasks=self._tasks, name="memory-git-stop")
-
-    @tasks.loop(seconds=SCHEDULER_POLL_INTERVAL_SECONDS)
-    async def scheduler_task(self) -> None:
-        """Polls due scheduled tasks and dispatches them through the QA reply pipeline."""
-        try:
-            await self.scheduler.poll_once()
-        except Exception as exc:
-            # Broad on purpose: an uncaught exception stops the tasks.loop permanently, and
-            # nextcord's bound `_error` crashes silently on class methods (`_injected` arg).
-            logfire.error(
-                "scheduled task poll failed; retrying next pass",
-                error_type=type(exc).__name__,
-                _exc_info=exc,
-            )
 
     @tasks.loop(minutes=MODEL_INFO_REFRESH_MINUTES)
     async def price_table_task(self) -> None:
@@ -394,6 +391,7 @@ class ReplyGeneratorCogs(commands.Cog):
                 **_message_log_fields(surface=surface),
             )
             await stop_schedule_by_system(task_id=task_id, status="stopped")
+            self._notify_scheduler()
         except Exception as exc:
             elapsed_seconds = time.monotonic() - started_at
             status_code = llm_status_code(exc=exc)
