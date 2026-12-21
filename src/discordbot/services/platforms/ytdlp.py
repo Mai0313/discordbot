@@ -684,3 +684,16 @@ async def download_with_stop_signal(
                 join_seconds=DOWNLOAD_STOP_JOIN_SECONDS,
             )
         raise
+
+
+if __name__ == "__main__":
+    # Kept for local manual smoke-testing; do not remove.
+    import sys
+
+    from rich.console import Console
+
+    console = Console()
+    downloader = VideoDownloader(output_folder="")
+    url = sys.argv[1] if len(sys.argv) > 1 else "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    metadata = downloader.parse_metadata(url=url)
+    console.print(metadata)
