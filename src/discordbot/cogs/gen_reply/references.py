@@ -374,7 +374,7 @@ def render_ancestor_links_block(hints: Sequence[AncestorLinkHint]) -> EasyInputM
         return None
     lines = "\n".join(
         f"- {hint.source} ({hint.hop} {'hop' if hint.hop == 1 else 'hops'} up): "
-        f"{defuse_separator_fences(text=hint.url)}"
+        f"{' '.join(defuse_separator_fences(text=hint.url).split())}"
         for hint in hints
     )
     return marker_block(

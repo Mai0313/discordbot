@@ -81,6 +81,11 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "",
         ),
         (
+            "For YouTube and all supported social platforms above,",
+            config.gemini_key_configured,
+            "For all supported social platforms above,",
+        ),
+        (
             "mention to read post, watch videos, and read loaded comments.",
             watches["facebook"],
             "mention to read post and loaded comments (videos stay links).",

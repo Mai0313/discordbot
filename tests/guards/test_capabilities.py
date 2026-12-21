@@ -8,6 +8,8 @@ from pathlib import Path
 
 from nextcord import Locale, IntegrationType, InteractionContextType
 
+from discordbot.typings.llm import LLMConfig
+
 # The whole module, not the five tag constants by name: reading its namespace is what lets a
 # sixth marker be noticed instead of quietly falling outside a fixed import list.
 from discordbot.cogs.gen_reply import markers
@@ -19,7 +21,7 @@ from discordbot.typings.economy import (
     MESSAGE_REWARD_COOLDOWN_SECONDS,
 )
 from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
-from discordbot.cogs.gen_reply.capabilities import CAPABILITIES_DOC
+from discordbot.cogs.gen_reply.capabilities import CAPABILITIES_DOC, render_capabilities_block
 
 from tests.helpers.casting import as_message
 from tests.helpers.source_tree import PACKAGE, REPO_ROOT, python_modules
@@ -919,3 +921,17 @@ def test_the_tests_workflow_reruns_on_an_edit_to_a_document_this_module_reads() 
         ".github/workflows/test.yml must re-include them after its last `!` exclusion: "
         f"{sorted(missing)}"
     )
+
+
+def test_keyless_capabilities_block_omits_youtube() -> None:
+    """A deployment without `GEMINI_API_KEY` cannot watch YouTube, so `YouTube` must not appear."""
+    keyed = str(
+        render_capabilities_block(config=LLMConfig.model_construct(gemini_api_key="test-key"))[
+            "content"
+        ]
+    )
+    keyless = str(
+        render_capabilities_block(config=LLMConfig.model_construct(gemini_api_key=""))["content"]
+    )
+    assert "youtube" in keyed.lower()
+    assert "youtube" not in keyless.lower()
