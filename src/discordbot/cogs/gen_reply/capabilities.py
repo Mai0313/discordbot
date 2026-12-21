@@ -81,6 +81,21 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "",
         ),
         (
+            "mention to read post, watch videos, and read loaded comments.",
+            watches["facebook"],
+            "mention to read post and loaded comments (videos stay links).",
+        ),
+        (
+            "mention to read post, watch videos and Reels, and read comments.",
+            watches["instagram"],
+            "mention to read post and comments (videos and Reels stay links).",
+        ),
+        (
+            "mention (or in a reply) to read post, watch videos, and read thread and top replies.",
+            watches["twitter"],
+            "mention (or in a reply) to read post, thread, and top replies (videos stay links).",
+        ),
+        (
             "mention to watch it and answer.",
             watches["douyin"],
             "mention to answer from its caption.",

@@ -456,7 +456,7 @@ _LINK_CASES: dict[str, _LinkCase] = {
         reads_replied_to=True,
         media_switch="file_api_enabled",
         takes_images=True,
-        takes_video=False,
+        takes_video=True,
     ),
     "instagram": _LinkCase(
         builder="build_instagram_context_messages",
@@ -465,7 +465,7 @@ _LINK_CASES: dict[str, _LinkCase] = {
         reads_replied_to=True,
         media_switch="file_api_enabled",
         takes_images=True,
-        takes_video=False,
+        takes_video=True,
     ),
     "twitter": _LinkCase(
         builder="build_twitter_context_messages",
@@ -474,7 +474,7 @@ _LINK_CASES: dict[str, _LinkCase] = {
         reads_replied_to=True,
         media_switch="file_api_enabled",
         takes_images=True,
-        takes_video=False,
+        takes_video=True,
     ),
     "douyin": _LinkCase(
         builder="build_douyin_context_messages",

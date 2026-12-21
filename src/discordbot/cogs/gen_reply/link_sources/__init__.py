@@ -155,8 +155,20 @@ class PostRenderer[OutputT, ConversationT](Protocol):
     """Renders a readable post and the conversation around it as the text the model reads."""
 
     def __call__(
-        self, post: OutputT, conversation: ConversationT, attached_images: int
+        self,
+        post: OutputT,
+        conversation: ConversationT,
+        attached_images: int,
+        attached_videos: int = 0,
     ) -> str: ...
+
+
+class PostVideoIngestor[OutputT](Protocol):
+    """Fetches and uploads a target post's video clips under `deadline`."""
+
+    def __call__(
+        self, post: OutputT, video_client: genai.Client, deadline: float
+    ) -> Coroutine[Any, Any, Sequence[RenderedPart]]: ...
 
 
 async def read_post[ConversationT: PlatformConversation[Any]](
@@ -220,8 +232,10 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
     image_cap: int,
     image_renderer: AttachmentRenderer | None,
     deadline: float,
+    video_client: genai.Client | None = None,
+    video_ingest: PostVideoIngestor[OutputT] | None = None,
 ) -> list[EasyInputMessageParam]:
-    """Returns answer-model input blocks for a post URL, rendering up to `image_cap` images.
+    """Returns answer-model input blocks for a post URL, rendering images and optional videos.
 
     Returns `[separator, user-content]` for a readable post, or a single notice marker when
     the post cannot be read. Never raises.
@@ -232,7 +246,7 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
         reader (Callable[[], ConversationReader[ConversationT]]): Zero-argument factory for the
             platform downloader.
         render (PostRenderer[OutputT, ConversationT]): Renders the post and conversation text
-            given the count of attached images.
+            given the counts of attached images and videos.
         separators (PostSeparators): Opening markers and closing trailer for the platform.
         unavailable_notice (str): Notice returned when the platform reports the post is gone or
             private.
@@ -240,8 +254,12 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
             gone.
         image_cap (int): Maximum number of post images to fetch and render.
         image_renderer (AttachmentRenderer | None): Turn attachment renderer uploading or inlining
-            images when image ingestion is active, or `None` to build text-only context.
+            images when image ingestion is active, or `None` to skip images.
         deadline (float): Event-loop timestamp at which the pipeline cancels this build.
+        video_client (genai.Client | None): Direct-to-Google client for Files API video uploads
+            when video ingestion is active, or `None` to skip video clips.
+        video_ingest (PostVideoIngestor[OutputT] | None): Optional source-specific video ingestion
+            coroutine called when `video_client` is present and the target post carries videos.
     """
     with logfire.span(f"gen_reply {platform.lower()} context"):
         conversation = await read_post(
@@ -257,9 +275,45 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
             return [marker_block(text=unavailable_notice)]
 
         target = conversation.target
-        media_parts: list[RenderedPart] = []
-        if image_renderer is not None and target.image_urls:
-            media_parts = await ingest_post_images(
+        image_parts: list[RenderedPart] = []
+        video_parts: list[RenderedPart] = []
+        has_images = image_renderer is not None and bool(target.image_urls)
+        has_videos = (
+            video_client is not None and video_ingest is not None and bool(target.video_urls)
+        )
+        if (
+            has_images
+            and has_videos
+            and image_renderer is not None
+            and video_client is not None
+            and video_ingest is not None
+        ):
+            image_task = asyncio.create_task(
+                coro=ingest_post_images(
+                    platform=platform,
+                    post_url=target.url,
+                    image_urls=target.image_urls,
+                    cap=image_cap,
+                    image_renderer=image_renderer,
+                    deadline=deadline,
+                )
+            )
+            video_task = asyncio.create_task(
+                coro=video_ingest(post=target, video_client=video_client, deadline=deadline)
+            )
+            try:
+                image_parts, fetched_videos = await asyncio.gather(image_task, video_task)
+            except BaseException:
+                # Drain both tasks before propagating cancellation so video cleanup (bounded yt-dlp
+                # join and scratch-directory teardown) finishes before the build returns.
+                for task in (image_task, video_task):
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
+                await asyncio.gather(image_task, video_task, return_exceptions=True)
+                raise
+            video_parts = list(fetched_videos)
+        elif has_images and image_renderer is not None:
+            image_parts = await ingest_post_images(
                 platform=platform,
                 post_url=target.url,
                 image_urls=target.image_urls,
@@ -267,8 +321,19 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
                 image_renderer=image_renderer,
                 deadline=deadline,
             )
+        elif has_videos and video_client is not None and video_ingest is not None:
+            video_parts = list(
+                await video_ingest(post=target, video_client=video_client, deadline=deadline)
+            )
 
-    text = render(post=target, conversation=conversation, attached_images=len(media_parts))
+        media_parts = [*image_parts, *video_parts]
+
+    text = render(
+        post=target,
+        conversation=conversation,
+        attached_images=len(image_parts),
+        attached_videos=len(video_parts),
+    )
     return post_context_blocks(
         text=text,
         media_parts=media_parts,

@@ -93,10 +93,9 @@ async def _build_facebook_link_context(
     video_client: genai.Client | None,
     deadline: float,
 ) -> list[EasyInputMessageParam]:
-    """Adapts the image-only Facebook builder to the registry signature."""
-    del video_client
+    """Adapts the Facebook builder to the registry signature."""
     return await build_facebook_context_messages(
-        url=url, image_renderer=image_renderer, deadline=deadline
+        url=url, image_renderer=image_renderer, video_client=video_client, deadline=deadline
     )
 
 
@@ -106,10 +105,9 @@ async def _build_twitter_link_context(
     video_client: genai.Client | None,
     deadline: float,
 ) -> list[EasyInputMessageParam]:
-    """Adapts the image-only Twitter builder to the registry signature."""
-    del video_client
+    """Adapts the Twitter builder to the registry signature."""
     return await build_twitter_context_messages(
-        url=url, image_renderer=image_renderer, deadline=deadline
+        url=url, image_renderer=image_renderer, video_client=video_client, deadline=deadline
     )
 
 
@@ -119,22 +117,15 @@ async def _build_instagram_link_context(
     video_client: genai.Client | None,
     deadline: float,
 ) -> list[EasyInputMessageParam]:
-    """Adapts the image-only Instagram builder to the registry signature."""
-    del video_client
+    """Adapts the Instagram builder to the registry signature."""
     return await build_instagram_context_messages(
-        url=url, image_renderer=image_renderer, deadline=deadline
+        url=url, image_renderer=image_renderer, video_client=video_client, deadline=deadline
     )
 
 
 def _needs_files_api(config: LLMConfig) -> bool:
     """Returns whether the Gemini Files API is enabled and configured with an API key."""
     return config.file_api_enabled and config.gemini_key_configured
-
-
-def _no_video_ingest(config: LLMConfig) -> bool:
-    """Returns False for sources that never download or upload video clips."""
-    del config
-    return False
 
 
 # Sources with `search_replied_to_message=True` fetch comments/replies omitted by auto-expansion.
@@ -153,7 +144,7 @@ LINK_CONTEXT_SOURCES: tuple[LinkContextSource, ...] = (
         search_replied_to_message=True,
         build=_build_facebook_link_context,
         timeout_notice=FACEBOOK_TIMEOUT_NOTICE,
-        video_ingest_allowed=_no_video_ingest,
+        video_ingest_allowed=_needs_files_api,
     ),
     LinkContextSource(
         name="instagram",
@@ -161,7 +152,7 @@ LINK_CONTEXT_SOURCES: tuple[LinkContextSource, ...] = (
         search_replied_to_message=True,
         build=_build_instagram_link_context,
         timeout_notice=INSTAGRAM_TIMEOUT_NOTICE,
-        video_ingest_allowed=_no_video_ingest,
+        video_ingest_allowed=_needs_files_api,
     ),
     LinkContextSource(
         name="twitter",
@@ -169,7 +160,7 @@ LINK_CONTEXT_SOURCES: tuple[LinkContextSource, ...] = (
         search_replied_to_message=True,
         build=_build_twitter_link_context,
         timeout_notice=TWITTER_TIMEOUT_NOTICE,
-        video_ingest_allowed=_no_video_ingest,
+        video_ingest_allowed=_needs_files_api,
     ),
     LinkContextSource(
         name="douyin",
