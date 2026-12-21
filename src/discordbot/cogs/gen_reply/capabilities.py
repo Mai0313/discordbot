@@ -86,6 +86,11 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "For all supported social platforms above,",
         ),
         (
+            "to read the note, watch its video, and read preloaded comments.",
+            watches["xiaohongshu"],
+            "to read the note, its images, and preloaded comments (videos are not watched).",
+        ),
+        (
             "mention to read post, watch videos, and read loaded comments.",
             watches["facebook"],
             "mention to read post and loaded comments (videos stay links).",

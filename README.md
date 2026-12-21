@@ -8,7 +8,7 @@
 
 </div>
 
-A self-hosted Discord bot for AI chat, image and video generation, Threads, Facebook, Instagram, Twitter and Douyin link expansion, video downloads, virtual currency, and casino mini-games.
+A self-hosted Discord bot for AI chat, image and video generation, Threads, Facebook, Instagram, Twitter, Douyin and Xiaohongshu link expansion, video downloads, virtual currency, and casino mini-games.
 
 ## Showcase
 
@@ -71,6 +71,7 @@ Blue steps run on the OpenAI-compatible proxy; orange ones call the provider dir
 - **Instagram parser**: paste a public Instagram post link and the bot expands the caption, its carousel images and videos (Reels included), and its counters into the channel; a link pointing at one comment shows that comment too. Mention the bot alongside the link instead, or mention it in a reply chain up to 2 hops below the link (including replying to the expansion card), and it reads the post (including watching its videos and Reels) together with its comments and answers about it. Only public accounts can be read.
 - **Twitter parser**: paste an x.com link and the bot expands the post, its pictures and videos, the whole thread above it and the post it quotes into the channel (falling back to a video poster frame and link if a clip cannot be attached). Mention the bot alongside the link instead, or mention it in a reply chain up to 2 hops below the link (including replying to the expansion card), and it reads the post (including watching its videos) together with the top replies under it and answers about it. A long post, and a long post it quotes, are read whole.
 - **Douyin parser**: paste a Douyin link and the bot posts the video (or the photo post's images) straight into the channel. Mention the bot alongside the link instead, or mention it in a reply chain up to 2 hops below the link (including replying to the expansion card), and it watches the clip and answers about it.
+- **Xiaohongshu (RedNote) parser**: paste a public Xiaohongshu, RedNote, or `xhslink.com` note link and the bot expands the note's text, images or video, and engagement counters into the channel. Mention the bot alongside the link instead, or mention it in a reply chain up to 2 hops below the link (including replying to the expansion card), and it reads the note together with its images or video and preloaded comments and answers about it.
 - **Skipping an expansion**: wrap a link in spoiler bars (`||link||`) or angle brackets (`<link>`) and none of the parsers above expand it.
 - **Bilibili Q&A**: mention the bot with a Bilibili video link (or in a reply chain up to 2 hops below one) and it watches the video and answers about it. A bare link is not auto-expanded; `/download_video` still downloads the file.
 - **Video downloader**: `/download_video` downloads videos from YouTube, TikTok, Instagram, X, Facebook, Bilibili, and other yt-dlp supported sites. Douyin is supported too, watermark free and including photo posts. Files too large to upload are served as a link instead.
@@ -89,6 +90,7 @@ Blue steps run on the OpenAI-compatible proxy; orange ones call the provider dir
 | _Instagram URL_                             | Automatically expands a public post, its carousel and videos (Reels included), unless the bot is mentioned (then it answers about it). A comment link also shows that comment. |
 | _Twitter URL_                               | Automatically expands the post, its pictures, videos and the thread above it, unless the bot is mentioned (then it answers about the top replies too).                         |
 | _Douyin URL_                                | Automatically posts the video or photos, unless the bot is mentioned (or mentioned in a reply chain, when it watches and answers about it).                                    |
+| _Xiaohongshu / RedNote URL_                 | Automatically expands a public note's text, images or video, unless the bot is mentioned (or mentioned in a reply chain, when it answers about the note, media, and comments). |
 | _Bilibili URL + mention_                    | Watches the linked video (including in a reply chain) and answers about it (a bare link is not auto-expanded).                                                                 |
 | `/download_video <url> [quality]`           | Downloads a video and sends it back to Discord. A Douyin photo post comes back as images.                                                                                      |
 | `/balance [member]`                         | Privately shows a member's 虛擬歡樂豆 balance, debt, net worth, and VIP status.                                                                                                |
@@ -107,7 +109,7 @@ Blue steps run on the OpenAI-compatible proxy; orange ones call the provider dir
 | `/memory show\|regenerate\|clear`           | Privately shows, rebuilds, or erases what the bot remembers about you; regenerate runs in the background, and clear asks for confirmation first.                               |
 | `/memory server show`                       | Privately shows what the bot remembers about this server's community; only inside a server the bot is in.                                                                      |
 | `/memory server catchup`                    | Reads this channel's chat since the last catchup into the server's community memory, then posts the result publicly; once per server every 10 minutes.                         |
-| `/settings`                                 | Privately opens the per-server toggle panel for automatic link expansion (Twitter, Threads, Facebook, Instagram, Douyin); server administrators only.                          |
+| `/settings`                                 | Privately opens the per-server toggle panel for automatic link expansion (Twitter, Threads, Facebook, Instagram, Douyin, Xiaohongshu); server administrators only.             |
 | `/usage`                                    | Publicly shows your current AI usage quota progress, token usage in the current window, and reset time.                                                                        |
 | `/ping`                                     | Checks bot latency.                                                                                                                                                            |
 
@@ -140,7 +142,7 @@ The entry point (`src/discordbot/cli.py`) is feature-agnostic and auto-loads eve
 - `memory`: `/memory` commands and standalone long-term memory restart-resume lifecycle
 - `research`: `/deep_research` managed research threads
 - `settings`: `/settings` per-server feature overrides (`data/database/settings.db`)
-- `parse_threads`, `parse_facebook`, `parse_instagram`, `parse_twitter`, `parse_douyin`: social link auto-expansion
+- `parse_threads`, `parse_facebook`, `parse_instagram`, `parse_twitter`, `parse_douyin`, `parse_xiaohongshu`: social link auto-expansion
 - `video`: `/download_video` video and Douyin photo downloader
 - `economy`: virtual currency (`虛擬歡樂豆`), per-message rewards, VIP, loans, and leaderboards
 - `games`: multiplayer Blackjack and Dragon Gate casino tables
