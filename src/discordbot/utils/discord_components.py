@@ -1,6 +1,7 @@
-"""Read-only helpers for extracting text and media from Discord Components V2 trees."""
+"""Read-only helpers for inspecting text, media, and serialized size of Discord Components V2 trees."""
 
-from typing import TYPE_CHECKING, Literal
+import json
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, BaseModel, ConfigDict
 from nextcord.components import (
@@ -17,7 +18,7 @@ from nextcord.components import (
 from discordbot.utils.discord_embeds import is_embed_spacer_url
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 
 class ComponentMedia(BaseModel):
@@ -198,3 +199,23 @@ def extract_component_media(
     items: list[ComponentMedia] = []
     _collect_media(components=components, items=items, exclude_embed_spacer=exclude_embed_spacer)
     return items
+
+
+def v2_components_utf8_bytes(components: "Sequence[Mapping[str, Any]]") -> int:
+    """Returns compact UTF-8 JSON byte length of serialized Components V2 payload dicts.
+
+    Args:
+        components (Sequence[Mapping[str, Any]]): Serialized top-level component dicts.
+    """
+    return len(
+        json.dumps(obj=components, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+
+
+def v2_tree_utf8_bytes(components: "Sequence[Component]") -> int:
+    """Returns compact UTF-8 JSON byte length of `components` when serialized for Discord.
+
+    Args:
+        components (Sequence[Component]): Top-level Components V2 objects to measure.
+    """
+    return v2_components_utf8_bytes(components=[component.to_dict() for component in components])

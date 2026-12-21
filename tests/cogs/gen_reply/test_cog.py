@@ -47,6 +47,7 @@ from tests.helpers.casting import (
     make_forbidden,
     make_not_found,
     make_invalid_form_body,
+    make_payload_too_large,
 )
 from tests.helpers.reply_fakes import (
     FakeAuthor,
@@ -912,6 +913,38 @@ async def test_deliver_failure_notice_swallows_forbidden_even_on_plain_text(
     assert all(
         fields["message_id"] == message.id and "_exc_info" not in fields for _, fields in warned
     )
+
+
+async def test_deliver_failure_notice_falls_back_to_plain_text_when_v2_card_hits_40005(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falls back from fresh V2 error card to plain text when Discord returns HTTP 413/40005."""
+    cog = _cog()
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+    message = FakeMessage(content="<@999> fail", author=FakeAuthor(user_id=24))
+    surface = TurnSurface.for_message(message=as_message(fake=message))
+
+    original_reply = message.reply
+
+    async def _reject_v2_with_40005(**kwargs: object) -> object:
+        flags = kwargs.get("flags")
+        if bool(getattr(flags, "is_components_v2", False)):
+            raise make_payload_too_large()
+        return await original_reply(**cast("dict[str, Any]", kwargs))
+
+    monkeypatch.setattr(message, "reply", _reject_v2_with_40005)
+
+    await cog._deliver_failure_notice(
+        surface=surface, friendly_error="服務暫時忙碌", error_type="HTTPException"
+    )
+
+    assert len(message.replies) == 1
+    delivered = message.replies[0]
+    assert delivered.content is not None
+    assert "服務暫時忙碌" in delivered.content
+    assert "HTTPException" in delivered.content
+    assert len(warned) == 1
+    assert warned[0][1]["code"] == 40005
 
 
 async def test_on_message_triggers_on_bot_managed_role_and_strips_prompt(

@@ -1,5 +1,6 @@
 """Tests for Discord Components V2 text and media extraction helpers."""
 
+import json
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -23,8 +24,10 @@ from nextcord.components import (
 from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, embed_spacer_url
 from discordbot.utils.discord_components import (
     ComponentMedia,
+    v2_tree_utf8_bytes,
     extract_component_text,
     extract_component_media,
+    v2_components_utf8_bytes,
 )
 
 
@@ -359,3 +362,13 @@ def test_extract_helpers_parse_real_nextcord_gateway_payloads() -> None:
         ),
     ]
     assert extract_component_media(components=snapshot.components) == media
+
+
+def test_v2_tree_and_components_utf8_bytes_match_compact_utf8_json() -> None:
+    """Payload byte helpers count compact UTF-8 JSON bytes across nested V2 containers."""
+    container = Container(components=[TextDisplay(content="繁體中文測試\n第二行")])
+    raw = [container.to_dict()]
+    expected = len(json.dumps(obj=raw, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    assert v2_components_utf8_bytes(components=raw) == expected
+    assert v2_tree_utf8_bytes(components=[container]) == expected

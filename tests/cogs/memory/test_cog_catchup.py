@@ -22,6 +22,7 @@ from discordbot.typings.models import ModelSettings
 from discordbot.cogs.memory.cog import MemoryCogs, _catchup_tasks, _catchup_result
 from discordbot.cogs.memory.views import V2_MESSAGE_TEXT_LIMIT
 from discordbot.utils.sqlite_config import open_reply_session
+from discordbot.utils.discord_embeds import DISCORD_V2_BYTE_LIMIT
 from discordbot.services.memory.store import server_scope, count_raw_entries
 from discordbot.cogs.gen_reply.markers import MAX_MEMORY_NOTES
 from discordbot.services.memory.writer import (
@@ -32,6 +33,7 @@ from discordbot.services.memory.writer import (
     server_subject,
 )
 from discordbot.services.memory.catchup import catchup_on_cooldown, review_catchup_notes
+from discordbot.utils.discord_components import v2_tree_utf8_bytes, extract_component_text
 
 from tests.helpers.memory import FakeMemoryClient, make_memory_cog
 from tests.helpers.casting import as_interaction
@@ -614,3 +616,22 @@ async def test_catchup_blocks_cooled_down_user_before_history_cooldown_or_llm(
     assert "冷靜一下" in (second.response.sent[0]["content"] or "")
     assert second.response.sent[0]["ephemeral"] is True
     assert client.responses.parse_bodies == []
+
+
+def test_catchup_result_clips_cjk_observations_within_v2_byte_limit() -> None:
+    """Dense Traditional Chinese catchup notes clip within Discord's V2 byte ceiling."""
+    observations = tuple(
+        _observation(summary="繁體中文社群記憶重點整理內容" * 18) for _ in range(15)
+    )
+    container = _catchup_result(
+        intro="讀了最近 50 則對話",
+        message_count=50,
+        since_checkpoint=True,
+        observations=observations,
+        invoker="小明",
+        read_until=_jump_url(message_id=999),
+    )
+
+    assert v2_tree_utf8_bytes(components=[container]) <= DISCORD_V2_BYTE_LIMIT
+    rendered = extract_component_text(components=[container])
+    assert "/memory server show" in rendered

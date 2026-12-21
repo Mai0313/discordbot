@@ -21,6 +21,7 @@ from nextcord.components import (
 
 from discordbot.typings.colors import DISCORD_RED, NEUTRAL_BLUE, DISCORD_GREEN, DISCORD_YELLOW
 from discordbot.utils.logged_ui import LoggedView
+from discordbot.utils.discord_embeds import json_utf8_byte_length, prefix_length_for_v2_limits
 from discordbot.services.memory.store import (
     DM_COMPARTMENT,
     GLOBAL_COMPARTMENT,
@@ -40,8 +41,10 @@ MEMORY_CLEAR_TITLE = "🧠 清除記憶"
 # Discord Components V2 caps total `TextDisplay` characters per message at 4,000.
 V2_MESSAGE_TEXT_LIMIT = 4_000
 
-# Below `V2_MESSAGE_TEXT_LIMIT` to reserve headroom for the header, pager, and footer subtext.
+# Below `V2_MESSAGE_TEXT_LIMIT` and Discord's ~10 KiB payload cap to reserve headroom for the
+# header, up to `MEMORY_PAGE_MAX_BLOCKS` containers/dividers, pager buttons, and footer subtext.
 MEMORY_PAGE_MAX_CHARS = 3_500
+MEMORY_PAGE_MAX_BYTES = 8_000
 
 # Keeps one page's component count (9 fixed + 2*N - 1 <= 32) safely below Discord's 40-component cap.
 MEMORY_PAGE_MAX_BLOCKS = 12
@@ -68,32 +71,53 @@ def compartment_label(compartment: str, bot: commands.Bot) -> str:
     return f"只有 {guild.name} 看得到" if guild is not None else f"只有伺服器 {guild_id} 看得到"
 
 
-def paginate_on_lines(text: str, limit: int) -> list[str]:
-    """Returns `text` split into pages of at most `limit` characters at line boundaries.
+def paginate_on_lines(text: str, limit: int, byte_limit: int | None = None) -> list[str]:
+    """Returns `text` split into pages fitting `limit` chars and optional `byte_limit` JSON bytes.
 
-    Hard-splits lines longer than `limit`.
+    Hard-splits lines longer than either ceiling.
 
     Args:
         text (str): Text to paginate.
         limit (int): Maximum characters per page.
+        byte_limit (int | None): Optional maximum compact JSON UTF-8 bytes per page.
 
     Raises:
-        ValueError: `limit` is not positive.
+        ValueError: `limit` or `byte_limit` is not positive.
     """
     if limit <= 0:
         raise ValueError(f"limit must be positive, got {limit}")
+    if byte_limit is not None and byte_limit <= 0:
+        raise ValueError(f"byte_limit must be positive, got {byte_limit}")
+
+    def _fits(value: str) -> bool:
+        return len(value) <= limit and (
+            byte_limit is None or json_utf8_byte_length(value=value) <= byte_limit
+        )
+
     pages: list[str] = []
     current = ""
     for raw_line in text.splitlines():
         line = raw_line
-        while len(line) > limit:
+        while not _fits(value=line):
             if current:
                 pages.append(current)
                 current = ""
-            pages.append(line[:limit])
-            line = line[limit:]
+            if byte_limit is None:
+                cut = limit
+            else:
+                cut = max(
+                    1,
+                    min(
+                        limit,
+                        prefix_length_for_v2_limits(
+                            text=line, max_utf16=limit * 2, max_bytes=byte_limit
+                        ),
+                    ),
+                )
+            pages.append(line[:cut])
+            line = line[cut:]
         candidate = f"{current}\n{line}" if current else line
-        if len(candidate) > limit:
+        if not _fits(value=candidate):
             pages.append(current)
             current = line
         else:
@@ -107,40 +131,50 @@ def paginate_sections(
     sections: Sequence[str],
     limit: int = MEMORY_PAGE_MAX_CHARS,
     max_blocks: int = MEMORY_PAGE_MAX_BLOCKS,
+    byte_limit: int = MEMORY_PAGE_MAX_BYTES,
 ) -> list[list[str]]:
-    """Packs `sections` into pages of compartment blocks within V2 character and component budgets.
+    """Packs `sections` into pages of compartment blocks within V2 character, byte, and block caps.
 
-    Each section stays intact as its own block unless it exceeds `limit`, in which case it splits
-    on line boundaries via `paginate_on_lines`.
+    Each section stays intact as its own block unless it exceeds `limit` or `byte_limit`, in which
+    case it splits on line boundaries via `paginate_on_lines`.
 
     Args:
         sections (Sequence[str]): Rendered memory sections (tone and per-compartment blocks).
         limit (int): Maximum combined characters across all blocks on one page.
         max_blocks (int): Maximum number of blocks on one page.
+        byte_limit (int): Maximum combined compact JSON UTF-8 bytes across all blocks on one page.
 
     Raises:
-        ValueError: `limit` or `max_blocks` is not positive.
+        ValueError: `limit`, `max_blocks`, or `byte_limit` is not positive.
     """
     if limit <= 0:
         raise ValueError(f"limit must be positive, got {limit}")
     if max_blocks <= 0:
         raise ValueError(f"max_blocks must be positive, got {max_blocks}")
+    if byte_limit <= 0:
+        raise ValueError(f"byte_limit must be positive, got {byte_limit}")
     pages: list[list[str]] = []
     current_page: list[str] = []
     current_chars = 0
+    current_bytes = 0
     for section in sections:
         if not section:
             continue
-        for chunk in paginate_on_lines(text=section, limit=limit):
+        for chunk in paginate_on_lines(text=section, limit=limit, byte_limit=byte_limit):
+            chunk_bytes = json_utf8_byte_length(value=chunk)
             if current_page and (
-                current_chars + len(chunk) > limit or len(current_page) >= max_blocks
+                current_chars + len(chunk) > limit
+                or current_bytes + chunk_bytes > byte_limit
+                or len(current_page) >= max_blocks
             ):
                 pages.append(current_page)
                 current_page = [chunk]
                 current_chars = len(chunk)
+                current_bytes = chunk_bytes
             else:
                 current_page.append(chunk)
                 current_chars += len(chunk)
+                current_bytes += chunk_bytes
     if current_page:
         pages.append(current_page)
     return pages or [[""]]

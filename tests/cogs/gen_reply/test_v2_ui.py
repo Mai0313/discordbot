@@ -33,16 +33,21 @@ from discordbot.cogs.gen_reply.v2_ui import (
     build_restriction_notice_container,
     extract_component_text_without_usage_footer,
 )
-from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, utf16_length
+from discordbot.utils.discord_embeds import (
+    DISCORD_MESSAGE_LIMIT,
+    DISCORD_V2_BYTE_LIMIT,
+    utf16_length,
+)
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.utils.media_delivery import MediaItem, MediaPlan, MediaDeliveryPlanner
 from discordbot.cogs.gen_reply.chunking import (
     V2_CARD_BODY_BUDGET,
+    DISCORD_V2_CARD_BYTE_LIMIT,
     DISCORD_V2_CARD_TEXT_LIMIT,
     V2_FINAL_CARD_NOTE_HEADROOM,
     split_reply_for_v2_cards,
 )
-from discordbot.utils.discord_components import extract_component_text
+from discordbot.utils.discord_components import v2_tree_utf8_bytes, extract_component_text
 from discordbot.cogs.gen_reply.references import message_link_texts
 from discordbot.cogs.gen_reply.inline_media import InlineMediaAttacher
 from discordbot.cogs.gen_reply.feedback_views import (
@@ -164,7 +169,18 @@ def test_build_failure_notice_container_and_plain_text_fallback_enforce_limits()
         friendly_error="錯" * 5000, error_type="RuntimeError", partial_body="😀" * 3000
     )
     assert container_text_utf16_length(container=oversized) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_tree_utf8_bytes(components=[oversized]) <= DISCORD_V2_BYTE_LIMIT
     assert "-# 錯誤類型: `RuntimeError`" in extract_component_text(components=[oversized])
+
+    cjk_oversized = build_failure_notice_container(
+        friendly_error="目前系統忙碌中，請稍後再試。",
+        error_type="HTTPException",
+        partial_body="繁體中文長文測試" * 500,
+    )
+    assert container_text_utf16_length(container=cjk_oversized) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_tree_utf8_bytes(components=[cjk_oversized]) <= DISCORD_V2_BYTE_LIMIT
+    assert "繁體中文長文測試" in extract_component_text(components=[cjk_oversized])
+    assert "-# 錯誤類型: `HTTPException`" in extract_component_text(components=[cjk_oversized])
 
     blank = build_failure_notice_container(friendly_error="  ", error_type="")
     blank_text = extract_component_text(components=[blank])
@@ -211,6 +227,7 @@ def test_build_restriction_notice_container_preserves_wording_and_splits_subtext
         restriction=restriction, notice=f"{'限' * 4500}\n-# {'資' * 2500}"
     )
     assert container_text_utf16_length(container=huge_notice) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_tree_utf8_bytes(components=[huge_notice]) <= DISCORD_V2_BYTE_LIMIT
 
 
 async def test_extract_component_text_without_usage_footer_strips_standalone_and_keeps_regular_cards() -> (
@@ -270,6 +287,37 @@ def test_split_reply_for_v2_cards_preserves_code_fences_utf16_and_footer_headroo
 
     with pytest.raises(ValueError, match="too long"):
         split_reply_for_v2_cards(content="hello", footer_utf16=DISCORD_V2_CARD_TEXT_LIMIT)
+    with pytest.raises(ValueError, match="too long"):
+        split_reply_for_v2_cards(content="hello", footer_bytes=DISCORD_V2_CARD_BYTE_LIMIT)
+
+
+async def test_cjk_heavy_v2_reply_splits_within_serialized_byte_cap_and_rejects_oversized_edits() -> (
+    None
+):
+    """A 3,650-char CJK essay (< 4,000 UTF-16, > 10.9 KiB UTF-8) splits into safe <= 9,500-byte cards."""
+    cjk_essay = (
+        "這是一段非常詳細的繁體中文分析文章內容，涵蓋歷史背景、人物關係與細節整理。\n"
+    ) * 95
+    assert 3_000 < utf16_length(value=cjk_essay) < DISCORD_V2_CARD_TEXT_LIMIT
+
+    message = FakeMessage()
+    streamer = _streamer(message=message, feedback_view=ReplyFeedbackView(allow_regen=True))
+    await streamer.consume(
+        responses=_stream_events_from(events=[_text_event(cjk_essay), _completed_event(100, 200)])
+    )
+    await streamer.finalize_reply()
+
+    assert len(streamer.reply_messages) >= 2
+    for sent in streamer.reply_messages:
+        card = cast("Container", sent.components[0])
+        assert container_text_utf16_length(container=card) <= DISCORD_V2_TEXT_LIMIT
+        assert count_v2_components(components=[card.to_dict()]) <= DISCORD_V2_MAX_COMPONENTS
+        assert v2_tree_utf8_bytes(components=[card]) <= DISCORD_V2_BYTE_LIMIT
+
+    # A single card under 4,000 UTF-16 but past 9,500 UTF-8 bytes fails `_v2_container_fits`.
+    oversized_cjk_card = build_v2_reply_container(body="字" * 3_300)
+    assert container_text_utf16_length(container=oversized_cjk_card) <= DISCORD_V2_TEXT_LIMIT
+    assert streamer._v2_container_fits(container=oversized_cjk_card) is False
 
 
 async def test_length_split_boundary_and_media_persona_plain_text_invariant() -> None:

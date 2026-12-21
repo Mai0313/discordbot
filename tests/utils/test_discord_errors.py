@@ -3,13 +3,18 @@
 import pytest
 from nextcord import HTTPException
 
-from discordbot.utils.discord_errors import is_reply_target_gone, report_discord_failure
+from discordbot.utils.discord_errors import (
+    is_payload_too_large,
+    is_reply_target_gone,
+    report_discord_failure,
+)
 
 from tests.helpers.casting import (
     make_forbidden,
     make_not_found,
     make_server_error,
     make_invalid_form_body,
+    make_payload_too_large,
 )
 from tests.helpers.logfire_capture import capture_levels
 
@@ -29,6 +34,22 @@ def test_is_reply_target_gone_matches_not_found_and_50035(
 ) -> None:
     """Only `NotFound` and `50035` count as a possibly deleted reply target."""
     assert is_reply_target_gone(error=error) is expected
+
+
+@pytest.mark.parametrize(
+    argnames=("error", "expected"),
+    argvalues=[
+        (make_payload_too_large(), True),
+        (make_server_error(code=40005), True),
+        (make_invalid_form_body(), False),
+        (make_forbidden(code=50001), False),
+        (make_server_error(), False),
+    ],
+    ids=["http_413_40005", "code_40005", "code_50035", "forbidden", "server_error"],
+)
+def test_is_payload_too_large_matches_413_and_40005(error: HTTPException, expected: bool) -> None:
+    """Only HTTP 413 or Discord code `40005` counts as an oversized payload error."""
+    assert is_payload_too_large(error=error) is expected
 
 
 def test_report_discord_failure_logs_forbidden_at_warn_without_traceback(
