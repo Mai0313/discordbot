@@ -62,6 +62,7 @@ from discordbot.cogs.gen_reply.link_sources.image_ingest import (
     gather_media_parts,
 )
 
+from tests.helpers.casting import make_stub_gemini_client
 from tests.helpers.llm_input import LINK_SOURCE_BLOCKS
 from tests.helpers.reply_fakes import _fake_uploader
 from tests.helpers.link_sources import (
@@ -162,11 +163,16 @@ commented_sources = pytest.mark.parametrize(
 )
 
 
-async def _build(source: _PostSource, media: bool = False, inline: bool = False) -> list[Any]:
-    """Runs the source's builder on its URL with the requested image renderer."""
+async def _build(
+    source: _PostSource, media: bool = False, inline: bool = False, video: bool = False
+) -> list[Any]:
+    """Runs the source's builder on its URL with the requested image renderer and video client."""
     renderer = InlineRenderer() if inline else (_fake_uploader() if media else None)
     return await source.build(
-        url=source.url, image_renderer=renderer, deadline=link_build_deadline()
+        url=source.url,
+        image_renderer=renderer,
+        video_client=make_stub_gemini_client() if video else None,
+        deadline=link_build_deadline(),
     )
 
 
@@ -437,7 +443,7 @@ async def test_a_replied_to_link_post_never_says_where_its_link_sat(
 async def test_a_video_post_says_it_was_not_watched(
     monkeypatch: pytest.MonkeyPatch, source: _PostSource
 ) -> None:
-    """No builder here fetches a clip, so the model must not claim to have watched one."""
+    """With `video_client=None`, no clip is fetched so the model must not claim to have watched one."""
     serve_conversation(
         monkeypatch,
         downloader=source.downloader,

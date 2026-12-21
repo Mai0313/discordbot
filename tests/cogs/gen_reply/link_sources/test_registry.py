@@ -4,15 +4,14 @@ from discordbot.typings.llm import LLMConfig
 
 from tests.helpers.reply_fakes import _LINK_SOURCES, _link_source
 
-_VIDEO_SOURCES = frozenset({"threads", "douyin", "bilibili"})
+_VIDEO_SOURCES = frozenset({"threads", "facebook", "instagram", "twitter", "douyin", "bilibili"})
 
 
 def test_the_file_api_kill_switch_stops_link_video_before_it_is_fetched() -> None:
-    """The switch gates Gemini Files API video ingestion on video-capable sources only.
+    """The switch gates Gemini Files API video ingestion on every video-capable source.
 
-    Image-only sources render through the turn's `AttachmentRenderer` (which inlines when the
-    Files API is disabled), while video-capable sources cannot inline clips and must skip
-    downloading them when `file_api_enabled=False` or no Gemini key is configured.
+    Video-capable sources cannot inline clips and must skip downloading them when
+    `file_api_enabled=False` or no Gemini key is configured.
     """
     on = LLMConfig.model_construct(gemini_api_key="test-key", file_api_enabled=True)
     for name in _LINK_SOURCES:

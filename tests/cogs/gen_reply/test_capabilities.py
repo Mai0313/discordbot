@@ -87,7 +87,11 @@ def _added_words(before: str, after: str) -> list[str]:
             ("recurring reminders and tasks", "minimum 1-hour interval"),
             False,
         ),
-        ({"file_api_enabled": False}, ("to watch it and answer",), True),
+        (
+            {"file_api_enabled": False},
+            ("to watch it and answer", "watch videos", "watch videos and Reels"),
+            True,
+        ),
         (
             {"gemini_api_key": ""},
             (
@@ -96,6 +100,8 @@ def _added_words(before: str, after: str) -> list[str]:
                 "an image or a video (or",
                 "to watch the video and answer",
                 "to watch it and answer",
+                "watch videos",
+                "watch videos and Reels",
                 "cited research report",
             ),
             True,
@@ -133,6 +139,25 @@ def test_capabilities_block_keeps_operator_only_ban_lift_when_cooldown_disabled(
     assert isinstance(content, str)
     assert "; only the operator can lift a ban." in content
     assert "AI-only cooldown" not in content
+
+
+@pytest.mark.parametrize(
+    argnames="switched_off",
+    argvalues=[{"file_api_enabled": False}, {"gemini_api_key": ""}],
+    ids=["file-api-off", "keyless"],
+)
+def test_capabilities_block_rewrites_social_video_sources_to_links_when_video_ingest_is_off(
+    switched_off: dict[str, object],
+) -> None:
+    """When Files API video ingest is unavailable, Facebook/Instagram/Twitter fall back to link wording."""
+    content = render_capabilities_block(config=_ALL_ON.model_copy(update=switched_off))["content"]
+    assert isinstance(content, str)
+    assert "mention to read post and loaded comments (videos stay links)." in content
+    assert "mention to read post and comments (videos and Reels stay links)." in content
+    assert (
+        "mention (or in a reply) to read post, thread, and top replies (videos stay links)."
+        in content
+    )
 
 
 def _media_sentence(content: str) -> str:
