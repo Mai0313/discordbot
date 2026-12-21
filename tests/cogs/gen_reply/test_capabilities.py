@@ -91,6 +91,7 @@ def _added_words(before: str, after: str) -> list[str]:
             {"file_api_enabled": False},
             (
                 "to watch it and answer",
+                "watch the TikTok video",
                 "watch videos",
                 "watch videos and Reels",
                 "watch its video",
@@ -106,6 +107,7 @@ def _added_words(before: str, after: str) -> list[str]:
                 "YouTube",
                 "to watch the video and answer",
                 "to watch it and answer",
+                "watch the TikTok video",
                 "watch videos",
                 "watch videos and Reels",
                 "watch its video",
@@ -163,6 +165,10 @@ def test_capabilities_block_rewrites_social_video_sources_to_links_when_video_in
     assert "mention to read post and comments (videos and Reels stay links)." in content
     assert (
         "mention (or in a reply) to read post, thread, and top replies (videos stay links)."
+        in content
+    )
+    assert (
+        "- **TikTok**: paste a public video link to expand it; mention (or in a reply) to answer from its caption."
         in content
     )
 
