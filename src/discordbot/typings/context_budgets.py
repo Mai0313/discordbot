@@ -116,6 +116,9 @@ MEMORY_DETAIL_RETRY_MAX_CHARS: Final[int] = 30_000
 # Linked posts read for one reply
 # --------------------------------------------------------------------------------------
 
+# Max reply-chain hops walked above the triggering message when looking for linked posts or YouTube URLs.
+LINK_REPLY_CHAIN_MAX_DEPTH: Final[int] = 2
+
 # Max media parts uploaded across a Threads block (linked post and quoted post combined).
 MAX_THREADS_MEDIA_PARTS: Final[int] = 10
 

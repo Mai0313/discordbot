@@ -4,8 +4,8 @@
 source: which separator opens the block, where the trailer closes it, what a failed read or a
 failed image leaves, and which quoted text is defused. Each source's own test file keeps only how
 its post is rendered. The timeout notice, injected in place of any build that outran the grace,
-is checked against every registered source, and so is the wording of every source that may read
-its link off the message being replied to, which must never say whose message the link sat in.
+is checked against every registered source, and so is the wording of every registered source,
+which must never say whose message the link sat in.
 """
 
 from typing import Any
@@ -392,13 +392,9 @@ def test_the_timeout_notice_is_a_single_block(source: LinkContextSource) -> None
     assert block_separator(blocks=blocks) == LINK_SOURCE_BLOCKS[source.name].timeout_notice
 
 
-# What the wording of a source reading a replied-to link must not say: the link may sit in
-# someone else's message, and a model told the asker posted it says "the link you posted".
+# What the wording of a link source must not say: the link may sit anywhere in the reply chain,
+# and a model told the asker posted it says "the link you posted".
 _LOCATION_CLAIMS = ("in the user's message", "the user linked", "the user's link")
-
-_REPLIED_TO_SOURCE_NAMES = {
-    source.name for source in LINK_CONTEXT_SOURCES if source.search_replied_to_message
-}
 
 
 def _location_claims(texts: list[str]) -> list[str]:
@@ -407,22 +403,16 @@ def _location_claims(texts: list[str]) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    argnames="source",
-    argvalues=[source for source in LINK_CONTEXT_SOURCES if source.search_replied_to_message],
-    ids=lambda source: source.name,
+    argnames="source", argvalues=LINK_CONTEXT_SOURCES, ids=lambda source: source.name
 )
 def test_a_replied_to_link_source_never_says_where_its_link_sat(source: LinkContextSource) -> None:
-    """Every separator and notice of a source that reads the replied-to message's link."""
+    """Every separator and notice of every registered source stays neutral on where the link sat."""
     blocks = LINK_SOURCE_BLOCKS[source.name]
 
     assert _location_claims(texts=[*blocks.separators, *blocks.notices]) == []
 
 
-@pytest.mark.parametrize(
-    argnames="source",
-    argvalues=[source for source in _SOURCES if source.name in _REPLIED_TO_SOURCE_NAMES],
-    ids=lambda source: source.name,
-)
+@every_source
 async def test_a_replied_to_link_post_never_says_where_its_link_sat(
     monkeypatch: pytest.MonkeyPatch, source: _PostSource
 ) -> None:

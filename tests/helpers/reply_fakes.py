@@ -13,6 +13,7 @@ import itertools
 from PIL import Image
 import httpx2
 from openai import Omit, APIError
+from nextcord import MessageReferenceType
 from openai.types.responses.response_input_param import EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
@@ -108,8 +109,11 @@ class FakeChannel:
         self.id = 555
         self._view_channel = view_channel
         self.sent: list[FakeReply] = []
-        # Newest message id the gateway cache saw in this channel; None means nothing cached.
+        # Newest message id/object the gateway cache saw in this channel; None means nothing cached.
         self.last_message_id: int | None = None
+        self.last_message: FakeMessage | None = None
+        # Optional async `fetch_message(id)` override for reply-chain tests; None skips fetch.
+        self.fetch_message: Callable[[int], Awaitable[FakeMessage]] | None = None
 
     def permissions_for(self, role: object) -> SimpleNamespace:
         """Returns the @everyone permissions for this channel."""
@@ -141,12 +145,24 @@ class FakeChannel:
 
 
 class FakeReference:
-    """Minimal message reference stub."""
+    """Minimal message reference stub (resolved or id-only)."""
 
-    def __init__(self, resolved: FakeMessage) -> None:
-        """Initializes the resolved referenced message."""
+    def __init__(
+        self,
+        resolved: FakeMessage | None = None,
+        message_id: int | None = None,
+        channel_id: int | None = None,
+        reference_type: MessageReferenceType = MessageReferenceType.default,
+    ) -> None:
+        """Initializes the referenced message stub."""
         self.resolved = resolved
-        self.message_id = resolved.id
+        self.message_id = (
+            message_id
+            if message_id is not None
+            else (resolved.id if resolved is not None else None)
+        )
+        self.channel_id = channel_id
+        self.type = reference_type
 
 
 class FakeReply:

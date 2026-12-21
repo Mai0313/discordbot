@@ -17,6 +17,7 @@ from discordbot.cogs.gen_reply.recall import (
 )
 from discordbot.services.memory.store import user_scope
 from discordbot.cogs.gen_reply.prompts import ROUTE_RECALL_SECTION, route_prompt
+from discordbot.cogs.gen_reply.references import AncestorLinkHint, render_ancestor_links_block
 from discordbot.cogs.gen_reply.turn_state import dispatched_model
 
 from tests.helpers.casting import as_message
@@ -208,6 +209,42 @@ async def test_the_route_reads_the_server_memory_first_and_the_candidates_last(
     assert [
         fields["recall_user_ids"] for msg, fields in logged if msg == "gen_reply route done"
     ] == [["42"], ["42"]]
+
+
+async def test_route_places_ancestor_links_block_before_reference_messages() -> None:
+    """When present, `ancestor_links_block` precedes reference/current (and sits after server memory)."""
+    cog = _cog()
+    classifier = _classifier(cog=cog, message=as_message(fake=FakeMessage()))
+    hint_block = render_ancestor_links_block(
+        hints=[
+            AncestorLinkHint(
+                source="bilibili", hop=2, url="https://www.bilibili.com/video/BV1xx411c7mD"
+            )
+        ]
+    )
+    assert hint_block is not None
+
+    await classifier.classify(
+        reference_messages=_ROUTE_REFERENCE,
+        current_message=_ROUTE_CURRENT,
+        recall_candidates={},
+        server_memory_block=_ROUTE_SERVER_MEMORY,
+        ancestor_links_block=hint_block,
+    )
+    candidates = {42: RecallCandidate(prompt_label="Boss(社群暱稱:李董)")}
+    await classifier.classify(
+        reference_messages=_ROUTE_REFERENCE,
+        current_message=_ROUTE_CURRENT,
+        recall_candidates=candidates,
+        server_memory_block=_ROUTE_SERVER_MEMORY,
+        ancestor_links_block=hint_block,
+    )
+
+    candidate_block = render_callable_users_block(allowed=candidates)
+    assert _recorded(cog).responses.parse_inputs == [
+        [hint_block, *_ROUTE_REFERENCE, *_ROUTE_CURRENT],
+        [_ROUTE_SERVER_MEMORY, hint_block, *_ROUTE_REFERENCE, *_ROUTE_CURRENT, candidate_block],
+    ]
 
 
 async def test_an_unparseable_route_falls_back_to_plain_qa_with_configured_fallback_effort(

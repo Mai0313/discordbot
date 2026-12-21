@@ -37,6 +37,7 @@ from discordbot.cogs.gen_reply.markers import (
     WRITE_SERVER_MEMORY_OPEN,
     WRITE_SERVER_MEMORY_CLOSE,
 )
+from discordbot.typings.context_budgets import LINK_REPLY_CHAIN_MAX_DEPTH
 from discordbot.typings.discord_markdown import DISCORD_MARKDOWN_RULES
 from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
@@ -152,22 +153,6 @@ def route_prompt(available_tools: Sequence[AnswerToolName] = ANSWER_TOOL_NAMES) 
     source_names = _spoken_list(
         items=[f"`{source.name}`" for source in LINK_CONTEXT_SOURCES], serial_comma=True
     )
-    replied_to_sources = _spoken_list(
-        items=[
-            source.name.capitalize()
-            for source in LINK_CONTEXT_SOURCES
-            if source.search_replied_to_message
-        ],
-        serial_comma=False,
-    )
-    latest_only_sources = _spoken_list(
-        items=[
-            source.name.capitalize()
-            for source in LINK_CONTEXT_SOURCES
-            if not source.search_replied_to_message
-        ],
-        serial_comma=False,
-    )
     active_tools = tuple(tool for tool in ANSWER_TOOL_NAMES if tool in set(available_tools))
     tool_rules: dict[AnswerToolName, str] = {
         "web_search": (
@@ -230,12 +215,12 @@ Classification rules:
 Only one category applies per request. When the message is ambiguous — including when you are unsure whether a produced image is the whole point or just a helpful add-on to an answer — prefer QA.
 
 Also fill in the `watch_video` field:
-- Set it true only when a YouTube link is present AND the user wants the bot to actually look at that video — for example summarizing it, reacting to it, answering a question about its content, or commenting on what happens in it. The link may be in the latest message OR in the message it is replying to (e.g. replying "summarize this" to a message that contains a YouTube link). When a message addressed to the bot contains ONLY a YouTube link (or a bare YouTube link with a short nudge like `?`, `這個`, `看看`), set `watch_video` to `true` — the user is asking the bot to watch and respond to that video rather than sharing it incidentally.
+- Set it true only when a YouTube link is present AND the user wants the bot to actually look at that video — for example summarizing it, reacting to it, answering a question about its content, or commenting on what happens in it. The link may be in the latest message OR up to {LINK_REPLY_CHAIN_MAX_DEPTH} hops up the reply chain (shown in Reference Message or the earlier reply-chain links block — e.g. replying "summarize this" to a message carrying a YouTube link or to a reply beneath it). When a message addressed to the bot contains ONLY a YouTube link (or a bare YouTube link with a short nudge like `?`, `這個`, `看看`), set `watch_video` to `true` — the user is asking the bot to watch and respond to that video rather than sharing it incidentally.
 - Set it false when there is no YouTube link, or when the link is incidental: the user is just sharing it, the message is about something else, or the question can be answered from the link's title or surrounding text without watching the footage.
 - This field is independent of `decision`; it is only acted on when `decision` is QA. When in doubt, leave it false.
 
 Also fill in the `link_context_sources` field for registered linked-post sources ({source_names}):
-- Include a source only when a matching link is present AND the user wants the bot to read that post or video — for example summarizing, explaining, analyzing, comparing, reacting to, or answering a question about its actual content. {replied_to_sources} links may be in the latest message OR in the message it is replying to; {latest_only_sources} links must be in the latest message.
+- Include a source only when a matching link is present AND the user wants the bot to read that post or video — for example summarizing, explaining, analyzing, comparing, reacting to, or answering a question about its actual content. Any of these links may be in the latest message OR up to {LINK_REPLY_CHAIN_MAX_DEPTH} hops up the reply chain (shown in Reference Message or the earlier reply-chain links block — e.g. replying to an auto-expansion card or a reply beneath the original link).
 - Leave a source out when its link is incidental: the user is just sharing it, citing it as background, asking about something else, or can be answered from the surrounding text without reading the linked content. Judge each source separately when several kinds of link are present.
 - This field is independent of `decision`; it is only acted on when `decision` is QA. Include each source at most once, and when in doubt leave it out.
 

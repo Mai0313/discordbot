@@ -83,15 +83,18 @@ class RouteClassifier(BaseModel):
         current_message: list[EasyInputMessageParam],
         recall_candidates: dict[int, RecallCandidate],
         server_memory_block: EasyInputMessageParam | None,
+        ancestor_links_block: EasyInputMessageParam | None = None,
         fallback_effort: Literal["low", "medium", "high"] | None = None,
         available_tools: Sequence[AnswerToolName] | None = None,
     ) -> RouteClassification:
         """Returns the route, effort, link-read flags, tool picks, and optional recall picks.
 
         Reads text-only message parts without waiting on attachment uploads. When
-        `recall_candidates` is non-empty, widens the schema to `RecallRouteClassification` and
-        includes `server_memory_block` plus the candidate block to also pick obliquely referenced
-        user ids.
+        `ancestor_links_block` is provided, prepends it ahead of `reference_messages` so triage
+        can see matched links sitting deeper in the reply chain without widening channel history.
+        When `recall_candidates` is non-empty, widens the schema to `RecallRouteClassification`
+        and includes `server_memory_block` plus the candidate block to also pick obliquely
+        referenced user ids.
 
         Args:
             reference_messages (list[EasyInputMessageParam]): Text-only render of the replied-to
@@ -102,6 +105,8 @@ class RouteClassifier(BaseModel):
                 keyed by Discord user id.
             server_memory_block (EasyInputMessageParam | None): Server memory context block
                 carrying the `## 成員稱呼` table, or None.
+            ancestor_links_block (EasyInputMessageParam | None): Optional compact hint block
+                naming matched platform links on reply-chain ancestors unseen in `reference_messages`.
             fallback_effort (Literal["low", "medium", "high"] | None): Reasoning effort used only
                 when the triage call fails; defaults to the primary slow model's configured effort.
             available_tools (Sequence[AnswerToolName] | None): Built-in answer tools supported by
@@ -117,7 +122,11 @@ class RouteClassifier(BaseModel):
             if available_tools is not None
             else self.toolkit.runtime_models.slow_model.available_tool_names
         )
-        message_list = [*reference_messages, *current_message]
+        message_list = [
+            *([ancestor_links_block] if ancestor_links_block is not None else []),
+            *reference_messages,
+            *current_message,
+        ]
         instructions = route_prompt(available_tools=allowed_tools)
         text_format: type[RouteClassification] = RouteClassification
         if recall_candidates:
