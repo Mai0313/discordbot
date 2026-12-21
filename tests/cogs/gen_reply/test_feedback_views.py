@@ -422,10 +422,14 @@ async def test_on_ready_registers_persistent_feedback_view_once(
             await asyncio.gather(*list(cog._tasks))
     finally:
         task = cog.price_table_task.get_task()
+        scheduler_task = cog.scheduler._runner_task
         cog.cog_unload()
         if task is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        if scheduler_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await scheduler_task
 
     added = getattr(cog.bot, "added_views", [])
     assert len(added) == 1
@@ -796,10 +800,14 @@ async def test_feedback_buttons_always_reject_banned_user_ephemerally_without_db
             await asyncio.gather(*list(cog._tasks))
     finally:
         task = cog.price_table_task.get_task()
+        scheduler_task = cog.scheduler._runner_task
         cog.cog_unload()
         if task is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        if scheduler_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await scheduler_task
 
     registered_view = cast("ReplyFeedbackView", getattr(cog.bot, "added_views", [])[0])
     for view, banned_id, expected_lines in (
