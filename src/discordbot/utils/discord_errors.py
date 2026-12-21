@@ -1,11 +1,24 @@
 """Discord error classifiers and structured failure reporting."""
 
-from typing import Any, Literal, cast
+from http import HTTPStatus
+from typing import Any, Final, Literal, cast
 
 import logfire
 from nextcord import NotFound, Forbidden, HTTPException
 
 DiscordLogLevel = Literal["debug", "info", "warn", "error"]
+DISCORD_PAYLOAD_TOO_LARGE_CODE: Final[int] = 40005
+
+
+def is_payload_too_large(error: HTTPException) -> bool:
+    """Returns whether Discord rejected the request as oversized (HTTP 413 or code `40005`).
+
+    Args:
+        error (HTTPException): Exception raised by the Discord REST call.
+    """
+    return error.status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE or (
+        error.code == DISCORD_PAYLOAD_TOO_LARGE_CODE
+    )
 
 
 def is_reply_target_gone(error: HTTPException) -> bool:

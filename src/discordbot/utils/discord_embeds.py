@@ -1,11 +1,15 @@
-"""Discord per-message ceilings, UTF-16 clipping, upload checks, and legacy spacer detection."""
+"""Discord per-message ceilings, UTF-16/UTF-8 clipping, upload checks, and legacy spacer detection."""
 
+import json
 from typing import Final
 from urllib.parse import urlsplit
 
 # Discord per-message ceilings; exceeding any rejects the whole send rather than trimming.
 DISCORD_MESSAGE_LIMIT: Final[int] = 2000
 DISCORD_ATTACHMENT_LIMIT: Final[int] = 10
+# Safe ceiling below Discord's undocumented ~10 KiB `message.components` internal cap (HTTP 413 /
+# 40005; empirical webhook cliff is 10,170 bytes per discord/discord-api-docs#8554).
+DISCORD_V2_BYTE_LIMIT: Final[int] = 9_500
 
 DEFAULT_EMBED_SPACER_FILENAME: Final[str] = "embed_spacer.png"
 
@@ -17,6 +21,64 @@ def utf16_length(value: str) -> int:
         value (str): Text to measure.
     """
     return sum(2 if ord(character) > 0xFFFF else 1 for character in value)
+
+
+def json_utf8_byte_length(value: str) -> int:
+    """Returns the UTF-8 byte length of `value` inside a compact JSON string (without quotes).
+
+    Args:
+        value (str): Text to measure.
+    """
+    return len(json.dumps(obj=value, ensure_ascii=False).encode("utf-8")) - 2
+
+
+def prefix_length_for_v2_limits(text: str, max_utf16: int, max_bytes: int) -> int:
+    """Returns the largest index `i <= len(text)` fitting both `max_utf16` and `max_bytes`.
+
+    Args:
+        text (str): Text to measure.
+        max_utf16 (int): Maximum UTF-16 code-unit length.
+        max_bytes (int): Maximum compact JSON UTF-8 byte length.
+    """
+    if max_utf16 <= 0 or max_bytes <= 0 or not text:
+        return 0
+    if utf16_length(value=text) <= max_utf16 and json_utf8_byte_length(value=text) <= max_bytes:
+        return len(text)
+    low, high = 0, min(len(text), max_utf16, max_bytes)
+    while low < high:
+        mid = (low + high + 1) // 2
+        prefix = text[:mid]
+        if (
+            utf16_length(value=prefix) <= max_utf16
+            and json_utf8_byte_length(value=prefix) <= max_bytes
+        ):
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
+def clip_to_v2_limits(text: str, max_utf16: int, max_bytes: int, notice: str) -> str:
+    """Returns `text` within both `max_utf16` and `max_bytes`, appending `notice` when clipped.
+
+    Returns an empty string when either budget cannot fit `notice` alone.
+
+    Args:
+        text (str): Text to clip.
+        max_utf16 (int): Maximum UTF-16 code-unit length.
+        max_bytes (int): Maximum compact JSON UTF-8 byte length.
+        notice (str): Suffix appended when `text` exceeds either limit.
+    """
+    if utf16_length(value=text) <= max_utf16 and json_utf8_byte_length(value=text) <= max_bytes:
+        return text
+    notice_utf16 = utf16_length(value=notice)
+    notice_bytes = json_utf8_byte_length(value=notice)
+    if max_utf16 < notice_utf16 or max_bytes < notice_bytes:
+        return ""
+    cut = prefix_length_for_v2_limits(
+        text=text, max_utf16=max_utf16 - notice_utf16, max_bytes=max_bytes - notice_bytes
+    )
+    return f"{text[:cut]}{notice}"
 
 
 def clip_to_utf16_limit(text: str, limit: int, notice: str) -> str:

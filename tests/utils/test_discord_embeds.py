@@ -6,9 +6,12 @@ from discordbot.utils.discord_embeds import (
     DEFAULT_EMBED_SPACER_FILENAME,
     utf16_length,
     embed_spacer_url,
+    clip_to_v2_limits,
     clip_to_utf16_limit,
     is_embed_spacer_url,
+    json_utf8_byte_length,
     target_allows_file_uploads,
+    prefix_length_for_v2_limits,
 )
 
 from tests.helpers.discord_mocks import text_channel_granting
@@ -60,3 +63,19 @@ def test_target_allows_file_uploads_accepts_a_channel_directly() -> None:
 
     assert target_allows_file_uploads(target=denied) is False
     assert target_allows_file_uploads(target=allowed) is True
+
+
+def test_v2_byte_limits_account_for_cjk_emoji_and_json_escapes() -> None:
+    """`clip_to_v2_limits` enforces both UTF-16 units and compact JSON UTF-8 bytes."""
+    assert json_utf8_byte_length(value="貓") == 3
+    assert json_utf8_byte_length(value="🐈") == 4
+    assert json_utf8_byte_length(value='a\n"b') == 6
+
+    # 10 CJK chars = 10 UTF-16 units but 30 UTF-8 bytes; byte cap binds before UTF-16.
+    assert prefix_length_for_v2_limits(text="貓" * 10, max_utf16=10, max_bytes=12) == 4
+    clipped = clip_to_v2_limits(text="貓" * 10, max_utf16=10, max_bytes=15, notice="…")
+    assert clipped == "貓貓貓貓…"
+    assert json_utf8_byte_length(value=clipped) <= 15
+
+    # Returns empty when the byte budget cannot even fit the notice.
+    assert clip_to_v2_limits(text="貓" * 10, max_utf16=10, max_bytes=2, notice="…") == ""

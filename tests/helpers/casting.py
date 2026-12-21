@@ -155,6 +155,15 @@ def make_server_error(message: str = "upstream", code: int | None = None) -> HTT
     return HTTPException(response=response, message=payload)
 
 
+def make_payload_too_large(
+    message: str = "Message size exceeds maximum allowed. Oversized fields: message.components=10658",
+    code: int = 40005,
+) -> HTTPException:
+    """Builds the 413 ``Payload Too Large`` (code 40005) Discord returns for oversized V2 cards."""
+    response = cast("ClientResponse", SimpleNamespace(status=413, reason="Payload Too Large"))
+    return HTTPException(response=response, message={"code": code, "message": message})
+
+
 def make_media_hosting_config(
     enabled: bool,
     base_url: str = "",
