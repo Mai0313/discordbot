@@ -174,12 +174,13 @@ class PostVideoIngestor[OutputT](Protocol):
     ) -> Coroutine[Any, Any, Sequence[RenderedPart]]: ...
 
 
-async def read_post[ConversationT: PlatformConversation[Any]](
+async def read_post[ConversationT: PlatformConversation[Any]](  # noqa: PLR0913 -- platform, url, reader, notices, and optional log-url sanitizer
     platform: str,
     url: str,
     reader: Callable[[], ConversationReader[ConversationT]],
     unavailable_notice: str,
     unreadable_notice: str,
+    log_url: Callable[[str], str] | None = None,
 ) -> ConversationT | str:
     """Returns the parsed conversation for `url`, or the notice string to inject when it fails.
 
@@ -194,14 +195,16 @@ async def read_post[ConversationT: PlatformConversation[Any]](
             private.
         unreadable_notice (str): Notice returned when the read fails without proving the post is
             gone.
+        log_url (Callable[[str], str] | None): Optional sanitizer applied to `url` before logging.
     """
+    logged_url = log_url(url) if log_url is not None else url
     try:
         conversation = await asyncio.to_thread(reader().parse_metadata, url=url)
     except LinkUnavailableError as error:
         # Routine remote outcome, not a defect; log at info with the platform's reason.
         logfire.info(
             f"{platform} post is gone or private; injecting unavailable notice",
-            url=url,
+            url=logged_url,
             reason=str(error),
         )
         return unavailable_notice
@@ -211,14 +214,15 @@ async def read_post[ConversationT: PlatformConversation[Any]](
     except Exception as error:
         logfire.warn(
             f"{platform} post read failed; injecting unreadable notice",
-            url=url,
+            url=logged_url,
             error_type=type(error).__name__,
             _exc_info=error,
         )
         return unreadable_notice
     if not conversation.is_readable:
         logfire.info(
-            f"{platform} post unavailable for context; injecting unavailable notice", url=url
+            f"{platform} post unavailable for context; injecting unavailable notice",
+            url=logged_url,
         )
         return unavailable_notice
     return conversation
@@ -237,6 +241,7 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
     deadline: float,
     video_client: genai.Client | None = None,
     video_ingest: PostVideoIngestor[OutputT] | None = None,
+    log_url: Callable[[str], str] | None = None,
 ) -> list[EasyInputMessageParam]:
     """Returns answer-model input blocks for a post URL, rendering images and optional videos.
 
@@ -263,6 +268,7 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
             when video ingestion is active, or `None` to skip video clips.
         video_ingest (PostVideoIngestor[OutputT] | None): Optional source-specific video ingestion
             coroutine called when `video_client` is present and the target post carries videos.
+        log_url (Callable[[str], str] | None): Optional sanitizer applied to URLs before logging.
     """
     with logfire.span(f"gen_reply {platform.lower()} context"):
         conversation = await read_post(
@@ -271,6 +277,7 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
             reader=reader,
             unavailable_notice=unavailable_notice,
             unreadable_notice=unreadable_notice,
+            log_url=log_url,
         )
         if isinstance(conversation, str):
             return [marker_block(text=conversation)]
@@ -278,6 +285,7 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
             return [marker_block(text=unavailable_notice)]
 
         target = conversation.target
+        logged_target_url = log_url(target.url) if log_url is not None else target.url
         image_parts: list[RenderedPart] = []
         video_parts: list[RenderedPart] = []
         has_images = image_renderer is not None and bool(target.image_urls)
@@ -294,7 +302,7 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
             image_task = asyncio.create_task(
                 coro=ingest_post_images(
                     platform=platform,
-                    post_url=target.url,
+                    post_url=logged_target_url,
                     image_urls=target.image_urls,
                     cap=image_cap,
                     image_renderer=image_renderer,
@@ -318,7 +326,7 @@ async def build_post_context[OutputT: PlatformOutput, ConversationT: PlatformCon
         elif has_images and image_renderer is not None:
             image_parts = await ingest_post_images(
                 platform=platform,
-                post_url=target.url,
+                post_url=logged_target_url,
                 image_urls=target.image_urls,
                 cap=image_cap,
                 image_renderer=image_renderer,

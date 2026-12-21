@@ -145,6 +145,7 @@ def test_link_url_for_source_prefers_the_current_message() -> None:
     [
         ("facebook", "https://www.facebook.com/NASA"),
         ("instagram", "https://www.instagram.com/nasa/"),
+        ("xiaohongshu", "https://www.rednote.com/user/profile/12345"),
         ("douyin", "https://live.douyin.com/123456"),
     ],
 )
@@ -175,6 +176,7 @@ def test_link_url_for_source_falls_back_past_a_link_the_source_refuses() -> None
     [
         ("facebook", "https://www.facebook.com/NASA"),
         ("instagram", "https://www.instagram.com/nasa/"),
+        ("xiaohongshu", "https://www.rednote.com/user/profile/12345"),
     ],
 )
 def test_link_url_for_source_skips_a_refused_link_in_the_replied_to_message(
