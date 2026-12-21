@@ -11,6 +11,7 @@ _VIDEO_SOURCES = frozenset({
     "twitter",
     "xiaohongshu",
     "douyin",
+    "tiktok",
     "bilibili",
 })
 
