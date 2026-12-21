@@ -768,7 +768,7 @@ footer.end{
 
     <h3>送進答案模型的東西，順序是固定的</h3>
     <ol class="flow">
-      <li><span class="st">能力說明文件</span><span class="sd">放最前面，以 <code>role="system"</code> 送出（Gemini 由 LiteLLM 併入 <code>system_instruction</code> 擴大跨頻道隱式快取，Anthropic 則映成 1 小時 TTL 系統快取區塊，內文前言明示僅作參考而非規則）。同一個部署的每則回覆它都完全一樣，擺前面對前綴快取最划算。它照部署的開關與金鑰改寫：沒有直連金鑰時省略音樂、影片、YouTube、深度研究，關閉 <code>global.reply.file_api_enabled</code> 或缺金鑰時改寫抖音與 Bilibili 為純文字，關閉 <code>global.reply.feedback_enabled</code> 時拿掉回饋按鈕說明；全部就緒時就是原文。這份英文文件是唯一描述「這隻 bot 會什麼」的地方，取代了被刪掉的 <code>/help</code>。只有 QA 帶它——交付一張生成圖時不是在回答「你會什麼」。</span></li>
+      <li><span class="st">能力說明文件</span><span class="sd">放最前面，以 <code>role="system"</code> 送出（Gemini 由 LiteLLM 併入 <code>system_instruction</code> 擴大跨頻道隱式快取，Anthropic 則映成 1 小時 TTL 系統快取區塊，內文前言明示僅作參考而非規則）。同一個部署的每則回覆它都完全一樣，擺前面對前綴快取最划算。它照部署的開關與金鑰改寫：沒有直連金鑰時省略音樂、影片、YouTube、深度研究，關閉 <code>global.reply.file_api_enabled</code> 或缺金鑰時改寫 Facebook、Instagram、Twitter、抖音與 Bilibili 的看影片能力為純文字／連結，關閉 <code>global.reply.feedback_enabled</code> 時拿掉回饋按鈕說明；全部就緒時就是原文。這份英文文件是唯一描述「這隻 bot 會什麼」的地方，取代了被刪掉的 <code>/help</code>。只有 QA 帶它——交付一張生成圖時不是在回答「你會什麼」。</span></li>
       <li><span class="st">伺服器記憶</span><span class="sd">排在頻道歷史前面，讓整個公會的連續回合共享同一段靜態前綴。每個公會一份，直接讀檔沒有選取階段。私訊沒有。</span></li>
       <li><span class="st">頻道歷史（錨定追加視窗）</span><span class="sd">排在使用者記憶與語氣偏好前面，讓同頻道不同發話者都能共享 <code>能力說明 ＋ 伺服器記憶 ＋ 頻道歷史</code> 的前綴快取。每個 <code>(channel_id, model_name)</code> 維護一個只往後追加的視窗錨點（<code>HistoryWindowAnchor</code>），避免連續回合因為滑動裁切、回溯縮短舊回覆或回溯降級舊附件而破壞前綴快取。單次向 Discord 抓取最多 100 則歷史（不增加 API 呼叫）；歷史中所有文件／文字檔（PDF、<code>.md</code>、<code>.txt</code>、程式碼等非影音檔案）一律略過不自動上傳，改以輕量佔位標記（<code>[earlier file omitted: ...]</code>）保留文字與檔名，需回覆原訊息才會讀取，圖片／影片／音訊則不受影響；全新切齊時受多個軸限制：最多 50 則、4000 字（每則額外算 40 字開銷）、最多 3 個 24 小時內的真實影音／圖片附件（以及影音檔總大小 20 MB 與內嵌 24 MB 上限，過期或超重不再豁免）；後續回合沿用同一個起點與縮短/降級集合在 100 則緩衝內持續往後追加，直到超過高水位（16000 字、6 個有效附件且超過 1 則帶附件訊息、任一有效附件滿 24 小時、或原始影音檔／內嵌溢位）才往前重新切齊。空歷史不改動錨點，舊訊息的 <code>🔄</code> 重新生成也不會倒退較新的錨點。</span></li>
       <li><span class="st">使用者記憶</span><span class="sd">排在頻道歷史之後，避免換人發話、提及對象變動或記憶更新就整段打掉歷史快取。程式端固定解析：發話者、被回覆訊息的作者、當前訊息裡明確提及的人，再加上公開頻道裡分類挑中的第三人。目標 8 人：程式端確定的人不受限，挑中的人只補剩下的名額。</span></li>
@@ -990,20 +990,20 @@ footer.end{
         <tr>
           <td class="nowrap"><b>Facebook</b></td>
           <td>當前訊息，<strong>或它回覆的那一則</strong></td>
-          <td>公開貼文的全文、圖片、互動數字，加上<strong>頁面預先載入的那幾則留言</strong>（不是整個留言區）。網址帶 <code>comment_id</code> 時會標出被指名的那一則。影片拿不到檔案，只帶連結</td>
-          <td>圖片走當輪附件渲染器（不吃影片）</td>
+          <td>公開貼文的全文、圖片、影片／Reel（經 yt-dlp 以 <code>low</code> 畫質下載，最多 4 支）、互動數字，加上<strong>頁面預先載入的那幾則留言</strong>（不是整個留言區）。網址帶 <code>comment_id</code> 時會標出被指名的那一則</td>
+          <td>圖片走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
           <td class="nowrap"><b>Instagram</b></td>
           <td>當前訊息，<strong>或它回覆的那一則</strong></td>
-          <td>公開貼文的內文、輪播原圖、互動數字，加上<strong>頁面給的留言</strong>——登出狀態下一般貼文就是全部（實測 11 則報 11 則），這是它比 Facebook 多的地方；熱門貼文只有第一頁，最多帶 20 則。網址帶 <code>/c/&lt;id&gt;/</code> 時會標出被指名的那一則。Reel 只帶連結，不上傳影片</td>
-          <td>圖片走當輪附件渲染器（不吃影片）</td>
+          <td>公開貼文的內文、輪播原圖、影片與 Reel（直連 MP4 帶 Referer 下載，最多 4 支）、互動數字，加上<strong>頁面給的留言</strong>——登出狀態下一般貼文就是全部（實測 11 則報 11 則），這是它比 Facebook 多的地方；熱門貼文只有第一頁，最多帶 20 則。網址帶 <code>/c/&lt;id&gt;/</code> 時會標出被指名的那一則</td>
+          <td>圖片走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
           <td class="nowrap"><b>Twitter</b></td>
           <td>當前訊息，<strong>或它回覆的那一則</strong></td>
-          <td>貼文本身與它引用的那一則走官方嵌入端點；<strong>它上面的整串</strong>（最多 6 篇）和<strong>底下最熱門的回覆</strong>（第一頁，最多 30 則，回覆的回覆接在它回的那則後面）另外向第三方的 FxTwitter 要；長文與它引用的那一則的全文也向它要，因為官方端點在約 275 字處截斷，而且引用的那一則截了也不標記。FxTwitter 讀不到時退回官方端點附的上一層與截斷的文字，並明說留言這次讀不到。只吃目標貼文的圖，影片只帶連結，不下載</td>
-          <td>圖片走當輪附件渲染器（不吃影片）</td>
+          <td>貼文本身與它引用的那一則走官方嵌入端點；<strong>它上面的整串</strong>（最多 6 篇）和<strong>底下最熱門的回覆</strong>（第一頁，最多 30 則，回覆的回覆接在它回的那則後面）另外向第三方的 FxTwitter 要；長文與它引用的那一則的全文也向它要，因為官方端點在約 275 字處截斷，而且引用的那一則截了也不標記。FxTwitter 讀不到時退回官方端點附的上一層與截斷的文字，並明說留言這次讀不到。只吃目標貼文的圖與影片（直連 MP4，最多 4 支），祖先與引用貼文維持連結</td>
+          <td>圖片走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
           <td class="nowrap"><b>抖音</b></td>
