@@ -31,13 +31,18 @@ from discordbot.utils.expansion_cog import (
     build_link_button_rows,
     build_nested_container,
 )
-from discordbot.utils.discord_embeds import DISCORD_ATTACHMENT_LIMIT, target_allows_file_uploads
+from discordbot.utils.discord_embeds import (
+    DISCORD_V2_BYTE_LIMIT,
+    DISCORD_ATTACHMENT_LIMIT,
+    target_allows_file_uploads,
+)
 from discordbot.utils.media_delivery import (
     MEDIA_ENVELOPE_MARGIN,
     MediaItem,
     upload_limit_for,
     build_media_delivery_planner,
 )
+from discordbot.utils.discord_components import v2_tree_utf8_bytes
 from discordbot.services.platforms.threads import (
     THREADS_POST_LINK,
     ThreadsOutput,
@@ -262,9 +267,9 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
 
     @classmethod
     def _fit_ancestors(
-        cls, ancestors: list[ThreadsOutput], text_budget: int, comp_budget: int
+        cls, ancestors: list[ThreadsOutput], text_budget: int, comp_budget: int, byte_budget: int
     ) -> tuple[list[Component], int]:
-        """Selects the nearest contiguous ancestors fitting within remaining text and component budgets."""
+        """Selects the nearest contiguous ancestors fitting within text, component, and byte budgets."""
         selected: list[tuple[int, list[Component]]] = []
         for index in reversed(range(len(ancestors))):
             ancestor = ancestors[index]
@@ -279,11 +284,13 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
                 )
                 block_comps = v2_component_count(components=blocks)
             block_text = v2_text_length(components=blocks)
-            if block_comps > comp_budget or block_text > text_budget:
+            block_bytes = v2_tree_utf8_bytes(components=blocks)
+            if block_comps > comp_budget or block_text > text_budget or block_bytes > byte_budget:
                 break
             selected.append((index, blocks))
             comp_budget -= block_comps
             text_budget -= block_text
+            byte_budget -= block_bytes
 
         selected.sort(key=lambda pair: pair[0])
         components = [block for _index, blocks in selected for block in blocks]
@@ -333,19 +340,22 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
 
         target_text_len = v2_text_length(components=target_blocks)
         target_comp_count = v2_component_count(components=target_blocks)
+        target_bytes = v2_tree_utf8_bytes(components=target_blocks)
         if (
             target_text_len > DISCORD_V2_TEXT_LIMIT
             or target_comp_count > DISCORD_V2_COMPONENT_LIMIT
+            or target_bytes > DISCORD_V2_BYTE_LIMIT
         ):
             return None
 
-        # Prioritize nearest ancestors within remaining UTF-16 and component budgets.
+        # Prioritize nearest ancestors within remaining UTF-16, component, and byte budgets.
         components, omitted_posts = self._fit_ancestors(
             ancestors=ancestors,
             text_budget=(
                 DISCORD_V2_TEXT_LIMIT - target_text_len - (_REMAINDER_RESERVE if ancestors else 0)
             ),
             comp_budget=DISCORD_V2_COMPONENT_LIMIT - target_comp_count,
+            byte_budget=(DISCORD_V2_BYTE_LIMIT - target_bytes - (128 if ancestors else 0)),
         )
         if omitted_posts > 0:
             updated_bottom = self._build_bottom(
@@ -355,8 +365,15 @@ class ThreadsCogs(ExpansionCog[ThreadsConversation]):
                 components=[bottom_bar]
             )
             current_total = v2_text_length(components=components) + target_text_len
-            if current_total + extra_text <= DISCORD_V2_TEXT_LIMIT:
-                target_blocks[target_blocks.index(bottom_bar)] = updated_bottom
+            bottom_idx = target_blocks.index(bottom_bar)
+            candidate_target = [*target_blocks]
+            candidate_target[bottom_idx] = updated_bottom
+            if (
+                current_total + extra_text <= DISCORD_V2_TEXT_LIMIT
+                and v2_tree_utf8_bytes(components=[*components, *candidate_target])
+                <= DISCORD_V2_BYTE_LIMIT
+            ):
+                target_blocks[bottom_idx] = updated_bottom
 
         components.extend(target_blocks)
         return components

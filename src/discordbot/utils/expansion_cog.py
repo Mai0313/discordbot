@@ -59,9 +59,10 @@ from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.utils.sqlite_config import ensure_database_upgraded
 from discordbot.utils.discord_embeds import (
+    DISCORD_V2_BYTE_LIMIT,
     DISCORD_ATTACHMENT_LIMIT,
     utf16_length,
-    clip_to_utf16_limit,
+    clip_to_v2_limits,
     target_allows_file_uploads,
 )
 from discordbot.utils.discord_errors import report_discord_failure
@@ -75,6 +76,7 @@ from discordbot.utils.media_delivery import (
     build_media_delivery_planner,
 )
 from discordbot.utils.server_settings import is_auto_expand_enabled
+from discordbot.utils.discord_components import v2_tree_utf8_bytes
 from discordbot.utils.expansion_placeholder import (
     ExpansionPlaceholder,
     send_expansion_placeholder,
@@ -94,8 +96,9 @@ POST_CARD_MAX_IMAGES = DISCORD_MEDIA_GALLERY_MAX_ITEMS
 TRUNCATION_NOTICE = "\n\n⋯（全文請看原貼文）"
 VIDEO_HINT = "\n\n🎬 [點此觀看影片]({url})"
 
-# UTF-16 budget reserved from the post card so a singled-out comment always fits.
+# UTF-16 and compact JSON UTF-8 byte budgets reserved so a singled-out comment always fits.
 _COMMENT_RESERVE = 1400
+_COMMENT_BYTE_RESERVE = 3_000
 _COMMENT_HEADER = "💬 **指定的留言**"
 
 # Matches spoiler bars (`||...||`) and angle-bracketed links (`<...>`) shortest-first; does not
@@ -1205,58 +1208,82 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
 
         all_notices = [*notices, *overflow_video_lines]
         notice_component = TextDisplay(content="\n".join(all_notices)) if all_notices else None
+        tail: list[Component] = [
+            *([notice_component] if notice_component is not None else []),
+            bottom_bar,
+            *video_rows,
+        ]
 
         header = format_post_header(
             platform_emoji=LINK_SOURCE_EMOJIS[self.SOURCE],
             author=self._author_label(post=post),
             taken_at=post.taken_at,
         )
-        fixed_text = (
-            utf16_length(value=header)
-            + v2_text_length(components=[bottom_bar])
-            + (
-                v2_text_length(components=[notice_component])
-                if notice_component is not None
-                else 0
-            )
+        galleries = build_media_galleries(
+            media_urls=[*shown, *(f"attachment://{item.filename}" for item in native_media)]
         )
-        remaining = max(DISCORD_V2_TEXT_LIMIT - fixed_text, 0)
+        remaining = max(
+            DISCORD_V2_TEXT_LIMIT - utf16_length(value=header) - v2_text_length(components=tail), 0
+        )
 
-        comment_header = ""
+        comment_header = (
+            self._format_comment_header(comment=comment, post_url=post.url)
+            if comment is not None
+            else ""
+        )
+        comment_stub = (
+            [build_nested_container(header=comment_header, body="")] if comment is not None else []
+        )
+        skeleton: list[Component] = [
+            build_post_top_block(header=header, body="", author_icon_url=post.author_icon_url),
+            *galleries,
+            *comment_stub,
+            *tail,
+        ]
+        remaining_bytes = max(DISCORD_V2_BYTE_LIMIT - v2_tree_utf8_bytes(components=skeleton), 0)
+
         if comment is not None:
-            comment_header = self._format_comment_header(comment=comment, post_url=post.url)
             comment_reserve = min(
                 _COMMENT_RESERVE, max(remaining // 2, utf16_length(value=comment_header) + 100)
             )
+            comment_byte_reserve = min(_COMMENT_BYTE_RESERVE, remaining_bytes // 2)
             body_limit = max(remaining - comment_reserve - 1, 0)
+            body_byte_limit = max(remaining_bytes - comment_byte_reserve - 2, 0)
         else:
             body_limit = max(remaining - 1, 0)
+            body_byte_limit = max(remaining_bytes - 2, 0)
 
-        clipped_body = clip_to_utf16_limit(
-            text=post.text, limit=body_limit, notice=TRUNCATION_NOTICE
+        clipped_body = clip_to_v2_limits(
+            text=post.text,
+            max_utf16=body_limit,
+            max_bytes=body_byte_limit,
+            notice=TRUNCATION_NOTICE,
         )
         top_block = build_post_top_block(
             header=header, body=clipped_body, author_icon_url=post.author_icon_url
         )
 
-        components: list[Component] = [top_block]
-        media_urls = [*shown, *(f"attachment://{item.filename}" for item in native_media)]
-        components.extend(build_media_galleries(media_urls=media_urls))
-
+        components: list[Component] = [top_block, *galleries]
         if comment is not None:
             used_by_body = (1 + utf16_length(value=clipped_body)) if clipped_body else 0
             comment_budget = max(
                 remaining - used_by_body - utf16_length(value=comment_header) - 1, 0
             )
-            clipped_comment = clip_to_utf16_limit(
-                text=comment.text, limit=comment_budget, notice=TRUNCATION_NOTICE
+            comment_byte_budget = max(
+                DISCORD_V2_BYTE_LIMIT
+                - v2_tree_utf8_bytes(components=[*components, *comment_stub, *tail])
+                - 2,
+                0,
+            )
+            clipped_comment = clip_to_v2_limits(
+                text=comment.text,
+                max_utf16=comment_budget,
+                max_bytes=comment_byte_budget,
+                notice=TRUNCATION_NOTICE,
             )
             components.append(build_nested_container(header=comment_header, body=clipped_comment))
 
-        if notice_component is not None:
-            components.append(notice_component)
-        components.append(bottom_bar)
-        components.extend(video_rows)
+        components.extend(tail)
         return components
 
     def _format_comment_header(self, comment: PostT, post_url: str) -> str:

@@ -33,8 +33,9 @@ from discordbot.utils.expansion_cog import (
     build_link_button_rows,
     build_nested_container,
 )
-from discordbot.utils.discord_embeds import utf16_length, clip_to_utf16_limit
+from discordbot.utils.discord_embeds import DISCORD_V2_BYTE_LIMIT, utf16_length, clip_to_v2_limits
 from discordbot.utils.media_delivery import MediaItem
+from discordbot.utils.discord_components import v2_tree_utf8_bytes
 from discordbot.services.platforms.twitter import (
     TWITTER_POST_LINK,
     TwitterOutput,
@@ -42,11 +43,15 @@ from discordbot.services.platforms.twitter import (
     TwitterConversation,
 )
 
-# Per-context-card text reserve, capped so the target post keeps at least 1,200 UTF-16 units.
+# Per-context-card text and byte reserves, keeping room for the target post.
 _CONTEXT_RESERVE = 600
 _CONTEXT_RESERVE_CAP = DISCORD_V2_TEXT_LIMIT - 1600
 _MIN_ANCESTOR_BUDGET = 260
 _REMAINDER_RESERVE = 64
+_CONTEXT_BYTE_RESERVE = 1_500
+_CONTEXT_BYTE_RESERVE_CAP = DISCORD_V2_BYTE_LIMIT - 4_000
+_MIN_ANCESTOR_BYTE_BUDGET = 600
+_REMAINDER_BYTE_RESERVE = 128
 
 # Appended when `is_truncated` is set because syndication cuts bodies with no ellipsis.
 _TRUNCATED_NOTICE = "\n\n-# ⋯這則貼文較長，Twitter 只提供開頭"
@@ -81,7 +86,12 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
         return " · ".join(parts)
 
     def _ancestor_blocks(
-        self, post: TwitterOutput, is_parent: bool, budget: int, allow_media: bool
+        self,
+        post: TwitterOutput,
+        is_parent: bool,
+        budget: int,
+        byte_budget: int,
+        allow_media: bool,
     ) -> list[Component]:
         """Builds concise V2 components for one ancestor post in the thread."""
         author = self._author_label(post=post)
@@ -92,43 +102,65 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
         header = " · ".join(head_parts)
 
         hint = VIDEO_HINT.format(url=self._video_link(post=post)) if post.video_urls else ""
-        overhead = utf16_length(value=header) + utf16_length(value=hint) + 1
-        body = clip_to_utf16_limit(
-            text=post.text, limit=max(budget - overhead, 0), notice=TRUNCATION_NOTICE
-        )
-        text = "\n".join(part for part in (header, f"{body}{hint}".strip()) if part)
-        blocks: list[Component] = [TextDisplay(content=text)]
+        media_blocks: list[Component] = []
         if allow_media:
             image = next((url for url in (*post.image_urls, *post.video_poster_urls) if url), "")
             if image:
-                blocks.extend(build_media_galleries(media_urls=[image]))
-        blocks.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
-        return blocks
+                media_blocks.extend(build_media_galleries(media_urls=[image]))
+        skeleton_text = "\n".join(part for part in (header, hint.strip()) if part)
+        skeleton: list[Component] = [
+            TextDisplay(content=skeleton_text),
+            *media_blocks,
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+        ]
+        body_byte_budget = max(byte_budget - v2_tree_utf8_bytes(components=skeleton) - 2, 0)
+        overhead = utf16_length(value=header) + utf16_length(value=hint) + 1
+        body = clip_to_v2_limits(
+            text=post.text,
+            max_utf16=max(budget - overhead, 0),
+            max_bytes=body_byte_budget,
+            notice=TRUNCATION_NOTICE,
+        )
+        text = "\n".join(part for part in (header, f"{body}{hint}".strip()) if part)
+        return [
+            TextDisplay(content=text),
+            *media_blocks,
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+        ]
 
     def _quoted_container(
-        self, post: TwitterOutput, budget: int, allow_media: bool
+        self, post: TwitterOutput, budget: int, byte_budget: int, allow_media: bool
     ) -> Component | None:
-        """Builds a borderless `Container(accent_color=None)` for the quoted tweet within `budget`."""
+        """Builds a borderless `Container(accent_color=None)` for the quoted tweet within budgets."""
         author = self._author_label(post=post)
         head_parts = [f"💬 **{author}**" if author else _QUOTED_HEADER]
         if post.url and is_valid_http_url(url=post.url):
             head_parts.append(f"[原文]({post.url})")
         header = " · ".join(head_parts)
         header_len = utf16_length(value=header)
-        if header_len > budget:
+        media_urls = post.image_urls[:POST_CARD_MAX_IMAGES] if allow_media else []
+        skeleton = build_nested_container(header=header, body="", media_urls=media_urls)
+        skeleton_bytes = v2_tree_utf8_bytes(components=[skeleton])
+        if header_len > budget or skeleton_bytes > byte_budget:
             return None
 
-        body = clip_to_utf16_limit(
-            text=post.text, limit=max(budget - header_len - 1, 0), notice=TRUNCATION_NOTICE
+        body = clip_to_v2_limits(
+            text=post.text,
+            max_utf16=max(budget - header_len - 1, 0),
+            max_bytes=max(byte_budget - skeleton_bytes - 2, 0),
+            notice=TRUNCATION_NOTICE,
         )
-        media_urls = post.image_urls[:POST_CARD_MAX_IMAGES] if allow_media else []
         return build_nested_container(header=header, body=body, media_urls=media_urls)
 
     def _fit_ancestors(
-        self, ancestors: list[TwitterOutput], component_room: int, text_budget: int
+        self,
+        ancestors: list[TwitterOutput],
+        component_room: int,
+        text_budget: int,
+        byte_budget: int,
     ) -> tuple[list[Component], int]:
-        """Builds the nearest contiguous ancestors fitting within both component and UTF-16 budgets."""
-        if not ancestors or component_room < 2 or text_budget <= 0:
+        """Builds the nearest contiguous ancestors fitting within component, UTF-16, and byte budgets."""
+        if not ancestors or component_room < 2 or text_budget <= 0 or byte_budget <= 0:
             return [], len(ancestors)
 
         # Cap candidate count by component slots first so per-ancestor text sharing is realistic.
@@ -151,20 +183,25 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
                 break
 
         per_slot = max(text_budget // max(len(candidates), 1), _MIN_ANCESTOR_BUDGET)
+        per_slot_bytes = max(byte_budget // max(len(candidates), 1), _MIN_ANCESTOR_BYTE_BUDGET)
         remaining_text = text_budget
+        remaining_bytes = byte_budget
         built: list[list[Component]] = []
         for idx, (ancestor, allow_media) in enumerate(candidates):
             blocks = self._ancestor_blocks(
                 post=ancestor,
                 is_parent=idx == 0,
                 budget=min(remaining_text, per_slot),
+                byte_budget=min(remaining_bytes, per_slot_bytes),
                 allow_media=allow_media,
             )
             block_text = v2_text_length(components=blocks)
-            if block_text > remaining_text:
+            block_bytes = v2_tree_utf8_bytes(components=blocks)
+            if block_text > remaining_text or block_bytes > remaining_bytes:
                 break
             built.append(blocks)
             remaining_text -= block_text
+            remaining_bytes -= block_bytes
 
         built.reverse()
         return [block for group in built for block in group], len(ancestors) - len(built)
@@ -267,36 +304,54 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
 
         ancestors = conversation.chain[:-1]
         remainder_reserve = _REMAINDER_RESERVE if ancestors else 0
+        remainder_byte_reserve = _REMAINDER_BYTE_RESERVE if ancestors else 0
         bottom_bar = self._build_bottom(
             post=post,
             shown_images=shown_count,
             missing_videos=len(missing_videos),
             omitted_posts=0,
         )
+        notice_blocks: list[Component] = [notice_component] if notice_component is not None else []
+        tail: list[Component] = [*notice_blocks, bottom_bar, *video_rows]
         header = format_post_header(
             platform_emoji=LINK_SOURCE_EMOJIS[self.SOURCE],
             author=self._author_label(post=post),
             taken_at=post.taken_at,
         )
         truncated = _TRUNCATED_NOTICE if post.is_truncated else ""
-        notice_len = v2_text_length(components=[notice_component]) if notice_component else 0
-        bottom_len = v2_text_length(components=[bottom_bar])
+        tail_text_len = v2_text_length(components=tail)
         remaining = max(
             DISCORD_V2_TEXT_LIMIT
             - utf16_length(value=header)
             - utf16_length(value=truncated)
-            - bottom_len
-            - notice_len
+            - tail_text_len
             - remainder_reserve,
+            0,
+        )
+        target_skeleton: list[Component] = [
+            build_post_top_block(
+                header=header, body=truncated, author_icon_url=post.author_icon_url
+            ),
+            *target_galleries,
+            *tail,
+        ]
+        remaining_bytes = max(
+            DISCORD_V2_BYTE_LIMIT
+            - v2_tree_utf8_bytes(components=target_skeleton)
+            - remainder_byte_reserve,
             0,
         )
         context_count = len(ancestors) + (1 if quoted is not None else 0)
         reserve = min(_CONTEXT_RESERVE * context_count, _CONTEXT_RESERVE_CAP)
+        byte_reserve = min(_CONTEXT_BYTE_RESERVE * context_count, _CONTEXT_BYTE_RESERVE_CAP)
         top_block = build_post_top_block(
             header=header,
             body=(
-                clip_to_utf16_limit(
-                    text=post.text, limit=max(remaining - reserve - 1, 0), notice=TRUNCATION_NOTICE
+                clip_to_v2_limits(
+                    text=post.text,
+                    max_utf16=max(remaining - reserve - 1, 0),
+                    max_bytes=max(remaining_bytes - byte_reserve - 2, 0),
+                    notice=TRUNCATION_NOTICE,
                 )
                 + truncated
             ),
@@ -304,33 +359,49 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
         )
 
         target_text_used = v2_text_length(components=[top_block])
-        non_context_text = target_text_used + bottom_len + notice_len
+        non_context_text = target_text_used + tail_text_len
         context_budget = max(DISCORD_V2_TEXT_LIMIT - non_context_text - remainder_reserve, 0)
+        context_byte_budget = max(
+            DISCORD_V2_BYTE_LIMIT
+            - v2_tree_utf8_bytes(components=[top_block, *target_galleries, *tail])
+            - remainder_byte_reserve,
+            0,
+        )
         quoted_reserve = min(_CONTEXT_RESERVE, context_budget // 2) if quoted is not None else 0
+        quoted_byte_reserve = (
+            min(_CONTEXT_BYTE_RESERVE, context_byte_budget // 2) if quoted is not None else 0
+        )
         components, omitted = self._fit_ancestors(
             ancestors=ancestors,
             component_room=max(DISCORD_V2_COMPONENT_LIMIT - base_components - quoted_slots, 0),
             text_budget=max(context_budget - quoted_reserve, 0),
+            byte_budget=max(context_byte_budget - quoted_byte_reserve, 0),
         )
         components.extend((top_block, *target_galleries))
 
         if quoted is not None:
-            # Give the quoted post whatever UTF-16 budget the ancestors left unused.
+            # Give the quoted post whatever UTF-16 and byte budgets the ancestors left unused.
             spent_so_far = (
                 non_context_text
                 + (remainder_reserve if omitted else 0)
                 + v2_text_length(components=components)
                 - target_text_used
             )
+            quoted_byte_budget = max(
+                DISCORD_V2_BYTE_LIMIT
+                - v2_tree_utf8_bytes(components=[*components, *tail])
+                - (remainder_byte_reserve if omitted else 0),
+                0,
+            )
             quoted_block = self._quoted_container(
                 post=quoted,
                 budget=max(DISCORD_V2_TEXT_LIMIT - spent_so_far, 0),
+                byte_budget=quoted_byte_budget,
                 allow_media=quoted_has_media,
             )
             if quoted_block is not None:
                 components.append(quoted_block)
-        if notice_component is not None:
-            components.append(notice_component)
+        components.extend(notice_blocks)
         if omitted > 0:
             updated_bottom = self._build_bottom(
                 post=post,
@@ -338,9 +409,10 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
                 missing_videos=len(missing_videos),
                 omitted_posts=omitted,
             )
+            candidate_components = [*components, updated_bottom, *video_rows]
             if (
-                v2_text_length(components=components) + v2_text_length(components=[updated_bottom])
-                <= DISCORD_V2_TEXT_LIMIT
+                v2_text_length(components=candidate_components) <= DISCORD_V2_TEXT_LIMIT
+                and v2_tree_utf8_bytes(components=candidate_components) <= DISCORD_V2_BYTE_LIMIT
             ):
                 bottom_bar = updated_bottom
         components.extend((bottom_bar, *video_rows))

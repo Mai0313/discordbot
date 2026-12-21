@@ -64,7 +64,7 @@ from discordbot.cogs.memory.views import (
 )
 from discordbot.utils.asyncio_locks import LoopLocalRegistry, spawn_tracked
 from discordbot.utils.sqlite_config import ensure_database_upgraded
-from discordbot.utils.discord_embeds import clip_to_utf16_limit
+from discordbot.utils.discord_embeds import DISCORD_V2_BYTE_LIMIT, utf16_length, clip_to_v2_limits
 from discordbot.utils.llm_transcript import render_author_identity, render_server_identity
 from discordbot.services.memory.store import (
     DM_COMPARTMENT,
@@ -91,6 +91,7 @@ from discordbot.services.memory.catchup import (
 from discordbot.typings.context_budgets import HISTORY_MESSAGE_LIMIT
 from discordbot.services.memory.pipeline import resume_after_restart
 from discordbot.utils.channel_visibility import channel_is_public
+from discordbot.utils.discord_components import v2_tree_utf8_bytes
 from discordbot.services.memory.git_history import memory_git
 from discordbot.services.memory.regeneration import (
     regeneration_on_cooldown,
@@ -897,12 +898,29 @@ def _catchup_result(  # noqa: PLR0913 -- catchup summary copy plus checkpoint me
             else f"讀取最近 {message_count} 則對話 · 已記入小本本"
         )
         footer_text = f"{footer_text} · 記下的內容會在背景併入伺服器記憶，過程中可能被合併或捨棄"
-        header_chars = len(f"### {title}\n-# {subtitle}")
-        notes_budget = max(1, V2_MESSAGE_TEXT_LIMIT - header_chars - len(footer_text))
+        header_block = _catchup_header(title=title, subtitle=subtitle, read_until=read_until)
+        header_chars = utf16_length(value=f"### {title}\n-# {subtitle}")
+        notes_budget = max(
+            1, V2_MESSAGE_TEXT_LIMIT - header_chars - utf16_length(value=footer_text)
+        )
+        skeleton = Container(
+            accent_color=accent_color,
+            components=[
+                header_block,
+                Separator(divider=True, spacing=SeparatorSpacingSize.small),
+                TextDisplay(content=""),
+                Separator(divider=True, spacing=SeparatorSpacingSize.small),
+                TextDisplay(content=footer_text),
+            ],
+        )
+        notes_byte_budget = max(
+            1, DISCORD_V2_BYTE_LIMIT - v2_tree_utf8_bytes(components=[skeleton])
+        )
         recorded = "\n".join(f"- {observation.summary_zh}" for observation in observations)
-        body_text = clip_to_utf16_limit(
+        body_text = clip_to_v2_limits(
             text=recorded,
-            limit=notes_budget,
+            max_utf16=notes_budget,
+            max_bytes=notes_byte_budget,
             notice="\n⋯ 太長了，其餘的用 `/memory server show` 查看",
         )
     return Container(

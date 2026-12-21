@@ -25,7 +25,7 @@ from nextcord.components import (
 )
 
 from discordbot.typings.colors import DISCORD_RED, DISCORD_GREEN
-from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
+from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, clip_to_v2_limits
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.media_delivery import (
     MEDIA_ENVELOPE_MARGIN,
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from discordbot.cogs.research.agent import ResearchResult
 
 _FAILURE_REASON_MAX_CHARS = 3500
+_FAILURE_REASON_MAX_BYTES = 8_500
 _TITLE_MAX_CHARS = 90
 
 
@@ -176,9 +177,12 @@ def build_failure_container(
         owner_id (int): Discord user ID of the requester to ping.
         error_type (str | None): Optional exception class name shown in the footer subtext.
     """
-    safe_reason = escape_mentions((reason or "未知錯誤").strip() or "未知錯誤")[
-        :_FAILURE_REASON_MAX_CHARS
-    ]
+    safe_reason = clip_to_v2_limits(
+        text=escape_mentions((reason or "未知錯誤").strip() or "未知錯誤"),
+        max_utf16=_FAILURE_REASON_MAX_CHARS,
+        max_bytes=_FAILURE_REASON_MAX_BYTES,
+        notice="…",
+    )
     header = f"### ❌ 深度研究失敗 · {label}\n{safe_reason}"
     footer_line = (
         f"-# 錯誤類型: `{error_type}` · <@{owner_id}>" if error_type else f"-# <@{owner_id}>"

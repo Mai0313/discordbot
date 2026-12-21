@@ -45,7 +45,13 @@ from discordbot.cogs.games.blackjack import (
     is_five_card_win,
     is_five_card_twenty_one,
 )
-from discordbot.utils.discord_embeds import utf16_length, clip_to_utf16_limit
+from discordbot.utils.discord_embeds import (
+    DISCORD_V2_BYTE_LIMIT,
+    utf16_length,
+    clip_to_v2_limits,
+    clip_to_utf16_limit,
+    json_utf8_byte_length,
+)
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.cogs.games.bot_player import choose_bot_action, bot_takes_insurance
 from discordbot.cogs.games.settlement import settle_blackjack_player
@@ -76,6 +82,7 @@ from discordbot.cogs.games.presentation import (
     lobby_participant_line,
     blackjack_player_early_finish_note,
 )
+from discordbot.utils.discord_components import v2_tree_utf8_bytes
 from discordbot.services.economy.database import get_vips
 from discordbot.services.economy.presentation import amount_code, currency_text
 
@@ -241,24 +248,42 @@ def _collect_text_displays(components: Sequence[Component]) -> list[TextDisplay]
     return displays
 
 
-def _clamp_container_text(container: Container, limit: int = DISCORD_V2_TEXT_TOTAL_LIMIT) -> None:
-    """Trims the longest `TextDisplay` blocks if `container` exceeds Discord's UTF-16 text cap."""
-    excess = container_text_utf16_length(container=container) - limit
-    if excess <= 0:
-        return
+def _clamp_container_text(
+    container: Container,
+    limit: int = DISCORD_V2_TEXT_TOTAL_LIMIT,
+    byte_limit: int = DISCORD_V2_BYTE_LIMIT,
+) -> None:
+    """Trims the longest `TextDisplay` blocks if `container` exceeds Discord's UTF-16 or byte cap."""
     displays = _collect_text_displays(components=container.components)
+    excess = container_text_utf16_length(container=container) - limit
     while excess > 0 and displays:
         longest = max(displays, key=lambda display: utf16_length(value=display.content))
         current_len = utf16_length(value=longest.content)
         if current_len <= 1:
             break
         target_len = max(current_len - excess, 1)
-        clipped = clip_to_utf16_limit(text=longest.content, limit=target_len, notice="…")
-        longest.content = clipped
+        longest.content = clip_to_utf16_limit(text=longest.content, limit=target_len, notice="…")
         new_excess = container_text_utf16_length(container=container) - limit
         if new_excess >= excess:
             break
         excess = new_excess
+    byte_excess = v2_tree_utf8_bytes(components=[container]) - byte_limit
+    while byte_excess > 0 and displays:
+        longest = max(displays, key=lambda display: json_utf8_byte_length(value=display.content))
+        current_bytes = json_utf8_byte_length(value=longest.content)
+        if current_bytes <= 3:
+            break
+        target_bytes = max(current_bytes - byte_excess, 3)
+        longest.content = clip_to_v2_limits(
+            text=longest.content,
+            max_utf16=utf16_length(value=longest.content),
+            max_bytes=target_bytes,
+            notice="…",
+        )
+        new_byte_excess = v2_tree_utf8_bytes(components=[container]) - byte_limit
+        if new_byte_excess >= byte_excess:
+            break
+        byte_excess = new_byte_excess
 
 
 def build_blackjack_lobby_container(  # noqa: PLR0913 -- lobby container needs every header and control input

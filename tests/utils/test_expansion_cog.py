@@ -44,7 +44,11 @@ from discordbot.utils.expansion_cog import (
     build_link_button_rows,
 )
 from discordbot.utils.sqlite_config import open_reply_session
-from discordbot.utils.discord_embeds import DISCORD_ATTACHMENT_LIMIT, utf16_length
+from discordbot.utils.discord_embeds import (
+    DISCORD_V2_BYTE_LIMIT,
+    DISCORD_ATTACHMENT_LIMIT,
+    utf16_length,
+)
 from discordbot.utils.media_delivery import MEDIA_ENVELOPE_MARGIN, MediaItem
 from discordbot.cogs.parse_douyin.cog import DouyinCogs
 from discordbot.cogs.parse_threads.cog import ThreadsCogs
@@ -52,6 +56,7 @@ from discordbot.cogs.parse_twitter.cog import TwitterCogs
 from discordbot.cogs.parse_facebook.cog import FacebookCogs
 from discordbot.services.platforms.base import PlatformOutput, PlatformConversation
 from discordbot.cogs.parse_instagram.cog import InstagramCogs
+from discordbot.utils.discord_components import v2_tree_utf8_bytes
 from discordbot.services.platforms.threads import ThreadsOutput
 from discordbot.services.platforms.facebook import FacebookOutput, FacebookConversation
 from discordbot.services.platforms.instagram import InstagramOutput
@@ -270,6 +275,19 @@ async def test_a_long_post_is_cut_with_a_notice(cog_type: _CogType, post: _PostF
     components = await _expand(cog_type=cog_type, outcome=post(text="x" * 5000))
 
     assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_tree_utf8_bytes(components=components) <= DISCORD_V2_BYTE_LIMIT
+    assert component_texts(components=components)[0].endswith(TRUNCATION_NOTICE)
+
+
+@default_cards
+async def test_a_long_cjk_post_is_cut_within_the_v2_byte_limit(
+    cog_type: _CogType, post: _PostFactory
+) -> None:
+    """A 3,650-char CJK post (< 4,000 UTF-16, > 10.9 KiB UTF-8) clips below the V2 byte cap."""
+    components = await _expand(cog_type=cog_type, outcome=post(text="字" * 3_650))
+
+    assert v2_text_length(components=components) <= DISCORD_V2_TEXT_LIMIT
+    assert v2_tree_utf8_bytes(components=components) <= DISCORD_V2_BYTE_LIMIT
     assert component_texts(components=components)[0].endswith(TRUNCATION_NOTICE)
 
 

@@ -33,12 +33,14 @@ from discordbot.cogs.memory.views import (
     build_clear_result_container,
     build_clear_cancelled_container,
 )
+from discordbot.utils.discord_embeds import DISCORD_V2_BYTE_LIMIT
 from discordbot.services.memory.store import (
     read_tone,
     write_fact,
     cleared_since,
     count_raw_entries,
 )
+from discordbot.utils.discord_components import v2_tree_utf8_bytes
 
 from tests.helpers.memory import assert_cleared_row
 from tests.helpers.casting import as_interaction
@@ -157,6 +159,7 @@ async def test_memory_pages_view_enforces_v2_limits_at_max_page_budget() -> None
         total_chars = sum(len(text) for text in _collect_texts(component=container))
         assert total_chars <= V2_MESSAGE_TEXT_LIMIT
         assert _count_components(component=container) <= _DISCORD_V2_MAX_COMPONENTS
+        assert v2_tree_utf8_bytes(components=[container]) <= DISCORD_V2_BYTE_LIMIT
 
 
 async def test_v2_views_serialize_containers_and_register_dispatchable_buttons() -> None:

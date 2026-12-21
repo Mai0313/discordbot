@@ -30,9 +30,10 @@ from discordbot.utils.expansion_cog import (
     build_link_button_rows,
 )
 from discordbot.utils.discord_embeds import (
+    DISCORD_V2_BYTE_LIMIT,
     DISCORD_ATTACHMENT_LIMIT,
     utf16_length,
-    clip_to_utf16_limit,
+    clip_to_v2_limits,
     target_allows_file_uploads,
 )
 from discordbot.utils.media_delivery import (
@@ -41,6 +42,7 @@ from discordbot.utils.media_delivery import (
     build_media_delivery_planner,
 )
 from discordbot.utils.douyin_delivery import plan_douyin_delivery, douyin_delivery_lines
+from discordbot.utils.discord_components import v2_tree_utf8_bytes
 from discordbot.services.platforms.douyin import (
     DOUYIN_POST_LINK,
     DouyinDownload,
@@ -202,6 +204,9 @@ class DouyinCogs(ExpansionCog[DouyinPost]):
         header = format_post_header(
             platform_emoji=LINK_SOURCE_EMOJIS[cls.SOURCE], author=post.author_name
         )
+        galleries = build_media_galleries(
+            media_urls=[f"attachment://{item.filename}" for item in native]
+        )
         fixed_text = (
             utf16_length(value=header)
             + v2_text_length(components=[bottom_bar])
@@ -212,14 +217,24 @@ class DouyinCogs(ExpansionCog[DouyinPost]):
             )
         )
         caption_limit = max(DISCORD_V2_TEXT_LIMIT - fixed_text - 1, 0)
-        caption = clip_to_utf16_limit(
-            text=post.title, limit=caption_limit, notice=TRUNCATION_NOTICE
+        skeleton: list[Component] = [build_post_top_block(header=header, body=""), *galleries]
+        if notice_component is not None:
+            skeleton.append(notice_component)
+        skeleton.extend((bottom_bar, *hosted_rows))
+        caption_byte_limit = max(
+            DISCORD_V2_BYTE_LIMIT - v2_tree_utf8_bytes(components=skeleton) - 2, 0
+        )
+        caption = clip_to_v2_limits(
+            text=post.title,
+            max_utf16=caption_limit,
+            max_bytes=caption_byte_limit,
+            notice=TRUNCATION_NOTICE,
         )
 
-        components: list[Component] = [build_post_top_block(header=header, body=caption)]
-        components.extend(
-            build_media_galleries(media_urls=[f"attachment://{item.filename}" for item in native])
-        )
+        components: list[Component] = [
+            build_post_top_block(header=header, body=caption),
+            *galleries,
+        ]
         if notice_component is not None:
             components.append(notice_component)
         components.append(bottom_bar)
