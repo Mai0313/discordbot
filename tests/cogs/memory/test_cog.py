@@ -656,10 +656,14 @@ async def test_both_cogs_on_ready_do_not_double_sweep_and_share_git_lifecycle(
         # Unloading one cog keeps memory_git alive while the peer cog stays loaded.
         loaded_cogs.pop("ReplyGeneratorCogs")
         price_task = gen_cog.price_table_task.get_task()
+        scheduler_task = gen_cog.scheduler._runner_task
         gen_cog.cog_unload()
         if price_task is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await price_task
+        if scheduler_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await scheduler_task
         assert memory_git.is_running
     finally:
         loaded_cogs.pop("MemoryCogs", None)
