@@ -4,12 +4,22 @@ import re
 from typing import Final
 import unicodedata
 
-from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, utf16_length
+from discordbot.utils.discord_embeds import (
+    DISCORD_MESSAGE_LIMIT,
+    DISCORD_V2_BYTE_LIMIT,
+    utf16_length,
+    json_utf8_byte_length,
+    prefix_length_for_v2_limits,
+)
 
-# Discord Components V2 per-message TextDisplay cap (UTF-16 code units) and safe card body budget.
+# Discord Components V2 per-message TextDisplay cap (UTF-16), safe body budget, and compact JSON
+# UTF-8 byte caps staying below Discord's undocumented ~10 KiB `message.components` ceiling.
 DISCORD_V2_CARD_TEXT_LIMIT: Final[int] = 4_000
 V2_CARD_BODY_BUDGET: Final[int] = 3_750
 V2_FINAL_CARD_NOTE_HEADROOM: Final[int] = 150
+DISCORD_V2_CARD_BYTE_LIMIT: Final[int] = DISCORD_V2_BYTE_LIMIT
+V2_CARD_BODY_BYTE_BUDGET: Final[int] = 9_000
+V2_CARD_NOTE_BYTE_HEADROOM: Final[int] = 450
 
 _CODE_FENCE = "```"
 # Bounded language tag carried onto reopened code blocks so splitting always makes progress.
@@ -105,47 +115,46 @@ def split_reply_for_discord(content: str, footer: str) -> tuple[str, list[str]]:
     return messages[0], messages[1:]
 
 
-def _char_limit_for_utf16(text: str, max_utf16: int) -> int:
-    """Returns the largest index `i <= len(text)` with `utf16_length(text[:i]) <= max_utf16`."""
-    low, high = 0, min(len(text), max_utf16)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if utf16_length(value=text[:mid]) <= max_utf16:
-            low = mid
-        else:
-            high = mid - 1
-    return low
-
-
-def _cut_cleanly_utf16(text: str, max_utf16: int) -> tuple[str, str]:
-    """Splits `text` via `_cut_cleanly` while ensuring `utf16_length(head) <= max_utf16`."""
-    if utf16_length(value=text) <= max_utf16:
+def _cut_cleanly_v2(text: str, max_utf16: int, max_bytes: int) -> tuple[str, str]:
+    """Splits `text` via `_cut_cleanly` while honoring both `max_utf16` and `max_bytes`."""
+    if utf16_length(value=text) <= max_utf16 and json_utf8_byte_length(value=text) <= max_bytes:
         return text, ""
-    budget = _char_limit_for_utf16(text=text, max_utf16=max_utf16)
+    budget = prefix_length_for_v2_limits(text=text, max_utf16=max_utf16, max_bytes=max_bytes)
     if budget == 0:
         return text[:1], text[1:]
     head, rest = _cut_cleanly(text=text, budget=budget)
-    while head and utf16_length(value=head) > max_utf16 and budget > 1:
-        excess = utf16_length(value=head) - max_utf16
-        budget = max(1, min(len(head), budget) - max(1, excess))
+    while (
+        head
+        and (utf16_length(value=head) > max_utf16 or json_utf8_byte_length(value=head) > max_bytes)
+        and budget > 1
+    ):
+        utf16_excess = max(0, utf16_length(value=head) - max_utf16)
+        byte_excess = max(0, json_utf8_byte_length(value=head) - max_bytes)
+        step = max(1, utf16_excess, (byte_excess + 3) // 4)
+        budget = max(1, min(len(head), budget) - step)
         head, rest = _cut_cleanly(text=text, budget=budget)
     if not head and text:
         return text[:1], text[1:]
     return head, rest
 
 
-def split_reply_for_v2_cards(
+def split_reply_for_v2_cards(  # noqa: PLR0913 -- explicit UTF-16 and byte budgets for V2 cards
     content: str,
     footer_utf16: int = 0,
     card_limit: int = DISCORD_V2_CARD_TEXT_LIMIT,
     body_budget: int = V2_CARD_BODY_BUDGET,
     note_headroom: int = V2_FINAL_CARD_NOTE_HEADROOM,
+    footer_bytes: int = 0,
+    card_byte_limit: int = DISCORD_V2_CARD_BYTE_LIMIT,
+    body_byte_budget: int = V2_CARD_BODY_BYTE_BUDGET,
+    note_byte_headroom: int = V2_CARD_NOTE_BYTE_HEADROOM,
 ) -> list[str]:
-    """Splits `content` across Components V2 `Container` cards preserving code fences and UTF-16 caps.
+    """Splits `content` across Components V2 `Container` cards preserving code fences and size caps.
 
-    Keeps non-final cards within `body_budget` UTF-16 code units and reserves `footer_utf16` plus
-    `note_headroom` on the final card so post-finalization notes and the usage footer fit cleanly
-    under `card_limit` (`4,000` UTF-16 code units).
+    Keeps non-final cards within `body_budget` UTF-16 code units and `body_byte_budget` compact JSON
+    UTF-8 bytes, and reserves footer/container overhead plus note headroom on the final card so
+    post-finalization notes and the usage footer fit under both Discord's `4,000` UTF-16 cap and
+    its ~10 KiB `message.components` payload limit.
 
     Args:
         content (str): Reply body text before the usage footer.
@@ -153,11 +162,15 @@ def split_reply_for_v2_cards(
         card_limit (int): Hard per-card `TextDisplay` UTF-16 limit (Discord enforces 4,000).
         body_budget (int): Target maximum UTF-16 body length per card.
         note_headroom (int): Extra UTF-16 headroom reserved on the final card for later status notes.
+        footer_bytes (int): Serialized UTF-8 JSON byte overhead of the final card excluding body text.
+        card_byte_limit (int): Hard per-card compact JSON UTF-8 byte ceiling.
+        body_byte_budget (int): Target maximum compact JSON UTF-8 body byte length per card.
+        note_byte_headroom (int): Extra UTF-8 byte headroom reserved on the final card for notes.
 
     Raises:
-        ValueError: `footer_utf16` alone meets or exceeds `card_limit`.
+        ValueError: Footer/overhead alone meets or exceeds `card_limit` or `card_byte_limit`.
     """
-    if footer_utf16 >= card_limit:
+    if footer_utf16 >= card_limit or footer_bytes >= card_byte_limit:
         raise ValueError("Usage footer is too long for a Discord Components V2 card")
     if not content:
         return [""]
@@ -166,16 +179,33 @@ def split_reply_for_v2_cards(
     effective_headroom = min(max(0, note_headroom), max(0, card_limit - footer_utf16 - 1))
     final_limit = max(1, min(body_budget, card_limit - footer_utf16 - effective_headroom))
 
-    if utf16_length(value=content) <= final_limit:
+    non_final_byte_limit = max(1, min(body_byte_budget, card_byte_limit))
+    effective_byte_headroom = min(
+        max(0, note_byte_headroom), max(0, card_byte_limit - footer_bytes - 1)
+    )
+    final_byte_limit = max(
+        1, min(body_byte_budget, card_byte_limit - footer_bytes - effective_byte_headroom)
+    )
+
+    if (
+        utf16_length(value=content) <= final_limit
+        and json_utf8_byte_length(value=content) <= final_byte_limit
+    ):
         return [content]
 
     cards: list[str] = []
     remaining = content
-    while utf16_length(value=remaining) > final_limit:
-        budget = (
-            non_final_limit if utf16_length(value=remaining) > non_final_limit else final_limit
+    while (
+        utf16_length(value=remaining) > final_limit
+        or json_utf8_byte_length(value=remaining) > final_byte_limit
+    ):
+        needs_more_cards = (
+            utf16_length(value=remaining) > non_final_limit
+            or json_utf8_byte_length(value=remaining) > non_final_byte_limit
         )
-        head, remaining = _cut_cleanly_utf16(text=remaining, max_utf16=budget)
+        max_utf16 = non_final_limit if needs_more_cards else final_limit
+        max_bytes = non_final_byte_limit if needs_more_cards else final_byte_limit
+        head, remaining = _cut_cleanly_v2(text=remaining, max_utf16=max_utf16, max_bytes=max_bytes)
         cards.append(head)
         if not remaining:
             break

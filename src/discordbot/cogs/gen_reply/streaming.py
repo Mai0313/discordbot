@@ -30,11 +30,12 @@ from discordbot.cogs.gen_reply.v2_ui import (
     count_v2_components,
     build_v2_reply_container,
     container_text_utf16_length,
+    failure_notice_overhead_bytes,
     failure_notice_overhead_utf16,
     build_failure_notice_container,
 )
-from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
-from discordbot.utils.discord_errors import report_discord_failure
+from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, DISCORD_V2_BYTE_LIMIT
+from discordbot.utils.discord_errors import is_payload_too_large, report_discord_failure
 from discordbot.utils.llm_transcript import render_usage_footer
 from discordbot.utils.media_delivery import MediaDeliveryPlanner
 from discordbot.utils.preview_editor import CadencePreviewEditor
@@ -46,6 +47,7 @@ from discordbot.cogs.gen_reply.markers import (
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.chunking import split_reply_for_discord, split_reply_for_v2_cards
 from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
+from discordbot.utils.discord_components import v2_tree_utf8_bytes, v2_components_utf8_bytes
 from discordbot.cogs.gen_reply.generation import (
     ImageGenerator,
     MusicGenerator,
@@ -617,10 +619,12 @@ class ResponseStreamer(BaseModel):
 
     @staticmethod
     def _v2_container_fits(container: Container) -> bool:
-        """Returns whether `container` stays within Discord's 4,000 UTF-16 and 40-component caps."""
+        """Returns whether `container` stays within Discord's UTF-16, byte, and component caps."""
+        payload = [container.to_dict()]
         return (
             container_text_utf16_length(container=container) <= DISCORD_V2_TEXT_LIMIT
-            and count_v2_components(components=[container.to_dict()]) <= DISCORD_V2_MAX_COMPONENTS
+            and count_v2_components(components=payload) <= DISCORD_V2_MAX_COMPONENTS
+            and v2_components_utf8_bytes(components=payload) <= DISCORD_V2_BYTE_LIMIT
         )
 
     async def _edit_v2_final_card(
@@ -658,7 +662,13 @@ class ResponseStreamer(BaseModel):
         footer_utf16 = container_text_utf16_length(
             container=self._build_v2_final_container(body="")
         )
-        cards = split_reply_for_v2_cards(content=self._body_text, footer_utf16=footer_utf16)
+        # Measure with a 1-byte space body so the body TextDisplay and Separator are included.
+        footer_bytes = (
+            v2_tree_utf8_bytes(components=[self._build_v2_final_container(body=" ")]) - 1
+        )
+        cards = split_reply_for_v2_cards(
+            content=self._body_text, footer_utf16=footer_utf16, footer_bytes=footer_bytes
+        )
         self._v2_final_card_body = cards[-1]
         first_container = (
             self._build_v2_final_container()
@@ -737,13 +747,42 @@ class ResponseStreamer(BaseModel):
         if not self.surface.is_scheduled:
             self._preview_editor().start()
 
+    async def _send_failure_first_card(self, reply: Message, container: Container) -> Message:
+        """Edits or replaces `reply` with the first failure card, raising on Discord refusal."""
+        first_view = V2StaticView(components=[container])
+        if self._is_v2_reply:
+            await reply.edit(view=first_view, allowed_mentions=AllowedMentions.none())
+            return reply
+        replacement = await self._replace_reply_message(
+            view=first_view,
+            flags=v2_message_flags(),
+            allowed_mentions=AllowedMentions.none(),
+            unparented_log="Source message deleted before landing failure; sending unparented",
+            delete_failure_message="Could not delete the preview after landing failure",
+            reraise_send_error=True,
+        )
+        if replacement is None:
+            raise RuntimeError("Replacing reply message unexpectedly returned None")
+        return replacement
+
+    def _report_failure_landing_error(self, error: HTTPException, reply_id: int) -> None:
+        """Logs a failed failure-card landing with the standard Discord severity policy."""
+        report_discord_failure(
+            error=error,
+            not_found_message="The streamed reply is gone; posting the failure fresh",
+            forbidden_message="Could not land the failure on the streamed reply; posting it fresh",
+            other_message="Could not land the failure on the streamed reply; posting it fresh",
+            message_id=self.message.id,
+            reply_id=reply_id,
+        )
+
     async def land_failure(self, friendly_error: str, error_type: str) -> bool:
         """Returns whether a red Components V2 failure card landed on or replaced the active `reply`.
 
         Preserves any partial answer text (splitting across V2 cards when long, with the red error
         notice on the final card), replaces a plain-text preview by sending the V2 card first and
-        deleting the preview second, and returns False when no `reply` exists or Discord rejects
-        the delivery.
+        deleting the preview second, drops `partial_body` if Discord still refuses with HTTP 413 /
+        `40005`, and returns False when no `reply` exists or Discord rejects the delivery.
 
         Args:
             friendly_error (str): User-facing explanation returned by `extract_friendly_error`.
@@ -754,19 +793,31 @@ class ResponseStreamer(BaseModel):
         partial = (
             scrub_markers_for_preview(text=self.stored_content) if self.content_started else ""
         )
-        if not partial:
-            containers = [
-                build_failure_notice_container(
-                    friendly_error=friendly_error, error_type=error_type
-                )
-            ]
+        error_only = build_failure_notice_container(
+            friendly_error=friendly_error, error_type=error_type
+        )
+        overhead_utf16 = failure_notice_overhead_utf16(
+            friendly_error=friendly_error, error_type=error_type
+        )
+        overhead_bytes = failure_notice_overhead_bytes(
+            friendly_error=friendly_error, error_type=error_type
+        )
+        # Keep partial text only when the error notice leaves real room on the final card,
+        # avoiding degenerate tiny chunks when `friendly_error` nearly fills the cap.
+        has_partial = (
+            bool(partial)
+            and DISCORD_V2_TEXT_LIMIT - overhead_utf16 >= 64
+            and DISCORD_V2_BYTE_LIMIT - overhead_bytes >= 192
+        )
+        if not has_partial:
+            containers = [error_only]
         else:
             chunks = split_reply_for_v2_cards(
                 content=partial,
-                footer_utf16=failure_notice_overhead_utf16(
-                    friendly_error=friendly_error, error_type=error_type
-                ),
+                footer_utf16=overhead_utf16,
+                footer_bytes=overhead_bytes,
                 note_headroom=0,
+                note_byte_headroom=0,
             )
             containers = [
                 build_failure_notice_container(
@@ -777,38 +828,34 @@ class ResponseStreamer(BaseModel):
                 for index, chunk in enumerate(chunks)
             ]
 
-        first_view = V2StaticView(components=[containers[0]])
-        if self._is_v2_reply:
-            try:
-                await self.reply.edit(view=first_view, allowed_mentions=AllowedMentions.none())
-            except HTTPException as exc:
-                report_discord_failure(
-                    error=exc,
-                    not_found_message="The streamed reply is gone; posting the failure fresh",
-                    forbidden_message=(
-                        "Could not land the failure on the streamed reply; posting it fresh"
-                    ),
-                    other_message="Could not land the failure on the streamed reply; posting it fresh",
-                    message_id=self.message.id,
-                    reply_id=self.reply.id,
-                )
-                return False
-            first_message = self.reply
-        else:
-            replacement = await self._replace_reply_message(
-                view=first_view,
-                flags=v2_message_flags(),
-                allowed_mentions=AllowedMentions.none(),
-                unparented_log="Source message deleted before landing failure; sending unparented",
-                send_failure_message=(
-                    "Could not land the failure on the streamed reply; posting it fresh"
-                ),
-                send_not_found_level="info",
-                delete_failure_message="Could not delete the preview after landing failure",
+        reply_id = self.reply.id
+        try:
+            first_message = await self._send_failure_first_card(
+                reply=self.reply, container=containers[0]
             )
-            if replacement is None:
+        except HTTPException as exc:
+            if not (has_partial and is_payload_too_large(error=exc)):
+                self._report_failure_landing_error(error=exc, reply_id=reply_id)
                 return False
-            first_message = replacement
+            report_discord_failure(
+                error=exc,
+                forbidden_message="Partial failure card refused; retrying without partial body",
+                other_message=(
+                    "Partial failure card exceeded Discord payload limit; retrying without "
+                    "partial body"
+                ),
+                message_id=self.message.id,
+                reply_id=reply_id,
+            )
+            containers = [error_only]
+            has_partial = False
+            try:
+                first_message = await self._send_failure_first_card(
+                    reply=self.reply, container=error_only
+                )
+            except HTTPException as fallback_exc:
+                self._report_failure_landing_error(error=fallback_exc, reply_id=reply_id)
+                return False
 
         messages = [first_message]
         previous = first_message
@@ -822,17 +869,30 @@ class ResponseStreamer(BaseModel):
                 )
                 messages.append(previous)
         except HTTPException as exc:
+            if not (has_partial and is_payload_too_large(error=exc)):
+                self._report_failure_landing_error(error=exc, reply_id=first_message.id)
+                return False
             report_discord_failure(
                 error=exc,
-                not_found_message="The streamed reply is gone; posting the failure fresh",
-                forbidden_message=(
-                    "Could not land the failure on the streamed reply; posting it fresh"
+                forbidden_message="Partial failure follow-up refused; retrying without partial body",
+                other_message=(
+                    "Partial failure follow-up exceeded Discord payload limit; posting error-only "
+                    "follow-up"
                 ),
-                other_message="Could not land the failure on the streamed reply; posting it fresh",
                 message_id=self.message.id,
                 reply_id=first_message.id,
             )
-            return False
+            try:
+                previous = await self.surface.follow_up(
+                    previous=previous,
+                    view=V2StaticView(components=[error_only]),
+                    flags=v2_message_flags(),
+                    allowed_mentions=AllowedMentions.none(),
+                )
+                messages.append(previous)
+            except HTTPException as fallback_exc:
+                self._report_failure_landing_error(error=fallback_exc, reply_id=first_message.id)
+                return False
         self.reply_messages = messages
         self.last_reply = previous
         self._is_v2_reply = True

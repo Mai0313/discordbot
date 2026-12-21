@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 import asyncio
 
 import httpx2
@@ -20,6 +20,8 @@ from discordbot.utils.llm_errors import (
     llm_status_code,
     extract_friendly_error,
 )
+from discordbot.utils.discord_embeds import DISCORD_V2_BYTE_LIMIT
+from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
 from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
 from discordbot.cogs.gen_reply.streaming import (
@@ -27,11 +29,11 @@ from discordbot.cogs.gen_reply.streaming import (
     IncompleteAnswerError,
     stream_answer,
 )
-from discordbot.utils.discord_components import extract_component_text
+from discordbot.utils.discord_components import v2_tree_utf8_bytes, extract_component_text
 from discordbot.cogs.gen_reply.generation import MediaRenderTelemetry
 from discordbot.cogs.gen_reply.status_marks import ANSWER_EMOJI
 
-from tests.helpers.casting import as_message, make_not_found
+from tests.helpers.casting import as_message, make_not_found, make_payload_too_large
 from tests.helpers.reply_fakes import (
     TEST_LLM_MODEL,
     FakeReply,
@@ -207,6 +209,128 @@ async def test_a_reply_that_refuses_the_edit_sends_the_caller_back_to_a_fresh_me
     streamer._is_v2_reply = True
 
     assert await streamer.land_failure(friendly_error="boom", error_type="RuntimeError") is False
+
+
+async def test_land_failure_splits_cjk_partial_within_byte_limit() -> None:
+    """A 3,650-char CJK partial answer splits across V2 cards each within Discord's byte ceiling."""
+    message = FakeMessage()
+    reply = FakeReply()
+    streamer = _streamer(message=message, reply=as_message(fake=reply))
+    streamer.stored_content = "繁體中文長文段落分析內容。" * 280
+    streamer.content_started = True
+
+    assert (
+        await streamer.land_failure(
+            friendly_error="目前服務忙碌中，請稍後再試。", error_type="HTTPException"
+        )
+        is True
+    )
+
+    assert reply.deleted is True
+    assert len(streamer.reply_messages) >= 2
+    for sent in streamer.reply_messages:
+        assert v2_tree_utf8_bytes(components=sent.components) <= DISCORD_V2_BYTE_LIMIT
+    tail_text = extract_component_text(components=streamer.reply_messages[-1].components)
+    assert "目前服務忙碌中" in tail_text
+    assert "HTTPException" in tail_text
+
+
+async def test_land_failure_drops_partial_body_when_discord_still_returns_40005(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If landing the partial-body failure card still hits HTTP 413/40005, retries error-only."""
+    message = FakeMessage()
+    reply = FakeReply()
+    streamer = _streamer(message=message, reply=as_message(fake=reply))
+    streamer.stored_content = "已串流的部分回答文字"
+    streamer.content_started = True
+
+    original_reply = message.reply
+    seen_texts: list[str] = []
+
+    async def reject_partial_with_40005(**kwargs: object) -> object:
+        view = kwargs.get("view")
+        components = getattr(view, "v2_components", ())
+        text = extract_component_text(components=components)
+        seen_texts.append(text)
+        if "已串流的部分回答文字" in text:
+            raise make_payload_too_large()
+        return await original_reply(**cast("dict[str, Any]", kwargs))
+
+    monkeypatch.setattr(message, "reply", reject_partial_with_40005)
+
+    assert (
+        await streamer.land_failure(friendly_error="上游忙碌中", error_type="HTTPException")
+        is True
+    )
+
+    assert len(seen_texts) == 2
+    # order-contract: fallback ladder tries partial-body card before error-only card.
+    assert "已串流的部分回答文字" in seen_texts[0]
+    # order-contract: second attempt drops partial body after HTTP 413/40005.
+    assert "已串流的部分回答文字" not in seen_texts[1]
+    assert reply.deleted is True
+    assert len(message.replies) == 1
+    landed_text = extract_component_text(components=message.replies[0].components)
+    assert "上游忙碌中" in landed_text
+    assert "HTTPException" in landed_text
+
+
+async def test_land_failure_posts_error_only_followup_when_partial_followup_hits_40005(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a partial follow-up card hits HTTP 413/40005, posts the compact error-only follow-up."""
+    message = FakeMessage()
+    reply = FakeReply()
+    streamer = _streamer(message=message, reply=as_message(fake=reply))
+    streamer.stored_content = "繁體中文長文段落分析內容。" * 280
+    streamer.content_started = True
+
+    original_follow_up = TurnSurface.follow_up
+    attempts = 0
+
+    async def fail_partial_followup(self: TurnSurface, **kwargs: object) -> object:
+        nonlocal attempts
+        attempts += 1
+        view = kwargs.get("view")
+        text = extract_component_text(components=getattr(view, "v2_components", ()))
+        if "繁體中文長文段落分析內容" in text:
+            raise make_payload_too_large()
+        return await original_follow_up(self, **cast("dict[str, Any]", kwargs))
+
+    monkeypatch.setattr(TurnSurface, "follow_up", fail_partial_followup)
+
+    assert (
+        await streamer.land_failure(friendly_error="上游忙碌中", error_type="HTTPException")
+        is True
+    )
+
+    assert attempts == 2
+    assert len(streamer.reply_messages) == 2
+    final_text = extract_component_text(components=streamer.reply_messages[-1].components)
+    assert "上游忙碌中" in final_text
+    assert "繁體中文長文段落分析內容" not in final_text
+
+
+async def test_land_failure_drops_partial_when_cjk_friendly_error_fills_byte_cap() -> None:
+    """A 3,200-char CJK error (< 4,000 UTF-16, > 9,500 bytes) skips partial rather than fragmenting."""
+    message = FakeMessage()
+    reply = FakeReply()
+    streamer = _streamer(message=message, reply=as_message(fake=reply))
+    streamer.stored_content = "已經輸出的部分回答文字" * 20
+    streamer.content_started = True
+
+    assert (
+        await streamer.land_failure(friendly_error="錯" * 3_200, error_type="RuntimeError") is True
+    )
+
+    assert reply.deleted is True
+    assert len(streamer.reply_messages) == 1
+    card = streamer.reply_messages[0].components
+    assert v2_tree_utf8_bytes(components=card) <= DISCORD_V2_BYTE_LIMIT
+    text = extract_component_text(components=card)
+    assert "已經輸出的部分回答文字" not in text
+    assert "-# 錯誤類型: `RuntimeError`" in text
 
 
 async def test_a_delivered_answer_stops_being_the_failure_paths_target() -> None:

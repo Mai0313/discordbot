@@ -27,10 +27,13 @@ from discordbot.typings.colors import DISCORD_RED, NEUTRAL_BLUE
 from discordbot.utils.logged_ui import LoggedView
 from discordbot.utils.discord_embeds import (
     DISCORD_MESSAGE_LIMIT,
+    DISCORD_V2_BYTE_LIMIT,
     utf16_length,
+    clip_to_v2_limits,
     clip_to_utf16_limit,
 )
 from discordbot.utils.llm_transcript import without_usage_footer
+from discordbot.utils.discord_components import v2_tree_utf8_bytes
 
 if TYPE_CHECKING:
     from nextcord.types.components import ActionRow as ActionRowPayload
@@ -45,6 +48,8 @@ SYSTEM_WARN_COLOR: Final[int] = 0xF0B232
 _IMAGE_EXTENSIONS: Final[frozenset[str]] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 _FAILURE_HEADING: Final[str] = "### ⚠️ 暫時無法產生回覆"
 _DEFAULT_FAILURE_NOTICE: Final[str] = "發生未知錯誤，請稍後再試。"
+_MIN_FAILURE_ERROR_UTF16: Final[int] = 64
+_MIN_FAILURE_ERROR_BYTES: Final[int] = 192
 
 _RESTRICTION_STYLES: Final[dict[AccessRestriction, tuple[int, str]]] = {
     "ban": (DISCORD_RED, "### ⛔ 帳號已被停權"),
@@ -260,6 +265,32 @@ def failure_notice_overhead_utf16(friendly_error: str, error_type: str) -> int:
     return utf16_length(value=header) + utf16_length(value=footer)
 
 
+def failure_notice_overhead_bytes(friendly_error: str, error_type: str) -> int:
+    """Returns unclipped serialized JSON byte overhead of a failure notice excluding partial body.
+
+    Mirrors `failure_notice_overhead_utf16` by measuring the unclipped error block so callers can
+    detect when `friendly_error` alone leaves no room for `partial_body`.
+
+    Args:
+        friendly_error (str): User-facing error message.
+        error_type (str): Exception class name displayed in the footer subtext.
+    """
+    clean_error = (friendly_error or "").strip() or _DEFAULT_FAILURE_NOTICE
+    clean_type = (error_type or "").strip() or "Exception"
+    container = Container(
+        accent_color=DISCORD_RED,
+        components=[
+            TextDisplay(content=" "),
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+            TextDisplay(content=f"{_FAILURE_HEADING}\n{clean_error}"),
+            Separator(divider=True, spacing=SeparatorSpacingSize.small),
+            TextDisplay(content=f"-# 錯誤類型: `{clean_type}`"),
+        ],
+    )
+    # Replacing the 1-byte space placeholder with `partial` adds `json_utf8_byte_length(partial)`.
+    return v2_tree_utf8_bytes(components=[container]) - 1
+
+
 def build_failure_notice_container(
     friendly_error: str, error_type: str, partial_body: str | None = None
 ) -> Container:
@@ -276,16 +307,49 @@ def build_failure_notice_container(
     prefix = f"{_FAILURE_HEADING}\n"
 
     clean_partial = partial_body or ""
-    reserved = utf16_length(value=prefix) + utf16_length(value=footer)
+    reserved_utf16 = utf16_length(value=prefix) + utf16_length(value=footer)
     if clean_partial:
-        # Preserve partial answer text when fitting alongside the error block inside 4,000 UTF-16.
-        max_partial = max(0, DISCORD_V2_TEXT_LIMIT - reserved - 64)
-        if utf16_length(value=clean_partial) > max_partial:
-            clean_partial = clip_to_utf16_limit(text=clean_partial, limit=max_partial, notice="…")
-        reserved += utf16_length(value=clean_partial)
+        skeleton_with_partial = Container(
+            accent_color=DISCORD_RED,
+            components=[
+                TextDisplay(content=" "),
+                Separator(divider=True, spacing=SeparatorSpacingSize.small),
+                TextDisplay(content=prefix),
+                Separator(divider=True, spacing=SeparatorSpacingSize.small),
+                TextDisplay(content=footer),
+            ],
+        )
+        base_bytes = v2_tree_utf8_bytes(components=[skeleton_with_partial]) - 1
+        # Preserve partial answer text when fitting alongside the error block under UTF-16 and byte caps.
+        max_partial_utf16 = max(
+            0, DISCORD_V2_TEXT_LIMIT - reserved_utf16 - _MIN_FAILURE_ERROR_UTF16
+        )
+        max_partial_bytes = max(0, DISCORD_V2_BYTE_LIMIT - base_bytes - _MIN_FAILURE_ERROR_BYTES)
+        clean_partial = clip_to_v2_limits(
+            text=clean_partial,
+            max_utf16=max_partial_utf16,
+            max_bytes=max_partial_bytes,
+            notice="…",
+        )
+        reserved_utf16 += utf16_length(value=clean_partial)
 
-    error_budget = max(1, DISCORD_V2_TEXT_LIMIT - reserved)
-    clipped_error = clip_to_utf16_limit(text=clean_error, limit=error_budget, notice="…")
+    skeleton_items: list[Component] = []
+    if clean_partial:
+        skeleton_items.append(TextDisplay(content=clean_partial))
+        skeleton_items.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
+    skeleton_items.extend((
+        TextDisplay(content=prefix),
+        Separator(divider=True, spacing=SeparatorSpacingSize.small),
+        TextDisplay(content=footer),
+    ))
+    error_base_bytes = v2_tree_utf8_bytes(
+        components=[Container(accent_color=DISCORD_RED, components=skeleton_items)]
+    )
+    error_utf16_budget = max(1, DISCORD_V2_TEXT_LIMIT - reserved_utf16)
+    error_byte_budget = max(1, DISCORD_V2_BYTE_LIMIT - error_base_bytes)
+    clipped_error = clip_to_v2_limits(
+        text=clean_error, max_utf16=error_utf16_budget, max_bytes=error_byte_budget, notice="…"
+    )
 
     items: list[Component] = []
     if clean_partial:
@@ -336,15 +400,42 @@ def build_restriction_notice_container(restriction: AccessRestriction, notice: s
     body_text, footer_text = _split_notice_footer(notice=notice)
 
     if body_text and footer_text:
-        footer_budget = min(utf16_length(value=footer_text), DISCORD_V2_TEXT_LIMIT // 2)
-        clipped_footer = clip_to_utf16_limit(text=footer_text, limit=footer_budget, notice="…")
-        body_budget = max(
+        skeleton = Container(
+            accent_color=accent_color,
+            components=[
+                TextDisplay(content=f"{heading}\n"),
+                Separator(divider=True, spacing=SeparatorSpacingSize.small),
+                TextDisplay(content=""),
+            ],
+        )
+        available_bytes = max(1, DISCORD_V2_BYTE_LIMIT - v2_tree_utf8_bytes(components=[skeleton]))
+        footer_utf16_budget = min(utf16_length(value=footer_text), DISCORD_V2_TEXT_LIMIT // 2)
+        clipped_footer = clip_to_v2_limits(
+            text=footer_text,
+            max_utf16=footer_utf16_budget,
+            max_bytes=available_bytes // 2,
+            notice="…",
+        )
+        body_utf16_budget = max(
             1,
             DISCORD_V2_TEXT_LIMIT
             - utf16_length(value=clipped_footer)
             - utf16_length(value=f"{heading}\n"),
         )
-        clipped_body = clip_to_utf16_limit(text=body_text, limit=body_budget, notice="…")
+        footer_skeleton = Container(
+            accent_color=accent_color,
+            components=[
+                TextDisplay(content=f"{heading}\n"),
+                Separator(divider=True, spacing=SeparatorSpacingSize.small),
+                TextDisplay(content=clipped_footer),
+            ],
+        )
+        body_byte_budget = max(
+            1, DISCORD_V2_BYTE_LIMIT - v2_tree_utf8_bytes(components=[footer_skeleton])
+        )
+        clipped_body = clip_to_v2_limits(
+            text=body_text, max_utf16=body_utf16_budget, max_bytes=body_byte_budget, notice="…"
+        )
         return Container(
             accent_color=accent_color,
             components=[
@@ -356,8 +447,16 @@ def build_restriction_notice_container(restriction: AccessRestriction, notice: s
 
     full_notice = notice.strip()
     if full_notice:
-        budget = max(1, DISCORD_V2_TEXT_LIMIT - utf16_length(value=f"{heading}\n"))
-        clipped = clip_to_utf16_limit(text=full_notice, limit=budget, notice="…")
+        single_skeleton = Container(
+            accent_color=accent_color, components=[TextDisplay(content=f"{heading}\n")]
+        )
+        utf16_budget = max(1, DISCORD_V2_TEXT_LIMIT - utf16_length(value=f"{heading}\n"))
+        byte_budget = max(
+            1, DISCORD_V2_BYTE_LIMIT - v2_tree_utf8_bytes(components=[single_skeleton])
+        )
+        clipped = clip_to_v2_limits(
+            text=full_notice, max_utf16=utf16_budget, max_bytes=byte_budget, notice="…"
+        )
         text = f"{heading}\n{clipped}"
     else:
         text = heading

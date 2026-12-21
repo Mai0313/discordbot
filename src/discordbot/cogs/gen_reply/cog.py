@@ -39,7 +39,11 @@ from discordbot.cogs.gen_reply.v2_ui import (
     render_failure_notice_plain_text,
     build_restriction_notice_container,
 )
-from discordbot.utils.discord_errors import is_reply_target_gone, report_discord_failure
+from discordbot.utils.discord_errors import (
+    is_payload_too_large,
+    is_reply_target_gone,
+    report_discord_failure,
+)
 from discordbot.utils.media_delivery import MediaDeliveryPlanner, build_media_delivery_planner
 from discordbot.cogs.gen_reply.answer import RegenOptions
 from discordbot.cogs.gen_reply.context import current_turn_text_file_bytes
@@ -220,7 +224,8 @@ class ReplyGeneratorCogs(commands.Cog):
     ) -> None:
         """Delivers a Components V2 failure card onto the streamed reply or as a fresh reply.
 
-        Falls back to clipped plain text when Discord refuses the V2 card with `Forbidden`.
+        Falls back to clipped plain text when Discord refuses the V2 card with `Forbidden` or
+        HTTP 413 / `40005`.
         """
         streamer = current_answer_streamer.get()
         if streamer is not None and await streamer.land_failure(
@@ -240,11 +245,15 @@ class ReplyGeneratorCogs(commands.Cog):
                 unparented_log=unparented_log,
             )
             return
-        except Forbidden as exc:
+        except HTTPException as exc:
+            if not (isinstance(exc, Forbidden) or is_payload_too_large(error=exc)):
+                raise
             report_discord_failure(
                 error=exc,
                 forbidden_message="Failure notice V2 card refused; retrying as plain text",
-                other_message="Failed to send failure notice V2 card",
+                other_message=(
+                    "Failure notice V2 card exceeded Discord payload limit; retrying as plain text"
+                ),
                 message_id=message.id,
                 channel_id=message.channel.id,
                 guild_id=surface.guild_id,
