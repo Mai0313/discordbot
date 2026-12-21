@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from discordbot.utils.asyncio_locks import spawn_tracked
+from discordbot.utils.asyncio_locks import LoopLocalEvent, LoopLocalRegistry, spawn_tracked
 
 from tests.helpers.logfire_capture import capture_logs
 
@@ -75,3 +75,34 @@ async def test_a_cancelled_task_is_released_quietly(monkeypatch: pytest.MonkeyPa
     assert tasks == set()
     assert errors == []
     assert loop_errors == []
+
+
+def test_loop_local_event_and_registry_rebind_cleanly_across_event_loops() -> None:
+    """`LoopLocalEvent` and `LoopLocalRegistry` rebuild state on each fresh event loop."""
+    event = LoopLocalEvent()
+    registry: LoopLocalRegistry[int, str] = LoopLocalRegistry()
+    # Calling `set()` outside any running loop is a safe no-op.
+    event.set()
+
+    async def _loop_one() -> asyncio.Event:
+        ev = event.get()
+        assert not ev.is_set()
+        event.set()
+        assert ev.is_set()
+        registry.set(key=1, value="a")
+        registry.set(key=2, value="b")
+        assert set(registry.keys()) == {1, 2}
+        assert dict(registry.items()) == {1: "a", 2: "b"}
+        return ev
+
+    async def _loop_two(previous: asyncio.Event) -> None:
+        ev = event.get()
+        assert ev is not previous
+        assert not ev.is_set()
+        event.set()
+        await asyncio.wait_for(fut=ev.wait(), timeout=0.1)
+        assert registry.keys() == ()
+        assert registry.items() == ()
+
+    first = asyncio.run(_loop_one())
+    asyncio.run(_loop_two(previous=first))
