@@ -331,13 +331,19 @@ async def test_on_ready_resume_runs_once(monkeypatch: pytest.MonkeyPatch) -> Non
         assert calls == 1
         assert starts == 1
         assert cog.price_table_task.is_running()
+        assert cog.scheduler.is_running
     finally:
         task = cog.price_table_task.get_task()
+        scheduler_task = cog.scheduler._runner_task
         cog.cog_unload()
         if task is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        if scheduler_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await scheduler_task
     assert not cog.price_table_task.is_running()
+    assert not cog.scheduler.is_running
 
 
 async def test_price_table_task_logs_error_type_on_failure(

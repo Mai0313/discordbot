@@ -51,6 +51,32 @@ class LoopLocalSemaphore(BaseModel):
         return self._semaphore
 
 
+class LoopLocalEvent(BaseModel):
+    """An asyncio.Event rebuilt whenever the running event loop changes."""
+
+    _event: asyncio.Event | None = PrivateAttr(default=None)
+    _loop: asyncio.AbstractEventLoop | None = PrivateAttr(default=None)
+
+    def get(self) -> asyncio.Event:
+        """Returns the event bound to the current event loop, rebuilding it on a loop change."""
+        loop = asyncio.get_running_loop()
+        if self._event is None or self._loop is not loop:
+            self._event = asyncio.Event()
+            self._loop = loop
+        return self._event
+
+    def set(self) -> None:
+        """Sets the current loop's event when a loop is running; no-op outside a loop."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._event is None or self._loop is not loop:
+            self._event = asyncio.Event()
+            self._loop = loop
+        self._event.set()
+
+
 class LoopLocalRegistry[K, V](BaseModel):
     """A process-local dict cleared whenever the running event loop changes."""
 
@@ -98,6 +124,14 @@ class LoopLocalRegistry[K, V](BaseModel):
             key (K): Entry key to remove.
         """
         return self._bind().pop(key, None)
+
+    def keys(self) -> tuple[K, ...]:
+        """Returns a snapshot of keys stored for the current event loop."""
+        return tuple(self._bind())
+
+    def items(self) -> tuple[tuple[K, V], ...]:
+        """Returns a snapshot of `(key, value)` pairs stored for the current event loop."""
+        return tuple(self._bind().items())
 
 
 class KeyedLockManager[K](BaseModel):

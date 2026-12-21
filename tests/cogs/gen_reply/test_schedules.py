@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+import asyncio
 from datetime import UTC, datetime, timedelta
+import contextlib
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,7 +22,7 @@ if TYPE_CHECKING:
 
 from discordbot.utils.ai_ban import record_user_restriction
 from discordbot.typings.models import RouteClassification
-from discordbot.utils.timezone import TAIWAN_TIMEZONE
+from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.cogs.gen_reply.markers import (
@@ -33,9 +35,15 @@ from discordbot.cogs.gen_reply.markers import (
 )
 from discordbot.cogs.gen_reply.prompts import inline_tags_section
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
-from discordbot.cogs.gen_reply.scheduler import TaskScheduler, build_scheduled_message
+from discordbot.cogs.gen_reply.scheduler import (
+    SCHEDULER_MAX_SLEEP_SECONDS,
+    SCHEDULER_DEFER_RETRY_SECONDS,
+    TaskScheduler,
+    build_scheduled_message,
+)
 from discordbot.cogs.gen_reply.link_sources import defuse_markers
 from discordbot.cogs.gen_reply.schedule_spec import (
+    ONCE_CATCHUP_WINDOW_SECONDS,
     MAX_STORED_SCHEDULES_PER_USER,
     OnceSchedule,
     CalendarSchedule,
@@ -51,8 +59,10 @@ from discordbot.cogs.gen_reply.schedule_spec import (
 from discordbot.cogs.gen_reply.feedback_store import ReplyTurnRow
 from discordbot.cogs.gen_reply.schedule_store import (
     ScheduledTaskRow,
+    list_due_schedules,
     list_user_schedules,
     apply_schedule_batch,
+    get_next_scheduled_run,
 )
 
 from tests.helpers.casting import as_bot, as_message
@@ -68,6 +78,7 @@ from tests.helpers.reply_fakes import (
     _run_pipeline,
     _completed_event,
 )
+from tests.helpers.logfire_capture import capture_logs
 
 
 def _request_text(request: ResponseInputParam | str) -> str:
@@ -1150,3 +1161,416 @@ def test_build_scheduled_message_synthesizes_guild_and_dm_messages() -> None:
     assert dm_msg.guild is None
     assert dm_msg.author is author
     assert dm_msg.content == "dm reminder"
+
+
+# ---------------------------------------------------------------------------
+# Slow-reply grace window (`source_created_at`) & event-driven scheduler wake
+# ---------------------------------------------------------------------------
+
+
+async def test_slow_reply_grace_window_accepts_elapsed_once_and_rejects_past() -> None:
+    """`OnceSchedule` with `source_created_at < run_at <= now` schedules immediately; truly past fails."""
+    source_at = _taipei(2026, 12, 21, 10, 0)
+    now = source_at + timedelta(seconds=75)
+
+    # 1. Valid when requested (`10:01:00` > `10:00:00`), elapsed mid-reply (`<= 10:01:15`):
+    #    accepted with `next_run_at = now` so it fires immediately.
+    elapsed_once = '{"kind":"once","run_at":"2026-12-21T10:01:00+08:00","prompt":"1 min reminder"}'
+    accepted = await apply_schedule_batch(
+        user_id=950,
+        guild_id=None,
+        channel_id=9500,
+        source_message_id=1,
+        set_raws=[elapsed_once],
+        now=now,
+        source_created_at=source_at.astimezone(tz=UTC),
+    )
+    assert accepted[0].ok is True
+    assert accepted[0].next_run_at == now
+    due = await list_due_schedules(now=now)
+    assert any(item.id == accepted[0].task_id for item in due)
+
+    # 2. Exact boundary `run_at == now` is also accepted.
+    at_now_once = '{"kind":"once","run_at":"2026-12-21T10:01:15+08:00","prompt":"exact boundary"}'
+    at_now = await apply_schedule_batch(
+        user_id=950,
+        guild_id=None,
+        channel_id=9500,
+        source_message_id=2,
+        set_raws=[at_now_once],
+        now=now,
+        source_created_at=source_at,
+    )
+    assert at_now[0].ok is True
+    assert at_now[0].next_run_at == now
+
+    # 3. `run_at == source_created_at` and `run_at < source_created_at` are still rejected.
+    at_source = await apply_schedule_batch(
+        user_id=951,
+        guild_id=None,
+        channel_id=9501,
+        source_message_id=3,
+        set_raws=['{"kind":"once","run_at":"2026-12-21T10:00:00+08:00","prompt":"eq source"}'],
+        now=now,
+        source_created_at=source_at,
+    )
+    assert at_source[0].ok is False
+    assert "未來" in at_source[0].error_reason
+
+    before_source = await apply_schedule_batch(
+        user_id=951,
+        guild_id=None,
+        channel_id=9501,
+        source_message_id=4,
+        set_raws=['{"kind":"once","run_at":"2026-12-21T09:59:00+08:00","prompt":"past"}'],
+        now=now,
+        source_created_at=source_at,
+    )
+    assert before_source[0].ok is False
+    assert "未來" in before_source[0].error_reason
+
+    # 4. Omitting `source_created_at` preserves strict `run_at > now` backwards compatibility.
+    no_anchor = await apply_schedule_batch(
+        user_id=951,
+        guild_id=None,
+        channel_id=9501,
+        source_message_id=5,
+        set_raws=[elapsed_once],
+        now=now,
+    )
+    assert no_anchor[0].ok is False
+    assert "未來" in no_anchor[0].error_reason
+
+    # 5. Ancient message (> ONCE_CATCHUP_WINDOW_SECONDS past `run_at`) is rejected even with anchor.
+    stale_now = source_at + timedelta(seconds=ONCE_CATCHUP_WINDOW_SECONDS + 120)
+    stale_regen = await apply_schedule_batch(
+        user_id=951,
+        guild_id=None,
+        channel_id=9501,
+        source_message_id=6,
+        set_raws=[elapsed_once],
+        now=stale_now,
+        source_created_at=source_at,
+    )
+    assert stale_regen[0].ok is False
+    assert "未來" in stale_regen[0].error_reason
+
+    # 6. Atomic modify (`remove` + `set`) also honors the slow-reply grace window.
+    modified = await apply_schedule_batch(
+        user_id=950,
+        guild_id=None,
+        channel_id=9500,
+        source_message_id=7,
+        remove_raws=[f'{{"id": {accepted[0].task_id}}}'],
+        set_raws=[elapsed_once],
+        now=now,
+        source_created_at=source_at,
+    )
+    assert [item.ok for item in modified] == [True, True]
+    assert modified[1].next_run_at == now
+
+
+async def test_get_next_scheduled_run_respects_status_and_exclude_ids() -> None:
+    """`get_next_scheduled_run` returns the earliest active timestamp, skipping excluded IDs."""
+    base = _taipei(2026, 12, 21, 10, 0)
+    assert await get_next_scheduled_run() is None
+
+    created = await apply_schedule_batch(
+        user_id=952,
+        guild_id=None,
+        channel_id=9520,
+        source_message_id=1,
+        set_raws=[
+            '{"kind":"once","run_at":"2026-12-21T12:00:00+08:00","prompt":"later"}',
+            '{"kind":"once","run_at":"2026-12-21T11:00:00+08:00","prompt":"sooner"}',
+        ],
+        now=base,
+    )
+    later_id = created[0].task_id
+    sooner_id = created[1].task_id
+    assert later_id is not None
+    assert sooner_id is not None
+
+    assert await get_next_scheduled_run() == _taipei(2026, 12, 21, 11, 0)
+    assert await get_next_scheduled_run(exclude_ids=[sooner_id]) == _taipei(2026, 12, 21, 12, 0)
+    assert await get_next_scheduled_run(exclude_ids=[sooner_id, later_id]) is None
+
+
+async def test_event_driven_scheduler_fires_promptly_and_wakes_early_on_new_and_resumed_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scheduler wakes at `next_run_at` without 15s polling and wakes early on create/resume."""
+    fired_prompts: list[str] = []
+    fired_event = asyncio.Event()
+
+    async def _capture(surface: TurnSurface, content: str, task_id: int) -> None:
+        del surface, task_id
+        fired_prompts.append(content)
+        fired_event.set()
+
+    dm_channel = _FakeScheduledChannel(channel_id=9600, guild=None)
+    dm_user = FakeAuthor(user_id=960)
+    monkeypatch.setattr(dm_user, "dm_channel", dm_channel, raising=False)
+    bot = SimpleNamespace(
+        get_user=lambda uid: dm_user if uid == 960 else None, get_cog=lambda name: None
+    )
+
+    def _fake_build(
+        bot: object, channel: _FakeScheduledChannel, author: FakeAuthor, prompt: str, now: datetime
+    ) -> FakeMessage:
+        del bot
+        msg = FakeMessage(content=prompt, author=author)
+        msg.channel = cast("Any", channel)
+        msg.created_at = now
+        return msg
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.scheduler.build_scheduled_message", _fake_build)
+
+    # Seed one distant task (+2h) so the scheduler enters a long sleep before waking early.
+    now = database_now()
+    distant_at = (now + timedelta(hours=2)).isoformat(timespec="seconds")
+    await apply_schedule_batch(
+        user_id=960,
+        guild_id=None,
+        channel_id=9600,
+        source_message_id=1,
+        set_raws=[f'{{"kind":"once","run_at":"{distant_at}","prompt":"distant"}}'],
+        now=now,
+    )
+
+    scheduler = TaskScheduler(
+        bot=as_bot(fake=bot), config=_config_stub(), run_scheduled_turn=_capture
+    )
+    runner = scheduler.start()
+    try:
+        # Let the loop run its initial poll and park on the distant task.
+        await asyncio.sleep(0.03)
+        assert fired_prompts == []
+
+        # 1. Add a sooner task (+0.08s) and notify -> wakes early and fires well under 2s.
+        soon_now = database_now()
+        soon_at = (soon_now + timedelta(milliseconds=80)).isoformat()
+        await apply_schedule_batch(
+            user_id=960,
+            guild_id=None,
+            channel_id=9600,
+            source_message_id=2,
+            set_raws=[f'{{"kind":"once","run_at":"{soon_at}","prompt":"soon-created"}}'],
+            now=soon_now,
+        )
+        scheduler.notify()
+        await asyncio.wait_for(fut=fired_event.wait(), timeout=2.0)
+        assert "soon-created" in fired_prompts
+
+        # 2. Create a stopped task, then resume it with a soon `run_at` -> notify wakes early.
+        fired_event.clear()
+        resume_now = database_now()
+        resume_at = (resume_now + timedelta(milliseconds=120)).isoformat()
+        created = await apply_schedule_batch(
+            user_id=960,
+            guild_id=None,
+            channel_id=9600,
+            source_message_id=3,
+            set_raws=[f'{{"kind":"once","run_at":"{resume_at}","prompt":"soon-resumed"}}'],
+            now=resume_now,
+        )
+        task_id = created[0].task_id
+        assert task_id is not None
+        await apply_schedule_batch(
+            user_id=960,
+            guild_id=None,
+            channel_id=9600,
+            source_message_id=4,
+            stop_raws=[f'{{"id": {task_id}}}'],
+            now=resume_now,
+        )
+        await apply_schedule_batch(
+            user_id=960,
+            guild_id=None,
+            channel_id=9600,
+            source_message_id=5,
+            set_raws=[f'{{"resume_id": {task_id}}}'],
+            now=database_now(),
+            source_created_at=resume_now,
+        )
+        scheduler.notify()
+        await asyncio.wait_for(fut=fired_event.wait(), timeout=2.0)
+        assert "soon-resumed" in fired_prompts
+    finally:
+        scheduler.stop()
+        with contextlib.suppress(asyncio.CancelledError):
+            await runner
+    assert not scheduler.is_running
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_gateway_slow_reply_grace_window_wakes_running_scheduler_immediately(
+    memory_isolated_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gateway turn passes `message.created_at`, accepts elapsed `once`, and wakes `cog.scheduler`."""
+    del memory_isolated_dir
+    cog = _cog()
+    fired_event = asyncio.Event()
+    fired_prompts: list[str] = []
+
+    async def _capture(surface: TurnSurface, content: str, task_id: int) -> None:
+        del surface, task_id
+        fired_prompts.append(content)
+        fired_event.set()
+
+    # Override the scheduler runner with a lightweight capture so we verify end-to-end wake-up.
+    cog.__dict__["scheduler"] = TaskScheduler(
+        bot=cog.bot, config=cog.config, run_scheduled_turn=_capture
+    )
+
+    dm_channel = _FakeScheduledChannel(channel_id=9650, guild=None)
+    dm_user = FakeAuthor(user_id=965)
+    monkeypatch.setattr(dm_user, "dm_channel", dm_channel, raising=False)
+    monkeypatch.setattr(
+        cog.bot, "get_user", lambda uid: dm_user if uid == 965 else None, raising=False
+    )
+
+    def _fake_build(
+        bot: object, channel: _FakeScheduledChannel, author: FakeAuthor, prompt: str, now: datetime
+    ) -> FakeMessage:
+        del bot
+        msg = FakeMessage(content=prompt, author=author)
+        msg.channel = cast("Any", channel)
+        msg.created_at = now
+        return msg
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.scheduler.build_scheduled_message", _fake_build)
+
+    runner = cog.scheduler.start()
+    try:
+        await asyncio.sleep(0.03)
+        # Simulate a slow 90-second reply to a "1 minute from now" request.
+        now = database_now()
+        source_created_at = (now - timedelta(seconds=90)).astimezone(tz=UTC)
+        elapsed_run_at = (now - timedelta(seconds=30)).isoformat(timespec="seconds")
+        tag_reply = (
+            "好喔馬上提醒你\n"
+            f'<set-schedule>{{"kind":"once","run_at":"{elapsed_run_at}","prompt":"slow-grace-fire"}}</set-schedule>'
+        )
+        _recorded(cog).responses.stream_queue.append([
+            _text_event(delta=tag_reply),
+            _completed_event(input_tokens=10, output_tokens=20),
+        ])
+        msg = FakeMessage(content="<@999> 一分鐘後提醒我", author=dm_user)
+        msg.guild = None
+        msg.channel = cast("Any", dm_channel)
+        msg.created_at = source_created_at
+
+        await _run_pipeline(cog=cog, message=msg)
+        assert "-# ⏰ 已排程 #" in (msg.replies[0].content or "")
+
+        # Scheduler was parked idle (300s ceiling) and MUST wake immediately via `on_schedule_change`.
+        await asyncio.wait_for(fut=fired_event.wait(), timeout=2.0)
+        assert fired_prompts == ["slow-grace-fire"]
+    finally:
+        cog.cog_unload()
+        with contextlib.suppress(asyncio.CancelledError):
+            await runner
+
+
+async def test_deferred_task_backs_off_without_hot_spinning_and_retries_after_window() -> None:
+    """Deferred due tasks sleep `SCHEDULER_DEFER_RETRY_SECONDS` instead of 0s and retry once due."""
+    base = _taipei(2026, 12, 21, 9, 0)
+    due = _taipei(2026, 12, 21, 10, 0)
+    await apply_schedule_batch(
+        user_id=970,
+        guild_id=97,
+        channel_id=9700,
+        source_message_id=1,
+        set_raws=['{"kind":"once","run_at":"2026-12-21T10:00:00+08:00","prompt":"retry me"}'],
+        now=base,
+    )
+    outage_channel = _FakeScheduledChannel(channel_id=9700, guild=Object(id=97))
+    bot_outage = SimpleNamespace(
+        get_channel=lambda cid: None,
+        fetch_channel=AsyncMock(return_value=outage_channel),
+        get_guild=lambda gid: None,
+        get_cog=lambda name: None,
+    )
+    scheduler = TaskScheduler(
+        bot=as_bot(fake=bot_outage), config=_config_stub(), run_scheduled_turn=AsyncMock()
+    )
+    # First poll defers the task without stopping it.
+    assert await scheduler.poll_once(now=due, await_tasks=True) == 1
+    # Immediately after deferral, wait time is `SCHEDULER_DEFER_RETRY_SECONDS` (not 0s hot-spin).
+    wait_seconds = await scheduler._compute_wait_seconds(now=due)
+    assert wait_seconds == pytest.approx(SCHEDULER_DEFER_RETRY_SECONDS)
+    # Polling again inside the defer window skips the deferred task.
+    assert await scheduler.poll_once(now=due + timedelta(seconds=5), await_tasks=True) == 0
+    # Once the defer window elapses, the scheduler retries it.
+    assert (
+        await scheduler.poll_once(
+            now=due + timedelta(seconds=SCHEDULER_DEFER_RETRY_SECONDS), await_tasks=True
+        )
+        == 1
+    )
+
+
+def test_task_scheduler_rebinds_cleanly_across_fresh_event_loops() -> None:
+    """Reusing one `TaskScheduler` across two event loops never hits stale loop-bound primitives."""
+    scheduler = TaskScheduler(
+        bot=as_bot(fake=SimpleNamespace(get_cog=lambda name: None)),
+        config=_config_stub(schedules_enabled=False),
+        run_scheduled_turn=AsyncMock(),
+    )
+
+    async def _run_cycle() -> None:
+        task = scheduler.start()
+        assert scheduler.is_running
+        scheduler.notify()
+        await asyncio.sleep(0.01)
+        assert await scheduler._compute_wait_seconds() == SCHEDULER_MAX_SLEEP_SECONDS
+        scheduler.stop()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert not scheduler.is_running
+
+    asyncio.run(_run_cycle())
+    asyncio.run(_run_cycle())
+
+
+async def test_scheduler_loop_logs_and_recovers_after_transient_poll_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unexpected `poll_once` failure logs with `error_type` and keeps the wake loop alive."""
+    errors = capture_logs(monkeypatch=monkeypatch, level="error")
+    calls = 0
+    recovered = asyncio.Event()
+
+    scheduler = TaskScheduler(
+        bot=as_bot(fake=SimpleNamespace(get_cog=lambda name: None)),
+        config=_config_stub(),
+        run_scheduled_turn=AsyncMock(),
+    )
+
+    async def _flaky_poll(
+        self: TaskScheduler, now: datetime | None = None, await_tasks: bool = False
+    ) -> int:
+        nonlocal calls
+        del self, now, await_tasks
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient sqlite error")
+        recovered.set()
+        return 0
+
+    monkeypatch.setattr(TaskScheduler, "poll_once", _flaky_poll)
+    runner = scheduler.start()
+    try:
+        await asyncio.sleep(0.03)
+        assert calls == 1
+        assert len(errors) == 1
+        assert errors[0][1]["error_type"] == "RuntimeError"
+        # Waking after the transient failure resumes polling without recreating the loop.
+        scheduler.notify()
+        await asyncio.wait_for(fut=recovered.wait(), timeout=1.0)
+        assert calls >= 2
+    finally:
+        scheduler.stop()
+        with contextlib.suppress(asyncio.CancelledError):
+            await runner

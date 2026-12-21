@@ -18,8 +18,10 @@ from discordbot.utils.timezone import as_taipei
 from discordbot.utils.timezone import database_now as _database_now
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.cogs.gen_reply.schedule_spec import (
+    ONCE_CATCHUP_WINDOW_SECONDS,
     MAX_ACTIVE_SCHEDULES_PER_USER,
     MAX_STORED_SCHEDULES_PER_USER,
+    OnceSchedule,
     ScheduleSpec,
     CalendarSchedule,
     IntervalSchedule,
@@ -177,30 +179,59 @@ async def list_user_schedules(
 
 
 async def list_due_schedules(
-    now: datetime | None = None, limit: int = 20, engine: AsyncEngine | None = None
+    now: datetime | None = None,
+    limit: int = 20,
+    exclude_ids: Sequence[int] = (),
+    engine: AsyncEngine | None = None,
 ) -> list[ScheduledTask]:
     """Returns up to `limit` active schedules whose `next_run_at <= now`, oldest due first.
 
     Args:
         now (datetime | None): Reference instant (normalized to Asia/Taipei; defaults to now).
         limit (int): Maximum number of due rows fetched per poll tick.
+        exclude_ids (Sequence[int]): Task IDs currently in flight or deferred to skip.
         engine (AsyncEngine | None): Optional SQLite engine override for tests.
     """
     now_taipei = as_taipei(dt=now) if now is not None else _database_now()
+    stmt = select(ScheduledTaskRow).where(
+        ScheduledTaskRow.status == "active",
+        ScheduledTaskRow.next_run_at.is_not(None),
+        ScheduledTaskRow.next_run_at <= now_taipei,
+    )
+    if exclude_ids:
+        stmt = stmt.where(ScheduledTaskRow.id.not_in(exclude_ids))
     async with open_reply_session(engine=engine) as session:
         rows = (
             await session.scalars(
-                statement=select(ScheduledTaskRow)
-                .where(
-                    ScheduledTaskRow.status == "active",
-                    ScheduledTaskRow.next_run_at.is_not(None),
-                    ScheduledTaskRow.next_run_at <= now_taipei,
-                )
-                .order_by(ScheduledTaskRow.next_run_at.asc(), ScheduledTaskRow.id.asc())
-                .limit(limit)
+                statement=stmt.order_by(
+                    ScheduledTaskRow.next_run_at.asc(), ScheduledTaskRow.id.asc()
+                ).limit(limit)
             )
         ).all()
     return [_row_to_task(row=row) for row in rows]
+
+
+async def get_next_scheduled_run(
+    exclude_ids: Sequence[int] = (), engine: AsyncEngine | None = None
+) -> datetime | None:
+    """Returns the earliest `next_run_at` among active schedules, or None when none exist.
+
+    Args:
+        exclude_ids (Sequence[int]): Task IDs currently in flight or deferred to skip.
+        engine (AsyncEngine | None): Optional SQLite engine override for tests.
+    """
+    stmt = select(ScheduledTaskRow.next_run_at).where(
+        ScheduledTaskRow.status == "active", ScheduledTaskRow.next_run_at.is_not(None)
+    )
+    if exclude_ids:
+        stmt = stmt.where(ScheduledTaskRow.id.not_in(exclude_ids))
+    async with open_reply_session(engine=engine) as session:
+        earliest = await session.scalar(
+            statement=stmt.order_by(
+                ScheduledTaskRow.next_run_at.asc(), ScheduledTaskRow.id.asc()
+            ).limit(1)
+        )
+    return as_taipei(dt=earliest) if earliest is not None else None
 
 
 async def _count_user_schedules(
@@ -238,15 +269,40 @@ async def _prune_completed_if_at_cap(session: AsyncSession, user_id: int) -> boo
     return True
 
 
+def _resolve_next_run(
+    spec: ScheduleSpec, now_taipei: datetime, source_created_at: datetime | None = None
+) -> datetime | None:
+    """Computes the next run after `now_taipei`, allowing a slow-reply grace window for `once`.
+
+    When a one-shot `run_at` was strictly after `source_created_at` (valid when the user asked)
+    but elapsed while the reply streamed (`run_at <= now_taipei`), clamps `next_run_at` to
+    `now_taipei` so the scheduler fires immediately unless past `ONCE_CATCHUP_WINDOW_SECONDS`.
+    """
+    next_run = compute_next_run(spec=spec, after=now_taipei)
+    if (
+        next_run is None
+        and isinstance(spec, OnceSchedule)
+        and source_created_at is not None
+        and spec.run_at > source_created_at
+        and (now_taipei - spec.run_at).total_seconds() <= ONCE_CATCHUP_WINDOW_SECONDS
+    ):
+        return now_taipei
+    return next_run
+
+
 def _validate_create_payload(
-    payload: SetScheduleCreatePayload, now_taipei: datetime
+    payload: SetScheduleCreatePayload,
+    now_taipei: datetime,
+    source_created_at: datetime | None = None,
 ) -> tuple[ScheduleSpec, datetime] | str:
-    """Anchors an omitted `interval.start_at` and verifies `compute_next_run` yields a future run."""
+    """Anchors an omitted `interval.start_at` and verifies `_resolve_next_run` yields a run time."""
     spec = payload.spec
     if isinstance(spec, IntervalSchedule) and spec.start_at is None:
         # Anchor missing `start_at` at `now + step` so restart/next-run math stays deterministic.
         spec = spec.model_copy(update={"start_at": now_taipei + spec.step})
-    next_run = compute_next_run(spec=spec, after=now_taipei)
+    next_run = _resolve_next_run(
+        spec=spec, now_taipei=now_taipei, source_created_at=source_created_at
+    )
     if next_run is None:
         return "排程時間必須在未來"
     return spec, next_run
@@ -265,7 +321,7 @@ def _localize_parse_error(raw_error: str) -> str:
 
 
 def _prevalidate_set_raws(
-    set_raws: Sequence[str], now_taipei: datetime
+    set_raws: Sequence[str], now_taipei: datetime, source_created_at: datetime | None = None
 ) -> list[tuple[SetScheduleCreatePayload | ResumeSchedulePayload | None, str]]:
     """Pre-parses and validates every `<set-schedule>` payload before touching the DB."""
     parsed_sets: list[tuple[SetScheduleCreatePayload | ResumeSchedulePayload | None, str]] = []
@@ -276,7 +332,9 @@ def _prevalidate_set_raws(
             parsed_sets.append((None, _localize_parse_error(raw_error=str(exc))))
             continue
         if isinstance(parsed, SetScheduleCreatePayload):
-            validated = _validate_create_payload(payload=parsed, now_taipei=now_taipei)
+            validated = _validate_create_payload(
+                payload=parsed, now_taipei=now_taipei, source_created_at=source_created_at
+            )
             if isinstance(validated, str):
                 parsed_sets.append((None, validated))
                 continue
@@ -294,6 +352,7 @@ async def apply_schedule_batch(  # noqa: PLR0913 -- carries caller scope, raw ma
     set_raws: Sequence[str] = (),
     allow_all_compartments: bool | None = None,
     now: datetime | None = None,
+    source_created_at: datetime | None = None,
     engine: AsyncEngine | None = None,
 ) -> list[ScheduleOpOutcome]:
     """Executes one reply's schedule markers atomically in `remove -> stop -> set` order.
@@ -315,13 +374,18 @@ async def apply_schedule_batch(  # noqa: PLR0913 -- carries caller scope, raw ma
         allow_all_compartments (bool | None): Whether mutations may reach schedules from other
             compartments; defaults to `guild_id is None` (1:1 DM).
         now (datetime | None): Reference timestamp (normalized to Asia/Taipei; defaults to now).
+        source_created_at (datetime | None): Optional triggering message timestamp used as a
+            slow-reply grace anchor for `OnceSchedule` timestamps that elapsed mid-generation.
         engine (AsyncEngine | None): Optional SQLite engine override for tests.
     """
     cross_compartment = (
         guild_id is None if allow_all_compartments is None else allow_all_compartments
     )
     now_taipei = as_taipei(dt=now) if now is not None else _database_now()
-    parsed_sets = _prevalidate_set_raws(set_raws=set_raws, now_taipei=now_taipei)
+    source_taipei = as_taipei(dt=source_created_at) if source_created_at is not None else None
+    parsed_sets = _prevalidate_set_raws(
+        set_raws=set_raws, now_taipei=now_taipei, source_created_at=source_taipei
+    )
 
     # Guard modify/reschedule (`remove` + `set` in one turn): never delete old schedule if the
     # replacement `<set-schedule>` is invalid.
@@ -367,6 +431,7 @@ async def apply_schedule_batch(  # noqa: PLR0913 -- carries caller scope, raw ma
                         allow_all_compartments=cross_compartment,
                         task_id=parsed_item.resume_id,
                         now_taipei=now_taipei,
+                        source_created_at=source_taipei,
                     )
                 )
             else:
@@ -379,6 +444,7 @@ async def apply_schedule_batch(  # noqa: PLR0913 -- carries caller scope, raw ma
                         source_message_id=source_message_id,
                         payload=parsed_item,
                         now_taipei=now_taipei,
+                        source_created_at=source_taipei,
                     )
                 )
         await session.commit()
@@ -476,6 +542,7 @@ async def _apply_resume_in_session(  # noqa: PLR0913 -- carries session, compart
     allow_all_compartments: bool,
     task_id: int,
     now_taipei: datetime,
+    source_created_at: datetime | None = None,
 ) -> ScheduleOpOutcome:
     """Resumes one stopped schedule owned by `user_id` if under the active cap and still valid."""
     row = await _load_accessible_row(
@@ -516,7 +583,9 @@ async def _apply_resume_in_session(  # noqa: PLR0913 -- carries session, compart
             task_id=task_id,
             error_reason=f"排程 #{task_id} 已達執行次數上限",
         )
-    next_run = compute_next_run(spec=spec, after=now_taipei)
+    next_run = _resolve_next_run(
+        spec=spec, now_taipei=now_taipei, source_created_at=source_created_at
+    )
     if next_run is None:
         return ScheduleOpOutcome(
             ok=False,
@@ -545,9 +614,12 @@ async def _apply_create_in_session(  # noqa: PLR0913 -- maps directly to schedul
     source_message_id: int,
     payload: SetScheduleCreatePayload,
     now_taipei: datetime,
+    source_created_at: datetime | None = None,
 ) -> ScheduleOpOutcome:
     """Creates one active schedule owned by `user_id` if active and total caps allow."""
-    validated = _validate_create_payload(payload=payload, now_taipei=now_taipei)
+    validated = _validate_create_payload(
+        payload=payload, now_taipei=now_taipei, source_created_at=source_created_at
+    )
     if isinstance(validated, str):
         return ScheduleOpOutcome(ok=False, action="create", error_reason=validated)
     spec, next_run = validated
