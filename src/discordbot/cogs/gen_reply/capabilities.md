@@ -25,11 +25,11 @@ Slow replies or temporary high-demand errors come from upstream AI model congest
 - **Facebook**: paste a public post to expand text, media, and linked comment; mention to read post, watch videos, and read loaded comments.
 - **Instagram**: paste a public post or Reel to expand caption, media, and linked comment; mention to read post, watch videos and Reels, and read comments.
 - **Twitter (`x.com`)**: paste to expand post, media, thread, and quote; mention (or in a reply) to read post, watch videos, and read thread and top replies.
-- **Douyin**: paste to post video or photos; mention to watch it and answer.
-- **Bilibili**: mention with a video link to watch it and answer.
+- **Douyin**: paste to post video or photos; mention (or in a reply) to watch it and answer.
+- **Bilibili**: mention (or in a reply) on a video link to watch it and answer (not auto-expanded).
 - **Other web pages**: mention me (or in a reply) or DM me with a public webpage URL (articles, docs, repos, issues, etc.) to fetch and read it (subject to anti-bot, paywall, login-wall, or JS-rendering limits; not auto-expanded).
 
-Incidental links are ignored; wrap links in `||spoiler||` or `<angle brackets>` to skip auto-expansion. Server administrators can toggle platforms per server.
+For YouTube and all supported social platforms above, mentioning me works both on the link message itself and up to 2 hops down a reply chain (including replying to an auto-expansion card or another reply beneath the original link). Incidental links are ignored; wrap links in `||spoiler||` or `<angle brackets>` to skip auto-expansion. Server administrators can toggle platforms per server.
 
 ## Memory
 

@@ -722,13 +722,13 @@ footer.end{
         <tr>
           <td class="nowrap"><b>看影片</b></td>
           <td class="m">true / false</td>
-          <td>有 YouTube 連結<strong>而且</strong>使用者想知道影片內容。只是順手分享、問的是別的事，就是 false</td>
+          <td>有 YouTube 連結（當前訊息或往上最多 2 跳的回覆鏈）<strong>而且</strong>使用者想知道影片內容。只是順手分享、問的是別的事，就是 false</td>
           <td class="nowrap">只有 QA</td>
         </tr>
         <tr>
           <td class="nowrap"><b>連結來源</b></td>
           <td class="m">threads / facebook / instagram<br>/ twitter / douyin / bilibili</td>
-          <td>有對應連結<strong>而且</strong>使用者想讓 bot 讀那則貼文的實際內容。每個來源獨立判斷，可以同時選多個</td>
+          <td>有對應連結（當前訊息或往上最多 2 跳的回覆鏈；若出現在第 2 跳且未見於當前或直接回覆訊息，路由前會附加精簡的祖先連結提示區塊）<strong>而且</strong>使用者想讓 bot 讀那則貼文的實際內容。每個來源獨立判斷，可以同時選多個</td>
           <td class="nowrap">只有 QA</td>
         </tr>
         <tr>
@@ -899,7 +899,7 @@ footer.end{
         <li><span class="q">在允許的範圍內掃得到 YouTube 網址嗎？</span>
           <ul>
             <li><span class="a">先看當前訊息 →</span> 內文、embed 卡片、轉發快照都算（YouTube 的連結卡<strong>就是</strong>那個連結本身）</li>
-            <li><span class="a">再看被回覆的那一則 →</span> 一跳為止，而且會先剝掉 bot 自己的用量頁尾，免得頁尾裡的記憶標籤（那是使用者可控的顯示名稱）去挑到另一支影片</li>
+            <li><span class="a">再往回覆鏈上追最多 2 跳（<code>LINK_REPLY_CHAIN_MAX_DEPTH</code>）→</span> 回合開頭解析一次回覆鏈並共用（依序讀已解析參照、快取或 <code>fetch_message</code>，非回覆、轉發、循環或 Discord 錯誤即安全停下），每跳都會先剝掉 bot 自己的用量頁尾，免得頁尾裡的記憶標籤（那是使用者可控的顯示名稱）去挑到另一支影片</li>
             <li><span class="a">都找不到 →</span> <span class="out">照常回答</span>，只留一行日誌</li>
           </ul>
         </li>
@@ -983,44 +983,44 @@ footer.end{
       <tbody>
         <tr>
           <td class="nowrap"><b>Threads</b></td>
-          <td>當前訊息，<strong>或它回覆的那一則</strong></td>
+          <td>當前訊息，<strong>或往上最多 2 跳的回覆鏈</strong></td>
           <td>整串對話（祖先鏈、目標貼文、它引用的貼文、底下的留言），但只吃<strong>目標貼文</strong>和<strong>被引用貼文</strong>的媒體。鏈與留言各有獨立上限，互不排擠</td>
           <td>圖片走當輪附件渲染器（Gemini / Claude + Files API 上傳，其餘內嵌）；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
           <td class="nowrap"><b>Facebook</b></td>
-          <td>當前訊息，<strong>或它回覆的那一則</strong></td>
+          <td>當前訊息，<strong>或往上最多 2 跳的回覆鏈</strong></td>
           <td>公開貼文的全文、圖片、影片／Reel（經 yt-dlp 以 <code>low</code> 畫質下載，最多 4 支）、互動數字，加上<strong>頁面預先載入的那幾則留言</strong>（不是整個留言區）。網址帶 <code>comment_id</code> 時會標出被指名的那一則</td>
           <td>圖片走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
           <td class="nowrap"><b>Instagram</b></td>
-          <td>當前訊息，<strong>或它回覆的那一則</strong></td>
+          <td>當前訊息，<strong>或往上最多 2 跳的回覆鏈</strong></td>
           <td>公開貼文的內文、輪播原圖、影片與 Reel（直連 MP4 帶 Referer 下載，最多 4 支）、互動數字，加上<strong>頁面給的留言</strong>——登出狀態下一般貼文就是全部（實測 11 則報 11 則），這是它比 Facebook 多的地方；熱門貼文只有第一頁，最多帶 20 則。網址帶 <code>/c/&lt;id&gt;/</code> 時會標出被指名的那一則</td>
           <td>圖片走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
           <td class="nowrap"><b>Twitter</b></td>
-          <td>當前訊息，<strong>或它回覆的那一則</strong></td>
+          <td>當前訊息，<strong>或往上最多 2 跳的回覆鏈</strong></td>
           <td>貼文本身與它引用的那一則走官方嵌入端點；<strong>它上面的整串</strong>（最多 6 篇）和<strong>底下最熱門的回覆</strong>（第一頁，最多 30 則，回覆的回覆接在它回的那則後面）另外向第三方的 FxTwitter 要；長文與它引用的那一則的全文也向它要，因為官方端點在約 275 字處截斷，而且引用的那一則截了也不標記。FxTwitter 讀不到時退回官方端點附的上一層與截斷的文字，並明說留言這次讀不到。只吃目標貼文的圖與影片（直連 MP4，最多 4 支），祖先與引用貼文維持連結</td>
           <td>圖片走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
           <td class="nowrap"><b>抖音</b></td>
-          <td>只在當前訊息</td>
+          <td>當前訊息，<strong>或往上最多 2 跳的回覆鏈</strong></td>
           <td>影片或圖集，以 <code>low</code> 畫質下載（刻意低於給人看的展開品質）</td>
           <td>圖集走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
           <td class="nowrap"><b>Bilibili</b></td>
-          <td>只在當前訊息</td>
+          <td>當前訊息，<strong>或往上最多 2 跳的回覆鏈</strong></td>
           <td>標題、簡介與影片，同樣 <code>low</code> 畫質</td>
           <td>限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
       </tbody>
     </table></div>
 
-    <p><strong>為什麼只有 Threads、Facebook、Instagram 和 Twitter 會往回看一跳：</strong>它們抓的都包含留言，而那正好是各自的展開 cog 刻意不顯示的東西，所以「@bot 這篇底下在吵什麼」回覆在別人的連結上時，沒有別的東西可以回答。抖音和 Bilibili 帶的是影片而不是討論，而且都對頻率限制敏感。</p>
+    <p><strong>統一 2 跳回覆鏈解析（<code>LINK_REPLY_CHAIN_MAX_DEPTH = 2</code>）：</strong>所有已註冊來源與 YouTube 一律採用相同的 2 跳回覆鏈規則，不再區分僅限當前訊息或僅限 1 跳。每輪在路由前解析一次回覆鏈（依序使用已解析的 <code>reference.resolved</code>、bot／頻道快取，必要時才呼叫 <code>fetch_message</code>，遇到非回覆、轉發、循環或 <code>NotFound</code> / <code>Forbidden</code> / <code>HTTPException</code> 即透過 <code>report_discord_failure</code> 記錄並安全停下），同一份祖先清單直接交給路由與後續抓取共用，不重複打 Discord API。當第 2 跳（或未內嵌解析的第 1 跳）帶有當前訊息與直接回覆訊息中看不到的有效連結時，只塞入一塊精簡的「回覆鏈祖先連結提示」給路由判斷 <code>watch_video</code> 與 <code>link_context_sources</code>，既不給路由看頻道歷史，也不放寬答案模型的 <code>reference_messages</code> 或 IMAGE／VIDEO 直接回覆規則。</p>
 
     <div class="note">
       <span class="tag">四個社群來源同一個形狀</span>
@@ -1028,8 +1028,8 @@ footer.end{
     </div>
 
     <div class="note">
-      <span class="tag">回覆 bot 的展開不算觸發</span>
-      <p>往回掃父訊息時<strong>不看 embed 卡片</strong>，只看作者真的打出來的文字。bot 自己的 Threads 展開會列出整串每則貼文的永久連結、ROOT 在最前面，如果照掃就會去讀串頂的貼文而不是人類貼的那一則。人打的連結一定在內文裡，所以不會漏。</p>
+      <span class="tag">回覆 bot 的展開卡片會自動落回原連結</span>
+      <p>往回掃回覆鏈祖先訊息時（YouTube 除外），掃描器只看作者親手寫的內文與轉發快照內文，<strong>刻意跳過 embed 卡片與 Components V2 元件</strong>。因此直接回覆 bot 的自動展開卡片（第 1 跳）時，會略過卡片上的 embed 與按鈕（避免 Threads 展開卡片按根貼文在前而抓錯篇），順著回覆鏈乾淨落到第 2 跳人類貼出原始連結的那則訊息。</p>
     </div>
 
     <div class="note">
