@@ -144,7 +144,7 @@ docker compose up -d
 - `memory`：`/memory` 指令與獨立的長期記憶重啟恢復生命週期
 - `research`：`/deep_research` 深度研究討論串
 - `settings`：`/settings` 伺服器層級功能覆蓋設定（`data/database/settings.db`）
-- `parse_threads`、`parse_facebook`、`parse_instagram`、`parse_twitter`、`parse_douyin`、`parse_xiaohongshu`：社群連結自動展開
+- `parse_threads`、`parse_facebook`、`parse_instagram`、`parse_twitter`、`parse_douyin`、`parse_xiaohongshu`、`parse_tiktok`：社群連結自動展開
 - `video`：`/download_video` 影片與抖音圖文下載
 - `economy`：虛擬歡樂豆、發言獎勵、VIP、借貸與排行榜
 - `games`：多人 Blackjack 與射龍門賭場牌桌

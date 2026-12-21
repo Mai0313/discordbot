@@ -144,7 +144,7 @@ The entry point (`src/discordbot/cli.py`) is feature-agnostic and auto-loads eve
 - `memory`: `/memory` commands and standalone long-term memory restart-resume lifecycle
 - `research`: `/deep_research` managed research threads
 - `settings`: `/settings` per-server feature overrides (`data/database/settings.db`)
-- `parse_threads`, `parse_facebook`, `parse_instagram`, `parse_twitter`, `parse_douyin`, `parse_xiaohongshu`: social link auto-expansion
+- `parse_threads`, `parse_facebook`, `parse_instagram`, `parse_twitter`, `parse_douyin`, `parse_xiaohongshu`, `parse_tiktok`: social link auto-expansion
 - `video`: `/download_video` video and Douyin photo downloader
 - `economy`: virtual currency (`虛擬歡樂豆`), per-message rewards, VIP, loans, and leaderboards
 - `games`: multiplayer Blackjack and Dragon Gate casino tables

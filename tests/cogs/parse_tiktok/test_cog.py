@@ -7,6 +7,7 @@ from pathlib import Path
 import threading
 
 import pytest
+from yt_dlp.utils import DownloadError
 from nextcord.components import Container, TextDisplay
 
 from discordbot.typings.emojis import TIKTOK_EMOJI
@@ -15,9 +16,12 @@ from discordbot.utils.expansion_cog import (
     TRUNCATION_NOTICE,
     DISCORD_V2_TEXT_LIMIT,
     DISCORD_V2_COMPONENT_LIMIT,
+    ConversationExpansionCog,
     v2_text_length,
     v2_component_count,
 )
+from discordbot.utils.file_downloads import DownloadTooLargeError
+from discordbot.utils.media_delivery import MEDIA_ENVELOPE_MARGIN
 from discordbot.cogs.parse_tiktok.cog import TikTokCogs, setup
 from discordbot.services.platforms.ytdlp import VideoMetadata
 
@@ -83,6 +87,7 @@ async def test_a_pasted_video_link_is_expanded_with_clean_button_url() -> None:
     assert message.reactions == [TIKTOK_EMOJI]
     assert made[0].download_calls[0]["quality"] == "best"
     assert made[0].download_calls[0]["max_items"] == 1
+    assert made[0].download_calls[0]["max_bytes"] == 25 * 1024 * 1024 - MEDIA_ENVELOPE_MARGIN
     assert not await asyncio.to_thread(Path(made[0].output_folder).exists)
 
 
@@ -148,12 +153,20 @@ async def test_empty_download_skips_silently(monkeypatch: pytest.MonkeyPatch) ->
     assert any(fields.get("url") == TIKTOK_URL for _msg, fields in infos)
 
 
-async def test_parse_failure_skips_silently_with_sanitized_log_url(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    argnames="error",
+    argvalues=[
+        DownloadError("ERROR: [TikTok] blocked by challenge"),
+        RuntimeError("yt-dlp returned no metadata"),
+    ],
+    ids=["ytdlp-download-error", "empty-metadata-runtime-error"],
+)
+async def test_parse_failure_skips_silently_with_warn_and_sanitized_log_url(
+    error: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A yt-dlp metadata error withdraws the placeholder silently and strips query params in logs."""
-    errors = capture_logs(monkeypatch=monkeypatch, level="error")
-    cog, made = _cog(parse_error=RuntimeError("yt-dlp failed"))
+    """Routine yt-dlp read failures classify as `LinkReadError` (warn) and redact query params."""
+    warns = capture_logs(monkeypatch=monkeypatch, level="warn")
+    cog, made = _cog(parse_error=error)
     message = guild_message(content=_TRACKED_URL)
 
     await cog.on_message(message=as_message(fake=message))
@@ -161,12 +174,26 @@ async def test_parse_failure_skips_silently_with_sanitized_log_url(
     assert made[0].download_calls == []
     assert placeholder_withdrawn(message=message)
     assert not message.suppressed
+    assert any(fields.get("url") == TIKTOK_URL for _msg, fields in warns)
+
+
+async def test_unexpected_bug_during_read_still_logs_at_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unrelated exceptions such as `TypeError` are not masked as `LinkReadError`."""
+    errors = capture_logs(monkeypatch=monkeypatch, level="error")
+    cog, _ = _cog(parse_error=TypeError("unexpected bug"))
+    message = guild_message(content=_TRACKED_URL)
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert placeholder_withdrawn(message=message)
     assert any(fields.get("url") == TIKTOK_URL for _msg, fields in errors)
 
 
 async def test_an_oversize_clip_is_hosted_when_hosting_enabled(tmp_path: Path) -> None:
     """Oversize clips degrade to a hosted `🎬 觀看影片 ↗` link button when hosting is available."""
-    cog, _ = _cog()
+    cog, made = _cog()
     serve = tmp_path / "serve"
     serve.mkdir()
     cog.media_delivery = hosting_planner(serve_dir=serve)
@@ -174,6 +201,9 @@ async def test_an_oversize_clip_is_hosted_when_hosting_enabled(tmp_path: Path) -
 
     await cog.on_message(message=as_message(fake=message))
 
+    assert (
+        made[0].download_calls[0]["max_bytes"] == ConversationExpansionCog.VIDEO_DOWNLOAD_MAX_BYTES
+    )
     components = expansion_components(message=message)
     buttons = component_link_buttons(components=components)
     assert any(
@@ -184,13 +214,30 @@ async def test_an_oversize_clip_is_hosted_when_hosting_enabled(tmp_path: Path) -
     assert message.reactions == [TIKTOK_EMOJI]
 
 
+async def test_download_too_large_skips_silently_with_warn_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clips rejected by yt-dlp's `max_bytes` cap skip silently and warn with clean URL."""
+    warns = capture_logs(monkeypatch=monkeypatch, level="warn")
+    cog, made = _cog(download_error=DownloadTooLargeError("exceeds byte cap"))
+    message = guild_message(content=_TRACKED_URL)
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert len(made[0].download_calls) == 1
+    assert placeholder_withdrawn(message=message)
+    assert not message.suppressed
+    assert any(fields.get("url") == TIKTOK_URL for _msg, fields in warns)
+
+
 async def test_an_oversize_clip_without_hosting_skips_silently_with_warn_log(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Oversize clips with hosting disabled withdraw the placeholder silently and warn with clean URL."""
+    """Clips that exceed the guild upload limit after download skip silently and warn with clean URL."""
     warns = capture_logs(monkeypatch=monkeypatch, level="warn")
-    cog, _ = _cog()
-    message = guild_message(content=_TRACKED_URL, filesize_limit=4)
+    cog, _ = _cog(files=[("7123456789012345678.mp4", b"x" * 64)])
+    # Limit is 1 byte above `MEDIA_ENVELOPE_MARGIN` so download runs, then `build_delivery` refuses.
+    message = guild_message(content=_TRACKED_URL, filesize_limit=MEDIA_ENVELOPE_MARGIN + 1)
 
     await cog.on_message(message=as_message(fake=message))
 
@@ -199,25 +246,29 @@ async def test_an_oversize_clip_without_hosting_skips_silently_with_warn_log(
     assert any(fields.get("url") == TIKTOK_URL for _msg, fields in warns)
 
 
-async def test_tiktok_hosts_or_skips_when_channel_denies_file_uploads(
+async def test_tiktok_hosts_or_skips_without_downloading_when_channel_denies_file_uploads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When `Attach Files` is denied, media is hosted if available or skipped silently without attaching."""
+    """When `Attach Files` is denied, skips before downloading when hosting is off, else hosts."""
     monkeypatch.setattr(
         "discordbot.cogs.parse_tiktok.cog.target_allows_file_uploads", lambda target: False
     )
-    cog_off, _ = _cog()
-    denied_off = guild_message(content=TIKTOK_URL)
+    infos = capture_logs(monkeypatch=monkeypatch, level="info")
+    cog_off, made_off = _cog()
+    denied_off = guild_message(content=_TRACKED_URL)
     await cog_off.on_message(message=as_message(fake=denied_off))
+    assert made_off == []
     assert denied_off.reactions == [TIKTOK_EMOJI]
     assert placeholder_withdrawn(message=denied_off)
+    assert any(fields.get("url") == TIKTOK_URL for _msg, fields in infos)
 
-    cog_on, _ = _cog()
+    cog_on, made_on = _cog()
     serve = tmp_path / "serve"
     serve.mkdir()
     cog_on.media_delivery = hosting_planner(serve_dir=serve)
     denied_on = guild_message(content=TIKTOK_URL)
     await cog_on.on_message(message=as_message(fake=denied_on))
+    assert len(made_on) == 1
     delivered = expansion_payload(message=denied_on)
     buttons = component_link_buttons(components=expansion_components(message=denied_on))
     assert any(url.startswith("https://media.test/") for _label, url in buttons)

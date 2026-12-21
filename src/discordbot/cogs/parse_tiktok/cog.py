@@ -7,6 +7,7 @@ video reading via `services/platforms/ytdlp.py::VideoDownloader` (throttled by
 """
 
 import asyncio
+from pathlib import Path
 import contextlib
 from collections.abc import Sequence
 
@@ -14,16 +15,19 @@ import logfire
 from nextcord import Message
 from pydantic import Field, BaseModel
 from nextcord.ext import commands
+from yt_dlp.utils import YoutubeDLError
 from nextcord.components import Component, TextDisplay
 
 from discordbot.typings.emojis import LINK_SOURCE_EMOJIS
 from discordbot.typings.timeouts import TIKTOK_EXPAND_TIMEOUT_SECONDS
+from discordbot.utils.link_errors import LinkReadError
 from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.utils.expansion_cog import (
     TRUNCATION_NOTICE,
     DISCORD_V2_TEXT_LIMIT,
     ExpansionCog,
     ExpansionDelivery,
+    ConversationExpansionCog,
     v2_text_length,
     build_bottom_bar,
     format_post_header,
@@ -37,6 +41,7 @@ from discordbot.utils.discord_embeds import (
     clip_to_v2_limits,
     target_allows_file_uploads,
 )
+from discordbot.utils.file_downloads import DownloadTooLargeError
 from discordbot.utils.media_delivery import (
     MEDIA_ENVELOPE_MARGIN,
     MediaItem,
@@ -104,6 +109,20 @@ class TikTokCogs(ExpansionCog[TikTokPost]):
         """Strips tracking query and fragment parameters so logs and audits stay clean."""
         return strip_tiktok_url_query(url=url)
 
+    def _hosting_available(self) -> bool:
+        """Returns whether external media hosting is configured and its serve dir exists."""
+        config = self.media_delivery.media_hosting.config
+        return config.available and Path(config.serve_dir).is_dir()
+
+    def _video_download_cap(self, message: Message) -> int:
+        """Returns the max bytes worth downloading for `message`, or 0 when nothing can deliver."""
+        if self._hosting_available():
+            return ConversationExpansionCog.VIDEO_DOWNLOAD_MAX_BYTES
+        if not target_allows_file_uploads(target=message):
+            return 0
+        native_cap = max(upload_limit_for(guild=message.guild) - MEDIA_ENVELOPE_MARGIN, 0)
+        return min(ConversationExpansionCog.VIDEO_DOWNLOAD_MAX_BYTES, native_cap)
+
     async def read(
         self, message: Message, url: str, stack: contextlib.AsyncExitStack
     ) -> TikTokPost:
@@ -111,22 +130,35 @@ class TikTokCogs(ExpansionCog[TikTokPost]):
 
         The per-URL lock and fetch semaphore (`services/platforms/tiktok.py`) cover only the
         TikTok-facing yt-dlp work, never the Discord upload that follows. Live streams, playlists,
-        and `/photo/` redirects return `download=None` without invoking `download`.
+        `/photo/` redirects, zero-capacity destinations, and oversize clips return `download=None`
+        so the expansion skips silently.
 
         Args:
             message (Message): The message carrying the link, recorded on skip logs.
             url (str): The TikTok URL to read.
             stack (contextlib.AsyncExitStack): Holds the scratch directory until delivery finishes.
         """
+        clean_url = strip_tiktok_url_query(url=url)
+        byte_cap = self._video_download_cap(message=message)
+        if byte_cap <= 0:
+            logfire.info(
+                "Skipping TikTok expansion with no deliverable attachment or hosting capacity",
+                url=clean_url,
+                message_id=message.id,
+            )
+            return TikTokPost(metadata=VideoMetadata(), download=None)
+
         download_dir = stack.enter_context(scratch_directory(prefix="parse-tiktok-"))
         downloader = self.downloader_factory(output_folder=download_dir)
-        clean_url = strip_tiktok_url_query(url=url)
         async with (
             tiktok_url_locks.hold(key=clean_url),
             tiktok_fetch_semaphore.get(),
             asyncio.timeout(delay=TIKTOK_EXPAND_TIMEOUT_SECONDS),
         ):
-            metadata = await asyncio.to_thread(downloader.parse_metadata, url=url)
+            try:
+                metadata = await asyncio.to_thread(downloader.parse_metadata, url=url)
+            except (YoutubeDLError, RuntimeError) as error:
+                raise LinkReadError(str(error)) from error
             if (
                 metadata.is_live
                 or metadata.from_playlist
@@ -141,9 +173,21 @@ class TikTokCogs(ExpansionCog[TikTokPost]):
                     from_playlist=metadata.from_playlist,
                 )
                 return TikTokPost(metadata=metadata, download=None)
-            download = await download_with_stop_signal(
-                downloader=downloader, url=url, quality="best", max_items=1
-            )
+            try:
+                download = await download_with_stop_signal(
+                    downloader=downloader, url=url, quality="best", max_items=1, max_bytes=byte_cap
+                )
+            except DownloadTooLargeError as error:
+                logfire.warn(
+                    "TikTok video exceeds the byte cap; skipping expansion",
+                    url=clean_url,
+                    message_id=message.id,
+                    max_bytes=byte_cap,
+                    reason=str(error),
+                )
+                return TikTokPost(metadata=metadata, download=None)
+            except (YoutubeDLError, RuntimeError) as error:
+                raise LinkReadError(str(error)) from error
         return TikTokPost(metadata=metadata, download=download)
 
     async def build_delivery(
