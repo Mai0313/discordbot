@@ -643,12 +643,9 @@ class DouyinDownloader(PlatformDownloader):
 
 if __name__ == "__main__":
     # Kept for local manual smoke-testing; do not remove.
-    import sys
-
     from rich.console import Console
 
     console = Console()
     downloader = DouyinDownloader(output_folder="")
-    url = sys.argv[1] if len(sys.argv) > 1 else "https://www.douyin.com/video/7688317691228146982"
-    metadata = downloader.parse_metadata(url=url)
+    metadata = downloader.parse_metadata(url="https://www.douyin.com/video/7688317691228146982")
     console.print(metadata)
