@@ -81,6 +81,11 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "",
         ),
         (
+            "For YouTube and all supported social platforms above,",
+            config.gemini_key_configured,
+            "For all supported social platforms above,",
+        ),
+        (
             "mention to read post, watch videos, and read loaded comments.",
             watches["facebook"],
             "mention to read post and loaded comments (videos stay links).",
@@ -96,14 +101,14 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "mention (or in a reply) to read post, thread, and top replies (videos stay links).",
         ),
         (
-            "mention to watch it and answer.",
+            "mention (or in a reply) to watch it and answer.",
             watches["douyin"],
-            "mention to answer from its caption.",
+            "mention (or in a reply) to answer from its caption.",
         ),
         (
-            "mention with a video link to watch it and answer.",
+            "mention (or in a reply) on a video link to watch it and answer",
             watches["bilibili"],
-            "mention with a video link to answer from its title and description.",
+            "mention (or in a reply) on a video link to answer from its title and description",
         ),
         (
             "run a cited research report in a new thread (member-server text channel with "

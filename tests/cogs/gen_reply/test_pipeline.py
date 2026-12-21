@@ -10,7 +10,10 @@ from datetime import UTC, datetime
 from collections import Counter
 
 import pytest
+from nextcord import ButtonStyle
 from pydantic import Field, BaseModel
+from nextcord.components import Button as V2Button
+from nextcord.components import ActionRow, Container, TextDisplay
 
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.emojis import (
@@ -425,9 +428,6 @@ class _LinkCase(BaseModel):
         ..., description="A link on the same site that names no post, so nothing is read."
     )
     emoji: str = Field(..., description="The marker a read of it leaves on the message.")
-    reads_replied_to: bool = Field(
-        ..., description="Whether a link in the replied-to message is read as well."
-    )
     media_switch: str = Field(..., description="The config field that turns its media ingest off.")
     takes_images: bool = Field(
         ..., description="Whether the source's builder accepts `image_renderer` for post images."
@@ -444,7 +444,6 @@ _LINK_CASES: dict[str, _LinkCase] = {
         builder="build_threads_context_messages",
         non_post_url="https://www.threads.com/@user",
         emoji=THREADS_EMOJI,
-        reads_replied_to=True,
         media_switch="file_api_enabled",
         takes_images=True,
         takes_video=True,
@@ -453,7 +452,6 @@ _LINK_CASES: dict[str, _LinkCase] = {
         builder="build_facebook_context_messages",
         non_post_url="https://www.facebook.com/groups/123/",
         emoji=FACEBOOK_EMOJI,
-        reads_replied_to=True,
         media_switch="file_api_enabled",
         takes_images=True,
         takes_video=True,
@@ -462,7 +460,6 @@ _LINK_CASES: dict[str, _LinkCase] = {
         builder="build_instagram_context_messages",
         non_post_url="https://www.instagram.com/instagram/",
         emoji=INSTAGRAM_EMOJI,
-        reads_replied_to=True,
         media_switch="file_api_enabled",
         takes_images=True,
         takes_video=True,
@@ -471,7 +468,6 @@ _LINK_CASES: dict[str, _LinkCase] = {
         builder="build_twitter_context_messages",
         non_post_url="https://x.com/Dbacks",
         emoji=TWITTER_EMOJI,
-        reads_replied_to=True,
         media_switch="file_api_enabled",
         takes_images=True,
         takes_video=True,
@@ -480,7 +476,6 @@ _LINK_CASES: dict[str, _LinkCase] = {
         builder="build_douyin_context_messages",
         non_post_url="https://www.douyin.com/user/MS4wLjABAAAAxyz",
         emoji=DOUYIN_EMOJI,
-        reads_replied_to=False,
         media_switch="file_api_enabled",
         takes_images=True,
         takes_video=True,
@@ -489,7 +484,6 @@ _LINK_CASES: dict[str, _LinkCase] = {
         builder="build_bilibili_context_messages",
         non_post_url="https://live.bilibili.com/12345",
         emoji=BILIBILI_EMOJI,
-        reads_replied_to=False,
         media_switch="file_api_enabled",
         takes_images=False,
         takes_video=True,
@@ -876,34 +870,182 @@ async def test_on_message_link_grace_timeout_injects_notice(
 
 @pytest.mark.parametrize("name", _LINK_SOURCES)
 @pytest.mark.usefixtures("quiet_turn")
-async def test_on_message_reads_a_replied_to_link_only_for_a_discussion_source(
+async def test_on_message_reads_a_replied_to_link_for_every_source(
     monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
-    """Mentioning the bot in a reply to someone else's link reads it only where that adds news.
-
-    A discussion source reads the comments its expansion never shows, so a reply asking about
-    them has nothing else to answer from, the way a replied-to YouTube link is watched. A clip
-    would only be read a second time, and stays on the current message; Douyin and Bilibili are
-    rate-limit sensitive besides, so a passing mention one hop away is not worth their fetch.
-    """
-    case = _LINK_CASES[name]
+    """Every registered source (including Douyin and Bilibili) reads a link in the replied-to message."""
     cog = _link_cog(sources=[name])
     builder = _patch_link_builder(monkeypatch=monkeypatch, source=name)
     parent = FakeMessage(
         content=f"看看這篇 {SAMPLE_POST_URLS[name]}", author=FakeAuthor(user_id=4)
     )
-    message = _link_message(text="這篇底下在吵什麼")
+    message = _link_message(text="這個在講什麼")
     message.reference = FakeReference(resolved=parent)
 
     await cog.on_message(message=as_message(fake=message))
 
     answer = request_input(responses=_recorded(cog).responses)
-    if case.reads_replied_to:
-        assert [call["url"] for call in builder.calls] == [SAMPLE_POST_URLS[name]]
-        assert extract_link_context_block(request=answer, source=name) == _LINK_POST_BODY
-    else:
-        assert builder.calls == []
-        assert not has_link_context_block(request=answer, source=name)
+    assert [call["url"] for call in builder.calls] == [SAMPLE_POST_URLS[name]]
+    assert extract_link_context_block(request=answer, source=name) == _LINK_POST_BODY
+    # Hop 1 was already visible to triage in `reference_messages`, so no ancestor hint is injected.
+    triage_rendered = str(_recorded(cog).responses.parse_inputs[0])
+    assert "Linked posts found earlier in the reply chain" not in triage_rendered
+
+
+@pytest.mark.parametrize("name", _LINK_SOURCES)
+@pytest.mark.usefixtures("quiet_turn")
+async def test_on_message_resolves_hop_2_link_once_for_triage_and_dispatch(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Replying to a friend's reply or expansion card surfaces hop 2 to triage and dispatch in one fetch."""
+    cog = _link_cog(sources=[name])
+    builder = _patch_link_builder(monkeypatch=monkeypatch, source=name)
+    origin = FakeMessage(content=f"原連結 {SAMPLE_POST_URLS[name]}", author=FakeAuthor(user_id=3))
+    hop1 = FakeMessage(content="笑死他在講啥", author=FakeAuthor(user_id=4))
+    hop1.reference = FakeReference(message_id=origin.id)
+    message = _link_message(text="幫我看這個")
+    message.reference = FakeReference(resolved=hop1)
+
+    fetched_ids: list[int] = []
+
+    async def fake_fetch(message_id: int, /) -> FakeMessage:
+        fetched_ids.append(message_id)
+        return origin
+
+    message.channel.fetch_message = fake_fetch
+
+    await cog.on_message(message=as_message(fake=message))
+
+    # Reply chain is resolved once per turn and reused across triage and link dispatch.
+    assert fetched_ids == [origin.id]
+    triage_input = _recorded(cog).responses.parse_inputs[0]
+    triage_text = str(triage_input)
+    assert "Linked posts found earlier in the reply chain" in triage_text
+    assert f"- {name} (2 hops up): {SAMPLE_POST_URLS[name]}" in triage_text
+    # Answer context keeps Reference Message strictly on hop 1 while injecting the hop-2 link block.
+    answer = request_input(responses=_recorded(cog).responses)
+    assert [call["url"] for call in builder.calls] == [SAMPLE_POST_URLS[name]]
+    assert extract_link_context_block(request=answer, source=name) == _LINK_POST_BODY
+    assert "笑死他在講啥" in str(answer)
+    assert "原連結" not in str(answer)
+
+
+@pytest.mark.usefixtures("quiet_turn")
+async def test_on_message_resolves_hop_2_youtube_once_for_triage_and_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hop-2 YouTube URL reaches both triage (via hint block) and `stream_answer(yt_url=...)`."""
+    yt_url = "https://youtu.be/jNQXAC9IVRw"
+    cog = _cog()
+    _recorded(cog).responses.output_parsed = RouteClassification(
+        decision="QA", watch_video=True, effort="medium"
+    )
+    origin = FakeMessage(content=f"看這支 {yt_url}", author=FakeAuthor(user_id=3))
+    friend = FakeMessage(content="笑死他在講啥", author=FakeAuthor(user_id=4))
+    friend.reference = FakeReference(message_id=origin.id)
+    message = _link_message(text="總結重點")
+    message.reference = FakeReference(resolved=friend)
+
+    fetched_ids: list[int] = []
+
+    async def fake_fetch(message_id: int, /) -> FakeMessage:
+        fetched_ids.append(message_id)
+        return origin
+
+    message.channel.fetch_message = fake_fetch
+
+    seen_yt_urls: list[str | None] = []
+
+    async def capture_stream_answer(
+        self: AnswerTurn,
+        **kwargs: Any,  # noqa: ANN401 -- mirrors AnswerTurn.stream_answer kwargs
+    ) -> int | None:
+        del self
+        seen_yt_urls.append(kwargs.get("yt_url"))
+        return None
+
+    monkeypatch.setattr(AnswerTurn, "stream_answer", capture_stream_answer)
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert fetched_ids == [origin.id]
+    triage_text = str(_recorded(cog).responses.parse_inputs[0])
+    assert f"- youtube (2 hops up): {yt_url}" in triage_text
+    assert seen_yt_urls == [yt_url]
+
+
+@pytest.mark.usefixtures("quiet_turn")
+async def test_on_message_does_not_reach_hop_3_for_triage_or_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A link at hop 3 is never fetched, never hinted to triage, and never starts a link build."""
+    cog = _link_cog(sources=["bilibili"])
+    builder = _patch_link_builder(monkeypatch=monkeypatch, source="bilibili")
+    hop3 = FakeMessage(
+        content=f"origin {SAMPLE_POST_URLS['bilibili']}", author=FakeAuthor(user_id=2)
+    )
+    hop2 = FakeMessage(content="hop 2 comment", author=FakeAuthor(user_id=3))
+    hop2.reference = FakeReference(message_id=hop3.id)
+    hop1 = FakeMessage(content="hop 1 comment", author=FakeAuthor(user_id=4))
+    hop1.reference = FakeReference(message_id=hop2.id)
+    message = _link_message(text="講什麼")
+    message.reference = FakeReference(resolved=hop1)
+
+    fetched_ids: list[int] = []
+
+    async def fake_fetch(message_id: int, /) -> FakeMessage:
+        fetched_ids.append(message_id)
+        return {hop2.id: hop2, hop3.id: hop3}[message_id]
+
+    message.channel.fetch_message = fake_fetch
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert fetched_ids == [hop2.id]
+    assert "Linked posts found earlier in the reply chain" not in str(
+        _recorded(cog).responses.parse_inputs[0]
+    )
+    assert builder.calls == []
+
+
+@pytest.mark.usefixtures("quiet_turn")
+async def test_on_message_replying_to_v2_expansion_card_lands_on_hop_2_original_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replying to a bot V2 expansion card skips card buttons/text to hint and fetch hop 2's URL."""
+    origin_url = SAMPLE_POST_URLS["threads"]
+    cog = _link_cog(sources=["threads"])
+    builder = _patch_link_builder(monkeypatch=monkeypatch, source="threads")
+    origin = FakeMessage(content=f"看看這串 {origin_url}", author=FakeAuthor(user_id=3))
+    card = FakeMessage(content="", author=FakeAuthor(bot=True, user_id=999))
+    card.components = [
+        Container(
+            components=[
+                TextDisplay(content="expanded card https://www.threads.com/@root/post/WRONG000")
+            ]
+        ),
+        ActionRow(components=[V2Button(style=ButtonStyle.link, label="開啟", url=origin_url)]),
+    ]
+    card.reference = FakeReference(message_id=origin.id)
+    message = _link_message(text="留言區在吵什麼")
+    message.reference = FakeReference(resolved=card)
+
+    fetched_ids: list[int] = []
+
+    async def fake_fetch(message_id: int, /) -> FakeMessage:
+        fetched_ids.append(message_id)
+        return origin
+
+    message.channel.fetch_message = fake_fetch
+
+    await cog.on_message(message=as_message(fake=message))
+
+    assert fetched_ids == [origin.id]
+    triage_text = str(_recorded(cog).responses.parse_inputs[0])
+    assert f"- threads (2 hops up): {origin_url}" in triage_text
+    assert [call["url"] for call in builder.calls] == [origin_url]
+    answer = request_input(responses=_recorded(cog).responses)
+    assert extract_link_context_block(request=answer, source="threads") == _LINK_POST_BODY
 
 
 @pytest.mark.usefixtures("quiet_turn")

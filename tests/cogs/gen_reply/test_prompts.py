@@ -28,6 +28,7 @@ from discordbot.cogs.gen_reply.prompts import (
     route_prompt,
     inline_tags_section,
 )
+from discordbot.typings.context_budgets import LINK_REPLY_CHAIN_MAX_DEPTH
 from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
 from tests.helpers.casting import as_message
@@ -52,11 +53,13 @@ def test_the_route_prompt_says_qa_draws_inline() -> None:
 
 
 def test_the_route_prompt_names_the_link_sources_as_measured() -> None:
-    """Every registered link source is named in the route prompt."""
+    """Every registered link source is named in the route prompt with unified reply-chain rules."""
     prompt = route_prompt()
 
     for source in LINK_CONTEXT_SOURCES:
         assert f"`{source.name}`" in prompt
+    assert f"up to {LINK_REPLY_CHAIN_MAX_DEPTH} hops up the reply chain" in prompt
+    assert "must be in the latest message" not in prompt
 
 
 @pytest.mark.usefixtures("no_memory_review")

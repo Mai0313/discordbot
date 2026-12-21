@@ -1,8 +1,9 @@
 """Descriptor and shared helpers for linked-content sources read into `gen_reply` answer context.
 
-`LinkContextSource` defines uniform wiring for each source (URL matching, optional replied-to
-message lookup via `search_replied_to_message`, builder adapter, media-ingest gate, and timeout
-notice). Sources are built only after the router selects them for QA.
+`LinkContextSource` defines uniform wiring for each source (URL matching, builder adapter,
+media-ingest gate, and timeout notice). Every registered source scans the current message and
+its reply chain up to `LINK_REPLY_CHAIN_MAX_DEPTH` hops, and builds only after the router
+selects it for QA.
 
 Also provides the shared block builders (`link_context_blocks`, `post_context_blocks`),
 inline-marker defusing (`defuse_markers`), comment formatting (`comment_lines`), and the shared
@@ -132,7 +133,9 @@ def post_context_blocks(
     ]
 
 
-def link_timeout_notice(platform: str, location: str, noun: str = "post") -> str:
+def link_timeout_notice(
+    platform: str, location: str = "the user is asking about", noun: str = "post"
+) -> str:
     """Returns the deterministic timeout notice for a link source."""
     return (
         f"==== We tried to read the {platform} link {location} but it did not respond in "
@@ -442,11 +445,6 @@ class LinkContextSource(BaseModel):
     )
     post_link: PostLink = Field(
         ..., description="Platform URL pattern and post filter selecting the first readable link."
-    )
-    search_replied_to_message: bool = Field(
-        default=False,
-        description="Whether a link in the message being replied to also selects this source.",
-        examples=[True],
     )
     build: SkipValidation[LinkContextBuilder] = Field(
         ..., description="Adapter starting the context build with the normalized keyword set."

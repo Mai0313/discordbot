@@ -98,6 +98,7 @@ def _added_words(before: str, after: str) -> list[str]:
                 "write and record a short song",
                 "generate a short video",
                 "an image or a video (or",
+                "YouTube",
                 "to watch the video and answer",
                 "to watch it and answer",
                 "watch videos",

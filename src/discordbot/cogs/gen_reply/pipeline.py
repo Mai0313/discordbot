@@ -7,7 +7,7 @@ linked-post builds, route dispatch, and `finally` cleanup so no background task 
 import time
 from typing import TYPE_CHECKING, Literal
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import logfire
 from nextcord import Message
@@ -32,7 +32,13 @@ from discordbot.cogs.gen_reply.routing import RouteClassifier, TriageTelemetry
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit
 from discordbot.typings.context_budgets import HISTORY_ANCHOR_MESSAGE_LIMIT
-from discordbot.cogs.gen_reply.references import find_youtube_url, link_url_for_source
+from discordbot.cogs.gen_reply.references import (
+    find_youtube_url,
+    link_url_for_source,
+    resolve_reply_chain,
+    render_ancestor_links_block,
+    collect_triage_ancestor_links,
+)
 from discordbot.cogs.gen_reply.turn_state import set_turn_diagnostics
 from discordbot.cogs.gen_reply.media_reply import MediaReplyRoutes
 from discordbot.cogs.gen_reply.speculation import (
@@ -145,7 +151,10 @@ class ReplyPipeline(BaseModel):
         return blocks
 
     def _start_link_builds(
-        self, selected: set[str], slow_model: SlowModelSettings
+        self,
+        selected: set[str],
+        slow_model: SlowModelSettings,
+        reply_ancestors: Sequence[Message] = (),
     ) -> LinkBuilds | None:
         """Starts deadline-bound link builds for each selected source with a readable URL."""
         if not selected:
@@ -156,7 +165,9 @@ class ReplyPipeline(BaseModel):
         for link_source in LINK_CONTEXT_SOURCES:
             if link_source.name not in selected:
                 continue
-            link_url = link_url_for_source(source=link_source, message=self.message)
+            link_url = link_url_for_source(
+                source=link_source, message=self.message, ancestors=reply_ancestors
+            )
             if link_url is None:
                 # Router named a source whose URL sits outside where the source may scan.
                 logfire.info(
@@ -272,18 +283,23 @@ class ReplyPipeline(BaseModel):
         handler = routes.handle_image if decision == "IMAGE" else routes.handle_video
         await handler(user_prompt=self.user_prompt, context_task=context_task)
 
-    async def _answer_qa(
+    async def _answer_qa(  # noqa: PLR0913 -- carries route, built context, timing, model, triage, and reply ancestors
         self,
         route: "RouteClassification",
         context: ReplyContext,
         pipeline_started: float,
         slow_model: SlowModelSettings,
         triage: TriageTelemetry | None = None,
+        reply_ancestors: Sequence[Message] = (),
     ) -> int | None:
         """Streams the QA answer, watching a linked YouTube video when the router asked for one."""
         message = self.message
-        # Take the URL from the message/replied-to (never the model) so the exact link is watched.
-        yt_url = find_youtube_url(message=message) if route.watch_video else None
+        # Take the URL from the message/reply-chain (never the model) so the exact link is watched.
+        yt_url = (
+            find_youtube_url(message=message, ancestors=reply_ancestors)
+            if route.watch_video
+            else None
+        )
         if route.watch_video and yt_url is None:
             logfire.info(
                 "gen_reply watch_video requested but no YouTube URL was found",
@@ -414,7 +430,6 @@ class ReplyPipeline(BaseModel):
                 await ensure_anchored_window_started(user_id=message.author.id)
                 # Upload attachments and build context speculatively in parallel with routing.
                 parts_task = asyncio.create_task(coro=context_builder.render_parts())
-                text_reference, text_current = await context_builder.render_parts(text_only=True)
                 recall = context_builder.plan_recall()
                 recall_picks: asyncio.Future[list[str]] = (
                     asyncio.get_running_loop().create_future()
@@ -427,11 +442,21 @@ class ReplyPipeline(BaseModel):
                         recall_picks=recall_picks,
                     )
                 )
+                (text_reference, text_current), reply_ancestors = await asyncio.gather(
+                    context_builder.render_parts(text_only=True),
+                    resolve_reply_chain(message=message, bot=self.toolkit.bot),
+                )
+                ancestor_links_block = render_ancestor_links_block(
+                    hints=collect_triage_ancestor_links(
+                        message=message, ancestors=reply_ancestors, sources=LINK_CONTEXT_SOURCES
+                    )
+                )
                 route = await classifier.classify(
                     reference_messages=text_reference,
                     current_message=text_current,
                     recall_candidates=recall.optional_candidates,
                     server_memory_block=recall.server_memory_block,
+                    ancestor_links_block=ancestor_links_block,
                     fallback_effort=chosen_slow_model.effort,
                     available_tools=(
                         chosen_slow_model.available_tool_names
@@ -470,7 +495,9 @@ class ReplyPipeline(BaseModel):
                 else:
                     # Assign before awaiting marks so finally drains tasks if marking raises/cancels.
                     link_builds = self._start_link_builds(
-                        selected=set(route.link_context_sources), slow_model=chosen_slow_model
+                        selected=set(route.link_context_sources),
+                        slow_model=chosen_slow_model,
+                        reply_ancestors=reply_ancestors,
                     )
                     await self._mark_link_sources(link_builds=link_builds)
                     await self.surface.mark(emoji=ANSWER_EMOJI)
@@ -490,6 +517,7 @@ class ReplyPipeline(BaseModel):
                         pipeline_started=pipeline_started,
                         slow_model=chosen_slow_model,
                         triage=triage,
+                        reply_ancestors=reply_ancestors,
                     )
                 # Log turn total explicitly because logfire's console exporter prints no span end.
                 logfire.info(

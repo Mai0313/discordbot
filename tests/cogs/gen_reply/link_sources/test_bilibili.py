@@ -535,3 +535,13 @@ async def test_the_fetch_bound_is_released_before_the_upload(
     finally:
         uploads.release.set()
         await asyncio.wait_for(slow, timeout=5.0)
+
+
+async def test_rendered_video_never_claims_which_message_carried_the_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rendered Bilibili text stays neutral whether the URL came from hop 0, 1, or 2."""
+    _stub_bilibili(monkeypatch)
+    body = block_body(blocks=await _build())
+    for claim in ("in the user's message", "the user linked", "the user's link"):
+        assert claim not in body

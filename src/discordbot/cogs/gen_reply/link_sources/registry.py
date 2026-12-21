@@ -128,12 +128,10 @@ def _needs_files_api(config: LLMConfig) -> bool:
     return config.file_api_enabled and config.gemini_key_configured
 
 
-# Sources with `search_replied_to_message=True` fetch comments/replies omitted by auto-expansion.
 LINK_CONTEXT_SOURCES: tuple[LinkContextSource, ...] = (
     LinkContextSource(
         name="threads",
         post_link=THREADS_POST_LINK,
-        search_replied_to_message=True,
         build=_build_threads_link_context,
         timeout_notice=THREADS_TIMEOUT_NOTICE,
         video_ingest_allowed=_needs_files_api,
@@ -141,7 +139,6 @@ LINK_CONTEXT_SOURCES: tuple[LinkContextSource, ...] = (
     LinkContextSource(
         name="facebook",
         post_link=FACEBOOK_POST_LINK,
-        search_replied_to_message=True,
         build=_build_facebook_link_context,
         timeout_notice=FACEBOOK_TIMEOUT_NOTICE,
         video_ingest_allowed=_needs_files_api,
@@ -149,7 +146,6 @@ LINK_CONTEXT_SOURCES: tuple[LinkContextSource, ...] = (
     LinkContextSource(
         name="instagram",
         post_link=INSTAGRAM_POST_LINK,
-        search_replied_to_message=True,
         build=_build_instagram_link_context,
         timeout_notice=INSTAGRAM_TIMEOUT_NOTICE,
         video_ingest_allowed=_needs_files_api,
@@ -157,7 +153,6 @@ LINK_CONTEXT_SOURCES: tuple[LinkContextSource, ...] = (
     LinkContextSource(
         name="twitter",
         post_link=TWITTER_POST_LINK,
-        search_replied_to_message=True,
         build=_build_twitter_link_context,
         timeout_notice=TWITTER_TIMEOUT_NOTICE,
         video_ingest_allowed=_needs_files_api,
