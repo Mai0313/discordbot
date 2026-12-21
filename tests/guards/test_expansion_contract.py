@@ -54,10 +54,12 @@ from discordbot.services.platforms.xiaohongshu import XiaohongshuConversation
 from tests.helpers.casting import as_message, make_forbidden, make_server_error
 from tests.helpers.source_tree import PACKAGE
 from tests.helpers.link_sources import (
+    TIKTOK_URL,
     TWITTER_URL,
     FACEBOOK_URL,
     INSTAGRAM_URL,
     XIAOHONGSHU_URL,
+    StubVideoDownloader,
     StubDouyinDownloader,
     ThreadsDownloaderStub,
     twitter_post,
@@ -209,8 +211,23 @@ def _stage_douyin(cog: type[ExpansionCog[Any]], outcome: _Outcome) -> _Staged:
     return staged
 
 
+def _stage_tiktok(cog: type[ExpansionCog[Any]], outcome: _Outcome) -> _Staged:
+    """Stages the TikTok cog using `StubVideoDownloader` without touching the network."""
+    staged = _Staged(cog=cog(bot=stub_bot()), message=guild_message(content=TIKTOK_URL))
+    if outcome == "unreadable":
+        staged.message.guild = FakeGuild(filesize_limit=4)
+    error = outcome if isinstance(outcome, Exception) else None
+    staged.serve(
+        factory=lambda output_folder: StubVideoDownloader(
+            output_folder=output_folder, download_error=error
+        )
+    )
+    return staged
+
+
 _STAGES: dict[str, Callable[..., _Staged]] = {
     "parse_douyin": _stage_douyin,
+    "parse_tiktok": _stage_tiktok,
     "parse_threads": _stage_threads,
     "parse_facebook": lambda cog, outcome: _stage_conversation(
         cog=cog,
@@ -259,6 +276,7 @@ _REFUSED_THEN_POST: dict[str, tuple[str, str, bool]] = {
     "threads": ("https://www.threads.com/@alice", _THREADS_URL, False),
     "twitter": ("https://x.com/Dbacks", TWITTER_URL, False),
     "xiaohongshu": ("https://www.rednote.com/user/profile/12345", XIAOHONGSHU_URL, True),
+    "tiktok": ("https://www.tiktok.com/@alice", TIKTOK_URL, False),
 }
 
 
@@ -275,6 +293,7 @@ def test_every_expansion_cog_is_accounted_for() -> None:
         "parse_facebook",
         "parse_instagram",
         "parse_threads",
+        "parse_tiktok",
         "parse_twitter",
         "parse_xiaohongshu",
     }

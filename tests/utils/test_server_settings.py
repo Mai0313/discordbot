@@ -157,3 +157,21 @@ async def test_xiaohongshu_sparse_override_round_trips_and_deletes_empty_row() -
     assert restored.effective(platform="xiaohongshu") is True
     assert restored.is_overridden(platform="xiaohongshu") is False
     assert await _row_count() == 0
+
+
+async def test_tiktok_sparse_override_round_trips_and_deletes_empty_row() -> None:
+    """TikTok auto-expand overrides persist in `auto_expand_tiktok` and clear sparsely."""
+    assert await is_auto_expand_enabled(guild_id=501, platform="tiktok") is True
+
+    state = await set_auto_expand_override(guild_id=501, platform="tiktok", enabled=False)
+    assert state.effective(platform="tiktok") is False
+    assert state.is_overridden(platform="tiktok") is True
+    assert await _row_count() == 1
+
+    server_settings._cache.clear()
+    assert await is_auto_expand_enabled(guild_id=501, platform="tiktok") is False
+
+    restored = await set_auto_expand_override(guild_id=501, platform="tiktok", enabled=True)
+    assert restored.effective(platform="tiktok") is True
+    assert restored.is_overridden(platform="tiktok") is False
+    assert await _row_count() == 0

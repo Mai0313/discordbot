@@ -27,6 +27,7 @@ Slow replies or temporary high-demand errors come from upstream AI model congest
 - **Twitter (`x.com`)**: paste to expand post, media, thread, and quote; mention (or in a reply) to read post, watch videos, and read thread and top replies.
 - **Xiaohongshu (RedNote)**: paste a public note link (including `xhslink.com`) to expand text, images, or video; mention (or in a reply) to read the note, watch its video, and read preloaded comments.
 - **Douyin**: paste to post video or photos; mention (or in a reply) to watch it and answer.
+- **TikTok**: paste a public video link to expand it; mention (or in a reply) to watch the TikTok video and answer.
 - **Bilibili**: mention (or in a reply) on a video link to watch it and answer (not auto-expanded).
 - **Other web pages**: mention me (or in a reply) or DM me with a public webpage URL (articles, docs, repos, issues, etc.) to fetch and read it (subject to anti-bot, paywall, login-wall, or JS-rendering limits; not auto-expanded).
 

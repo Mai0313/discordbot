@@ -117,11 +117,12 @@ async def test_settings_opens_ephemeral_panel_for_server_admin() -> None:
     text = _collect_text(container=container)
     assert "Twitter / X" in text
     assert "小紅書" in text
+    assert "TikTok" in text
     assert "關閉 · 已自訂" in text
     assert "破貓測試群" in text
     assert "已自訂 1 項" in text
     sections = [c for c in container.components if isinstance(c, Section)]
-    assert len(sections) == 6
+    assert len(sections) == 7
     assert isinstance(sections[0].accessory, V2Button)
     assert sections[0].accessory.label == "○ 關閉"
     action_rows = [c for c in container.components if isinstance(c, ActionRow)]

@@ -111,6 +111,11 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "mention (or in a reply) to answer from its caption.",
         ),
         (
+            "mention (or in a reply) to watch the TikTok video and answer.",
+            watches["tiktok"],
+            "mention (or in a reply) to answer from its caption.",
+        ),
+        (
             "mention (or in a reply) on a video link to watch it and answer",
             watches["bilibili"],
             "mention (or in a reply) on a video link to answer from its title and description",

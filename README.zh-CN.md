@@ -8,7 +8,7 @@
 
 </div>
 
-一个自托管 Discord 机器人，提供 AI 聊天、图片与视频生成、Threads、Facebook、Instagram、Twitter、抖音与小红书链接展开、视频下载、虚拟欢乐豆与赌场小游戏。
+一个自托管 Discord 机器人，提供 AI 聊天、图片与视频生成、Threads、Facebook、Instagram、Twitter、抖音、小红书与 TikTok 链接展开、视频下载、虚拟欢乐豆与赌场小游戏。
 
 ## 功能展示
 
@@ -72,6 +72,7 @@ flowchart TD
 - **Twitter 解析**：贴上 x.com 链接，机器人会把帖子、图片与视频、它上面的整串帖子和它引用的那一条一起展开到频道（视频无法附加时回退为缩略图与链接）。改成 tag 机器人并附上链接，或在链接底下最多 2 层的回复链中 tag 它（含直接回复展开卡片），它会连同视频与底下最热门的回复一起读过再回答。长帖子和它引用的长帖子都会读到全文。
 - **抖音解析**：贴上抖音链接，机器人会直接把视频（或图文贴文的图片）传到频道；改成 tag 机器人并附上链接，或在链接底下最多 2 层的回复链中 tag 它（含直接回复展开卡片），它会改为看过视频再回答。
 - **小红书解析**：贴上公开的小红书、RedNote 或 `xhslink.com` 笔记链接，机器人会把笔记正文、图片或视频与互动数字展开到频道；改成 tag 机器人并附上链接，或在链接底下最多 2 层的回复链中 tag 它（含直接回复展开卡片），它会读笔记、图片或视频以及页面预加载的评论再回答。
+- **TikTok 解析**：贴上公开的 TikTok 视频链接（含 `vt.tiktok.com`、`vm.tiktok.com` 与 `/t/` 短网址），机器人会直接把视频与正文传到频道（图文、直播或列表会静默跳过）；改成 tag 机器人并附上链接，或在链接底下最多 2 层的回复链中 tag 它（含直接回复展开卡片），它会改为看过视频再回答。
 - **不展开链接**：把链接包在剧透标记（`||链接||`）或尖括号（`<链接>`）里，上面这些解析都不会展开它。
 - **Bilibili 问答**：tag 机器人并附上 B 站视频链接（或在链接底下最多 2 层的回复链中 tag 它），它会看过视频再回答。单独贴链接不会自动展开；`/download_video` 仍可下载文件。
 - **视频下载**：`/download_video` 可从 YouTube、TikTok、Instagram、X、Facebook、Bilibili，以及其他 yt-dlp 支持的网站下载视频。抖音也支持，无水印且包含图文贴文。文件太大无法上传时会改以链接提供。
@@ -81,37 +82,38 @@ flowchart TD
 
 ## 指令
 
-| 指令                                        | 功能                                                                                                                    |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `@bot <message>`                            | 和 AI 聊天。需要机器人检查文件或图片时，可附上支持的附件。                                                              |
-| `/deep_research <topic>`                    | 在自己开的讨论串里产出一份附引用的长篇研究报告；只能在机器人所在服务器的普通文字频道使用。                              |
-| _Threads URL_                               | 自动展开 Threads 贴文与媒体；被 tag 时改为连留言一起读过再回答。                                                        |
-| _Facebook URL_                              | 自动展开公开帖子、图片与视频；被 tag 时改为读过帖子再回答。带 `comment_id` 的链接会多显示那则评论。                     |
-| _Instagram URL_                             | 自动展开公开帖子、轮播图片与视频（含 Reel）；被 tag 时改为读过帖子再回答。指向评论的链接会多显示那则评论。              |
-| _Twitter URL_                               | 自动展开帖子、图片、视频与上面的整串；被 tag 时改为连同热门回复读过再回答。                                             |
-| _抖音 URL_                                  | 自动传回视频或图片；被 tag（或在回复链中 tag）时改为看过视频再回答。                                                    |
-| _小红书 / RedNote URL_                      | 自动展开公开笔记的文字、图片或视频；被 tag（或在回复链中 tag）时改为读笔记、媒体与预加载评论后回答。                    |
-| _Bilibili URL + tag_                        | 看过链接的视频（含回复链中的链接）后回答（单独贴链接不会自动展开）。                                                    |
-| `/download_video <url> [quality]`           | 下载视频并传回 Discord。抖音的图文贴文会传回图片。                                                                      |
-| `/balance [member]`                         | 私密显示成员的虚拟欢乐豆余额、债务、净资产与 VIP 状态。                                                                 |
-| `/vip`                                      | 购买永久 VIP 特权；重复购买只会扣款一次，并显示已有的 VIP 状态。                                                        |
-| `/leaderboard`                              | 显示全域余额排行榜。                                                                                                    |
-| `/loss_leaderboard`                         | 显示今日赌场输钱累计排行榜。                                                                                            |
-| `/credit status\|borrow\|call\|repay`       | 处理个人信贷申请、180 秒批准/拒绝/取消按钮、还款、催收与状态。                                                          |
-| `/central_bank status\|borrow\|call\|repay` | 处理央行借款申请、180 秒批准/拒绝/取消按钮、还款、催收与可放贷额度。                                                    |
-| `/give <member> <amount>`                   | 转账虚拟欢乐豆给其他成员或 bot。                                                                                        |
-| `/admin refund_tax\|collect_tax`            | 手动调整成员或 bot 余额；限定 `economy admin` 账号权限，不是 Discord 身份组。                                           |
-| `/games blackjack <bet>`                    | 开一个多人 Blackjack 牌桌；`bet` 可输入含逗号的数字，`0` 代表全下。                                                     |
-| `/games dragon_gate`                        | 开一个由共享奖池支撑的多人射龙门桌。                                                                                    |
-| `/games blackjack_history [member] [count]` | 显示某位玩家最近的 Blackjack 牌局：手牌、下注与结果（默认 10 局，最多 50 局）。                                         |
-| `/casino`                                   | 显示赌场系统的累积损益。                                                                                                |
-| `/pocat`                                    | 显示 bot 玩家自己的钱包：余额与累计流水。                                                                               |
-| `/memory show\|regenerate\|clear`           | 私密查看、重建或清除 bot 对你记住的内容（regenerate 在后台执行，clear 会先要求确认）。                                  |
-| `/memory server show`                       | 私密查看机器人对这个服务器社群的记忆；只能在机器人所在的服务器使用。                                                    |
-| `/memory server catchup`                    | 把这个频道上次整理后的聊天整理进服务器社群记忆，结果公开贴出；每个服务器 10 分钟一次。                                  |
-| `/settings`                                 | 私密打开本服务器的社交链接自动展开开关面板（Twitter、Threads、Facebook、Instagram、Douyin、小红书）；仅限服务器管理员。 |
-| `/usage`                                    | 公开显示你当前的 AI 额度使用进度、本轮 token 消耗与重置时间。                                                           |
-| `/ping`                                     | 检查机器人响应延迟。                                                                                                    |
+| 指令                                        | 功能                                                                                                                            |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `@bot <message>`                            | 和 AI 聊天。需要机器人检查文件或图片时，可附上支持的附件。                                                                      |
+| `/deep_research <topic>`                    | 在自己开的讨论串里产出一份附引用的长篇研究报告；只能在机器人所在服务器的普通文字频道使用。                                      |
+| _Threads URL_                               | 自动展开 Threads 贴文与媒体；被 tag 时改为连留言一起读过再回答。                                                                |
+| _Facebook URL_                              | 自动展开公开帖子、图片与视频；被 tag 时改为读过帖子再回答。带 `comment_id` 的链接会多显示那则评论。                             |
+| _Instagram URL_                             | 自动展开公开帖子、轮播图片与视频（含 Reel）；被 tag 时改为读过帖子再回答。指向评论的链接会多显示那则评论。                      |
+| _Twitter URL_                               | 自动展开帖子、图片、视频与上面的整串；被 tag 时改为连同热门回复读过再回答。                                                     |
+| _抖音 URL_                                  | 自动传回视频或图片；被 tag（或在回复链中 tag）时改为看过视频再回答。                                                            |
+| _小红书 / RedNote URL_                      | 自动展开公开笔记的文字、图片或视频；被 tag（或在回复链中 tag）时改为读笔记、媒体与预加载评论后回答。                            |
+| _TikTok URL_                                | 自动传回公开的 TikTok 视频与正文；被 tag（或在回复链中 tag）时改为看过视频再回答。                                              |
+| _Bilibili URL + tag_                        | 看过链接的视频（含回复链中的链接）后回答（单独贴链接不会自动展开）。                                                            |
+| `/download_video <url> [quality]`           | 下载视频并传回 Discord。抖音的图文贴文会传回图片。                                                                              |
+| `/balance [member]`                         | 私密显示成员的虚拟欢乐豆余额、债务、净资产与 VIP 状态。                                                                         |
+| `/vip`                                      | 购买永久 VIP 特权；重复购买只会扣款一次，并显示已有的 VIP 状态。                                                                |
+| `/leaderboard`                              | 显示全域余额排行榜。                                                                                                            |
+| `/loss_leaderboard`                         | 显示今日赌场输钱累计排行榜。                                                                                                    |
+| `/credit status\|borrow\|call\|repay`       | 处理个人信贷申请、180 秒批准/拒绝/取消按钮、还款、催收与状态。                                                                  |
+| `/central_bank status\|borrow\|call\|repay` | 处理央行借款申请、180 秒批准/拒绝/取消按钮、还款、催收与可放贷额度。                                                            |
+| `/give <member> <amount>`                   | 转账虚拟欢乐豆给其他成员或 bot。                                                                                                |
+| `/admin refund_tax\|collect_tax`            | 手动调整成员或 bot 余额；限定 `economy admin` 账号权限，不是 Discord 身份组。                                                   |
+| `/games blackjack <bet>`                    | 开一个多人 Blackjack 牌桌；`bet` 可输入含逗号的数字，`0` 代表全下。                                                             |
+| `/games dragon_gate`                        | 开一个由共享奖池支撑的多人射龙门桌。                                                                                            |
+| `/games blackjack_history [member] [count]` | 显示某位玩家最近的 Blackjack 牌局：手牌、下注与结果（默认 10 局，最多 50 局）。                                                 |
+| `/casino`                                   | 显示赌场系统的累积损益。                                                                                                        |
+| `/pocat`                                    | 显示 bot 玩家自己的钱包：余额与累计流水。                                                                                       |
+| `/memory show\|regenerate\|clear`           | 私密查看、重建或清除 bot 对你记住的内容（regenerate 在后台执行，clear 会先要求确认）。                                          |
+| `/memory server show`                       | 私密查看机器人对这个服务器社群的记忆；只能在机器人所在的服务器使用。                                                            |
+| `/memory server catchup`                    | 把这个频道上次整理后的聊天整理进服务器社群记忆，结果公开贴出；每个服务器 10 分钟一次。                                          |
+| `/settings`                                 | 私密打开本服务器的社交链接自动展开开关面板（Twitter、Threads、Facebook、Instagram、Douyin、小红书、TikTok）；仅限服务器管理员。 |
+| `/usage`                                    | 公开显示你当前的 AI 额度使用进度、本轮 token 消耗与重置时间。                                                                   |
+| `/ping`                                     | 检查机器人响应延迟。                                                                                                            |
 
 ## 快速开始
 
@@ -142,7 +144,7 @@ docker compose up -d
 - `memory`：`/memory` 指令与独立的长期记忆重启恢复生命周期
 - `research`：`/deep_research` 深度研究讨论串
 - `settings`：`/settings` 服务器级功能覆盖设置（`data/database/settings.db`）
-- `parse_threads`、`parse_facebook`、`parse_instagram`、`parse_twitter`、`parse_douyin`、`parse_xiaohongshu`：社交链接自动展开
+- `parse_threads`、`parse_facebook`、`parse_instagram`、`parse_twitter`、`parse_douyin`、`parse_xiaohongshu`、`parse_tiktok`：社交链接自动展开
 - `video`：`/download_video` 视频与抖音图文下载
 - `economy`：虚拟欢乐豆、发言奖励、VIP、借贷与排行榜
 - `games`：多人 Blackjack 与射龙门赌场牌桌

@@ -17,6 +17,7 @@ from openai.types.responses.response_input_param import EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
 from discordbot.services.platforms.douyin import DOUYIN_POST_LINK
+from discordbot.services.platforms.tiktok import TIKTOK_POST_LINK
 from discordbot.services.platforms.threads import THREADS_POST_LINK
 from discordbot.services.platforms.twitter import TWITTER_POST_LINK
 from discordbot.cogs.gen_reply.link_sources import LinkContextSource
@@ -28,6 +29,10 @@ from discordbot.services.platforms.xiaohongshu import XIAOHONGSHU_POST_LINK
 from discordbot.cogs.gen_reply.link_sources.douyin import (
     DOUYIN_TIMEOUT_NOTICE,
     build_douyin_context_messages,
+)
+from discordbot.cogs.gen_reply.link_sources.tiktok import (
+    TIKTOK_TIMEOUT_NOTICE,
+    build_tiktok_context_messages,
 )
 from discordbot.cogs.gen_reply.link_sources.threads import (
     THREADS_TIMEOUT_NOTICE,
@@ -76,6 +81,19 @@ async def _build_douyin_link_context(
     """Adapts the Douyin builder to the registry signature."""
     return await build_douyin_context_messages(
         url=url, image_renderer=image_renderer, video_client=video_client, deadline=deadline
+    )
+
+
+async def _build_tiktok_link_context(
+    url: str,
+    image_renderer: AttachmentRenderer | None,
+    video_client: genai.Client | None,
+    deadline: float,
+) -> list[EasyInputMessageParam]:
+    """Adapts the video-only TikTok builder to the registry signature."""
+    del image_renderer
+    return await build_tiktok_context_messages(
+        url=url, video_client=video_client, deadline=deadline
     )
 
 
@@ -186,6 +204,13 @@ LINK_CONTEXT_SOURCES: tuple[LinkContextSource, ...] = (
         post_link=DOUYIN_POST_LINK,
         build=_build_douyin_link_context,
         timeout_notice=DOUYIN_TIMEOUT_NOTICE,
+        video_ingest_allowed=_needs_files_api,
+    ),
+    LinkContextSource(
+        name="tiktok",
+        post_link=TIKTOK_POST_LINK,
+        build=_build_tiktok_link_context,
+        timeout_notice=TIKTOK_TIMEOUT_NOTICE,
         video_ingest_allowed=_needs_files_api,
     ),
     LinkContextSource(

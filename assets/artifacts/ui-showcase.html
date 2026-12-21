@@ -1443,13 +1443,13 @@ body {
     </section>
 
     <!-- ═══════════════════════════════════════════════════ 03 -->
-    <section id="s3" class="section" data-keywords="parse_twitter parse_threads parse_facebook parse_instagram parse_douyin parse_xiaohongshu xiaohongshu rednote 小紅書 expansion card auto expand components v2">
+    <section id="s3" class="section" data-keywords="parse_twitter parse_threads parse_facebook parse_instagram parse_douyin parse_xiaohongshu parse_tiktok xiaohongshu rednote 小紅書 tiktok expansion card auto expand components v2">
       <div class="section-head">
         <span class="section-num">03</span>
         <h3>社群連結自動展開卡片 (Components V2 · 3B)</h3>
         <span class="section-src">utils/expansion_cog.py + cogs/parse_*/</span>
       </div>
-      <p class="section-desc">六個平台共用統一 3B 無外框原生貼文版面 (Components V2): 頂部以 Section 呈現作者＋時間＋內文與右上角真實頭貼 (無頭貼時退回純 TextDisplay), 中段以原生 MediaGallery 最多 10 張圖/影片, 引用貼文或指定留言以無色條 Container 區隔, 底部統一 Section 放統計數字與平台開啟 Link Button。</p>
+      <p class="section-desc">七個平台共用統一 3B 無外框原生貼文版面 (Components V2): 頂部以 Section 呈現作者＋時間＋內文與右上角真實頭貼 (無頭貼時退回純 TextDisplay), 中段以原生 MediaGallery 最多 10 張圖/影片, 引用貼文或指定留言以無色條 Container 區隔, 底部統一 Section 放統計數字與平台開啟 Link Button。</p>
 
       <div class="tab-bar" data-tabs="s3">
         <button class="tab-btn active" data-target="s3-twitter">🐦 Twitter / X</button>
@@ -1458,6 +1458,7 @@ body {
         <button class="tab-btn" data-target="s3-instagram">📷 Instagram</button>
         <button class="tab-btn" data-target="s3-douyin">🎵 Douyin</button>
         <button class="tab-btn" data-target="s3-xiaohongshu">📕 小紅書</button>
+        <button class="tab-btn" data-target="s3-tiktok">🎶 TikTok</button>
       </div>
 
       <div id="s3-twitter" class="tab-panel active">
@@ -1653,8 +1654,28 @@ body {
         </div>
       </div>
 
+      <div id="s3-tiktok" class="tab-panel">
+        <div class="stage">
+          <div class="stage-label"><span>TikTokCogs · 3B 無外框影片卡片 (純 TextDisplay + MediaGallery 原生影片 / 託管按鈕) + 統一底欄</span><span class="badge-tag">V2 · 3B</span></div>
+          <div class="dc-msg">
+            <div class="dc-avatar">破</div>
+            <div class="dc-msg-body">
+              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:35</span></div>
+              <div style="display:flex;flex-direction:column;gap:10px;max-width:520px;margin-top:4px">
+                <div class="dc-v2-headline">🎶 <strong>demo_creator</strong><br>週末隨手拍的夜景縮時 #timelapse</div>
+                <div class="dc-embed-media"><div class="dc-media-placeholder">attachment://7123456789012345678.mp4</div></div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-footer">影片 · 4.2 MB</div>
+                  <a class="dc-btn secondary" href="#s3" style="text-decoration:none">在 TikTok 開啟 ↗</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="inline-note">
-        來源訊息僅加上對應平台的常駐表情（<code>🐦</code> / <code>🧵</code> / <code>📘</code> / <code>📷</code> / <code>🎵</code> / <code>📕</code>），不再附加狀態反應鏈；失敗時僅靜默移除暫存佔位訊息並記錄 log。
+        來源訊息僅加上對應平台的常駐表情（<code>🐦</code> / <code>🧵</code> / <code>📘</code> / <code>📷</code> / <code>🎵</code> / <code>📕</code> / <code>🎶</code>），不再附加狀態反應鏈；失敗時僅靜默移除暫存佔位訊息並記錄 log。
       </div>
     </section>
 
@@ -1675,7 +1696,7 @@ body {
 
       <div id="s4-panel" class="tab-panel active">
         <div class="stage">
-          <div class="stage-label"><span>ServerSettingsView · Components V2 (Container + 6× Section 右側開關)</span><span class="badge-tag">Ephemeral · 180s</span></div>
+          <div class="stage-label"><span>ServerSettingsView · Components V2 (Container + 7× Section 右側開關)</span><span class="badge-tag">Ephemeral · 180s</span></div>
           <div class="dc-msg ephemeral">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
@@ -2914,7 +2935,8 @@ body {
     { key: "facebook", label: "Facebook", emoji: "📘", def: true },
     { key: "instagram", label: "Instagram", emoji: "📷", def: true },
     { key: "douyin", label: "Douyin", emoji: "🎵", def: true },
-    { key: "xiaohongshu", label: "小紅書", emoji: "📕", def: true }
+    { key: "xiaohongshu", label: "小紅書", emoji: "📕", def: true },
+    { key: "tiktok", label: "TikTok", emoji: "🎶", def: true }
   ];
   const overrides = { twitter: false };
   const settingsSubtitle = document.getElementById("settings-v2-subtitle");

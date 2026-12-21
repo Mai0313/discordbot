@@ -74,6 +74,7 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     assert config.global_config.economy.allow_central_bank_self_approval is False
     assert config.global_config.emojis.twitter == "🐦"
     assert config.global_config.emojis.xiaohongshu == "📕"
+    assert config.global_config.emojis.tiktok == "🎶"
     assert config.global_config.reply.file_api_enabled is True
     assert config.global_config.reply.feedback_enabled is True
     assert (
@@ -115,6 +116,7 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
         "instagram": True,
         "douyin": True,
         "xiaohongshu": True,
+        "tiktok": True,
     }
 
 

@@ -12,7 +12,7 @@ from pydantic import Field, BaseModel, ConfigDict, AliasChoices, ValidationError
 from pydantic_settings import BaseSettings
 
 AutoExpandPlatform = Literal[
-    "twitter", "threads", "facebook", "instagram", "douyin", "xiaohongshu"
+    "twitter", "threads", "facebook", "instagram", "douyin", "xiaohongshu", "tiktok"
 ]
 QuotaWindowMode = Literal["anchored", "rolling"]
 ReasoningEffortGrade = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -251,6 +251,11 @@ class EmojiConfig(BaseModel):
         default="📕",
         description="Reaction emoji marking a Xiaohongshu link.",
         examples=["📕", "<:xiaohongshu:1234567890123456789>"],
+    )
+    tiktok: str = Field(
+        default="🎶",
+        description="Reaction emoji marking a TikTok link.",
+        examples=["🎶", "<:tiktok:1234567890123456789>"],
     )
     image: str = Field(
         default="🖼️",
@@ -1048,6 +1053,9 @@ class AutoExpandConfig(BaseModel):
     )
     xiaohongshu: bool = Field(
         default=True, description="Whether Xiaohongshu post links auto-expand by default."
+    )
+    tiktok: bool = Field(
+        default=True, description="Whether TikTok video links auto-expand by default."
     )
 
     def enabled_for(self, platform: AutoExpandPlatform) -> bool:

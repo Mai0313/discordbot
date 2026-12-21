@@ -167,6 +167,9 @@ MAX_XIAOHONGSHU_COMMENTS: Final[int] = 30
 # Head chars kept from a Bilibili video description.
 MAX_BILIBILI_DESCRIPTION_CHARS: Final[int] = 1000
 
+# Head chars kept from a TikTok video description.
+MAX_TIKTOK_DESCRIPTION_CHARS: Final[int] = MAX_BILIBILI_DESCRIPTION_CHARS
+
 # --------------------------------------------------------------------------------------
 # Turn-context restrictions
 # --------------------------------------------------------------------------------------

@@ -18,6 +18,7 @@ from nextcord.components import ActionRow, Container, TextDisplay
 from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.emojis import (
     DOUYIN_EMOJI,
+    TIKTOK_EMOJI,
     THREADS_EMOJI,
     TWITTER_EMOJI,
     BILIBILI_EMOJI,
@@ -487,6 +488,14 @@ _LINK_CASES: dict[str, _LinkCase] = {
         emoji=DOUYIN_EMOJI,
         media_switch="file_api_enabled",
         takes_images=True,
+        takes_video=True,
+    ),
+    "tiktok": _LinkCase(
+        builder="build_tiktok_context_messages",
+        non_post_url="https://www.tiktok.com/@alice/photo/7123456789012345678",
+        emoji=TIKTOK_EMOJI,
+        media_switch="file_api_enabled",
+        takes_images=False,
         takes_video=True,
     ),
     "bilibili": _LinkCase(

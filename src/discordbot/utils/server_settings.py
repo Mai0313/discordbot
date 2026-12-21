@@ -28,6 +28,7 @@ AUTO_EXPAND_PLATFORMS: Final[tuple[AutoExpandPlatform, ...]] = (
     "instagram",
     "douyin",
     "xiaohongshu",
+    "tiktok",
 )
 
 _COLUMN_NAMES: Final[dict[AutoExpandPlatform, str]] = {
@@ -37,6 +38,7 @@ _COLUMN_NAMES: Final[dict[AutoExpandPlatform, str]] = {
     "instagram": "auto_expand_instagram",
     "douyin": "auto_expand_douyin",
     "xiaohongshu": "auto_expand_xiaohongshu",
+    "tiktok": "auto_expand_tiktok",
 }
 
 _CACHE_MAX_ENTRIES: Final[int] = 1024
@@ -61,6 +63,7 @@ class GuildSettingsRow(Base):
         auto_expand_instagram (Mapped[bool | None]): Override for Instagram auto-expansion.
         auto_expand_douyin (Mapped[bool | None]): Override for Douyin auto-expansion.
         auto_expand_xiaohongshu (Mapped[bool | None]): Override for Xiaohongshu auto-expansion.
+        auto_expand_tiktok (Mapped[bool | None]): Override for TikTok auto-expansion.
         updated_at (Mapped[datetime]): Last write timestamp in Asia/Taipei.
     """
 
@@ -77,6 +80,7 @@ class GuildSettingsRow(Base):
     auto_expand_xiaohongshu: Mapped[bool | None] = mapped_column(
         Boolean, nullable=True, default=None
     )
+    auto_expand_tiktok: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=database_now, onupdate=database_now
     )
@@ -102,6 +106,9 @@ class AutoExpandOverrides(BaseModel):
     )
     xiaohongshu: bool | None = Field(
         default=None, description="Per-guild override for Xiaohongshu, or None to inherit default."
+    )
+    tiktok: bool | None = Field(
+        default=None, description="Per-guild override for TikTok, or None to inherit default."
     )
 
     def for_platform(self, platform: AutoExpandPlatform) -> bool | None:
@@ -186,6 +193,7 @@ def _overrides_from_row(row: GuildSettingsRow | None) -> AutoExpandOverrides:
         instagram=row.auto_expand_instagram,
         douyin=row.auto_expand_douyin,
         xiaohongshu=row.auto_expand_xiaohongshu,
+        tiktok=row.auto_expand_tiktok,
     )
 
 
