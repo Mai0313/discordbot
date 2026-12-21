@@ -11,7 +11,9 @@ import logfire
 from pydantic import Field, BaseModel, ConfigDict, AliasChoices, ValidationError, field_validator
 from pydantic_settings import BaseSettings
 
-AutoExpandPlatform = Literal["twitter", "threads", "facebook", "instagram", "douyin"]
+AutoExpandPlatform = Literal[
+    "twitter", "threads", "facebook", "instagram", "douyin", "xiaohongshu"
+]
 QuotaWindowMode = Literal["anchored", "rolling"]
 ReasoningEffortGrade = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 SlowEffortGrade = Literal["low", "medium", "high"]
@@ -244,6 +246,11 @@ class EmojiConfig(BaseModel):
         default="📺",
         description="Reaction emoji marking a Bilibili link.",
         examples=["📺", "<:bilibili:1234567890123456789>"],
+    )
+    xiaohongshu: str = Field(
+        default="📕",
+        description="Reaction emoji marking a Xiaohongshu link.",
+        examples=["📕", "<:xiaohongshu:1234567890123456789>"],
     )
     image: str = Field(
         default="🖼️",
@@ -1038,6 +1045,9 @@ class AutoExpandConfig(BaseModel):
     )
     douyin: bool = Field(
         default=True, description="Whether Douyin post links auto-expand by default."
+    )
+    xiaohongshu: bool = Field(
+        default=True, description="Whether Xiaohongshu post links auto-expand by default."
     )
 
     def enabled_for(self, platform: AutoExpandPlatform) -> bool:

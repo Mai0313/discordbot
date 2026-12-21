@@ -39,6 +39,7 @@ _PLATFORM_LABELS: Final[dict[AutoExpandPlatform, str]] = {
     "facebook": "Facebook",
     "instagram": "Instagram",
     "douyin": "Douyin",
+    "xiaohongshu": "小紅書",
 }
 
 
@@ -88,7 +89,6 @@ class _PlatformToggleButton(Button["ServerSettingsView"]):
         super().__init__(
             label="● 開啟" if enabled else "○ 關閉",
             style=ButtonStyle.success if enabled else ButtonStyle.secondary,
-            row=0,
         )
         self.platform = platform
 
@@ -110,7 +110,7 @@ class _ResetDefaultsButton(Button["ServerSettingsView"]):
         """
         # Keep `↺` in `label` rather than `emoji`: Discord rejects non-emoji Unicode symbols there.
         super().__init__(
-            label="↺ 全部恢復預設", style=ButtonStyle.secondary, disabled=not has_overrides, row=1
+            label="↺ 全部恢復預設", style=ButtonStyle.secondary, disabled=not has_overrides
         )
 
     async def callback(self, interaction: Interaction[commands.Bot]) -> None:
@@ -130,7 +130,7 @@ class ServerSettingsView(LoggedView):
     """
 
     def __init__(self, guild_id: int, guild_name: str, state: GuildAutoExpandState) -> None:
-        """Initializes the view with five platform toggles and a reset button.
+        """Initializes the view with per-platform toggles and a reset button.
 
         Args:
             guild_id (int): Discord guild id.

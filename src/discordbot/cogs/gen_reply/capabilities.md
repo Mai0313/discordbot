@@ -25,6 +25,7 @@ Slow replies or temporary high-demand errors come from upstream AI model congest
 - **Facebook**: paste a public post to expand text, media, and linked comment; mention to read post, watch videos, and read loaded comments.
 - **Instagram**: paste a public post or Reel to expand caption, media, and linked comment; mention to read post, watch videos and Reels, and read comments.
 - **Twitter (`x.com`)**: paste to expand post, media, thread, and quote; mention (or in a reply) to read post, watch videos, and read thread and top replies.
+- **Xiaohongshu (RedNote)**: paste a public note link (including `xhslink.com`) to expand text, images, or video; mention (or in a reply) to read the note, watch its video, and read preloaded comments.
 - **Douyin**: paste to post video or photos; mention (or in a reply) to watch it and answer.
 - **Bilibili**: mention (or in a reply) on a video link to watch it and answer (not auto-expanded).
 - **Other web pages**: mention me (or in a reply) or DM me with a public webpage URL (articles, docs, repos, issues, etc.) to fetch and read it (subject to anti-bot, paywall, login-wall, or JS-rendering limits; not auto-expanded).

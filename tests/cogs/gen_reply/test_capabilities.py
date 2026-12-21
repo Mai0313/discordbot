@@ -89,7 +89,12 @@ def _added_words(before: str, after: str) -> list[str]:
         ),
         (
             {"file_api_enabled": False},
-            ("to watch it and answer", "watch videos", "watch videos and Reels"),
+            (
+                "to watch it and answer",
+                "watch videos",
+                "watch videos and Reels",
+                "watch its video",
+            ),
             True,
         ),
         (
@@ -103,6 +108,7 @@ def _added_words(before: str, after: str) -> list[str]:
                 "to watch it and answer",
                 "watch videos",
                 "watch videos and Reels",
+                "watch its video",
                 "cited research report",
             ),
             True,

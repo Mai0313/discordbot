@@ -627,18 +627,27 @@ class ExpansionCog[ParsedT](commands.Cog):
             bot=self.bot, source=self.SOURCE, expand=self._expand, created_before=self._started_at
         )
 
+    def _log_url(self, url: str) -> str:
+        """Returns a log- and audit-safe form of `url`; subclasses may redact sensitive query params.
+
+        Args:
+            url (str): Matched post URL.
+        """
+        return url
+
     async def _is_banned_author(self, message: Message, guild_id: int | None, url: str) -> bool:
         """Silently skips and audits link expansion when `message.author` has a bot-wide ban."""
         denial = await check_bot_ban_denial(user_id=message.author.id)
         if denial is None:
             return False
+        logged_url = self._log_url(url=url)
         logfire.info(
             f"{self.PLATFORM} expansion skipped banned user",
             user_id=message.author.id,
             user_name=message.author.name,
             channel_id=message.channel.id,
             guild_id=guild_id,
-            url=url,
+            url=logged_url,
         )
         user_identity = extract_reply_user_identity(user=message.author)
         await record_access_denial(
@@ -652,7 +661,7 @@ class ExpansionCog[ParsedT](commands.Cog):
             guild_id=guild_id,
             channel_id=message.channel.id,
             source_message_id=message.id,
-            content=url,
+            content=logged_url,
             notice_sent="suppressed",
             remaining_seconds=denial.remaining_seconds,
         )
@@ -709,7 +718,7 @@ class ExpansionCog[ParsedT](commands.Cog):
         except Exception as error:
             logfire.error(
                 f"{self.PLATFORM} expansion failed outside the read and the send",
-                url=url,
+                url=self._log_url(url=url),
                 message_id=message.id,
                 error_type=type(error).__name__,
                 _exc_info=error,
@@ -727,7 +736,10 @@ class ExpansionCog[ParsedT](commands.Cog):
             # comes off the error's class so every platform answers a refusal the same way.
             except Exception as error:
                 report_expansion_read_failure(
-                    error=error, platform=self.PLATFORM, url=url, message_id=message.id
+                    error=error,
+                    platform=self.PLATFORM,
+                    url=self._log_url(url=url),
+                    message_id=message.id,
                 )
                 return
 
@@ -766,9 +778,12 @@ class ExpansionCog[ParsedT](commands.Cog):
         if remaining_slots <= 0 or remaining_upload_limit <= MEDIA_ENVELOPE_MARGIN:
             return
 
+        logged_url = self._log_url(url=url)
         tasks: list[Coroutine[Any, Any, LoadedMedia | None]] = []
         for image_url in image_urls:
-            tasks.append(_download_card_image(image_url=image_url, url=url, message_id=message.id))
+            tasks.append(
+                _download_card_image(image_url=image_url, url=logged_url, message_id=message.id)
+            )
         downloaded = await asyncio.gather(*tasks)
         items = {
             image_url: MediaItem(
@@ -799,7 +814,7 @@ class ExpansionCog[ParsedT](commands.Cog):
         if len(uploaded) < len(items):
             logfire.info(
                 "Card images past the message's upload room stay linked",
-                url=url,
+                url=logged_url,
                 message_id=message.id,
                 linked=len(items) - len(uploaded),
             )
@@ -839,6 +854,7 @@ class ExpansionCog[ParsedT](commands.Cog):
         placeholder: ExpansionPlaceholder,
     ) -> None:
         """Suppresses source preview, delivers the card, and restores the preview on failure."""
+        logged_url = self._log_url(url=url)
         try:
             # Restore preview only if this call hid it; otherwise the guild would refuse restore too.
             preview_hidden = await self._set_source_embed_suppressed(
@@ -848,7 +864,7 @@ class ExpansionCog[ParsedT](commands.Cog):
         except NotFound:
             logfire.info(
                 f"{self.PLATFORM} expansion target is gone",
-                url=url,
+                url=logged_url,
                 message_id=message.id,
                 channel_id=message.channel.id,
             )
@@ -865,7 +881,7 @@ class ExpansionCog[ParsedT](commands.Cog):
             report_expansion_delivery_failure(
                 error=error,
                 platform=self.PLATFORM,
-                url=url,
+                url=logged_url,
                 message_id=message.id,
                 channel_id=message.channel.id,
             )
@@ -969,6 +985,7 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
         message_id: int,
     ) -> Path | None:
         """Downloads one target video into `filepath`, returning None on oversize or fetch failure."""
+        logged_url = self._log_url(url=url)
         try:
             return await asyncio.to_thread(
                 stream_to_file,
@@ -982,7 +999,7 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
         except DownloadTooLargeError as error:
             logfire.info(
                 f"{self.PLATFORM} video exceeds the byte cap; falling back to link",
-                url=url,
+                url=logged_url,
                 message_id=message_id,
                 max_bytes=max_bytes,
                 reason=str(error),
@@ -990,7 +1007,7 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
         except requests.RequestException as error:
             logfire.warn(
                 f"Could not download a {self.PLATFORM} video; falling back to link",
-                url=url,
+                url=logged_url,
                 message_id=message_id,
                 retryable=is_retryable_fetch_failure(error=error),
                 error_type=type(error).__name__,
@@ -999,7 +1016,7 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
         except (OSError, ValueError) as error:
             logfire.warn(
                 f"Could not download a {self.PLATFORM} video; falling back to link",
-                url=url,
+                url=logged_url,
                 message_id=message_id,
                 error_type=type(error).__name__,
                 _exc_info=error,
@@ -1070,7 +1087,7 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
         except TimeoutError as error:
             logfire.warn(
                 f"{self.PLATFORM} video download timed out; falling back to link",
-                url=url,
+                url=self._log_url(url=url),
                 message_id=message.id,
                 error_type=type(error).__name__,
                 _exc_info=error,
@@ -1096,7 +1113,7 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
         if plan.dropped_items:
             logfire.info(
                 f"{self.PLATFORM} videos could not be attached or hosted; falling back to link",
-                url=url,
+                url=self._log_url(url=url),
                 message_id=message.id,
                 dropped=len(plan.dropped_items),
             )
@@ -1142,7 +1159,7 @@ class ConversationExpansionCog[PostT: CardPost, ConversationT: CardConversation[
         if target is None or not conversation.is_readable:
             logfire.info(
                 f"{self.PLATFORM} post is not readable; nothing to expand",
-                url=url,
+                url=self._log_url(url=url),
                 message_id=message.id,
             )
             return None

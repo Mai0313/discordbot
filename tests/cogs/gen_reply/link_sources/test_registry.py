@@ -4,7 +4,15 @@ from discordbot.typings.llm import LLMConfig
 
 from tests.helpers.reply_fakes import _LINK_SOURCES, _link_source
 
-_VIDEO_SOURCES = frozenset({"threads", "facebook", "instagram", "twitter", "douyin", "bilibili"})
+_VIDEO_SOURCES = frozenset({
+    "threads",
+    "facebook",
+    "instagram",
+    "twitter",
+    "xiaohongshu",
+    "douyin",
+    "bilibili",
+})
 
 
 def test_the_file_api_kill_switch_stops_link_video_before_it_is_fetched() -> None:

@@ -27,6 +27,7 @@ from discordbot.typings.context_budgets import (
     MAX_TWITTER_INGEST_IMAGES,
     MAX_FACEBOOK_INGEST_IMAGES,
     MAX_INSTAGRAM_INGEST_IMAGES,
+    MAX_XIAOHONGSHU_INGEST_IMAGES,
 )
 from discordbot.services.platforms.twitter import TwitterDownloader
 from discordbot.cogs.gen_reply.link_sources import (
@@ -37,6 +38,7 @@ from discordbot.cogs.gen_reply.link_sources import (
 )
 from discordbot.services.platforms.facebook import FacebookOutput, FacebookDownloader
 from discordbot.services.platforms.instagram import InstagramOutput, InstagramDownloader
+from discordbot.services.platforms.xiaohongshu import XiaohongshuDownloader
 from discordbot.cogs.gen_reply.attachment.inline import InlineRenderer
 from discordbot.cogs.gen_reply.link_sources.twitter import (
     TWITTER_SEPARATORS,
@@ -57,6 +59,12 @@ from discordbot.cogs.gen_reply.link_sources.instagram import (
     INSTAGRAM_UNAVAILABLE_NOTICE,
     build_instagram_context_messages,
 )
+from discordbot.cogs.gen_reply.link_sources.xiaohongshu import (
+    XIAOHONGSHU_SEPARATORS,
+    XIAOHONGSHU_UNREADABLE_NOTICE,
+    XIAOHONGSHU_UNAVAILABLE_NOTICE,
+    build_xiaohongshu_context_messages,
+)
 from discordbot.cogs.gen_reply.link_sources.image_ingest import (
     image_count_line,
     gather_media_parts,
@@ -69,12 +77,14 @@ from tests.helpers.link_sources import (
     TWITTER_URL,
     FACEBOOK_URL,
     INSTAGRAM_URL,
+    XIAOHONGSHU_URL,
     block_body,
     block_parts,
     twitter_post,
     facebook_post,
     instagram_post,
     block_separator,
+    xiaohongshu_post,
     serve_conversation,
     link_build_deadline,
     accept_image_uploads,
@@ -149,6 +159,19 @@ _SOURCES = [
         unavailable_notice=TWITTER_UNAVAILABLE_NOTICE,
         unreadable_notice=TWITTER_UNREADABLE_NOTICE,
         image_cap=MAX_TWITTER_INGEST_IMAGES,
+        comment_cap=0,
+    ),
+    _PostSource(
+        name="xiaohongshu",
+        url=XIAOHONGSHU_URL,
+        build=build_xiaohongshu_context_messages,
+        downloader=XiaohongshuDownloader,
+        post=xiaohongshu_post,
+        comment=None,
+        separators=XIAOHONGSHU_SEPARATORS,
+        unavailable_notice=XIAOHONGSHU_UNAVAILABLE_NOTICE,
+        unreadable_notice=XIAOHONGSHU_UNREADABLE_NOTICE,
+        image_cap=MAX_XIAOHONGSHU_INGEST_IMAGES,
         comment_cap=0,
     ),
 ]

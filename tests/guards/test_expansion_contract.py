@@ -49,6 +49,7 @@ from discordbot.services.platforms.twitter import TwitterConversation
 from discordbot.services.platforms.facebook import FacebookConversation
 from discordbot.utils.expansion_placeholder import ExpansionPlaceholder
 from discordbot.services.platforms.instagram import InstagramConversation
+from discordbot.services.platforms.xiaohongshu import XiaohongshuConversation
 
 from tests.helpers.casting import as_message, make_forbidden, make_server_error
 from tests.helpers.source_tree import PACKAGE
@@ -56,12 +57,14 @@ from tests.helpers.link_sources import (
     TWITTER_URL,
     FACEBOOK_URL,
     INSTAGRAM_URL,
+    XIAOHONGSHU_URL,
     StubDouyinDownloader,
     ThreadsDownloaderStub,
     twitter_post,
     facebook_post,
     guild_message,
     instagram_post,
+    xiaohongshu_post,
     stub_conversation_cog,
 )
 from tests.helpers.discord_mocks import (
@@ -230,6 +233,13 @@ _STAGES: dict[str, Callable[..., _Staged]] = {
         readable=twitter_post(),
         unreadable=TwitterConversation(),
     ),
+    "parse_xiaohongshu": lambda cog, outcome: _stage_conversation(
+        cog=cog,
+        outcome=outcome,
+        url=XIAOHONGSHU_URL,
+        readable=xiaohongshu_post(),
+        unreadable=XiaohongshuConversation(),
+    ),
 }
 
 
@@ -248,6 +258,7 @@ _REFUSED_THEN_POST: dict[str, tuple[str, str, bool]] = {
     "instagram": ("https://www.instagram.com/c_cylynn/", INSTAGRAM_URL, True),
     "threads": ("https://www.threads.com/@alice", _THREADS_URL, False),
     "twitter": ("https://x.com/Dbacks", TWITTER_URL, False),
+    "xiaohongshu": ("https://www.rednote.com/user/profile/12345", XIAOHONGSHU_URL, True),
 }
 
 
@@ -265,6 +276,7 @@ def test_every_expansion_cog_is_accounted_for() -> None:
         "parse_instagram",
         "parse_threads",
         "parse_twitter",
+        "parse_xiaohongshu",
     }
 
 

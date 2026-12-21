@@ -139,3 +139,21 @@ async def test_is_auto_expand_enabled_falls_back_to_default_on_database_error(
     assert len(warns) == 2
     assert warns[0][1]["guild_id"] == 400
     assert warns[0][1]["platform"] == "twitter"
+
+
+async def test_xiaohongshu_sparse_override_round_trips_and_deletes_empty_row() -> None:
+    """Xiaohongshu auto-expand overrides persist in `auto_expand_xiaohongshu` and clear sparsely."""
+    assert await is_auto_expand_enabled(guild_id=500, platform="xiaohongshu") is True
+
+    state = await set_auto_expand_override(guild_id=500, platform="xiaohongshu", enabled=False)
+    assert state.effective(platform="xiaohongshu") is False
+    assert state.is_overridden(platform="xiaohongshu") is True
+    assert await _row_count() == 1
+
+    server_settings._cache.clear()
+    assert await is_auto_expand_enabled(guild_id=500, platform="xiaohongshu") is False
+
+    restored = await set_auto_expand_override(guild_id=500, platform="xiaohongshu", enabled=True)
+    assert restored.effective(platform="xiaohongshu") is True
+    assert restored.is_overridden(platform="xiaohongshu") is False
+    assert await _row_count() == 0

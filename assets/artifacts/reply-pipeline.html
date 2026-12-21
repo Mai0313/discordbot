@@ -727,7 +727,7 @@ footer.end{
         </tr>
         <tr>
           <td class="nowrap"><b>連結來源</b></td>
-          <td class="m">threads / facebook / instagram<br>/ twitter / douyin / bilibili</td>
+          <td class="m">threads / facebook / instagram<br>/ twitter / xiaohongshu<br>/ douyin / bilibili</td>
           <td>有對應連結（當前訊息或往上最多 2 跳的回覆鏈；若出現在第 2 跳且未見於當前或直接回覆訊息，路由前會附加精簡的祖先連結提示區塊）<strong>而且</strong>使用者想讓 bot 讀那則貼文的實際內容。每個來源獨立判斷，可以同時選多個</td>
           <td class="nowrap">只有 QA</td>
         </tr>
@@ -768,7 +768,7 @@ footer.end{
 
     <h3>送進答案模型的東西，順序是固定的</h3>
     <ol class="flow">
-      <li><span class="st">能力說明文件</span><span class="sd">放最前面，以 <code>role="system"</code> 送出（Gemini 由 LiteLLM 併入 <code>system_instruction</code> 擴大跨頻道隱式快取，Anthropic 則映成 1 小時 TTL 系統快取區塊，內文前言明示僅作參考而非規則）。同一個部署的每則回覆它都完全一樣，擺前面對前綴快取最划算。它照部署的開關與金鑰改寫：沒有直連金鑰時省略音樂、影片、YouTube、深度研究，關閉 <code>global.reply.file_api_enabled</code> 或缺金鑰時改寫 Facebook、Instagram、Twitter、抖音與 Bilibili 的看影片能力為純文字／連結，關閉 <code>global.reply.feedback_enabled</code> 時拿掉回饋按鈕說明；全部就緒時就是原文。這份英文文件是唯一描述「這隻 bot 會什麼」的地方，取代了被刪掉的 <code>/help</code>。只有 QA 帶它——交付一張生成圖時不是在回答「你會什麼」。</span></li>
+      <li><span class="st">能力說明文件</span><span class="sd">放最前面，以 <code>role="system"</code> 送出（Gemini 由 LiteLLM 併入 <code>system_instruction</code> 擴大跨頻道隱式快取，Anthropic 則映成 1 小時 TTL 系統快取區塊，內文前言明示僅作參考而非規則）。同一個部署的每則回覆它都完全一樣，擺前面對前綴快取最划算。它照部署的開關與金鑰改寫：沒有直連金鑰時省略音樂、影片、YouTube、深度研究，關閉 <code>global.reply.file_api_enabled</code> 或缺金鑰時改寫 Facebook、Instagram、Twitter、小紅書、抖音與 Bilibili 的看影片能力為純文字／連結，關閉 <code>global.reply.feedback_enabled</code> 時拿掉回饋按鈕說明；全部就緒時就是原文。這份英文文件是唯一描述「這隻 bot 會什麼」的地方，取代了被刪掉的 <code>/help</code>。只有 QA 帶它——交付一張生成圖時不是在回答「你會什麼」。</span></li>
       <li><span class="st">伺服器記憶</span><span class="sd">排在頻道歷史前面，讓整個公會的連續回合共享同一段靜態前綴。每個公會一份，直接讀檔沒有選取階段。私訊沒有。</span></li>
       <li><span class="st">頻道歷史（錨定追加視窗）</span><span class="sd">排在使用者記憶與語氣偏好前面，讓同頻道不同發話者都能共享 <code>能力說明 ＋ 伺服器記憶 ＋ 頻道歷史</code> 的前綴快取。每個 <code>(channel_id, model_name)</code> 維護一個只往後追加的視窗錨點（<code>HistoryWindowAnchor</code>），避免連續回合因為滑動裁切、回溯縮短舊回覆或回溯降級舊附件而破壞前綴快取。單次向 Discord 抓取最多 100 則歷史（不增加 API 呼叫）；歷史中所有文件／文字檔（PDF、<code>.md</code>、<code>.txt</code>、程式碼等非影音檔案）一律略過不自動上傳，改以輕量佔位標記（<code>[earlier file omitted: ...]</code>）保留文字與檔名，需回覆原訊息才會讀取，圖片／影片／音訊則不受影響；全新切齊時受多個軸限制：最多 50 則、4000 字（每則額外算 40 字開銷）、最多 3 個 24 小時內的真實影音／圖片附件（以及影音檔總大小 20 MB 與內嵌 24 MB 上限，過期或超重不再豁免）；後續回合沿用同一個起點與縮短/降級集合在 100 則緩衝內持續往後追加，直到超過高水位（16000 字、6 個有效附件且超過 1 則帶附件訊息、任一有效附件滿 24 小時、或原始影音檔／內嵌溢位）才往前重新切齊。空歷史不改動錨點，舊訊息的 <code>🔄</code> 重新生成也不會倒退較新的錨點。</span></li>
       <li><span class="st">使用者記憶</span><span class="sd">排在頻道歷史之後，避免換人發話、提及對象變動或記憶更新就整段打掉歷史快取。程式端固定解析：發話者、被回覆訊息的作者、當前訊息裡明確提及的人，再加上公開頻道裡分類挑中的第三人。目標 8 人：程式端確定的人不受限，挑中的人只補剩下的名額。</span></li>
@@ -967,8 +967,8 @@ footer.end{
 
   <!-- ══════════════════════════════════════════════ 10 -->
   <section id="s10">
-    <div class="s-head"><span class="s-num">10</span><h2>連結貼文：Threads / Facebook / Instagram / Twitter / 抖音 / Bilibili</h2></div>
-    <p class="lede">六個來源同一個形狀。核心規則：<strong>路由沒有選中的來源，一個位元組都不會抓</strong>。順手貼的連結不花任何錢。</p>
+    <div class="s-head"><span class="s-num">10</span><h2>連結貼文：Threads / Facebook / Instagram / Twitter / 小紅書 / 抖音 / Bilibili</h2></div>
+    <p class="lede">七個來源同一個形狀。核心規則：<strong>路由沒有選中的來源，一個位元組都不會抓</strong>。順手貼的連結不花任何錢。</p>
 
     <ol class="flow">
       <li><span class="st">本地掃到連結</span><span class="sd">只掃「模型實際看得到的文字」，所以掃描器不可能對一個模型從沒被展示過的連結開火。</span></li>
@@ -1006,6 +1006,12 @@ footer.end{
           <td>圖片走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
+          <td class="nowrap"><b>小紅書</b></td>
+          <td>當前訊息，<strong>或往上最多 2 跳的回覆鏈</strong></td>
+          <td>登出狀態下讀行動版 HTML（含 <code>xhslink.com</code> 短網址逐跳解析）：筆記標題、內文、標籤、圖片（最多 8 張）或直連 MP4 影片（以永久 <code>note_id</code> 快取重用上傳）、互動數字，以及<strong>頁面預先載入的巢狀留言子集</strong>（最多 30 則，非完整留言區）；日誌永遠剝除 <code>xsec_token</code> 與分享參數</td>
+          <td>圖片走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
+        </tr>
+        <tr>
           <td class="nowrap"><b>抖音</b></td>
           <td>當前訊息，<strong>或往上最多 2 跳的回覆鏈</strong></td>
           <td>影片或圖集，以 <code>low</code> 畫質下載（刻意低於給人看的展開品質）</td>
@@ -1023,8 +1029,8 @@ footer.end{
     <p><strong>統一 2 跳回覆鏈解析（<code>LINK_REPLY_CHAIN_MAX_DEPTH = 2</code>）：</strong>所有已註冊來源與 YouTube 一律採用相同的 2 跳回覆鏈規則，不再區分僅限當前訊息或僅限 1 跳。每輪在路由前解析一次回覆鏈（依序使用已解析的 <code>reference.resolved</code>、bot／頻道快取，必要時才呼叫 <code>fetch_message</code>，遇到非回覆、轉發、循環或 <code>NotFound</code> / <code>Forbidden</code> / <code>HTTPException</code> 即透過 <code>report_discord_failure</code> 記錄並安全停下），同一份祖先清單直接交給路由與後續抓取共用，不重複打 Discord API。當第 2 跳（或未內嵌解析的第 1 跳）帶有當前訊息與直接回覆訊息中看不到的有效連結時，只塞入一塊精簡的「回覆鏈祖先連結提示」給路由判斷 <code>watch_video</code> 與 <code>link_context_sources</code>，既不給路由看頻道歷史，也不放寬答案模型的 <code>reference_messages</code> 或 IMAGE／VIDEO 直接回覆規則。</p>
 
     <div class="note">
-      <span class="tag">四個社群來源同一個形狀</span>
-      <p>Threads、Facebook、Instagram 與 Twitter 的解析層現在回傳同一種結構：一個 <code>chain</code>（最後一個元素就是連結指到的那則貼文）加上 <code>reply_branches</code>（每則頂層留言一條分支，回覆接在它後面），而且貼文和留言共用同一個元素型別。入口也統一叫 <code>parse_metadata</code>。Twitter 的 <code>reply_branches</code> 在 FxTwitter 讀不到時是空的，但欄位照樣在——形狀一致的意思就是每個欄位在每個來源都代表同一件事，而不是各家給什麼就長什麼。Facebook、Instagram 和 Twitter <strong>都沒有</strong> Threads 那個 <code>parse</code>，這是規則不是遺漏：<code>parse</code> 會把目標貼文的影片下載到呼叫端給的暫存資料夾，由呼叫端負責刪掉，而只有 Threads 讀貼文時真的把影片寫到磁碟。</p>
+      <span class="tag">五個社群來源同一個形狀</span>
+      <p>Threads、Facebook、Instagram、Twitter 與小紅書的解析層現在回傳同一種結構：一個 <code>chain</code>（最後一個元素就是連結指到的那則貼文）加上 <code>reply_branches</code>（每則頂層留言一條分支，回覆接在它後面），而且貼文和留言共用同一個元素型別。入口也統一叫 <code>parse_metadata</code>。Twitter 的 <code>reply_branches</code> 在 FxTwitter 讀不到時是空的，但欄位照樣在——形狀一致的意思就是每個欄位在每個來源都代表同一件事，而不是各家給什麼就長什麼。Facebook、Instagram、Twitter 和小紅書<strong>都沒有</strong> Threads 那個 <code>parse</code>，這是規則不是遺漏：<code>parse</code> 會把目標貼文的影片下載到呼叫端給的暫存資料夾，由呼叫端負責刪掉，而只有 Threads 讀貼文時真的把影片寫到磁碟。</p>
     </div>
 
     <div class="note">
@@ -1199,6 +1205,7 @@ footer.end{
       <div class="sig"><span class="ic">📘</span><span><span class="sn">Facebook</span><span class="sx">讀過那則 Facebook 貼文了</span></span></div>
       <div class="sig"><span class="ic">📷</span><span><span class="sn">Instagram</span><span class="sx">讀過那則 Instagram 貼文了</span></span></div>
       <div class="sig"><span class="ic">🐦</span><span><span class="sn">Twitter</span><span class="sx">讀過那則 Twitter 貼文了</span></span></div>
+      <div class="sig"><span class="ic">📕</span><span><span class="sn">小紅書</span><span class="sx">讀過那篇小紅書筆記了</span></span></div>
       <div class="sig"><span class="ic">🎵</span><span><span class="sn">抖音</span><span class="sx">讀過那則抖音貼文了</span></span></div>
       <div class="sig"><span class="ic">📺</span><span><span class="sn">Bilibili</span><span class="sx">讀過那支 Bilibili 影片了</span></span></div>
       <div class="sig"><span class="ic">▶️</span><span><span class="sn">YouTube</span><span class="sx">這則回覆是真的看過影片</span></span></div>

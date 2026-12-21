@@ -50,6 +50,7 @@ from discordbot.services.platforms.facebook import FacebookOutput, FacebookConve
 from discordbot.utils.expansion_placeholder import StaticV2View
 from discordbot.services.platforms.instagram import InstagramOutput, InstagramConversation
 from discordbot.services.platforms.page_json import FetchedPage
+from discordbot.services.platforms.xiaohongshu import XiaohongshuOutput, XiaohongshuConversation
 
 from tests.helpers.casting import as_message, make_media_hosting_config
 from tests.helpers.discord_mocks import FakeGuild, FakeDiscordMessage, stub_bot, expansion_payload
@@ -57,6 +58,8 @@ from tests.helpers.discord_mocks import FakeGuild, FakeDiscordMessage, stub_bot,
 TWITTER_URL = "https://x.com/Dbacks/status/1628549742539194368"
 FACEBOOK_URL = "https://www.facebook.com/groups/1176671326743489/posts/1730774811333135/"
 INSTAGRAM_URL = "https://www.instagram.com/p/Dc5eNjYkoZE/"
+XIAOHONGSHU_NOTE_ID = "6b06d1f0000000001803ba6f"
+XIAOHONGSHU_URL = f"https://www.rednote.com/discovery/item/{XIAOHONGSHU_NOTE_ID}"
 
 # One post URL per registered link source, keyed by registry name, each accepted by its source's
 # URL pattern and post filter.
@@ -65,6 +68,7 @@ SAMPLE_POST_URLS: dict[str, str] = {
     "facebook": FACEBOOK_URL,
     "instagram": INSTAGRAM_URL,
     "twitter": TWITTER_URL,
+    "xiaohongshu": XIAOHONGSHU_URL,
     "douyin": "https://v.douyin.com/tLgj3lCAnds",
     # A real BV id: a short one matches no pattern, so an assertion about it would hold for the
     # wrong reason.
@@ -147,6 +151,41 @@ def instagram_post(**overrides: object) -> InstagramConversation:
         chain=[InstagramOutput(**fields)],  # ty: ignore[invalid-argument-type]
         reply_branches=[[comment] for comment in comments],
         selected_comment_id=selected,  # ty: ignore[invalid-argument-type]
+    )
+
+
+def xiaohongshu_post(**overrides: object) -> XiaohongshuConversation:
+    """A readable Xiaohongshu conversation, with any post or conversation field overridden."""
+    raw_branches = overrides.pop("reply_branches", None)
+    raw_comments = overrides.pop("comments", [])
+    if isinstance(raw_branches, list):
+        branches = raw_branches
+    else:
+        comments = raw_comments if isinstance(raw_comments, list) else []
+        branches = [[comment] for comment in comments]
+    fields: dict[str, object] = {
+        "note_id": XIAOHONGSHU_NOTE_ID,
+        "title": "筆記標題",
+        "note_type": "normal",
+        "url": XIAOHONGSHU_URL,
+        "text": "筆記標題\n\npost body",
+        "author_name": "舔舔舔",
+        "author_icon_url": "https://sns-avatar-qc.xhscdn.com/avatar.jpg",
+        "image_urls": [
+            "https://sns-webpic-qc.xhscdn.com/a.jpg",
+            "https://sns-webpic-qc.xhscdn.com/b.jpg",
+        ],
+        "like_count": 8923,
+        "collected_count": 773,
+        "comment_count": 190,
+        "share_count": 2303,
+        "tags": ["老虎"],
+        "taken_at": datetime(2026, 9, 5, 8, 47, tzinfo=UTC),
+    }
+    fields.update(overrides)
+    return XiaohongshuConversation(
+        chain=[XiaohongshuOutput(**fields)],  # ty: ignore[invalid-argument-type]
+        reply_branches=branches,
     )
 
 

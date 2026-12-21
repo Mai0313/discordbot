@@ -23,6 +23,7 @@ from discordbot.typings.emojis import (
     BILIBILI_EMOJI,
     FACEBOOK_EMOJI,
     INSTAGRAM_EMOJI,
+    XIAOHONGSHU_EMOJI,
 )
 from discordbot.typings.models import SlowModelSettings, RouteClassification, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.answer import AnswerTurn
@@ -468,6 +469,14 @@ _LINK_CASES: dict[str, _LinkCase] = {
         builder="build_twitter_context_messages",
         non_post_url="https://x.com/Dbacks",
         emoji=TWITTER_EMOJI,
+        media_switch="file_api_enabled",
+        takes_images=True,
+        takes_video=True,
+    ),
+    "xiaohongshu": _LinkCase(
+        builder="build_xiaohongshu_context_messages",
+        non_post_url="https://www.rednote.com/user/profile/12345",
+        emoji=XIAOHONGSHU_EMOJI,
         media_switch="file_api_enabled",
         takes_images=True,
         takes_video=True,

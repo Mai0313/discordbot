@@ -1108,6 +1108,7 @@ body {
         <span class="swatch"><span class="swatch-dot" style="background:#1877F2"></span>Facebook <code>#1877F2</code></span>
         <span class="swatch"><span class="swatch-dot" style="background:#E4405F"></span>Instagram <code>#E4405F</code></span>
         <span class="swatch"><span class="swatch-dot" style="background:#FE2C55"></span>Douyin <code>#FE2C55</code></span>
+        <span class="swatch"><span class="swatch-dot" style="background:#FF2442"></span>小紅書 <code>#FF2442</code></span>
       </div>
     </header>
 
@@ -1442,13 +1443,13 @@ body {
     </section>
 
     <!-- ═══════════════════════════════════════════════════ 03 -->
-    <section id="s3" class="section" data-keywords="parse_twitter parse_threads parse_facebook parse_instagram parse_douyin expansion card auto expand components v2">
+    <section id="s3" class="section" data-keywords="parse_twitter parse_threads parse_facebook parse_instagram parse_douyin parse_xiaohongshu xiaohongshu rednote 小紅書 expansion card auto expand components v2">
       <div class="section-head">
         <span class="section-num">03</span>
         <h3>社群連結自動展開卡片 (Components V2 · 3B)</h3>
         <span class="section-src">utils/expansion_cog.py + cogs/parse_*/</span>
       </div>
-      <p class="section-desc">五個平台共用統一 3B 無外框原生貼文版面 (Components V2): 頂部以 Section 呈現作者＋時間＋內文與右上角真實頭貼 (無頭貼時退回純 TextDisplay), 中段以原生 MediaGallery 最多 10 張圖/影片, 引用貼文或指定留言以無色條 Container 區隔, 底部統一 Section 放統計數字與平台開啟 Link Button。</p>
+      <p class="section-desc">六個平台共用統一 3B 無外框原生貼文版面 (Components V2): 頂部以 Section 呈現作者＋時間＋內文與右上角真實頭貼 (無頭貼時退回純 TextDisplay), 中段以原生 MediaGallery 最多 10 張圖/影片, 引用貼文或指定留言以無色條 Container 區隔, 底部統一 Section 放統計數字與平台開啟 Link Button。</p>
 
       <div class="tab-bar" data-tabs="s3">
         <button class="tab-btn active" data-target="s3-twitter">🐦 Twitter / X</button>
@@ -1456,6 +1457,7 @@ body {
         <button class="tab-btn" data-target="s3-facebook">📘 Facebook</button>
         <button class="tab-btn" data-target="s3-instagram">📷 Instagram</button>
         <button class="tab-btn" data-target="s3-douyin">🎵 Douyin</button>
+        <button class="tab-btn" data-target="s3-xiaohongshu">📕 小紅書</button>
       </div>
 
       <div id="s3-twitter" class="tab-panel active">
@@ -1628,8 +1630,31 @@ body {
         </div>
       </div>
 
+      <div id="s3-xiaohongshu" class="tab-panel">
+        <div class="stage">
+          <div class="stage-label"><span>XiaohongshuCogs · 3B 無外框主筆記 (右上頭貼 + MediaGallery 圖片或原生 MP4 影片) + 統一底欄</span><span class="badge-tag">V2 · 3B</span></div>
+          <div class="dc-msg">
+            <div class="dc-avatar">破</div>
+            <div class="dc-msg-body">
+              <div class="dc-header"><span class="dc-name">破貓</span><span class="dc-app">APP</span><span class="dc-ts">今天 03:35</span></div>
+              <div style="display:flex;flex-direction:column;gap:10px;max-width:520px;margin-top:4px">
+                <div class="dc-v2-section" style="align-items:flex-start">
+                  <div class="dc-v2-headline">📕 <strong>舔舔舔</strong> · <span class="dc-v2-footer">2026年12月18日 03:18</span><br>#老虎 遠看以為是布偶，近看才發現眼神超有殺氣。</div>
+                  <div class="dc-v2-thumb" style="width:64px;height:64px;background:linear-gradient(135deg,#FF2442,#FF6B6B)">紅</div>
+                </div>
+                <div class="dc-embed-media"><div class="dc-media-placeholder">attachment://card_image_0.jpg</div></div>
+                <div class="dc-v2-section">
+                  <div class="dc-v2-footer">❤️ 8,923 · ⭐ 773 · 💬 190</div>
+                  <a class="dc-btn secondary" href="#s3" style="text-decoration:none">在小紅書開啟 ↗</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="inline-note">
-        來源訊息僅加上對應平台的常駐表情（<code>🐦</code> / <code>🧵</code> / <code>📘</code> / <code>📷</code> / <code>🎵</code>），不再附加狀態反應鏈；失敗時僅靜默移除暫存佔位訊息並記錄 log。
+        來源訊息僅加上對應平台的常駐表情（<code>🐦</code> / <code>🧵</code> / <code>📘</code> / <code>📷</code> / <code>🎵</code> / <code>📕</code>），不再附加狀態反應鏈；失敗時僅靜默移除暫存佔位訊息並記錄 log。
       </div>
     </section>
 
@@ -1650,7 +1675,7 @@ body {
 
       <div id="s4-panel" class="tab-panel active">
         <div class="stage">
-          <div class="stage-label"><span>ServerSettingsView · Components V2 (Container + 5× Section 右側開關)</span><span class="badge-tag">Ephemeral · 180s</span></div>
+          <div class="stage-label"><span>ServerSettingsView · Components V2 (Container + 6× Section 右側開關)</span><span class="badge-tag">Ephemeral · 180s</span></div>
           <div class="dc-msg ephemeral">
             <div class="dc-avatar">破</div>
             <div class="dc-msg-body">
@@ -2888,7 +2913,8 @@ body {
     { key: "threads", label: "Threads", emoji: "🧵", def: true },
     { key: "facebook", label: "Facebook", emoji: "📘", def: true },
     { key: "instagram", label: "Instagram", emoji: "📷", def: true },
-    { key: "douyin", label: "Douyin", emoji: "🎵", def: true }
+    { key: "douyin", label: "Douyin", emoji: "🎵", def: true },
+    { key: "xiaohongshu", label: "小紅書", emoji: "📕", def: true }
   ];
   const overrides = { twitter: false };
   const settingsSubtitle = document.getElementById("settings-v2-subtitle");

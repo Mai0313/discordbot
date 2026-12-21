@@ -24,6 +24,7 @@ from discordbot.services.platforms.bilibili import BILIBILI_POST_LINK
 from discordbot.services.platforms.facebook import FACEBOOK_POST_LINK
 from discordbot.services.platforms.instagram import INSTAGRAM_POST_LINK
 from discordbot.cogs.gen_reply.attachment.base import AttachmentRenderer
+from discordbot.services.platforms.xiaohongshu import XIAOHONGSHU_POST_LINK
 from discordbot.cogs.gen_reply.link_sources.douyin import (
     DOUYIN_TIMEOUT_NOTICE,
     build_douyin_context_messages,
@@ -47,6 +48,10 @@ from discordbot.cogs.gen_reply.link_sources.facebook import (
 from discordbot.cogs.gen_reply.link_sources.instagram import (
     INSTAGRAM_TIMEOUT_NOTICE,
     build_instagram_context_messages,
+)
+from discordbot.cogs.gen_reply.link_sources.xiaohongshu import (
+    XIAOHONGSHU_TIMEOUT_NOTICE,
+    build_xiaohongshu_context_messages,
 )
 
 
@@ -123,6 +128,18 @@ async def _build_instagram_link_context(
     )
 
 
+async def _build_xiaohongshu_link_context(
+    url: str,
+    image_renderer: AttachmentRenderer | None,
+    video_client: genai.Client | None,
+    deadline: float,
+) -> list[EasyInputMessageParam]:
+    """Adapts the Xiaohongshu builder to the registry signature."""
+    return await build_xiaohongshu_context_messages(
+        url=url, image_renderer=image_renderer, video_client=video_client, deadline=deadline
+    )
+
+
 def _needs_files_api(config: LLMConfig) -> bool:
     """Returns whether the Gemini Files API is enabled and configured with an API key."""
     return config.file_api_enabled and config.gemini_key_configured
@@ -155,6 +172,13 @@ LINK_CONTEXT_SOURCES: tuple[LinkContextSource, ...] = (
         post_link=TWITTER_POST_LINK,
         build=_build_twitter_link_context,
         timeout_notice=TWITTER_TIMEOUT_NOTICE,
+        video_ingest_allowed=_needs_files_api,
+    ),
+    LinkContextSource(
+        name="xiaohongshu",
+        post_link=XIAOHONGSHU_POST_LINK,
+        build=_build_xiaohongshu_link_context,
+        timeout_notice=XIAOHONGSHU_TIMEOUT_NOTICE,
         video_ingest_allowed=_needs_files_api,
     ),
     LinkContextSource(
