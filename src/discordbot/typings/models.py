@@ -241,6 +241,20 @@ class RuntimeModelCatalog(BaseModel):
             )
         return self.slow_candidates
 
+    @property
+    def scheduled_tier(self) -> Literal["fast", "slow"]:
+        """Returns which tier answers schedule-triggered QA turns."""
+        return self._models().scheduled
+
+    def scheduled_candidates_for(
+        self, user_id: int | None = None
+    ) -> tuple[SlowModelSettings, ...]:
+        """Returns QA candidate models for a schedule-triggered turn owned by `user_id`."""
+        if self.scheduled_tier == "slow":
+            return self.slow_candidates_for(user_id=user_id)
+        # Drops the tier's own effort, which may be a grade the QA route never picks.
+        return (SlowModelSettings(name=self.fast_model.name),)
+
     def slow_display_name_for(self, user_id: int | None = None) -> str:
         """Returns the visible QA model label for `user_id`, falling back to `slow_display_name`.
 
@@ -302,8 +316,8 @@ class RouteClassification(BaseModel):
             "only on the QA route to decide which source builders may start."
         ),
     )
-    # Overrides `slow_model.effort` on QA; every literal must be supported by `slow_model`
-    # and its proxy fallback chain.
+    # Overrides `slow_model.effort` on QA; every literal must be supported by `slow_model`,
+    # by `fast_model` while it answers scheduled turns, and by their proxy fallback chains.
     effort: Literal["low", "medium", "high"] = Field(
         default="medium",
         description=(

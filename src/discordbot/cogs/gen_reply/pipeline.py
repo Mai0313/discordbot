@@ -416,8 +416,13 @@ class ReplyPipeline(BaseModel):
         parts_task: asyncio.Task[MessageParts] | None = None
         link_builds: LinkBuilds | None = None
         excluded_models = self.regen.excluded_models if self.regen is not None else frozenset()
+        runtime_models = self.toolkit.runtime_models
         chosen_slow_model = select_slow_model(
-            candidates=self.toolkit.runtime_models.slow_candidates_for(user_id=message.author.id),
+            candidates=(
+                runtime_models.scheduled_candidates_for(user_id=message.author.id)
+                if self.surface.is_scheduled
+                else runtime_models.slow_candidates_for(user_id=message.author.id)
+            ),
             excluded_models=excluded_models,
         )
         context_builder = ReplyContextBuilder(

@@ -16,8 +16,8 @@ route around.
 
 And no tier may name a `*-latest` alias, because an alias moves under the deployment, so the
 effort set it accepts can change with nothing in this repo changing. That matters most for
-`slow_model`, the one tier whose effort is chosen at runtime and handed to `interactions.create`,
-where #459 lost whole replies to it.
+`slow_model`, and for `fast_model` on scheduled turns, whose effort is chosen at runtime and handed
+to `interactions.create`, where #459 lost whole replies to it.
 """
 
 import json
@@ -189,6 +189,21 @@ def test_runtime_model_catalog_reads_local_config_overrides(bot_config_isolated:
         SlowModelSettings(name="gemini-4-hydrogen", effort="medium"),
     )
     assert catalog.slow_model == SlowModelSettings(name="gemini-4-neon", effort="low")
+
+
+def test_scheduled_candidates_drop_a_fast_effort_the_qa_route_cannot_use(
+    bot_config_isolated: Path,
+) -> None:
+    """A fast tier tuned below the QA grades still yields a valid scheduled candidate."""
+    bot_config_isolated.write_text(
+        data='[global.models]\nfast = { name = "gemini-fast-test", effort = "minimal" }\n',
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+
+    assert RuntimeModelCatalog().scheduled_candidates_for(user_id=1) == (
+        SlowModelSettings(name="gemini-fast-test", effort="low"),
+    )
 
 
 def test_runtime_model_catalog_filters_zero_weight_slow_candidates(

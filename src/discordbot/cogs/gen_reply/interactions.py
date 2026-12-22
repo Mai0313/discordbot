@@ -214,7 +214,7 @@ def interactions_answer_options(
     )
     generation_config = GenerationConfigParam(
         # Direct to Google refuses unsupported thinking_level values; effort must stay within
-        # slow_model's supported set.
+        # the supported set of slow_model, and of fast_model while it answers scheduled turns.
         thinking_level=cast("ThinkingLevel", effort),
         thinking_summaries="auto",
     )
