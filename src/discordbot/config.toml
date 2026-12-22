@@ -143,6 +143,9 @@ antigravity_reasoning = "gemini-4-hydrogen"
 triage = { name = "gemini-3.5-flash-lite", effort = "minimal" }
 fast = { name = "gemini-helium", effort = "low" }
 memory = { name = "gemini-4-neon", effort = "medium" }
+# Tier answering schedule-triggered replies: "fast" (its model must then support low, medium and high
+# effort, and shows its real name), or "slow" for the same pool and label as other QA replies.
+scheduled = "fast"
 
 [global.models.slow]
 # Non-empty masks the visible model label in the system prompt and usage footer,

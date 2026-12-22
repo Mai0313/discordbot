@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from openai.types.responses.response_input_param import ResponseInputParam
 
 from discordbot.utils.ai_ban import record_user_restriction
+from discordbot.typings.config import clear_bot_config_cache
 from discordbot.typings.models import RouteClassification
 from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
 from discordbot.utils.sqlite_config import open_reply_session
@@ -709,6 +710,56 @@ async def test_scheduler_fires_full_qa_turn_forces_qa_and_excludes_recursive_tag
         turn_row = await session.scalar(statement=select(ReplyTurnRow))
         assert turn_row is not None
         assert turn_row.surface == "scheduled"
+
+
+@pytest.mark.usefixtures("no_memory_review")
+@pytest.mark.parametrize(
+    argnames=("scheduled_line", "expected_model", "expected_label"),
+    argvalues=[
+        ("", "gemini-helium", "gemini-helium"),
+        ('scheduled = "slow"\n', "gemini-4-neon", "Gemini Next"),
+    ],
+)
+async def test_scheduled_turn_answers_on_the_configured_tier(
+    bot_config_isolated: Path, scheduled_line: str, expected_model: str, expected_label: str
+) -> None:
+    """A scheduled turn uses the fast model by default and the slow pool, mask included, on request."""
+    bot_config_isolated.write_text(  # noqa: ASYNC240 -- a tmp_path entry, not blocking IO
+        data=(
+            f"[global.models]\n{scheduled_line}"
+            '[global.models.slow]\ndisplay_name = "Gemini Next"\n'
+            'candidates = [{ name = "gemini-4-neon" }]\n'
+        ),
+        encoding="utf-8",
+    )
+    clear_bot_config_cache()
+    cog = _cog()
+    _recorded(cog).responses.output_parsed = RouteClassification(decision="QA", effort="medium")
+    completed = _completed_event(input_tokens=12, output_tokens=15)
+    completed.response.model = expected_model
+    _recorded(cog).responses.stream_queue.append([_text_event(delta="該開會囉"), completed])
+    channel = _FakeScheduledChannel(channel_id=770)
+    message = FakeMessage(content="提醒開會", author=FakeAuthor(user_id=701))
+    message.channel = cast("Any", channel)
+    surface = TurnSurface.for_scheduled(
+        message=as_message(fake=message),
+        trigger=ScheduledTurnTrigger(
+            task_id=1,
+            owner_id=701,
+            schedule_summary="daily at 09:00",
+            scheduled_for=_taipei(2026, 12, 21, 9, 0),
+        ),
+        guild_id=77,
+        is_direct_message=False,
+    )
+
+    await cog._run_scheduled_turn(surface=surface, content="提醒開會", task_id=1)
+
+    responses = _recorded(cog).responses
+    assert responses.create_models == [expected_model]
+    assert responses.create_reasonings[0]["effort"] == "medium"
+    assert f"({expected_label})" in responses.create_instructions[0]
+    assert f"-# {expected_label} · " in str(channel.sent[0]["content"])
 
 
 async def test_downtime_recovery_once_catchup_stale_expire_and_recurring_no_burst(

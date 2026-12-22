@@ -791,7 +791,12 @@ class AnswerTurn(BaseModel):
             effort=effort if effort is not None else chosen.effort,
             max_effort=runtime_models.slow_max_effort_for(user_id=user_id),
         )
-        display_name = runtime_models.slow_display_name_for(user_id=user_id)
+        # The label masks the slow pool, so a scheduled turn on the fast tier shows its real model.
+        display_name = (
+            ""
+            if self.surface.is_scheduled and runtime_models.scheduled_tier == "fast"
+            else runtime_models.slow_display_name_for(user_id=user_id)
+        )
         formatted_prompt = format_identity_model(
             system_prompt=system_prompt, model_label=display_name or chosen.name
         )

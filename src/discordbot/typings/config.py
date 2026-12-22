@@ -973,11 +973,22 @@ class ModelsConfig(BaseModel):
     )
     fast: ReasoningModelConfig = Field(
         default_factory=lambda: ReasoningModelConfig(name="gemini-helium", effort="low"),
-        description="Model and effort for prompt refinement and media persona replies.",
+        description=(
+            "Model and effort for prompt refinement and media persona replies. While `scheduled` "
+            "is `fast` it also answers schedule-triggered replies, so the model must then support "
+            "every QA effort (`low`, `medium`, `high`) and agentic video."
+        ),
     )
     memory: ReasoningModelConfig = Field(
         default_factory=lambda: ReasoningModelConfig(name="gemini-4-neon", effort="medium"),
         description="Model and effort for background long-term memory review and consolidation.",
+    )
+    scheduled: Literal["fast", "slow"] = Field(
+        default="fast",
+        description=(
+            "Tier answering schedule-triggered QA turns: `fast` uses the `fast` model name, `slow` "
+            "the same candidate pool as other QA replies. The router picks the effort either way."
+        ),
     )
     slow: SlowModelsConfig = Field(
         default_factory=SlowModelsConfig,
