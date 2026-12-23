@@ -2,11 +2,9 @@
 
 Renders the ancestor chain, frameless target post with top-right author avatar (stills and
 downloaded videos in `MediaGallery`, falling back to video poster and link button on failure),
-and borderless quoted-post `Container`; skips replies (left to `gen_reply`) and flags truncated
-note tweets when FxTwitter is unavailable.
+and borderless quoted-post `Container`; skips replies (left to `gen_reply`).
 """
 
-from functools import partial
 from collections.abc import Sequence
 
 from nextcord.ext import commands
@@ -53,8 +51,6 @@ _CONTEXT_BYTE_RESERVE_CAP = DISCORD_V2_BYTE_LIMIT - 4_000
 _MIN_ANCESTOR_BYTE_BUDGET = 600
 _REMAINDER_BYTE_RESERVE = 128
 
-# Appended when `is_truncated` is set because syndication cuts bodies with no ellipsis.
-_TRUNCATED_NOTICE = "\n\n-# ⋯這則貼文較長，Twitter 只提供開頭"
 _PARENT_PREFIX = "↩️ 回覆"
 _THREAD_PREFIX = "🧵"
 _QUOTED_HEADER = "💬 **引用的貼文**"
@@ -71,9 +67,7 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
     OPEN_LABEL = "在 X 開啟 ↗"
     FALLBACK_FOOTER = "Twitter / X"
     DOWNLOAD_VIDEOS = True
-    # Skipping the replies spares a short first post that quotes nothing the FxTwitter request.
-    # `staticmethod` because a `partial` on a class turns into a method from Python 3.14 on.
-    downloader_factory = staticmethod(partial(TwitterDownloader, read_replies=False))
+    downloader_factory = TwitterDownloader
 
     def _author_label(self, post: TwitterOutput) -> str:
         """Returns the handle, which is the only name a post carries here."""
@@ -318,20 +312,13 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
             author=self._author_label(post=post),
             taken_at=post.taken_at,
         )
-        truncated = _TRUNCATED_NOTICE if post.is_truncated else ""
         tail_text_len = v2_text_length(components=tail)
         remaining = max(
-            DISCORD_V2_TEXT_LIMIT
-            - utf16_length(value=header)
-            - utf16_length(value=truncated)
-            - tail_text_len
-            - remainder_reserve,
+            DISCORD_V2_TEXT_LIMIT - utf16_length(value=header) - tail_text_len - remainder_reserve,
             0,
         )
         target_skeleton: list[Component] = [
-            build_post_top_block(
-                header=header, body=truncated, author_icon_url=post.author_icon_url
-            ),
+            build_post_top_block(header=header, body="", author_icon_url=post.author_icon_url),
             *target_galleries,
             *tail,
         ]
@@ -346,14 +333,11 @@ class TwitterCogs(ConversationExpansionCog[TwitterOutput, TwitterConversation]):
         byte_reserve = min(_CONTEXT_BYTE_RESERVE * context_count, _CONTEXT_BYTE_RESERVE_CAP)
         top_block = build_post_top_block(
             header=header,
-            body=(
-                clip_to_v2_limits(
-                    text=post.text,
-                    max_utf16=max(remaining - reserve - 1, 0),
-                    max_bytes=max(remaining_bytes - byte_reserve - 2, 0),
-                    notice=TRUNCATION_NOTICE,
-                )
-                + truncated
+            body=clip_to_v2_limits(
+                text=post.text,
+                max_utf16=max(remaining - reserve - 1, 0),
+                max_bytes=max(remaining_bytes - byte_reserve - 2, 0),
+                notice=TRUNCATION_NOTICE,
             ),
             author_icon_url=post.author_icon_url,
         )

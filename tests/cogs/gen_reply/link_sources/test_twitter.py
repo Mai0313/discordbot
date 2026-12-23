@@ -65,13 +65,10 @@ async def _body_of(monkeypatch: pytest.MonkeyPatch, conversation: TwitterConvers
 async def test_replies_that_could_not_be_read_are_unknown_not_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A block carrying `540 replies` and no lines is the shape summarised as "people are saying…".
-
-    FxTwitter can fail while the post reads fine, and that is when this has to be said.
-    """
+    """A block carrying `540 replies` and no lines is the shape summarised as "people are saying…"."""
     body = await _body_of(monkeypatch, conversation=twitter_post(image_urls=[]))
 
-    assert "540 replies in its thread, but none of them could be read" in body
+    assert "540 direct replies, but none of them could be read" in body
     assert "do not state or imply that the post has no replies" in body
 
 
@@ -101,7 +98,7 @@ async def test_replies_ride_under_a_header_that_counts_them(
 
     body = await _body_of(monkeypatch, conversation=conversation)
 
-    assert "2 direct replies and 1 replies to them, out of the 540" in body
+    assert "2 of the 540 direct replies it reports, and 1 replies to those" in body
     assert "[REPLY (a reply to the linked post) by someone else] @a" in body
     assert "[REPLY (a reply to the reply above) by the post's own author] @Dbacks" in body
     assert "(carries 1 image(s), NOT attached)" in body
@@ -164,27 +161,6 @@ async def test_a_long_thread_keeps_its_nearest_posts(monkeypatch: pytest.MonkeyP
     assert body.index("ancestor 3") < body.index("ancestor 7") < body.index("the post")
     assert body.count("[The post it replies to]") == 1
     assert body.count("[An earlier post in the thread]") == MAX_TWITTER_POSTS - 2
-
-
-async def test_a_truncated_post_says_so_in_the_body(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Twitter marks a cut body in no way at all, so the render has to, and only on the flag."""
-
-    async def body(is_truncated: bool) -> list[str]:
-        serve_conversation(
-            monkeypatch,
-            downloader=TwitterDownloader,
-            post=twitter_post(image_urls=[], is_truncated=is_truncated),
-        )
-        blocks = await build_twitter_context_messages(
-            url=TWITTER_URL, image_renderer=None, video_client=None, deadline=link_build_deadline()
-        )
-        return block_body(blocks=blocks).splitlines()
-
-    ordinary = await body(is_truncated=False)
-    truncated = await body(is_truncated=True)
-
-    assert len(truncated) == len(ordinary) + 1
-    assert set(ordinary) <= set(truncated)
 
 
 async def test_the_post_it_replies_to_is_rendered_before_it(
