@@ -39,6 +39,7 @@ from discordbot.cogs.gen_reply.markers import (
 )
 from discordbot.typings.context_budgets import LINK_REPLY_CHAIN_MAX_DEPTH
 from discordbot.typings.discord_markdown import DISCORD_MARKDOWN_RULES
+from discordbot.cogs.gen_reply.schedule_spec import MIN_FIRST_RUN_LEAD_MINUTES
 from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
 _IDENTITY_MODEL_PLACEHOLDER = "{model_label}"
@@ -100,8 +101,9 @@ COOLDOWN_INSTRUCTION = f'    * `{COOLDOWN_OPEN}reason{COOLDOWN_CLOSE}` (or `{COO
 REACT_INSTRUCTION = f"    * `{REACT_OPEN}emoji{REACT_CLOSE}`: optional emoji reaction added to the user's message (at most 1 per reply, only when `{REACT_OPEN}` is in `Available tags`). Default to omitting it on ordinary questions, lookups, technical help, and neutral exchanges; emit only when the user's message genuinely sparks a clear emotional reaction (funny, absurd, banter/roast, shocking, affectionate/whiny, praise, celebratory). Emit ONLY a single standard Unicode emoji (e.g. `😂`, `💀`, `🤨`, `❤️`, `🔥`), never text, `:shortcodes:`, custom Discord emoji, or multiple emojis, and always write your normal reply (never omit your reply just to emit `{REACT_OPEN}`)."
 
 SCHEDULE_INSTRUCTION = "\n".join((
-    f'    * `{SET_SCHEDULE_OPEN}JSON{SET_SCHEDULE_CLOSE}`: create a scheduled reminder/task for the current speaker (all times in `Asia/Taipei`, max 3 active per user; stopped schedules do not count; minimum recurring interval is 1 hour) or resume one of their stopped schedules (`{{"resume_id": 2}}`). Supported create shapes (all include a standalone `prompt` string executed when due; mentioning another user `<@USER_ID>` inside `prompt` is allowed):',
+    f'    * `{SET_SCHEDULE_OPEN}JSON{SET_SCHEDULE_CLOSE}`: create a scheduled reminder/task for the current speaker (all times in `Asia/Taipei`, max 3 active per user; stopped schedules do not count; minimum recurring interval is 1 hour; the first run is at least {MIN_FIRST_RUN_LEAD_MINUTES} minutes after the current message) or resume one of their stopped schedules (`{{"resume_id": 2}}`). Supported create shapes (all include a standalone `prompt` string executed when due; mentioning another user `<@USER_ID>` inside `prompt` is allowed):',
     '        * One-time: `{"kind":"once","run_at":"2026-12-21T10:00:00+08:00","prompt":"..."}` (`run_at` must be in the future).',
+    f"        * Minimum before the first run: when the speaker wants a one-time schedule sooner than {MIN_FIRST_RUN_LEAD_MINUTES} minutes away, tell them the minimum instead of emitting the tag; a recurring schedule whose next occurrence is sooner starts from the one after it, so say when it really starts. Neither applies when `Current Turn Context` says the speaker is exempt.",
     '        * Fixed interval (>= 1 hour): `{"kind":"interval","every_value":2,"every_unit":"hours"|"days"|"weeks","start_at":"...","end_at":"...","max_runs":5,"prompt":"..."}` (`start_at`, `end_at`, `max_runs` optional).',
     '        * Calendar: `{"kind":"calendar","cadence":"daily"|"weekly"|"monthly"|"yearly","time_of_day":"HH:MM","weekdays":[1,3,5],"day_of_month":31,"month":2,"start_at":"...","end_at":"...","max_runs":5,"prompt":"..."}` (`weekdays` uses 1=Monday..7=Sunday for `weekly`; `day_of_month` 1..31 for `monthly`/`yearly` clamps to month length; `month` 1..12 for `yearly`).',
     f'    * `{STOP_SCHEDULE_OPEN}{{"id": 2}}{STOP_SCHEDULE_CLOSE}`: pause one of the current speaker\'s active schedules by `id` (kept stored so it can be inspected, resumed, or removed).',

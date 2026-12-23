@@ -1490,7 +1490,9 @@ async def test_context_build_restriction_gates_lazy_owner_dm_and_db_degradation(
 ) -> None:
     """`build()` honors `cooldown.enabled`, lazy owner check, DM gate, and DB failure fallback."""
     cog = _cog(bot_user_id=BOT_ID)
-    cog.config = _config_stub(cooldown=CooldownConfig(enabled=False), feedback_enabled=False)
+    cog.config = _config_stub(
+        cooldown=CooldownConfig(enabled=False), feedback_enabled=False, schedules_enabled=False
+    )
     cog.toolkit.config = cog.config
     await _seed_tier_restrictions()
     msg, recall = _build_tiered_message()

@@ -8,7 +8,7 @@ In plain language, I produce media when the moment calls for it: speak a line al
 
 I learn personal preferences and server community memory (📖 shows recalled memory); ask me to remember (personal or public-channel server notes) or forget wrong items (✏️ or 🩹 marks updates). Partial stops (filter or token limit) keep written text and note why.
 
-In server mentions or DMs, ask me in plain language to set one-time or recurring reminders and tasks in `Asia/Taipei` time (up to 3 active per user; minimum 1-hour interval; pause, resume, modify, or delete your own schedules anytime; ⏰ marks schedule updates).
+In server mentions or DMs, ask me in plain language to set one-time or recurring reminders and tasks in `Asia/Taipei` time (up to 3 active per user; first run at least 30 minutes away; minimum 1-hour interval; pause, resume, modify, or delete your own schedules anytime; ⏰ marks schedule updates).
 
 Replies include 👍 and 👎 feedback buttons (👎 opens a private feedback form to pick a reason category with optional details; non-askers provide brief details). Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to regenerate the answer in place.
 

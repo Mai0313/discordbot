@@ -1286,6 +1286,9 @@ class AnswerTurn(BaseModel):
                 set_raws=markers.set_schedules,
                 allow_all_compartments=self.surface.is_direct_message,
                 source_created_at=self.message.created_at,
+                min_lead_exempt=await is_bot_owner(
+                    bot=self.toolkit.bot, user_id=self.message.author.id
+                ),
             )
         except Exception as exc:
             # Broad on purpose: best-effort schedule persistence must never fail a delivered reply.

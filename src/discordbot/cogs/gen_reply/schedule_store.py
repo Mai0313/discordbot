@@ -6,7 +6,7 @@ SQLAlchemy resolves `Mapped[datetime]` at class-build time without ruff's `TC` r
 """
 
 from typing import Literal, cast
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections.abc import Sequence
 
 from pydantic import Field, BaseModel, ConfigDict
@@ -18,6 +18,7 @@ from discordbot.utils.timezone import as_taipei
 from discordbot.utils.timezone import database_now as _database_now
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.cogs.gen_reply.schedule_spec import (
+    MIN_FIRST_RUN_LEAD_MINUTES,
     ONCE_CATCHUP_WINDOW_SECONDS,
     MAX_ACTIVE_SCHEDULES_PER_USER,
     MAX_STORED_SCHEDULES_PER_USER,
@@ -294,8 +295,13 @@ def _validate_create_payload(
     payload: SetScheduleCreatePayload,
     now_taipei: datetime,
     source_created_at: datetime | None = None,
+    min_lead_exempt: bool = False,
 ) -> tuple[ScheduleSpec, datetime] | str:
-    """Anchors an omitted `interval.start_at` and verifies `_resolve_next_run` yields a run time."""
+    """Anchors an omitted `interval.start_at` and resolves the first run, or returns the refusal.
+
+    Unless `min_lead_exempt`, a one-shot sooner than `MIN_FIRST_RUN_LEAD_MINUTES` is refused and a
+    recurring schedule starts from its first occurrence past that point.
+    """
     spec = payload.spec
     if isinstance(spec, IntervalSchedule) and spec.start_at is None:
         # Anchor missing `start_at` at `now + step` so restart/next-run math stays deterministic.
@@ -305,6 +311,17 @@ def _validate_create_payload(
     )
     if next_run is None:
         return "排程時間必須在未來"
+    if min_lead_exempt:
+        return spec, next_run
+    # Whole minutes, so "in 30 minutes" still passes when the model drops the seconds.
+    earliest = (source_created_at or now_taipei).replace(second=0, microsecond=0) + timedelta(
+        minutes=MIN_FIRST_RUN_LEAD_MINUTES
+    )
+    if next_run < earliest:
+        later_run = compute_next_run(spec=spec, after=earliest - timedelta(microseconds=1))
+        if later_run is None:
+            return f"第一次執行至少要在 {MIN_FIRST_RUN_LEAD_MINUTES} 分鐘後"
+        next_run = later_run
     return spec, next_run
 
 
@@ -321,7 +338,10 @@ def _localize_parse_error(raw_error: str) -> str:
 
 
 def _prevalidate_set_raws(
-    set_raws: Sequence[str], now_taipei: datetime, source_created_at: datetime | None = None
+    set_raws: Sequence[str],
+    now_taipei: datetime,
+    source_created_at: datetime | None = None,
+    min_lead_exempt: bool = False,
 ) -> list[tuple[SetScheduleCreatePayload | ResumeSchedulePayload | None, str]]:
     """Pre-parses and validates every `<set-schedule>` payload before touching the DB."""
     parsed_sets: list[tuple[SetScheduleCreatePayload | ResumeSchedulePayload | None, str]] = []
@@ -333,7 +353,10 @@ def _prevalidate_set_raws(
             continue
         if isinstance(parsed, SetScheduleCreatePayload):
             validated = _validate_create_payload(
-                payload=parsed, now_taipei=now_taipei, source_created_at=source_created_at
+                payload=parsed,
+                now_taipei=now_taipei,
+                source_created_at=source_created_at,
+                min_lead_exempt=min_lead_exempt,
             )
             if isinstance(validated, str):
                 parsed_sets.append((None, validated))
@@ -353,6 +376,7 @@ async def apply_schedule_batch(  # noqa: PLR0913 -- carries caller scope, raw ma
     allow_all_compartments: bool | None = None,
     now: datetime | None = None,
     source_created_at: datetime | None = None,
+    min_lead_exempt: bool = False,
     engine: AsyncEngine | None = None,
 ) -> list[ScheduleOpOutcome]:
     """Executes one reply's schedule markers atomically in `remove -> stop -> set` order.
@@ -375,7 +399,10 @@ async def apply_schedule_batch(  # noqa: PLR0913 -- carries caller scope, raw ma
             compartments; defaults to `guild_id is None` (1:1 DM).
         now (datetime | None): Reference timestamp (normalized to Asia/Taipei; defaults to now).
         source_created_at (datetime | None): Optional triggering message timestamp used as a
-            slow-reply grace anchor for `OnceSchedule` timestamps that elapsed mid-generation.
+            slow-reply grace anchor for `OnceSchedule` timestamps that elapsed mid-generation, and
+            as the start of the `MIN_FIRST_RUN_LEAD_MINUTES` minimum.
+        min_lead_exempt (bool): Whether created schedules may first run sooner than
+            `MIN_FIRST_RUN_LEAD_MINUTES` (the bot owner).
         engine (AsyncEngine | None): Optional SQLite engine override for tests.
     """
     cross_compartment = (
@@ -384,7 +411,10 @@ async def apply_schedule_batch(  # noqa: PLR0913 -- carries caller scope, raw ma
     now_taipei = as_taipei(dt=now) if now is not None else _database_now()
     source_taipei = as_taipei(dt=source_created_at) if source_created_at is not None else None
     parsed_sets = _prevalidate_set_raws(
-        set_raws=set_raws, now_taipei=now_taipei, source_created_at=source_taipei
+        set_raws=set_raws,
+        now_taipei=now_taipei,
+        source_created_at=source_taipei,
+        min_lead_exempt=min_lead_exempt,
     )
 
     # Guard modify/reschedule (`remove` + `set` in one turn): never delete old schedule if the
@@ -445,6 +475,7 @@ async def apply_schedule_batch(  # noqa: PLR0913 -- carries caller scope, raw ma
                         payload=parsed_item,
                         now_taipei=now_taipei,
                         source_created_at=source_taipei,
+                        min_lead_exempt=min_lead_exempt,
                     )
                 )
         await session.commit()
@@ -615,10 +646,14 @@ async def _apply_create_in_session(  # noqa: PLR0913 -- maps directly to schedul
     payload: SetScheduleCreatePayload,
     now_taipei: datetime,
     source_created_at: datetime | None = None,
+    min_lead_exempt: bool = False,
 ) -> ScheduleOpOutcome:
     """Creates one active schedule owned by `user_id` if active and total caps allow."""
     validated = _validate_create_payload(
-        payload=payload, now_taipei=now_taipei, source_created_at=source_created_at
+        payload=payload,
+        now_taipei=now_taipei,
+        source_created_at=source_created_at,
+        min_lead_exempt=min_lead_exempt,
     )
     if isinstance(validated, str):
         return ScheduleOpOutcome(ok=False, action="create", error_reason=validated)

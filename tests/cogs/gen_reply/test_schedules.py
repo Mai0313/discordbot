@@ -500,6 +500,71 @@ async def test_stored_cap_prunes_completed_rows_before_rejecting() -> None:
     assert "總數" in blocked[0].error_reason
 
 
+async def test_first_run_is_at_least_thirty_minutes_away_unless_exempt() -> None:
+    """A sooner one-shot is refused, a recurring schedule skips ahead, and the owner is exempt."""
+    asked_at = _taipei(2026, 12, 21, 17, 40) + timedelta(seconds=25)
+    outcomes: dict[str, list[tuple[bool, datetime | None]]] = {}
+    for user_id, exempt in ((980, False), (981, True)):
+        results = await apply_schedule_batch(
+            user_id=user_id,
+            guild_id=None,
+            channel_id=9800,
+            source_message_id=1,
+            set_raws=[
+                '{"kind":"once","run_at":"2026-12-21T18:09:00+08:00","prompt":"29 minutes"}',
+                # "In 30 minutes" with the seconds dropped.
+                '{"kind":"once","run_at":"2026-12-21T18:10:00+08:00","prompt":"30 minutes"}',
+                '{"kind":"calendar","cadence":"daily","time_of_day":"18:00","prompt":"daily"}',
+            ],
+            now=asked_at + timedelta(seconds=70),
+            source_created_at=asked_at,
+            min_lead_exempt=exempt,
+        )
+        outcomes["exempt" if exempt else "user"] = [(o.ok, o.next_run_at) for o in results]
+        if not exempt:
+            assert "30 分鐘" in results[0].error_reason
+
+    half_past = _taipei(2026, 12, 21, 18, 10)
+    assert outcomes["user"] == [
+        (False, None),
+        (True, half_past),
+        (True, _taipei(2026, 12, 22, 18, 0)),
+    ]
+    assert outcomes["exempt"] == [
+        (True, _taipei(2026, 12, 21, 18, 9)),
+        (True, half_past),
+        (True, _taipei(2026, 12, 21, 18, 0)),
+    ]
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_gateway_turn_exempts_only_the_owner_from_the_minimum_lead(
+    memory_isolated_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner's turn is told of the exemption and may schedule sooner; anyone else is refused."""
+    del memory_isolated_dir
+    for user_id, exempt in ((985, True), (986, False)):
+        cog = _cog()
+        monkeypatch.setattr(cog.bot, "owner_id", 985, raising=False)
+        soon = (database_now() + timedelta(minutes=5)).isoformat(timespec="seconds")
+        _recorded(cog).responses.stream_queue.append([
+            _text_event(
+                delta=(
+                    "好\n<set-schedule>"
+                    f'{{"kind":"once","run_at":"{soon}","prompt":"soon"}}</set-schedule>'
+                )
+            ),
+            _completed_event(input_tokens=10, output_tokens=20),
+        ])
+        msg = FakeMessage(content="<@999> 五分鐘後提醒我", author=FakeAuthor(user_id=user_id))
+        msg.created_at = database_now().astimezone(tz=UTC)
+        await _run_pipeline(cog=cog, message=msg)
+
+        context = _request_text(request=_recorded(cog).responses.create_inputs[-1])
+        assert ("exempt from the 30-minute minimum" in context) is exempt
+        assert bool(await list_user_schedules(user_id=user_id)) is exempt
+
+
 # ---------------------------------------------------------------------------
 # Prompt, Context, recursive-trigger tag exclusion, and kill-switch
 # ---------------------------------------------------------------------------
@@ -1234,6 +1299,7 @@ async def test_slow_reply_grace_window_accepts_elapsed_once_and_rejects_past() -
         source_message_id=1,
         set_raws=[elapsed_once],
         now=now,
+        min_lead_exempt=True,
         source_created_at=source_at.astimezone(tz=UTC),
     )
     assert accepted[0].ok is True
@@ -1250,6 +1316,7 @@ async def test_slow_reply_grace_window_accepts_elapsed_once_and_rejects_past() -
         source_message_id=2,
         set_raws=[at_now_once],
         now=now,
+        min_lead_exempt=True,
         source_created_at=source_at,
     )
     assert at_now[0].ok is True
@@ -1263,6 +1330,7 @@ async def test_slow_reply_grace_window_accepts_elapsed_once_and_rejects_past() -
         source_message_id=3,
         set_raws=['{"kind":"once","run_at":"2026-12-21T10:00:00+08:00","prompt":"eq source"}'],
         now=now,
+        min_lead_exempt=True,
         source_created_at=source_at,
     )
     assert at_source[0].ok is False
@@ -1275,6 +1343,7 @@ async def test_slow_reply_grace_window_accepts_elapsed_once_and_rejects_past() -
         source_message_id=4,
         set_raws=['{"kind":"once","run_at":"2026-12-21T09:59:00+08:00","prompt":"past"}'],
         now=now,
+        min_lead_exempt=True,
         source_created_at=source_at,
     )
     assert before_source[0].ok is False
@@ -1288,6 +1357,7 @@ async def test_slow_reply_grace_window_accepts_elapsed_once_and_rejects_past() -
         source_message_id=5,
         set_raws=[elapsed_once],
         now=now,
+        min_lead_exempt=True,
     )
     assert no_anchor[0].ok is False
     assert "未來" in no_anchor[0].error_reason
@@ -1301,6 +1371,7 @@ async def test_slow_reply_grace_window_accepts_elapsed_once_and_rejects_past() -
         source_message_id=6,
         set_raws=[elapsed_once],
         now=stale_now,
+        min_lead_exempt=True,
         source_created_at=source_at,
     )
     assert stale_regen[0].ok is False
@@ -1315,6 +1386,7 @@ async def test_slow_reply_grace_window_accepts_elapsed_once_and_rejects_past() -
         remove_raws=[f'{{"id": {accepted[0].task_id}}}'],
         set_raws=[elapsed_once],
         now=now,
+        min_lead_exempt=True,
         source_created_at=source_at,
     )
     assert [item.ok for item in modified] == [True, True]
@@ -1408,6 +1480,7 @@ async def test_event_driven_scheduler_fires_promptly_and_wakes_early_on_new_and_
             source_message_id=2,
             set_raws=[f'{{"kind":"once","run_at":"{soon_at}","prompt":"soon-created"}}'],
             now=soon_now,
+            min_lead_exempt=True,
         )
         scheduler.notify()
         await asyncio.wait_for(fut=fired_event.wait(), timeout=2.0)
@@ -1424,6 +1497,7 @@ async def test_event_driven_scheduler_fires_promptly_and_wakes_early_on_new_and_
             source_message_id=3,
             set_raws=[f'{{"kind":"once","run_at":"{resume_at}","prompt":"soon-resumed"}}'],
             now=resume_now,
+            min_lead_exempt=True,
         )
         task_id = created[0].task_id
         assert task_id is not None
@@ -1469,6 +1543,8 @@ async def test_gateway_slow_reply_grace_window_wakes_running_scheduler_immediate
         fired_prompts.append(content)
         fired_event.set()
 
+    # Only the owner may schedule something this close.
+    monkeypatch.setattr(cog.bot, "owner_id", 965, raising=False)
     # Override the scheduler runner with a lightweight capture so we verify end-to-end wake-up.
     cog.__dict__["scheduler"] = TaskScheduler(
         bot=cog.bot, config=cog.config, run_scheduled_turn=_capture
