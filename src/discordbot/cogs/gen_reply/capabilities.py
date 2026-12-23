@@ -54,8 +54,8 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
         (
             "In server mentions or DMs, ask me in plain language to set "
             "one-time or recurring reminders and tasks in `Asia/Taipei` time (up to 3 active per "
-            "user; minimum 1-hour interval; pause, resume, modify, or delete your own schedules "
-            "anytime; ⏰ marks schedule updates).\n\n",
+            "user; first run at least 30 minutes away; minimum 1-hour interval; pause, resume, "
+            "modify, or delete your own schedules anytime; ⏰ marks schedule updates).\n\n",
             config.schedules_enabled,
             "",
         ),

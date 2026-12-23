@@ -65,6 +65,8 @@ if TYPE_CHECKING:
 SCHEDULER_MAX_SLEEP_SECONDS: Final[float] = 300.0
 # Retry delay for temporarily deferred tasks (active research thread, guild outage, 5xx lookup).
 SCHEDULER_DEFER_RETRY_SECONDS: Final[float] = 15.0
+# How long before its time a task starts generating, so a slow model or a retry still lands on time.
+SCHEDULE_PREPARE_SECONDS: Final[float] = 180.0
 # Backoff after an unexpected poll/DB error so the background loop never tight-spins.
 SCHEDULER_ERROR_BACKOFF_SECONDS: Final[float] = 15.0
 
@@ -245,7 +247,7 @@ class TaskScheduler(BaseModel):
         return active
 
     async def _compute_wait_seconds(self, now: datetime | None = None) -> float:
-        """Computes seconds to sleep until the next active or deferred task is due."""
+        """Computes seconds to sleep until the next task starts generating or leaves deferral."""
         if not self.config.schedules_enabled:
             return SCHEDULER_MAX_SLEEP_SECONDS
         now_taipei = as_taipei(dt=now) if now is not None else database_now()
@@ -254,7 +256,7 @@ class TaskScheduler(BaseModel):
         next_db_run = await get_next_scheduled_run(exclude_ids=skip_ids, engine=self.engine)
         candidates: list[datetime] = list(active_deferred.values())
         if next_db_run is not None:
-            candidates.append(next_db_run)
+            candidates.append(next_db_run - timedelta(seconds=SCHEDULE_PREPARE_SECONDS))
         if not candidates:
             return SCHEDULER_MAX_SLEEP_SECONDS
         remaining = (min(candidates) - now_taipei).total_seconds()
@@ -288,7 +290,7 @@ class TaskScheduler(BaseModel):
                 await asyncio.wait_for(fut=wake_event.wait(), timeout=delay)
 
     async def poll_once(self, now: datetime | None = None, await_tasks: bool = False) -> int:
-        """Polls due schedules once and dispatches every eligible task not already in flight.
+        """Dispatches every eligible task due within `SCHEDULE_PREPARE_SECONDS` and not in flight.
 
         Args:
             now (datetime | None): Reference timestamp (defaults to current Asia/Taipei time).
@@ -303,7 +305,9 @@ class TaskScheduler(BaseModel):
         active_deferred = self._prune_active_deferred(now=now_taipei)
         skip_ids = tuple(set(self._in_flight.keys()) | set(active_deferred))
         due_tasks = await list_due_schedules(
-            now=now_taipei, exclude_ids=skip_ids, engine=self.engine
+            now=now_taipei + timedelta(seconds=SCHEDULE_PREPARE_SECONDS),
+            exclude_ids=skip_ids,
+            engine=self.engine,
         )
         dispatched = 0
         pending: list[asyncio.Task[None]] = []
@@ -505,6 +509,7 @@ class TaskScheduler(BaseModel):
             next_status: ScheduleStatus = "active" if next_future is not None else "completed"
             await update_schedule_after_fire(
                 task_id=task.id,
+                created_at=task.created_at,
                 status=next_status,
                 next_run_at=next_future,
                 last_run_at=None,
@@ -534,12 +539,13 @@ class TaskScheduler(BaseModel):
             )
 
     async def _process_due_task(self, task: ScheduledTask, now: datetime) -> bool:
-        """Applies staleness, research-thread, ban, permission, and claim checks before firing.
+        """Applies staleness, research-thread, ban and permission checks, then runs the turn.
 
         Returns:
             bool: True when the task was temporarily deferred without updating SQLite.
         """
         due_at = task.next_run_at or now
+        deliver_at = asyncio.get_running_loop().time() + (due_at - now).total_seconds()
         if (
             isinstance(task.spec, OnceSchedule)
             and (now - due_at).total_seconds() > ONCE_CATCHUP_WINDOW_SECONDS
@@ -563,18 +569,40 @@ class TaskScheduler(BaseModel):
             )
             return True
 
-        denial = await check_ai_access_denial(user_id=task.user_id, config=self.config, now=now)
+        # Asked for the run's own time, so a cooldown or quota window ending by then does not block it.
+        run_at = max(now, due_at)
+        denial = await check_ai_access_denial(user_id=task.user_id, config=self.config, now=run_at)
         if denial is None:
-            denial = await check_ai_quota_denial(user_id=task.user_id, now=now)
+            denial = await check_ai_quota_denial(user_id=task.user_id, now=run_at)
         if denial is not None:
-            await self._handle_due_task_denial(task=task, denial=denial, now=now)
+            await self._handle_due_task_denial(task=task, denial=denial, now=run_at)
             return False
 
         resolved = await self._resolve_target(task=task, now=now)
         if isinstance(resolved, str):
             return resolved == "deferred"
-        channel, author, guild_id, is_direct_message = resolved
+        await self._prepare_and_deliver(
+            task=task, target=resolved, now=now, due_at=due_at, deliver_at=deliver_at
+        )
+        return False
 
+    async def _prepare_and_deliver(
+        self,
+        task: ScheduledTask,
+        target: tuple[object, User | Member, int | None, bool],
+        now: datetime,
+        due_at: datetime,
+        deliver_at: float,
+    ) -> None:
+        """Generates the answer now and posts it at `deliver_at` on the event loop's clock.
+
+        The row stays untouched until then, so a schedule stopped or removed meanwhile never posts
+        and a restart generates it again.
+        """
+        channel, author, guild_id, is_direct_message = target
+        # Everything past this run counts from its own time: from `now`, the next run of a task
+        # prepared early would be this same one again.
+        run_at = max(now, due_at)
         next_run_count = task.run_count + 1
         if isinstance(task.spec, OnceSchedule):
             post_status: ScheduleStatus = "completed"
@@ -583,20 +611,38 @@ class TaskScheduler(BaseModel):
             post_status = "completed"
             post_next_run = None
         else:
-            post_next_run = compute_next_run(spec=task.spec, after=now)
+            post_next_run = compute_next_run(spec=task.spec, after=run_at)
             post_status = "active" if post_next_run is not None else "completed"
 
-        claimed = await update_schedule_after_fire(
-            task_id=task.id,
-            status=post_status,
-            next_run_at=post_next_run,
-            last_run_at=now,
-            run_count=next_run_count,
-            updated_at=now,
-            engine=self.engine,
-        )
-        if not claimed:
-            return False
+        settled = False
+
+        async def settle_run() -> bool:
+            """Advances the row past this run, returning False when it is no longer active."""
+            nonlocal settled
+            claimed = await update_schedule_after_fire(
+                task_id=task.id,
+                created_at=task.created_at,
+                status=post_status,
+                next_run_at=post_next_run,
+                last_run_at=run_at,
+                run_count=next_run_count,
+                updated_at=run_at,
+                engine=self.engine,
+            )
+            settled = True
+            return claimed
+
+        async def claim_delivery() -> bool:
+            """Waits until the task is due, then settles the run."""
+            await asyncio.sleep(max(0.0, deliver_at - asyncio.get_running_loop().time()))
+            claimed = await settle_run()
+            if not claimed:
+                logfire.info(
+                    "gen_reply scheduled reply dropped: schedule cancelled before its time",
+                    task_id=task.id,
+                    user_id=task.user_id,
+                )
+            return claimed
 
         delayed = (
             isinstance(task.spec, OnceSchedule)
@@ -610,7 +656,7 @@ class TaskScheduler(BaseModel):
             delayed=delayed,
         )
         synthetic_message = build_scheduled_message(
-            bot=self.bot, channel=channel, author=author, prompt=task.prompt, now=now
+            bot=self.bot, channel=channel, author=author, prompt=task.prompt, now=run_at
         )
         guild_member_count = (
             extract_guild_member_count(guild=getattr(channel, "guild", None))
@@ -624,6 +670,7 @@ class TaskScheduler(BaseModel):
             guild_id=guild_id,
             is_direct_message=is_direct_message,
             guild_member_count=guild_member_count,
+            claim_delivery=claim_delivery,
         )
         logfire.info(
             "gen_reply scheduled task firing",
@@ -632,9 +679,17 @@ class TaskScheduler(BaseModel):
             guild_id=guild_id,
             channel_id=getattr(channel, "id", task.channel_id),
             run_count=next_run_count,
+            scheduled_for=due_at.isoformat(timespec="seconds"),
             delayed=delayed,
             prompt_chars=len(task.prompt),
             next_status=post_status,
         )
-        await self.run_scheduled_turn(surface=surface, content=task.prompt, task_id=task.id)
-        return False
+        try:
+            await self.run_scheduled_turn(surface=surface, content=task.prompt, task_id=task.id)
+        except Exception:
+            if not settled:
+                await settle_run()
+            raise
+        # A turn that failed before delivery still uses up its run, or the loop would regenerate it.
+        if not settled:
+            await settle_run()

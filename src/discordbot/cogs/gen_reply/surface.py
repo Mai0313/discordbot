@@ -8,13 +8,14 @@ rewinding seekable `nextcord.File` payloads on retry.
 
 from typing import Any, Literal
 from datetime import datetime
-from collections.abc import Callable
+from collections.abc import Callable, Awaitable
 
 import logfire
 from nextcord import File, Message, DMChannel, MessageFlags, HTTPException, AllowedMentions
 from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from nextcord.ui import View
 
+from discordbot.utils.timezone import database_now
 from discordbot.utils.reactions import update_reaction
 from discordbot.utils.discord_errors import is_reply_target_gone
 
@@ -106,11 +107,26 @@ class TurnSurface(BaseModel):
         default=None,
         description="Scheduled-task metadata when this turn was triggered by the background scheduler.",
     )
+    claim_delivery: SkipValidation[Callable[[], Awaitable[bool]] | None] = Field(
+        default=None,
+        description=(
+            "Waits for the scheduled time, then returns whether the finished answer may still "
+            "post; None posts it as soon as it is ready."
+        ),
+    )
 
     @property
     def is_scheduled(self) -> bool:
         """Returns whether this turn was triggered by the background scheduler."""
         return self.scheduled_trigger is not None
+
+    @property
+    def is_ahead_of_schedule(self) -> bool:
+        """Returns whether this is a scheduled turn whose time has not come yet."""
+        return (
+            self.scheduled_trigger is not None
+            and database_now() < self.scheduled_trigger.scheduled_for
+        )
 
     @property
     def kind(self) -> TurnSurfaceKind:
@@ -134,13 +150,14 @@ class TurnSurface(BaseModel):
         )
 
     @classmethod
-    def for_scheduled(
+    def for_scheduled(  # noqa: PLR0913 -- one argument per field a scheduled turn sets
         cls,
         message: Message,
         trigger: ScheduledTurnTrigger,
         guild_id: int | None,
         is_direct_message: bool,
         guild_member_count: int | None = None,
+        claim_delivery: Callable[[], Awaitable[bool]] | None = None,
     ) -> "TurnSurface":
         """Returns a scheduler-triggered `TurnSurface` backed by a synthesized source message.
 
@@ -151,6 +168,8 @@ class TurnSurface(BaseModel):
             is_direct_message (bool): Whether the target channel is a 1:1 DM with the task owner.
             guild_member_count (int | None): Cached Discord server member count (including bots),
                 falling back to `message.guild.member_count` when omitted on a guild turn.
+            claim_delivery (Callable[[], Awaitable[bool]] | None): Gate awaited before the answer
+                posts; see the field.
         """
         resolved_member_count: int | None = None
         if guild_id is not None:
@@ -170,6 +189,7 @@ class TurnSurface(BaseModel):
             guild_member_count=resolved_member_count,
             is_direct_message=is_direct_message,
             scheduled_trigger=trigger,
+            claim_delivery=claim_delivery,
         )
 
     def _effective_allowed_mentions(

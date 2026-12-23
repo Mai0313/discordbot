@@ -85,7 +85,10 @@ from discordbot.utils.channel_visibility import channel_is_public
 from discordbot.cogs.gen_reply.references import replied_to_message
 from discordbot.cogs.gen_reply.capabilities import render_capabilities_block
 from discordbot.cogs.gen_reply.link_sources import defuse_markers
-from discordbot.cogs.gen_reply.schedule_spec import format_schedule_english
+from discordbot.cogs.gen_reply.schedule_spec import (
+    MIN_FIRST_RUN_LEAD_MINUTES,
+    format_schedule_english,
+)
 from discordbot.cogs.gen_reply.feedback_store import (
     ParticipantFeedbackSummary,
     load_participant_feedback_summaries,
@@ -1693,7 +1696,13 @@ class ReplyContextBuilder(BaseModel):
                 _exc_info=exc,
             )
             return []
-        return format_user_schedule_lines(tasks=user_schedules)
+        lines = format_user_schedule_lines(tasks=user_schedules)
+        if await is_bot_owner(bot=self.toolkit.bot, user_id=self.message.author.id):
+            lines.append(
+                f"The current speaker is exempt from the {MIN_FIRST_RUN_LEAD_MINUTES}-minute "
+                "minimum before a schedule's first run."
+            )
+        return lines
 
     async def _load_quota_context(self) -> list[str]:
         """Returns user-safe AI quota status lines for the current speaker, or `[]` when disabled."""

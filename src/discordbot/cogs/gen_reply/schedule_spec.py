@@ -28,6 +28,8 @@ IntervalUnit = Literal["hours", "days", "weeks"]
 CalendarCadence = Literal["daily", "weekly", "monthly", "yearly"]
 
 MIN_INTERVAL_SECONDS: Final[int] = 3600
+# A new schedule's first run is at least this far from the message asking for it.
+MIN_FIRST_RUN_LEAD_MINUTES: Final[int] = 30
 MAX_SCHEDULE_PROMPT_CHARS: Final[int] = 1000
 MAX_ACTIVE_SCHEDULES_PER_USER: Final[int] = 3
 MAX_STORED_SCHEDULES_PER_USER: Final[int] = 20

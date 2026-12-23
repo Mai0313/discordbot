@@ -359,7 +359,8 @@ class ResponseStreamer(BaseModel):
     _last_chunk_content: str = PrivateAttr(default="")
     # Active inline-media failure notice lines, stripped from returned text like _memory_note.
     _hint_line: str = PrivateAttr(default="")
-    # True if reply was deleted mid-stream, suppressing inline-media attachment and notices.
+    # True if reply was deleted mid-stream or its schedule was cancelled before delivery,
+    # suppressing inline-media attachment and notices.
     _reply_deleted: bool = PrivateAttr(default=False)
     # True while `reply` shows only the thinking preview, before any answer text landed on it.
     _thinking_shown: bool = PrivateAttr(default=False)
@@ -1001,8 +1002,12 @@ class ResponseStreamer(BaseModel):
         elif names:
             memory_line = f"\n-# {MEMORY_READ_EMOJI} 讀了 {', '.join(names)} 的記憶"
         policy_line = f"\n{FEEDBACK_POLICY_NOTE}" if self.feedback_view is not None else ""
+        # Nobody waited for a scheduled answer that is ready before its time.
         slow_line = (
-            f"\n{SLOW_REPLY_NOTICE}" if self._answer_seconds >= SLOW_REPLY_NOTICE_SECONDS else ""
+            f"\n{SLOW_REPLY_NOTICE}"
+            if self._answer_seconds >= SLOW_REPLY_NOTICE_SECONDS
+            and not self.surface.is_ahead_of_schedule
+            else ""
         )
         # `utils/llm_transcript.py::USAGE_FOOTER_RE` anchors on the blank line opening the footer.
         usage_footer = f"\n\n{usage_line}{slow_line}{memory_line}{policy_line}"
@@ -1014,6 +1019,8 @@ class ResponseStreamer(BaseModel):
         self._usage_footer = usage_footer
         if self._wants_pending_memory_note(footer_chars=len(usage_footer), use_v2=use_v2):
             self._memory_note = MEMORY_PENDING_NOTE
+        if self.surface.claim_delivery is not None and not await self.surface.claim_delivery():
+            self._reply_deleted = True
         if not self._reply_deleted:
             if use_v2:
                 await self._write_final_v2_messages()
