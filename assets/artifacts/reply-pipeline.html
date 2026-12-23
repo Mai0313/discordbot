@@ -1002,7 +1002,7 @@ footer.end{
         <tr>
           <td class="nowrap"><b>Twitter</b></td>
           <td>當前訊息，<strong>或往上最多 2 跳的回覆鏈</strong></td>
-          <td>貼文本身與它引用的那一則走官方嵌入端點；<strong>它上面的整串</strong>（最多 6 篇）和<strong>底下最熱門的回覆</strong>（第一頁，最多 30 則，回覆的回覆接在它回的那則後面）另外向第三方的 FxTwitter 要；長文與它引用的那一則的全文也向它要，因為官方端點在約 275 字處截斷，而且引用的那一則截了也不標記。FxTwitter 讀不到時退回官方端點附的上一層與截斷的文字，並明說留言這次讀不到。只吃目標貼文的圖與影片（直連 MP4，最多 4 支），祖先與引用貼文維持連結</td>
+          <td>貼文全文、它引用的那一則、<strong>它上面的整串</strong>（最多 6 篇）和<strong>底下最熱門的回覆</strong>（第一頁，最多 30 則，回覆的回覆接在它回的那則後面）都向第三方的 FxTwitter 一次要齊；X 自己的嵌入端點從 2026-12-18 起只回應官方嵌入頁，已不再使用。FxTwitter 讀不到時就明說這次讀不到貼文。只吃目標貼文的圖與影片（直連 MP4，最多 4 支），祖先與引用貼文維持連結</td>
           <td>圖片走當輪附件渲染器；影片限 Gemini ＋ <code>file_api_enabled</code> ＋ 直連金鑰</td>
         </tr>
         <tr>
@@ -1036,7 +1036,7 @@ footer.end{
 
     <div class="note">
       <span class="tag">五個社群來源同一個形狀</span>
-      <p>Threads、Facebook、Instagram、Twitter 與小紅書的解析層現在回傳同一種結構：一個 <code>chain</code>（最後一個元素就是連結指到的那則貼文）加上 <code>reply_branches</code>（每則頂層留言一條分支，回覆接在它後面），而且貼文和留言共用同一個元素型別。入口也統一叫 <code>parse_metadata</code>。Twitter 的 <code>reply_branches</code> 在 FxTwitter 讀不到時是空的，但欄位照樣在——形狀一致的意思就是每個欄位在每個來源都代表同一件事，而不是各家給什麼就長什麼。Facebook、Instagram、Twitter 和小紅書<strong>都沒有</strong> Threads 那個 <code>parse</code>，這是規則不是遺漏：<code>parse</code> 會把目標貼文的影片下載到呼叫端給的暫存資料夾，由呼叫端負責刪掉，而只有 Threads 讀貼文時真的把影片寫到磁碟。</p>
+      <p>Threads、Facebook、Instagram、Twitter 與小紅書的解析層現在回傳同一種結構：一個 <code>chain</code>（最後一個元素就是連結指到的那則貼文）加上 <code>reply_branches</code>（每則頂層留言一條分支，回覆接在它後面），而且貼文和留言共用同一個元素型別。入口也統一叫 <code>parse_metadata</code>。Twitter 的 <code>reply_branches</code> 在沒有人回覆時是空的，但欄位照樣在——形狀一致的意思就是每個欄位在每個來源都代表同一件事，而不是各家給什麼就長什麼。Facebook、Instagram、Twitter 和小紅書<strong>都沒有</strong> Threads 那個 <code>parse</code>，這是規則不是遺漏：<code>parse</code> 會把目標貼文的影片下載到呼叫端給的暫存資料夾，由呼叫端負責刪掉，而只有 Threads 讀貼文時真的把影片寫到磁碟。</p>
     </div>
 
     <div class="note">

@@ -83,11 +83,10 @@ _CONVERSATION_PROPERTIES = frozenset({"comments", "posts", "is_readable"})
 
 # What a caller may read off any post or comment from any source. Each carries more on top —
 # Threads its `video_paths`, `quoted` and repost/quote counters, Facebook its `group_name`,
-# Instagram its `author_full_name`, Twitter its `video_poster_urls` and `is_truncated` — and those
+# Instagram its `author_full_name`, Twitter its `video_poster_urls` and `quoted` — and those
 # are the platform's own reality rather than drift. `share_count` is deliberately NOT here: Threads
 # and Facebook publish one and Instagram does not, and a field nothing populates is worse than an
-# absent one. `retweet_count` is absent for the same reason: Twitter reports one for an embedded
-# post and never for the post asked for.
+# absent one.
 _OUTPUT_FIELDS = frozenset({
     "text",
     "url",

@@ -19,12 +19,8 @@ from discordbot.utils.expansion_cog import (
     omitted_posts_note,
     v2_component_count,
 )
-from discordbot.cogs.parse_twitter.cog import _PARENT_PREFIX, _TRUNCATED_NOTICE, TwitterCogs
-from discordbot.services.platforms.twitter import (
-    TwitterOutput,
-    TwitterDownloader,
-    TwitterConversation,
-)
+from discordbot.cogs.parse_twitter.cog import _PARENT_PREFIX, TwitterCogs
+from discordbot.services.platforms.twitter import TwitterOutput, TwitterConversation
 
 from tests.helpers.link_sources import (
     TWITTER_URL,
@@ -72,14 +68,6 @@ async def test_author_avatar_renders_top_right_thumbnail_only_when_present() -> 
         "https://pbs.twimg.com/avatar.jpg"
     ]
     assert component_thumbnails(components=expansion_components(message=without_avatar)) == []
-
-
-def test_the_cards_reader_skips_the_replies() -> None:
-    """The card shows none, and without them a short first post never waits on FxTwitter."""
-    reader = TwitterCogs(bot=stub_bot()).downloader_factory()
-
-    assert isinstance(reader, TwitterDownloader)
-    assert reader.read_replies is False
 
 
 async def test_the_footer_carries_the_counters_and_nothing_about_the_replies() -> None:
@@ -148,24 +136,6 @@ async def test_a_post_counts_the_videos_nothing_linked() -> None:
     )
     footer = component_texts(components=components)[-1]
     assert "1" in re.findall(r"\d[\d,]*", footer)
-
-
-async def test_a_truncated_post_says_so_on_the_card() -> None:
-    """Twitter marks the cut in no way at all, so a quiet card passes a fragment off as the post."""
-    message, _ = await expand(
-        cog_type=TwitterCogs, outcome=twitter_post(image_urls=[], is_truncated=True)
-    )
-    body_text = component_texts(components=expansion_components(message=message))[0]
-
-    assert _TRUNCATED_NOTICE in body_text
-
-
-async def test_an_ordinary_post_does_not_claim_to_be_cut() -> None:
-    """The notice rides on a flag, so its absence has to be silent."""
-    message, _ = await expand(cog_type=TwitterCogs, outcome=twitter_post(image_urls=[]))
-    body_text = component_texts(components=expansion_components(message=message))[0]
-
-    assert _TRUNCATED_NOTICE not in body_text
 
 
 async def test_the_post_it_replies_to_gets_its_own_block_before_it() -> None:
