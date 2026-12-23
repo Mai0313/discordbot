@@ -6,5 +6,5 @@ messages and cannot import each other. A wording change here is a behavior chang
 
 # Nested under each prompt line that lets the model write markdown into a Discord message.
 DISCORD_MARKDOWN_RULES = """
-    * Discord renders only part of markdown: headings stop at `###` (`####` and deeper print as literal text); tables, horizontal rules (`---`), images, HTML, footnotes, task lists and LaTeX are not rendered; `__text__` is underline, not bold.
+    * Discord renders only part of markdown: headings stop at `###` (`####` and deeper print as literal text); tables, images, HTML, footnotes, task lists and LaTeX are not rendered; `__text__` is underline, not bold.
 """

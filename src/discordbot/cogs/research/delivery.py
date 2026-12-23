@@ -33,6 +33,7 @@ from discordbot.utils.media_delivery import (
     MediaDeliveryPlanner,
     upload_limit_for,
 )
+from discordbot.utils.discord_markdown import sanitize_discord_markdown
 from discordbot.cogs.research.streaming import StaticV2View, dismiss_status_message
 
 if TYPE_CHECKING:
@@ -118,7 +119,7 @@ def split_report_by_sections(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> l
 
     chunks: list[str] = []
     for section in sections:
-        chunks.extend(split_report(text=section, limit=limit))
+        chunks.extend(split_report(text=sanitize_discord_markdown(text=section), limit=limit))
     return chunks
 
 
