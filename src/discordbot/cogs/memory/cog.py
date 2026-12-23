@@ -3,9 +3,10 @@
 `/memory show`, `/memory regenerate` and `/memory clear` operate on the caller's
 own per-user memory; `/memory server show` views the bot's per-server
 (community) memory for the current guild, and `/memory server catchup` reads the
-channel it is used in into that memory. Only the personal scope is erasable
-from chat, and only behind a confirmation: server memory stays
-operator-maintained.
+channel it is used in into that memory. Both views list the memory a reply in
+the same place would use (`services/memory/usable.py`), while regenerate and
+clear act on everything stored. Only the personal scope is erasable from chat,
+and only behind a confirmation: server memory stays operator-maintained.
 """
 
 import asyncio
@@ -22,6 +23,7 @@ from nextcord import (
     Interaction,
     MessageFlags,
     HTTPException,
+    InteractionContextType,
 )
 from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from nextcord.abc import Messageable
@@ -69,12 +71,15 @@ from discordbot.utils.llm_transcript import render_author_identity, render_serve
 from discordbot.services.memory.store import (
     DM_COMPARTMENT,
     flavor_of,
-    read_tone,
     user_scope,
     server_scope,
     count_raw_entries,
-    list_compartments,
-    read_memory_document,
+)
+from discordbot.services.memory.usable import (
+    UsableMemory,
+    usable_user_memory,
+    build_recall_context,
+    usable_server_memory,
 )
 from discordbot.services.memory.writer import (
     MemoryWriterAI,
@@ -112,9 +117,6 @@ _CATCHUP_CHECKPOINT_COLORS = (DISCORD_GREEN, DISCORD_YELLOW)
 
 # Per-guild running catchup task to block concurrent catchups in the same server.
 _catchup_tasks: LoopLocalRegistry[int, asyncio.Task[None]] = LoopLocalRegistry()
-
-# Finite safety ceiling for `/memory show` (not a reply-prompt budget; paginated by the view).
-_SHOW_MAX_CHARS = 200_000
 
 
 class MemoryCogs(commands.Cog):
@@ -205,33 +207,36 @@ class MemoryCogs(commands.Cog):
 
     @memory.subcommand(
         name="show",
-        description="Show what the bot remembers about you.",
+        description="Show what the bot remembers about you and can use here.",
         name_localizations={Locale.zh_TW: "查看", Locale.ja: "表示"},
         description_localizations={
-            Locale.zh_TW: "查看 bot 對你的長期記憶",
-            Locale.ja: "ボットがあなたについて記憶している内容を表示します。",
+            Locale.zh_TW: "查看 bot 在這裡用得到的、對你的長期記憶",
+            Locale.ja: "ボットがあなたについて記憶し、ここで使える内容を表示します。",
         },
     )
     async def memory_show(self, interaction: Interaction[commands.Bot]) -> None:
-        """Shows the caller's consolidated memory, paginated.
+        """Shows the caller's consolidated memory a reply in this place would read, paginated.
 
         Args:
             interaction (Interaction[commands.Bot]): Discord command interaction.
         """
         if interaction.user is None:
             return
-        scope = user_scope(user_id=interaction.user.id)
+        user_id = interaction.user.id
+        context = build_recall_context(
+            author_id=user_id,
+            guild_id=interaction.guild_id,
+            is_direct_message=interaction.context == InteractionContextType.bot_dm,
+        )
         await self._show_memory(
             interaction=interaction,
-            scope=scope,
+            memory=usable_user_memory(owner_id=user_id, context=context),
             title="🧠 我對你的記憶",
-            empty_description="目前還沒有任何記憶，多跟我聊聊，我會慢慢認識你。",
+            empty_description="目前還沒有這裡用得到的記憶，多跟我聊聊，我會慢慢認識你。",
             pending_template=(
-                "我已經記下 {count} 筆對你的觀察，正在整理成長期記憶，"
-                "再多聊幾次就會在這裡看到完整內容。"
+                "目前還沒有這裡用得到的記憶。另外有 {count} 筆對你的觀察正在整理，"
+                "整理好後，這裡用得到的才會列出來。"
             ),
-            tone_text=read_tone(scope=scope),
-            dm_tone_text=read_tone(scope=scope, dm=True),
         )
 
     @memory.subcommand(
@@ -279,10 +284,9 @@ class MemoryCogs(commands.Cog):
                 components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
             )
             return
-        scope = server_scope(server_id=interaction.guild.id)
         await self._show_memory(
             interaction=interaction,
-            scope=scope,
+            memory=usable_server_memory(server_id=interaction.guild.id),
             title=_SERVER_MEMORY_TITLE,
             empty_description="我還沒有對這個伺服器的記憶，多在這裡聊聊，我會慢慢認識這個社群。",
             pending_template=(
@@ -291,22 +295,17 @@ class MemoryCogs(commands.Cog):
             ),
         )
 
-    async def _show_memory(  # noqa: PLR0913 -- display strings plus optional global and DM tone sections
+    async def _show_memory(
         self,
         interaction: Interaction[commands.Bot],
-        scope: str,
+        memory: UsableMemory,
         title: str,
         empty_description: str,
         pending_template: str,
-        tone_text: str = "",
-        dm_tone_text: str = "",
     ) -> None:
-        """Sends paginated memory (with optional tone sections) or an empty/pending notice."""
-        pending_count = count_raw_entries(scope=scope)
-        sections: list[str] = []
-        if tone_text:
-            sections.append(tone_text)
-        sections.extend(self._memory_sections(scope=scope, dm_tone_text=dm_tone_text))
+        """Sends `memory` as paginated sections, or an empty/pending notice."""
+        pending_count = count_raw_entries(scope=memory.scope)
+        sections = self._memory_sections(memory=memory)
         if sections:
             await self._send_memory_pages(
                 interaction=interaction,
@@ -326,34 +325,19 @@ class MemoryCogs(commands.Cog):
             components=[container], flags=MessageFlags(is_components_v2=True), ephemeral=True
         )
 
-    def _memory_sections(self, scope: str, dm_tone_text: str = "") -> list[str]:
-        """Returns display sections for `scope` (bare for server, labelled per compartment)."""
-        compartments = list_compartments(scope=scope)
-        if flavor_of(scope=scope) == "server":
-            document = read_memory_document(
-                scope=scope, compartments=compartments, max_chars=_SHOW_MAX_CHARS
-            )
-            return [document] if document else []
-        sections: list[str] = []
-        dm_rendered = False
-        for compartment in compartments:
-            document = read_memory_document(
-                scope=scope, compartments=[compartment], max_chars=_SHOW_MAX_CHARS
-            )
-            if compartment == DM_COMPARTMENT:
-                parts = [part for part in (dm_tone_text, document) if part]
-                if parts:
-                    label = compartment_label(compartment=DM_COMPARTMENT, bot=self.bot)
-                    sections.append(f"# {label}\n" + "\n\n".join(parts))
-                    dm_rendered = True
-                continue
-            if document:
-                label = compartment_label(compartment=compartment, bot=self.bot)
-                sections.append(f"# {label}\n{document}")
-        if dm_tone_text and not dm_rendered:
-            label = compartment_label(compartment=DM_COMPARTMENT, bot=self.bot)
-            sections.append(f"# {label}\n{dm_tone_text}")
-        return sections
+    def _memory_sections(self, memory: UsableMemory) -> list[str]:
+        """Returns display sections for `memory` (bare for server, labelled per compartment)."""
+        if flavor_of(scope=memory.scope) == "server":
+            sections = [memory.document]
+        else:
+            sections = [memory.tone]
+            for compartment, document in memory.documents_by_compartment.items():
+                parts = [memory.dm_tone, document] if compartment == DM_COMPARTMENT else [document]
+                body = "\n\n".join(part for part in parts if part)
+                if body:
+                    label = compartment_label(compartment=compartment, bot=self.bot)
+                    sections.append(f"# {label}\n{body}")
+        return [section for section in sections if section]
 
     async def _send_memory_pages(
         self,

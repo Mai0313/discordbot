@@ -108,7 +108,7 @@ flowchart TD
 | `/games blackjack_history [member] [count]` | 显示某位玩家最近的 Blackjack 牌局：手牌、下注与结果（默认 10 局，最多 50 局）。                                                 |
 | `/casino`                                   | 显示赌场系统的累积损益。                                                                                                        |
 | `/pocat`                                    | 显示 bot 玩家自己的钱包：余额与累计流水。                                                                                       |
-| `/memory show\|regenerate\|clear`           | 私密查看、重建或清除 bot 对你记住的内容（regenerate 在后台执行，clear 会先要求确认）。                                          |
+| `/memory show\|regenerate\|clear`           | 私密查看 bot 在这里用得到的、对你记住的内容，或重建、清除全部内容（regenerate 在后台执行，clear 会先要求确认）。                |
 | `/memory server show`                       | 私密查看机器人对这个服务器社群的记忆；只能在机器人所在的服务器使用。                                                            |
 | `/memory server catchup`                    | 把这个频道上次整理后的聊天整理进服务器社群记忆，结果公开贴出；每个服务器 10 分钟一次。                                          |
 | `/settings`                                 | 私密打开本服务器的社交链接自动展开开关面板（Twitter、Threads、Facebook、Instagram、Douyin、小红书、TikTok）；仅限服务器管理员。 |

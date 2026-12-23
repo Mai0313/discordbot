@@ -31,7 +31,7 @@ from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.cogs.gen_reply.input import shorten_earlier_reply
 from discordbot.cogs.gen_reply.answer import apply_anthropic_cache_control
-from discordbot.cogs.gen_reply.recall import UserMemory, RecallContext, RecallCandidate
+from discordbot.cogs.gen_reply.recall import UserMemory, RecallCandidate
 from discordbot.cogs.gen_reply.context import (
     RecallPlan,
     ReplyContext,
@@ -48,6 +48,7 @@ from discordbot.cogs.gen_reply.context import (
     format_active_restriction_lines,
 )
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
+from discordbot.services.memory.usable import RecallContext
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
     HISTORY_MESSAGE_LIMIT,
