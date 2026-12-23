@@ -234,8 +234,8 @@ class MemoryCogs(commands.Cog):
             title="🧠 我對你的記憶",
             empty_description="目前還沒有這裡用得到的記憶，多跟我聊聊，我會慢慢認識你。",
             pending_template=(
-                "目前還沒有這裡用得到的記憶。另外有 {count} 筆對你的觀察正在整理，"
-                "整理好後，這裡用得到的才會列出來。"
+                "目前還沒有這裡用得到的長期記憶。另外有 {count} 筆近期筆記暫存中，"
+                "累積足夠對話並自動整理後，這裡用得到的就會列出來。"
             ),
         )
 
@@ -290,8 +290,8 @@ class MemoryCogs(commands.Cog):
             title=_SERVER_MEMORY_TITLE,
             empty_description="我還沒有對這個伺服器的記憶，多在這裡聊聊，我會慢慢認識這個社群。",
             pending_template=(
-                "我已經記下 {count} 筆對這個伺服器的觀察，正在整理成長期記憶，"
-                "再多聊幾次就會在這裡看到完整內容。"
+                "目前還沒有整理好的伺服器長期記憶。另外有 {count} 筆近期筆記暫存中，"
+                "之後累積足夠對話並自動整理後，就會在這裡看到完整內容。"
             ),
         )
 
@@ -577,7 +577,7 @@ class MemoryCogs(commands.Cog):
         description="Rebuild what the bot remembers about you from its observation log.",
         name_localizations={Locale.zh_TW: "重建", Locale.ja: "再生成"},
         description_localizations={
-            Locale.zh_TW: "只根據觀察記錄，從頭重建 bot 對你的長期記憶",
+            Locale.zh_TW: "只根據歷史記憶筆記，從頭重建 bot 對你的長期記憶",
             Locale.ja: "観察ログだけを使って、あなたに関する記憶を一から作り直します。",
         },
     )
@@ -617,7 +617,7 @@ class MemoryCogs(commands.Cog):
             # Fail fast when no evidence exists rather than scheduling a silent no-op.
             container = build_memory_notice_container(
                 title=_REGEN_TITLE,
-                description="目前還沒有足夠的觀察記錄可以重建記憶，多跟我聊聊吧。",
+                description="目前還沒有足夠的歷史記憶筆記可以重建記憶，多跟我聊聊吧。",
                 accent_color=DISCORD_YELLOW,
             )
             await interaction.response.send_message(
