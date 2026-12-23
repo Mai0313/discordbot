@@ -16,7 +16,13 @@ from functools import partial
 from itertools import count
 from unittest.mock import MagicMock
 
-from nextcord import Permissions, TextChannel, MessageFlags, InteractionType
+from nextcord import (
+    Permissions,
+    TextChannel,
+    MessageFlags,
+    InteractionType,
+    InteractionContextType,
+)
 
 from tests.helpers.casting import as_bot, make_not_found
 
@@ -376,6 +382,7 @@ class FakeInteraction:
         slash_command: bool = False,
         interaction_id: int = 9001,
         interaction_type: InteractionType = InteractionType.application_command,
+        context: InteractionContextType = InteractionContextType.guild,
     ) -> None:
         """Initializes user, origin, guild upload limit, response, followup, and edit records.
 
@@ -385,6 +392,7 @@ class FakeInteraction:
         """
         self.id = interaction_id
         self.type = interaction_type
+        self.context = context
         self.user = user or FakeUser()
         self.message = message
         self.channel = channel

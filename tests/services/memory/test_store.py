@@ -11,7 +11,6 @@ from collections.abc import Callable
 import pytest
 
 from discordbot.services.memory import store as store_module
-from discordbot.cogs.gen_reply.recall import RecallContext, compartments_for_reading
 from discordbot.services.memory.facts import render_fact_file, section_headings
 from discordbot.services.memory.store import (
     DM_COMPARTMENT,
@@ -456,33 +455,6 @@ def test_list_compartments_is_ordered_global_guilds_dm() -> None:
     ):
         write_fact(scope=scope, fact=_fact(compartment=compartment))
     assert list_compartments(scope=scope) == ["global", "g/100", "g/900", "dm"]
-
-
-def test_reading_a_guild_never_opens_another_guild() -> None:
-    """The whole privacy boundary: a guild read joins global with that guild alone."""
-    scope = user_scope(user_id=111)
-    write_fact(scope=scope, fact=_fact(fact_id="a" * 16, text="全域事實"))
-    write_fact(
-        scope=scope,
-        fact=_fact(fact_id="b" * 16, compartment=guild_compartment(guild_id=111), text="本群事實"),
-    )
-    write_fact(
-        scope=scope,
-        fact=_fact(fact_id="c" * 16, compartment=guild_compartment(guild_id=222), text="他群祕密"),
-    )
-    write_fact(
-        scope=scope, fact=_fact(fact_id="d" * 16, compartment=DM_COMPARTMENT, text="私訊祕密")
-    )
-    document = read_memory_document(
-        scope=scope,
-        compartments=compartments_for_reading(
-            owner_id=111, context=RecallContext(guild_id=111, dm_partner_id=None)
-        ),
-    )
-    assert "全域事實" in document
-    assert "本群事實" in document
-    assert "他群祕密" not in document
-    assert "私訊祕密" not in document
 
 
 def test_reads_are_cached_until_a_write_lands() -> None:

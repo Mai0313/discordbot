@@ -6,11 +6,9 @@ message; the route call (`routing.py`) may then pick obliquely referenced member
 server nickname table candidate block rendered here. Every path passes a per-request allowlist to
 `recall_user_memories`, which drops any id outside it before reading a file.
 
-Which compartments of an allowed user's memory this conversation may read is a directory path join
-in `compartments_for_reading`: memory is stored one fact per file under the compartment that may
-read it, so unreadable compartments are never opened. Tone delivery preferences follow the same
-boundary (`render_tone_block`): cross-context `tone.md` rides every reply, while DM-private
-`dm_tone.md` is read only when `is_direct_message` is True.
+What this conversation may use of an allowed user's memory, facts and tone alike, is resolved by
+`services/memory/usable.py`, which `/memory show` reads through as well; this module only decides
+whose memory to read and renders it for the model.
 """
 
 from collections.abc import Mapping
@@ -27,42 +25,10 @@ from discordbot.utils.llm_transcript import (
     defuse_separator_fences,
 )
 from discordbot.services.memory.facts import parse_member_alias_table
-from discordbot.services.memory.store import (
-    GLOBAL_COMPARTMENT,
-    user_scope,
-    guild_compartment,
-    list_compartments,
-    read_memory_document,
-)
+from discordbot.services.memory.usable import RecallContext, usable_user_memory
 
 # Sentinel for allowed users with no stored memory; also lets the footer exclude empty lookups.
 NO_STORED_MEMORY = "(no stored memory for this user)"
-
-
-class RecallContext(BaseModel):
-    """Where a reply is happening, used to select which memory compartments may be read."""
-
-    guild_id: int | None = Field(..., description="Current guild id; None outside guilds.")
-    dm_partner_id: int | None = Field(
-        ...,
-        description=(
-            "The human user in a 1:1 DM; None in guilds and group DMs, so a group DM "
-            "reads the cross-server compartment only."
-        ),
-    )
-
-
-def build_recall_context(
-    author_id: int, guild_id: int | None, is_direct_message: bool
-) -> RecallContext:
-    """Returns the memory-read context for one turn from the surface's location and DM status.
-
-    Args:
-        author_id (int): Discord user id of the user being replied to.
-        guild_id (int | None): Guild id where the conversation happens, or None outside guilds.
-        is_direct_message (bool): Whether the conversation is a 1:1 DM with the bot.
-    """
-    return RecallContext(guild_id=guild_id, dm_partner_id=author_id if is_direct_message else None)
 
 
 class RecallCandidate(BaseModel):
@@ -205,8 +171,7 @@ def render_server_memory_block(memory: str) -> EasyInputMessageParam:
 def render_tone_block(tone: str, dm_tone: str = "") -> EasyInputMessageParam:
     """Returns the target user's tone-preference note as a low-authority `assistant` message.
 
-    `tone` is the cross-context delivery note; `dm_tone` is the 1:1 DM-only overlay supplied only
-    when `is_direct_message` is True.
+    `tone` is the cross-context delivery note; `dm_tone` is the 1:1 DM-only overlay.
 
     Args:
         tone (str): Consolidated cross-context tone-preference markdown for the reply target.
@@ -228,25 +193,6 @@ def render_tone_block(tone: str, dm_tone: str = "") -> EasyInputMessageParam:
     else:
         body = tone
     return EasyInputMessageParam(role="assistant", content=f"{preamble}\n{body}")
-
-
-def compartments_for_reading(owner_id: int, context: RecallContext) -> list[str]:
-    """Returns the memory compartments of `owner_id` that `context` is permitted to read.
-
-    A 1:1 DM with `owner_id` opens all of their compartments; a guild conversation opens `global`
-    plus that guild's compartment; any other context opens `global` only.
-
-    Args:
-        owner_id (int): Discord user id whose memory is being read.
-        context (RecallContext): Where the current reply is happening.
-    """
-    scope = user_scope(user_id=owner_id)
-    if context.dm_partner_id == owner_id:
-        # list_compartments already leads with global when present; do not prepend it twice.
-        return list_compartments(scope=scope) or [GLOBAL_COMPARTMENT]
-    if context.guild_id is not None:
-        return [GLOBAL_COMPARTMENT, guild_compartment(guild_id=context.guild_id)]
-    return [GLOBAL_COMPARTMENT]
 
 
 def recall_user_memories(
@@ -274,10 +220,7 @@ def recall_user_memories(
             continue
         seen.add(user_id)
         candidate = allowed[user_id]
-        memory = read_memory_document(
-            scope=user_scope(user_id=user_id),
-            compartments=compartments_for_reading(owner_id=user_id, context=context),
-        )
+        memory = usable_user_memory(owner_id=user_id, context=context).document
         results.append(
             UserMemory(
                 prompt_label=candidate.prompt_label,

@@ -35,7 +35,7 @@ For YouTube and all supported social platforms above, mentioning me works both o
 
 ## Memory
 
-- `/memory show`: view personal memory
+- `/memory show`: view the personal memory I can use where it runs, the same rule in servers and DMs (a server opens shared plus its own; a DM with me currently opens all of it)
 - `/memory regenerate`: rebuild personal memory in the background
 - `/memory clear`: erase personal memory
 - `/memory server show`: server community memory (member servers only)

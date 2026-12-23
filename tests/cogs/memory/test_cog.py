@@ -9,7 +9,7 @@ import contextlib
 import subprocess
 
 import pytest
-from nextcord import Embed
+from nextcord import Embed, InteractionContextType
 from sqlalchemy import select
 from nextcord.components import Button as ComponentButton
 from nextcord.components import (
@@ -65,6 +65,13 @@ from tests.helpers.server_memory import GUILD_ID, SERVER_SCOPE, _server_fact
 def _interaction() -> FakeInteraction:
     """Builds an interaction invoked by the test user."""
     return FakeInteraction(user=FakeUser(user_id=USER_ID))
+
+
+def _dm_interaction() -> FakeInteraction:
+    """Builds an interaction invoked by the test user in their DM with the bot."""
+    return FakeInteraction(
+        user=FakeUser(user_id=USER_ID), in_guild=False, context=InteractionContextType.bot_dm
+    )
 
 
 def _v2_container(payload: DiscordPayload) -> Container:
@@ -133,7 +140,7 @@ async def test_memory_show_separates_a_guild_compartment_from_the_shared_one() -
         fact=_stored_fact(fact_id="1" * 16, compartment=_GUILD_222, text="本群事實"),
     )
     cog = make_memory_cog()
-    interaction = _interaction()
+    interaction = FakeInteraction(user=FakeUser(user_id=USER_ID), guild_id=222)
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=interaction))
     container = _v2_container(payload=interaction.response.sent[-1])
     bodies = _body_texts(container=container)
@@ -146,6 +153,47 @@ async def test_memory_show_separates_a_guild_compartment_from_the_shared_one() -
     assert "本群事實" in bodies[1]
     # Header divider + inter-compartment divider + footer divider = 3 separators.
     assert sum(isinstance(child, Separator) for child in container.components) == 3
+
+
+@pytest.mark.parametrize(
+    ("guild_id", "context", "expected"),
+    [
+        (222, InteractionContextType.guild, {"共用語氣", "全域事實", "本群事實"}),
+        (333, InteractionContextType.guild, {"共用語氣", "全域事實"}),
+        (
+            None,
+            InteractionContextType.bot_dm,
+            {"共用語氣", "全域事實", "本群事實", "私訊事實", "私訊語氣"},
+        ),
+        (None, InteractionContextType.private_channel, {"共用語氣", "全域事實"}),
+    ],
+    ids=["same-guild", "other-guild", "bot-dm", "private-channel"],
+)
+async def test_memory_show_lists_only_what_a_reply_there_would_read(
+    guild_id: int | None, context: InteractionContextType, expected: set[str]
+) -> None:
+    """Memory held for another place stays out of the view, DM-only tone included."""
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 共用語氣")
+    write_tone(scope=USER_SCOPE, content="## 語氣偏好\n* 私訊語氣", dm=True)
+    for fact_id, compartment, text in (
+        ("1" * 16, GLOBAL_COMPARTMENT, "全域事實"),
+        ("2" * 16, _GUILD_222, "本群事實"),
+        ("3" * 16, DM_COMPARTMENT, "私訊事實"),
+    ):
+        write_fact(
+            scope=USER_SCOPE,
+            fact=_stored_fact(fact_id=fact_id, compartment=compartment, text=text),
+        )
+    interaction = FakeInteraction(
+        user=FakeUser(user_id=USER_ID),
+        in_guild=guild_id is not None,
+        guild_id=guild_id or 0,
+        context=context,
+    )
+    await MemoryCogs.memory_show.callback(make_memory_cog(), as_interaction(fake=interaction))
+    body = "\n".join(_body_texts(container=_v2_container(payload=interaction.response.sent[-1])))
+    everything = {"共用語氣", "全域事實", "本群事實", "私訊事實", "私訊語氣"}
+    assert {text for text in everything if text in body} == expected
 
 
 async def test_memory_show_paginates_oversized_memory() -> None:
@@ -361,7 +409,7 @@ async def test_memory_show_displays_dm_tone_under_dm_heading_without_duplication
 
     # Case 1: only `dm_tone.md` (no `dm/` compartment on disk) still renders, never placeholder.
     cog = make_memory_cog()
-    only_dm = _interaction()
+    only_dm = _dm_interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=only_dm))
     only_bodies = _body_texts(container=_v2_container(payload=only_dm.response.sent[-1]))
     assert only_bodies == [f"{dm_heading}\n## 語氣偏好\n* 私訊親暱稱呼"]
@@ -378,7 +426,7 @@ async def test_memory_show_displays_dm_tone_under_dm_heading_without_duplication
             last_confirmed=datetime(2020, 1, 1, tzinfo=UTC),
         ),
     )
-    expired_dm = _interaction()
+    expired_dm = _dm_interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=expired_dm))
     expired_desc = "\n\n".join(
         _body_texts(container=_v2_container(payload=expired_dm.response.sent[-1]))
@@ -393,7 +441,7 @@ async def test_memory_show_displays_dm_tone_under_dm_heading_without_duplication
         scope=USER_SCOPE,
         fact=_stored_fact(fact_id="f" * 16, compartment=DM_COMPARTMENT, text="私訊生活事實"),
     )
-    both = _interaction()
+    both = _dm_interaction()
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=both))
     both_bodies = _body_texts(container=_v2_container(payload=both.response.sent[-1]))
     assert both_bodies[0] == "## 語氣偏好\n* 回答簡短"

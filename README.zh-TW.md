@@ -108,7 +108,7 @@ flowchart TD
 | `/games blackjack_history [member] [count]` | 顯示某位玩家最近的 Blackjack 牌局：手牌、下注與結果（預設 10 場，最多 50 場）。                                                 |
 | `/casino`                                   | 顯示賭場系統的累積損益。                                                                                                        |
 | `/pocat`                                    | 顯示 bot 玩家自己的錢包：餘額與累計流水。                                                                                       |
-| `/memory show\|regenerate\|clear`           | 私密查看、重建或清除 bot 對你記住的內容（regenerate 在背景執行，clear 會先要求確認）。                                          |
+| `/memory show\|regenerate\|clear`           | 私密查看 bot 在這裡用得到的、對你記住的內容，或重建、清除全部內容（regenerate 在背景執行，clear 會先要求確認）。                |
 | `/memory server show`                       | 私密查看 bot 對這個伺服器社群的記憶；只能在 bot 所在的伺服器使用。                                                              |
 | `/memory server catchup`                    | 把這個頻道上次整理後的聊天整理進伺服器社群記憶，結果公開貼出；每個伺服器 10 分鐘一次。                                          |
 | `/settings`                                 | 私密開啟本伺服器的社群連結自動展開開關面板（Twitter、Threads、Facebook、Instagram、Douyin、小紅書、TikTok）；僅限伺服器管理員。 |

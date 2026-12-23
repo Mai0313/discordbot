@@ -38,7 +38,7 @@ The bot is not a data broker. Nothing is sold, rented, or handed to advertisers.
 
 ## Your choices
 
-- `/memory show` shows everything the bot currently remembers about you, including where each fact can be used.
+- `/memory show` shows what the bot remembers about you and can use in the place you run it, including where each fact can be used. The rule is the same everywhere: a server can use what is shared plus what belongs to that server, and a direct message with the bot can currently use everything it remembers about you.
 - `/memory clear` erases your stored memory, but not the earlier versions kept in the operator's history (see above). It asks for confirmation first.
 - `/memory regenerate` rebuilds it from the underlying evidence.
 - Removing the bot from a server stops it receiving that server's messages. Members who added the bot to their own account can still run its commands there, and what they send that way is handled as described above.

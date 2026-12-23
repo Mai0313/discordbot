@@ -1779,7 +1779,7 @@ body {
         <h3>長期記憶 /memory</h3>
         <span class="section-src">cogs/memory/</span>
       </div>
-      <p class="section-desc">全面改為 Discord Components V2 <code>Container</code>（<code>is_components_v2=True</code>）：個人記憶檢視以 <code>Separator</code> 分隔各記憶隔間並內嵌翻頁按鈕，清除確認改為紅框警示卡並內嵌危險按鈕，<code>/memory server catchup</code> 則以頂部 <code>Section</code> 右側 Link Button 連結最後讀取的訊息作為下次檢查點（並向後相容讀取舊版 Embed 檢查點）。</p>
+      <p class="section-desc">全面改為 Discord Components V2 <code>Container</code>（<code>is_components_v2=True</code>）：記憶檢視不分伺服器或私訊，一律只列出 bot 在同一個地方回覆時用得到的記憶（下方示範為私訊），以 <code>Separator</code> 分隔各記憶隔間並內嵌翻頁按鈕，清除確認改為紅框警示卡並內嵌危險按鈕，<code>/memory server catchup</code> 則以頂部 <code>Section</code> 右側 Link Button 連結最後讀取的訊息作為下次檢查點（並向後相容讀取舊版 Embed 檢查點）。</p>
 
       <div class="tab-bar" data-tabs="s5">
         <button class="tab-btn active" data-target="s5-show">/memory show 分頁</button>
@@ -1829,8 +1829,8 @@ body {
                 <div class="dc-v2-details" id="mem-clear-desc">
                   <div class="dc-v2-heading">⚠️ 清除所有個人長期記憶</div>
                   <div>這個操作<strong>無法復原</strong>，將會移除以下個人資料：</div>
-                  <div>- 整理好的長期記憶與語氣偏好<br>- 尚未整理的背景觀察與觀察記錄</div>
-                  <div class="dc-v2-footer" style="margin-top:4px;">伺服器記憶不受影響 · 想先確認內容可先按取消並執行 <span class="dc-code">/memory show</span></div>
+                  <div>- 我在所有伺服器和私訊裡對你的長期記憶與語氣偏好<br>- 尚未整理的背景觀察與觀察記錄</div>
+                  <div class="dc-v2-footer" style="margin-top:4px;">伺服器記憶不受影響 · <span class="dc-code">/memory show</span> 只會列出目前這裡用得到的部分，清除則是全部</div>
                 </div>
                 <div class="dc-v2-sep" id="mem-clear-sep"></div>
                 <div class="dc-rows" id="mem-clear-btns" style="margin-top:0;">

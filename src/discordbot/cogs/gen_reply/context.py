@@ -45,10 +45,8 @@ from discordbot.utils.llm_transcript import (
 from discordbot.cogs.gen_reply.recall import (
     NO_STORED_MEMORY,
     UserMemory,
-    RecallContext,
     RecallCandidate,
     render_tone_block,
-    build_recall_context,
     recall_user_memories,
     memory_lookup_credits,
     build_recall_allowlist,
@@ -57,15 +55,14 @@ from discordbot.cogs.gen_reply.recall import (
     widen_allowlist_with_aliases,
     allowlist_ids_from_server_memory,
 )
-from discordbot.services.memory.store import (
-    GLOBAL_COMPARTMENT,
-    read_tone,
-    user_scope,
-    server_scope,
-    read_memory_document,
-)
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.cogs.gen_reply.toolkit import ReplyToolkit, HistoryWindowAnchor
+from discordbot.services.memory.usable import (
+    RecallContext,
+    usable_user_memory,
+    build_recall_context,
+    usable_server_memory,
+)
 from discordbot.typings.context_budgets import (
     HISTORY_CHAR_BUDGET,
     HISTORY_MESSAGE_LIMIT,
@@ -1492,9 +1489,7 @@ class ReplyContextBuilder(BaseModel):
         """Returns the current guild's raw server memory, or `""` outside a guild."""
         if self.message.guild is None:
             return ""
-        return read_memory_document(
-            scope=server_scope(server_id=self.message.guild.id), compartments=[GLOBAL_COMPARTMENT]
-        )
+        return usable_server_memory(server_id=self.message.guild.id).document
 
     def _resolve_recall_candidates(
         self, server_memory: str, recall_context: RecallContext
@@ -1748,9 +1743,10 @@ class ReplyContextBuilder(BaseModel):
 
         raw_history = await self.fetch_history(limit=history_limit)
 
-        author_scope = user_scope(user_id=self.message.author.id)
-        author_tone = read_tone(scope=author_scope)
-        dm_tone = read_tone(scope=author_scope, dm=True) if self.surface.is_direct_message else ""
+        author_memory = usable_user_memory(
+            owner_id=self.message.author.id, context=recall.recall_context
+        )
+        author_tone, dm_tone = author_memory.tone, author_memory.dm_tone
         tone_block = (
             render_tone_block(tone=author_tone, dm_tone=dm_tone)
             if (author_tone or dm_tone)

@@ -269,9 +269,9 @@ def build_clear_confirm_container(action_row: ActionRow) -> Container:
                 content=(
                     "### ⚠️ 清除所有個人長期記憶\n"
                     "這個操作**無法復原**，將會移除以下個人資料：\n"
-                    "- 整理好的長期記憶與語氣偏好\n"
+                    "- 我在所有伺服器和私訊裡對你的長期記憶與語氣偏好\n"
                     "- 尚未整理的背景觀察與觀察記錄\n"
-                    "-# 伺服器記憶不受影響 · 想先確認內容可先按取消並執行 `/memory show`"
+                    "-# 伺服器記憶不受影響 · `/memory show` 只會列出目前這裡用得到的部分，清除則是全部"
                 )
             ),
             Separator(divider=True, spacing=SeparatorSpacingSize.small),
