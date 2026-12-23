@@ -24,17 +24,18 @@ from discordbot.utils.llm_errors import (
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.cogs.gen_reply.v2_ui import (
     DISCORD_V2_TEXT_LIMIT,
-    DISCORD_V2_MAX_COMPONENTS,
     V2StaticView,
     v2_message_flags,
-    count_v2_components,
-    build_v2_reply_container,
-    container_text_utf16_length,
     failure_notice_overhead_bytes,
     failure_notice_overhead_utf16,
     build_failure_notice_container,
 )
-from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, DISCORD_V2_BYTE_LIMIT
+from discordbot.utils.discord_embeds import (
+    DISCORD_MESSAGE_LIMIT,
+    DISCORD_V2_BYTE_LIMIT,
+    utf16_length,
+    json_utf8_byte_length,
+)
 from discordbot.utils.discord_errors import is_payload_too_large, report_discord_failure
 from discordbot.utils.llm_transcript import render_usage_footer
 from discordbot.utils.media_delivery import MediaDeliveryPlanner
@@ -46,9 +47,8 @@ from discordbot.cogs.gen_reply.markers import (
 )
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.utils.discord_markdown import sanitize_discord_markdown
-from discordbot.cogs.gen_reply.chunking import split_reply_for_discord, split_reply_for_v2_cards
+from discordbot.cogs.gen_reply.chunking import split_reply_for_discord
 from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
-from discordbot.utils.discord_components import v2_tree_utf8_bytes, v2_components_utf8_bytes
 from discordbot.cogs.gen_reply.generation import (
     ImageGenerator,
     MusicGenerator,
@@ -186,10 +186,10 @@ class ResponseStreamer(BaseModel):
     carries_turn_notices: bool = Field(
         default=True,
         description=(
-            "Whether `reply` is the turn's own surface, so the pending memory note, V2 long-reply "
-            "upgrade, and failure notice belong on it. False for a media persona reply, which "
-            "renders onto the DELIVERED image or video -- the deliverable itself must never be "
-            "replaced or overwritten by an error."
+            "Whether `reply` is the turn's own surface, so the pending memory note and failure "
+            "notice belong on it. False for a media persona reply, which renders onto the "
+            "DELIVERED image or video -- the deliverable itself must never be replaced or "
+            "overwritten by an error."
         ),
     )
     server_memory_enabled: bool = Field(
@@ -356,8 +356,8 @@ class ResponseStreamer(BaseModel):
     _cooldown_note: str = PrivateAttr(default="")
     # Active near-limit AI quota warning line rendered after `_usage_footer` so USAGE_FOOTER_RE strips it.
     _quota_note: str = PrivateAttr(default="")
-    # Final chunk content before `_quota_note`, used to append quota warnings on chunked replies.
-    _last_chunk_content: str = PrivateAttr(default="")
+    # Reply body portion on `last_reply` before notes/footer; None falls back to `_body_text`.
+    _last_chunk_body: str | None = PrivateAttr(default=None)
     # Active inline-media failure notice lines, stripped from returned text like _memory_note.
     _hint_line: str = PrivateAttr(default="")
     # True if reply was deleted mid-stream or its schedule was cancelled before delivery,
@@ -365,12 +365,6 @@ class ResponseStreamer(BaseModel):
     _reply_deleted: bool = PrivateAttr(default=False)
     # True while `reply` shows only the thinking preview, before any answer text landed on it.
     _thinking_shown: bool = PrivateAttr(default=False)
-    # True once the finalized reply (or landed failure) is rendered as a Components V2 Container.
-    _is_v2_reply: bool = PrivateAttr(default=False)
-    # Body markdown carried on the final V2 card (`last_reply`) for post-finalization re-renders.
-    _v2_final_card_body: str = PrivateAttr(default="")
-    # Native attachment filenames landed on the final V2 card so note edits keep MediaGallery/FileDisplay.
-    _v2_attached_filenames: list[str] = PrivateAttr(default_factory=list)
     _answer_seconds: float = PrivateAttr(default=0.0)
 
     @property
@@ -422,7 +416,7 @@ class ResponseStreamer(BaseModel):
         self.displayed_content = preview
         self._thinking_shown = not self.content_started
 
-    async def _replace_reply_message(  # noqa: PLR0913 -- unifies buried-preview repost, V2 upgrade, and V2 failure landing
+    async def _replace_reply_message(  # noqa: PLR0913 -- unifies buried-preview repost and V2 failure landing
         self,
         content: str | None = None,
         view: View | None = None,
@@ -438,8 +432,7 @@ class ResponseStreamer(BaseModel):
         """Sends a fresh reply first, then best-effort deletes the previous `self.reply`.
 
         Sending before deleting ensures a failed send leaves the previous reply intact. Shared by
-        buried-preview reposts, plain-text -> Components V2 finalization upgrades, and V2 failure
-        landings (and cleanly extensible if live previews later migrate to V2).
+        buried-preview reposts and V2 failure landings.
         """
         previous = self.reply
         try:
@@ -569,149 +562,16 @@ class ResponseStreamer(BaseModel):
             )
             self.reply_messages.append(previous)
         self.last_reply = previous
-        self._last_chunk_content = follow_up_chunks[-1] if follow_up_chunks else parent_content
+        last_chunk = follow_up_chunks[-1] if follow_up_chunks else parent_content
+        self._last_chunk_body = last_chunk.removesuffix(footer)
 
-    def _v2_status_notes(
-        self,
-        hint_line: str | None = None,
-        schedule_note: str | None = None,
-        cooldown_note: str | None = None,
-        memory_note: str | None = None,
-    ) -> list[str]:
-        """Returns active `-#` status lines in canonical display order for a V2 reply card."""
-        hint = self._hint_line if hint_line is None else hint_line
-        schedule = self._schedule_note if schedule_note is None else schedule_note
-        cooldown = self._cooldown_note if cooldown_note is None else cooldown_note
-        memory = self._memory_note if memory_note is None else memory_note
-        return [note for note in (hint, schedule, cooldown, memory) if note]
+    def _final_chunk_target(self) -> Message | None:
+        """Returns the finalized tail message for post-finalization edits, falling back to `reply`."""
+        return self.last_reply if self.last_reply is not None else self.reply
 
-    def _v2_footer_lines(self, quota_note: str | None = None) -> str:
-        """Returns the combined usage footer and optional near-limit quota warning for a V2 card."""
-        quota = self._quota_note if quota_note is None else quota_note
-        footer = self._usage_footer.lstrip("\n")
-        if quota:
-            return f"{footer}\n{quota}" if footer else quota
-        return footer
-
-    def _build_v2_final_container(  # noqa: PLR0913 -- mirrors independent V2 reply card sections
-        self,
-        body: str | None = None,
-        attached_filenames: Sequence[str] | None = None,
-        hosted_block: str | None = None,
-        hint_line: str | None = None,
-        schedule_note: str | None = None,
-        cooldown_note: str | None = None,
-        memory_note: str | None = None,
-        quota_note: str | None = None,
-    ) -> Container:
-        """Builds the final Components V2 `Container` carrying body, media, controls, and footer."""
-        return build_v2_reply_container(
-            body=self._v2_final_card_body if body is None else body,
-            media_filenames=self._v2_attached_filenames
-            if attached_filenames is None
-            else attached_filenames,
-            hosted_block=self._hosted_block if hosted_block is None else hosted_block,
-            status_notes=self._v2_status_notes(
-                hint_line=hint_line,
-                schedule_note=schedule_note,
-                cooldown_note=cooldown_note,
-                memory_note=memory_note,
-            ),
-            footer_lines=self._v2_footer_lines(quota_note=quota_note),
-            feedback_view=self.feedback_view,
-        )
-
-    @staticmethod
-    def _v2_container_fits(container: Container) -> bool:
-        """Returns whether `container` stays within Discord's UTF-16, byte, and component caps."""
-        payload = [container.to_dict()]
-        return (
-            container_text_utf16_length(container=container) <= DISCORD_V2_TEXT_LIMIT
-            and count_v2_components(components=payload) <= DISCORD_V2_MAX_COMPONENTS
-            and v2_components_utf8_bytes(components=payload) <= DISCORD_V2_BYTE_LIMIT
-        )
-
-    async def _edit_v2_final_card(
-        self, container: Container, failure: str, rendered_content: str
-    ) -> bool:
-        """Edits the final V2 reply card best-effort, updating `stored_content` if it lands."""
-        target = self.last_reply
-        if target is None:
-            return False
-        try:
-            await target.edit(
-                view=V2StaticView(components=[container]), allowed_mentions=AllowedMentions.none()
-            )
-        except Exception as exc:
-            # Broad: reply may be deleted; footnote edits never surface failures.
-            report_discord_failure(
-                error=exc,
-                not_found_message=failure,
-                not_found_level="warn",
-                not_found_exc_info=True,
-                forbidden_message=failure,
-                other_message=failure,
-                message_id=self.message.id,
-            )
-            return False
-        self.stored_content = rendered_content
-        return True
-
-    async def _write_final_v2_messages(self) -> None:
-        """Finalizes a long reply (`> 2,000` chars) as one or more Components V2 `Container` cards.
-
-        Upgrades any existing plain-text live preview by sending the new V2 card first and deleting
-        the old preview second (Discord rejects flipping message flags in place via `edit()`).
-        """
-        footer_utf16 = container_text_utf16_length(
-            container=self._build_v2_final_container(body="")
-        )
-        # Measure with a 1-byte space body so the body TextDisplay and Separator are included.
-        footer_bytes = (
-            v2_tree_utf8_bytes(components=[self._build_v2_final_container(body=" ")]) - 1
-        )
-        cards = split_reply_for_v2_cards(
-            content=self._body_text, footer_utf16=footer_utf16, footer_bytes=footer_bytes
-        )
-        self._v2_final_card_body = cards[-1]
-        first_container = (
-            self._build_v2_final_container()
-            if len(cards) == 1
-            else build_v2_reply_container(body=cards[0])
-        )
-        first_view = V2StaticView(components=[first_container])
-        if self.reply is None:
-            self.reply = await self.surface.send_or_unparented(
-                view=first_view,
-                flags=v2_message_flags(),
-                unparented_log="Source message deleted before reply; sending unparented",
-            )
-        else:
-            await self._replace_reply_message(
-                view=first_view,
-                flags=v2_message_flags(),
-                unparented_log="Source message deleted before V2 reply upgrade; sending unparented",
-                delete_failure_message="Could not delete the streaming preview after V2 reply upgrade",
-                reraise_send_error=True,
-            )
-        if self.reply is None:
-            return
-        self.reply_messages = [self.reply]
-        previous = self.reply
-        for index, card_body in enumerate(cards[1:], start=1):
-            container = (
-                self._build_v2_final_container()
-                if index == len(cards) - 1
-                else build_v2_reply_container(body=card_body)
-            )
-            previous = await self.surface.follow_up(
-                previous=previous,
-                view=V2StaticView(components=[container]),
-                flags=v2_message_flags(),
-            )
-            self.reply_messages.append(previous)
-        self.last_reply = previous
-        self._is_v2_reply = True
+    def _final_chunk_body(self) -> str:
+        """Returns the body text living on `_final_chunk_target()`, before notes and footer."""
+        return self._body_text if self._last_chunk_body is None else self._last_chunk_body
 
     def _on_reasoning_delta(self, delta: str) -> None:
         """Accumulates one reasoning-summary delta, logging the first one's latency."""
@@ -751,14 +611,10 @@ class ResponseStreamer(BaseModel):
         if not self.surface.is_scheduled:
             self._preview_editor().start()
 
-    async def _send_failure_first_card(self, reply: Message, container: Container) -> Message:
-        """Edits or replaces `reply` with the first failure card, raising on Discord refusal."""
-        first_view = V2StaticView(components=[container])
-        if self._is_v2_reply:
-            await reply.edit(view=first_view, allowed_mentions=AllowedMentions.none())
-            return reply
+    async def _replace_with_failure_card(self, container: Container) -> Message:
+        """Replaces `self.reply` with a V2 failure card, raising on Discord refusal."""
         replacement = await self._replace_reply_message(
-            view=first_view,
+            view=V2StaticView(components=[container]),
             flags=v2_message_flags(),
             allowed_mentions=AllowedMentions.none(),
             unparented_log="Source message deleted before landing failure; sending unparented",
@@ -780,13 +636,64 @@ class ResponseStreamer(BaseModel):
             reply_id=reply_id,
         )
 
+    async def _land_long_partial_failure(
+        self, reply: Message, partial: str, error_only: Container
+    ) -> bool:
+        """Chunks long `partial` text as plain text and appends the red V2 failure notice card."""
+        parent_chunk, follow_up_chunks = split_reply_for_discord(content=partial, footer="")
+        try:
+            await reply.edit(content=parent_chunk, allowed_mentions=AllowedMentions.none())
+        except HTTPException as exc:
+            self._report_failure_landing_error(error=exc, reply_id=reply.id)
+            return False
+
+        messages = [reply]
+        previous = reply
+        try:
+            for chunk in follow_up_chunks:
+                previous = await self.surface.follow_up(
+                    previous=previous, content=chunk, allowed_mentions=AllowedMentions.none()
+                )
+                messages.append(previous)
+        except HTTPException as exc:
+            if not is_payload_too_large(error=exc):
+                self._report_failure_landing_error(error=exc, reply_id=reply.id)
+                return False
+            report_discord_failure(
+                error=exc,
+                forbidden_message="Partial failure follow-up refused; posting error-only follow-up",
+                other_message=(
+                    "Partial failure follow-up exceeded Discord payload limit; posting error-only "
+                    "follow-up"
+                ),
+                message_id=self.message.id,
+                reply_id=reply.id,
+            )
+
+        try:
+            previous = await self.surface.follow_up(
+                previous=previous,
+                view=V2StaticView(components=[error_only]),
+                flags=v2_message_flags(),
+                allowed_mentions=AllowedMentions.none(),
+            )
+            messages.append(previous)
+        except HTTPException as exc:
+            self._report_failure_landing_error(error=exc, reply_id=reply.id)
+            return False
+
+        self.reply_messages = messages
+        self.last_reply = previous
+        return True
+
     async def land_failure(self, friendly_error: str, error_type: str) -> bool:
         """Returns whether a red Components V2 failure card landed on or replaced the active `reply`.
 
-        Preserves any partial answer text (splitting across V2 cards when long, with the red error
-        notice on the final card), replaces a plain-text preview by sending the V2 card first and
-        deleting the preview second, drops `partial_body` if Discord still refuses with HTTP 413 /
-        `40005`, and returns False when no `reply` exists or Discord rejects the delivery.
+        Preserves partial answer text inside the red failure card when it fits one V2 card, or as
+        plain-text chunks followed by the red failure card when longer. Replaces a plain-text
+        preview by sending the V2 card first and deleting the preview second, drops `partial_body`
+        if Discord still refuses with HTTP 413 / `40005`, and returns False when no `reply` exists
+        or Discord rejects the delivery.
 
         Args:
             friendly_error (str): User-facing explanation returned by `extract_friendly_error`.
@@ -808,37 +715,29 @@ class ResponseStreamer(BaseModel):
         overhead_bytes = failure_notice_overhead_bytes(
             friendly_error=friendly_error, error_type=error_type
         )
-        # Keep partial text only when the error notice leaves real room on the final card,
+        remaining_utf16 = DISCORD_V2_TEXT_LIMIT - overhead_utf16
+        remaining_bytes = DISCORD_V2_BYTE_LIMIT - overhead_bytes
+        # Keep partial text only when the error notice leaves real room on the card,
         # avoiding degenerate tiny chunks when `friendly_error` nearly fills the cap.
-        has_partial = (
-            bool(partial)
-            and DISCORD_V2_TEXT_LIMIT - overhead_utf16 >= 64
-            and DISCORD_V2_BYTE_LIMIT - overhead_bytes >= 192
-        )
-        if not has_partial:
-            containers = [error_only]
-        else:
-            chunks = split_reply_for_v2_cards(
-                content=partial,
-                footer_utf16=overhead_utf16,
-                footer_bytes=overhead_bytes,
-                note_headroom=0,
-                note_byte_headroom=0,
+        has_partial = bool(partial) and remaining_utf16 >= 64 and remaining_bytes >= 192
+        if has_partial and (
+            utf16_length(value=partial) > remaining_utf16
+            or json_utf8_byte_length(value=partial) > remaining_bytes
+        ):
+            return await self._land_long_partial_failure(
+                reply=self.reply, partial=partial, error_only=error_only
             )
-            containers = [
-                build_failure_notice_container(
-                    friendly_error=friendly_error, error_type=error_type, partial_body=chunk
-                )
-                if index == len(chunks) - 1
-                else build_v2_reply_container(body=chunk)
-                for index, chunk in enumerate(chunks)
-            ]
 
+        card = (
+            build_failure_notice_container(
+                friendly_error=friendly_error, error_type=error_type, partial_body=partial
+            )
+            if has_partial
+            else error_only
+        )
         reply_id = self.reply.id
         try:
-            first_message = await self._send_failure_first_card(
-                reply=self.reply, container=containers[0]
-            )
+            first_message = await self._replace_with_failure_card(container=card)
         except HTTPException as exc:
             if not (has_partial and is_payload_too_large(error=exc)):
                 self._report_failure_landing_error(error=exc, reply_id=reply_id)
@@ -853,55 +752,14 @@ class ResponseStreamer(BaseModel):
                 message_id=self.message.id,
                 reply_id=reply_id,
             )
-            containers = [error_only]
-            has_partial = False
             try:
-                first_message = await self._send_failure_first_card(
-                    reply=self.reply, container=error_only
-                )
+                first_message = await self._replace_with_failure_card(container=error_only)
             except HTTPException as fallback_exc:
                 self._report_failure_landing_error(error=fallback_exc, reply_id=reply_id)
                 return False
 
-        messages = [first_message]
-        previous = first_message
-        try:
-            for container in containers[1:]:
-                previous = await self.surface.follow_up(
-                    previous=previous,
-                    view=V2StaticView(components=[container]),
-                    flags=v2_message_flags(),
-                    allowed_mentions=AllowedMentions.none(),
-                )
-                messages.append(previous)
-        except HTTPException as exc:
-            if not (has_partial and is_payload_too_large(error=exc)):
-                self._report_failure_landing_error(error=exc, reply_id=first_message.id)
-                return False
-            report_discord_failure(
-                error=exc,
-                forbidden_message="Partial failure follow-up refused; retrying without partial body",
-                other_message=(
-                    "Partial failure follow-up exceeded Discord payload limit; posting error-only "
-                    "follow-up"
-                ),
-                message_id=self.message.id,
-                reply_id=first_message.id,
-            )
-            try:
-                previous = await self.surface.follow_up(
-                    previous=previous,
-                    view=V2StaticView(components=[error_only]),
-                    flags=v2_message_flags(),
-                    allowed_mentions=AllowedMentions.none(),
-                )
-                messages.append(previous)
-            except HTTPException as fallback_exc:
-                self._report_failure_landing_error(error=fallback_exc, reply_id=first_message.id)
-                return False
-        self.reply_messages = messages
-        self.last_reply = previous
-        self._is_v2_reply = True
+        self.reply_messages = [first_message]
+        self.last_reply = first_message
         return True
 
     def _record_usage(self, usage: ResponseUsage | None) -> None:
@@ -1018,21 +876,16 @@ class ResponseStreamer(BaseModel):
         usage_footer = f"\n\n{usage_line}{slow_line}{memory_line}{policy_line}"
 
         reply_chars = len(self._body_text)
-        use_v2 = self.carries_turn_notices and (
-            reply_chars + len(usage_footer) > DISCORD_MESSAGE_LIMIT
-        )
         self._usage_footer = usage_footer
-        if self._wants_pending_memory_note(footer_chars=len(usage_footer), use_v2=use_v2):
+        if self._wants_pending_memory_note(footer_chars=len(usage_footer)):
             self._memory_note = MEMORY_PENDING_NOTE
         if self.surface.claim_delivery is not None and not await self.surface.claim_delivery():
             self._reply_deleted = True
         if not self._reply_deleted:
-            if use_v2:
-                await self._write_final_v2_messages()
-            else:
-                await self._write_final_message(
-                    content=self._render_reply_content(include_footer=False), footer=usage_footer
-                )
+            final_footer = (
+                f"\n{self._memory_note}{usage_footer}" if self._memory_note else usage_footer
+            )
+            await self._write_final_message(content=self._body_text, footer=final_footer)
         chunked = len(self.reply_messages) > 1
         self.stored_content = self._render_reply_content()
         # Persist feedback turn rows before slow inline media / research runs so live buttons
@@ -1080,12 +933,12 @@ class ResponseStreamer(BaseModel):
             video_requested=bool(self.markers.video_prompt),
             memory_lookups=self.memory_lookups.total,
             chunked=chunked,
-            v2_card=use_v2,
         )
         return self.final_answer_text()
 
     def _render_reply_content(  # noqa: PLR0913 -- mirrors the independent footnote slots on a reply
         self,
+        body: str | None = None,
         hosted_block: str | None = None,
         hint_line: str | None = None,
         schedule_note: str | None = None,
@@ -1095,14 +948,14 @@ class ResponseStreamer(BaseModel):
         include_added_lines: bool = True,
         include_footer: bool = True,
     ) -> str:
-        """Renders reply text from `_body_text`, hosted links, hint, schedule/cooldown/memory notes, footer, and quota warning."""
+        """Renders reply text from `body` (default `_body_text`), hosted links, notes, footer, and quota warning."""
         hosted = self._hosted_block if hosted_block is None else hosted_block
         hint = self._hint_line if hint_line is None else hint_line
         schedule = self._schedule_note if schedule_note is None else schedule_note
         cooldown = self._cooldown_note if cooldown_note is None else cooldown_note
         memory = self._memory_note if memory_note is None else memory_note
         quota = self._quota_note if quota_note is None else quota_note
-        text = self._body_text
+        text = self._body_text if body is None else body
         if hosted:
             text = f"{text}\n{hosted}"
         if include_added_lines:
@@ -1124,8 +977,8 @@ class ResponseStreamer(BaseModel):
         """Returns the finalized reply text with memory, schedule, cooldown, and media notes stripped."""
         return self._render_reply_content(include_added_lines=False)
 
-    def _wants_pending_memory_note(self, footer_chars: int, use_v2: bool = False) -> bool:
-        """Returns whether `reply` should show `MEMORY_PENDING_NOTE` within Discord's cap."""
+    def _wants_pending_memory_note(self, footer_chars: int) -> bool:
+        """Returns whether the final reply message should show `MEMORY_PENDING_NOTE`."""
         if not self.carries_turn_notices:
             return False
         has_personal = self.memory_writes_allowed and bool(
@@ -1134,122 +987,87 @@ class ResponseStreamer(BaseModel):
         has_server = self.server_memory_enabled and bool(self.markers.server_memory_notes)
         if not (has_personal or has_server):
             return False
-        if use_v2:
-            # V2 cards split to reserve footer + pending-note budget on the final card.
+        if len(self._body_text) + footer_chars > DISCORD_MESSAGE_LIMIT:
+            # Already chunking across messages, so `split_reply_for_discord` reserves room on the final chunk.
             return True
         spliced = len(self._body_text) + 1 + len(MEMORY_PENDING_NOTE) + footer_chars
         return spliced <= DISCORD_MESSAGE_LIMIT
 
     async def set_memory_note(self, line: str) -> None:
-        """Replaces the memory status line on `reply` (or the final V2 card) above `_usage_footer`.
+        """Replaces the memory status line on the final reply message above `_usage_footer`.
 
-        No-ops when `reply` is absent, `line` matches the current note, or adding a first note
+        No-ops when no reply landed, `line` matches the current note, or adding a first note
         exceeds Discord's limit; withdraws an existing pending note if its replacement overflows.
 
         Args:
             line (str): Formatted memory subtext line to display.
         """
-        if self.reply is None or not self._usage_footer or line == self._memory_note:
+        target = self._final_chunk_target()
+        if target is None or not self._usage_footer or line == self._memory_note:
             return
-        if self._is_v2_reply:
-            container = self._build_v2_final_container(memory_note=line)
-            if not self._v2_container_fits(container=container):
-                if not self._memory_note:
-                    return
-                line = ""
-                container = self._build_v2_final_container(memory_note="")
-            if not await self._edit_v2_final_card(
-                container=container,
-                failure="Failed to write the memory note onto the reply",
-                rendered_content=self._render_reply_content(memory_note=line),
-            ):
-                return
-            self._memory_note = line
-            return
-        updated = self._render_reply_content(memory_note=line)
+        updated = self._render_reply_content(body=self._final_chunk_body(), memory_note=line)
         if len(updated) > DISCORD_MESSAGE_LIMIT:
             if not self._memory_note:
                 return
             line = ""
-            updated = self._render_reply_content(memory_note="")
+            updated = self._render_reply_content(body=self._final_chunk_body(), memory_note="")
         if not await self._edit_reply_text(
-            reply=self.reply,
+            reply=target,
             content=updated,
             failure="Failed to write the memory note onto the reply",
+            rendered_content=self._render_reply_content(memory_note=line),
         ):
             # Keep prior _memory_note recorded on failed edit so a later edit still replaces it.
             return
         self._memory_note = line
 
     async def set_schedule_note(self, line: str) -> None:
-        """Writes or updates the schedule status line on `reply` (or the final V2 card).
+        """Writes or updates the schedule status line on the final reply message above `_usage_footer`.
 
-        No-ops when `reply` is absent, `line` matches the current note, or adding it would exceed
+        No-ops when no reply landed, `line` matches the current note, or adding it would exceed
         Discord's limit.
 
         Args:
             line (str): Formatted schedule subtext line(s), each prefixed with `-# ⏰ `.
         """
-        if self.reply is None or not self._usage_footer or line == self._schedule_note:
+        target = self._final_chunk_target()
+        if target is None or not self._usage_footer or line == self._schedule_note:
             return
-        if self._is_v2_reply:
-            container = self._build_v2_final_container(schedule_note=line)
-            if not self._v2_container_fits(container=container):
-                if not self._schedule_note:
-                    return
-                line = ""
-                container = self._build_v2_final_container(schedule_note="")
-            if not await self._edit_v2_final_card(
-                container=container,
-                failure="Failed to write the schedule note onto the reply",
-                rendered_content=self._render_reply_content(schedule_note=line),
-            ):
-                return
-            self._schedule_note = line
-            return
-        updated = self._render_reply_content(schedule_note=line)
+        updated = self._render_reply_content(body=self._final_chunk_body(), schedule_note=line)
         if len(updated) > DISCORD_MESSAGE_LIMIT:
             if not self._schedule_note:
                 return
             line = ""
-            updated = self._render_reply_content(schedule_note="")
+            updated = self._render_reply_content(body=self._final_chunk_body(), schedule_note="")
         if not await self._edit_reply_text(
-            reply=self.reply,
+            reply=target,
             content=updated,
             failure="Failed to write the schedule note onto the reply",
+            rendered_content=self._render_reply_content(schedule_note=line),
         ):
             return
         self._schedule_note = line
 
     async def set_cooldown_note(self, line: str) -> None:
-        """Writes the AI restriction status line on `reply` (or the final V2 card).
+        """Writes the AI restriction status line on the final reply message above `_usage_footer`.
 
-        No-ops when `reply` is absent, `line` matches the current note, or adding it would exceed
+        No-ops when no reply landed, `line` matches the current note, or adding it would exceed
         Discord's limit.
 
         Args:
             line (str): Formatted subtext line, prefixed with `-# 🧊 ` (cooldown) or `-# ⛔ ` (auto-ban).
         """
-        if self.reply is None or not self._usage_footer or line == self._cooldown_note:
+        target = self._final_chunk_target()
+        if target is None or not self._usage_footer or line == self._cooldown_note:
             return
-        if self._is_v2_reply:
-            container = self._build_v2_final_container(cooldown_note=line)
-            if not self._v2_container_fits(container=container):
-                return
-            if await self._edit_v2_final_card(
-                container=container,
-                failure="Failed to write the cooldown note onto the reply",
-                rendered_content=self._render_reply_content(cooldown_note=line),
-            ):
-                self._cooldown_note = line
-            return
-        updated = self._render_reply_content(cooldown_note=line)
+        updated = self._render_reply_content(body=self._final_chunk_body(), cooldown_note=line)
         if len(updated) > DISCORD_MESSAGE_LIMIT:
             return
         if await self._edit_reply_text(
-            reply=self.reply,
+            reply=target,
             content=updated,
             failure="Failed to write the cooldown note onto the reply",
+            rendered_content=self._render_reply_content(cooldown_note=line),
         ):
             self._cooldown_note = line
 
@@ -1269,44 +1087,20 @@ class ResponseStreamer(BaseModel):
             or line == self._quota_note
         ):
             return
-        if self._is_v2_reply:
-            container = self._build_v2_final_container(quota_note=line)
-            if self._v2_container_fits(container=container) and await self._edit_v2_final_card(
-                container=container,
-                failure="Failed to write the quota warning onto the reply",
-                rendered_content=self._render_reply_content(quota_note=line),
-            ):
-                self._quota_note = line
-            return
-        if self.last_reply is self.reply:
-            updated = self._render_reply_content(quota_note=line)
-            if len(updated) <= DISCORD_MESSAGE_LIMIT and await self._edit_reply_text(
-                reply=self.reply,
-                content=updated,
-                failure="Failed to write the quota warning onto the reply",
-            ):
-                self._quota_note = line
-            return
-        updated = f"{self._last_chunk_content}\n{line}"
+        updated = self._render_reply_content(body=self._final_chunk_body(), quota_note=line)
         if len(updated) > DISCORD_MESSAGE_LIMIT:
             return
-        try:
-            await self.last_reply.edit(content=updated, allowed_mentions=AllowedMentions.none())
-        except Exception as exc:
-            # Broad: reply may be deleted; footnote edits never surface failures.
-            report_discord_failure(
-                error=exc,
-                not_found_message="Failed to write the quota warning onto the reply",
-                not_found_level="warn",
-                not_found_exc_info=True,
-                forbidden_message="Failed to write the quota warning onto the reply",
-                other_message="Failed to write the quota warning onto the reply",
-                message_id=self.message.id,
-            )
-            return
-        self._quota_note = line
+        if await self._edit_reply_text(
+            reply=self.last_reply,
+            content=updated,
+            failure="Failed to write the quota warning onto the reply",
+            rendered_content=self._render_reply_content(quota_note=line),
+        ):
+            self._quota_note = line
 
-    async def _edit_reply_text(self, reply: Message, content: str, failure: str) -> bool:
+    async def _edit_reply_text(
+        self, reply: Message, content: str, failure: str, rendered_content: str | None = None
+    ) -> bool:
         """Edits `reply` to `content` best-effort, updating `stored_content` if it lands."""
         try:
             await reply.edit(content=content, allowed_mentions=AllowedMentions.none())
@@ -1322,7 +1116,7 @@ class ResponseStreamer(BaseModel):
                 message_id=self.message.id,
             )
             return False
-        self.stored_content = content
+        self.stored_content = content if rendered_content is None else rendered_content
         return True
 
     def _resolve_mention_name(self, target_id: int) -> str | None:
@@ -1340,28 +1134,13 @@ class ResponseStreamer(BaseModel):
         return getattr(channel, "name", None) if channel is not None else None
 
     async def _write_hint_line(self, notices: Sequence[str]) -> None:
-        """Writes inline-media failure notices onto `reply` (or final V2 card) above notes/footer."""
+        """Writes inline-media failure notices onto the final reply message above notes/footer."""
         unique = list(dict.fromkeys(notice for notice in notices if notice))
-        if not unique or self.reply is None or not self._usage_footer:
+        target = self._final_chunk_target()
+        if not unique or target is None or not self._usage_footer:
             return
         line = "\n".join(f"-# {notice}" for notice in unique)
-        if self._is_v2_reply:
-            container = self._build_v2_final_container(hint_line=line)
-            if not self._v2_container_fits(container=container):
-                logfire.warn(
-                    "No room left on the reply for the media failure notices",
-                    message_id=self.message.id,
-                    notices=", ".join(unique),
-                )
-                return
-            if await self._edit_v2_final_card(
-                container=container,
-                failure="Failed to write the media failure notices onto the reply",
-                rendered_content=self._render_reply_content(hint_line=line),
-            ):
-                self._hint_line = line
-            return
-        updated = self._render_reply_content(hint_line=line)
+        updated = self._render_reply_content(body=self._final_chunk_body(), hint_line=line)
         if len(updated) > DISCORD_MESSAGE_LIMIT:
             logfire.warn(
                 "No room left on the reply for the media failure notices",
@@ -1370,25 +1149,15 @@ class ResponseStreamer(BaseModel):
             )
             return
         if await self._edit_reply_text(
-            reply=self.reply,
+            reply=target,
             content=updated,
             failure="Failed to write the media failure notices onto the reply",
+            rendered_content=self._render_reply_content(hint_line=line),
         ):
             self._hint_line = line
 
     async def _attach_generated_media(self) -> list[str]:
         """Builds inline media, attaches or hosts it, and returns failure notices."""
-
-        def _render_v2_media(filenames: Sequence[str], hosted_block: str) -> tuple[View, bool]:
-            container = self._build_v2_final_container(
-                attached_filenames=[*self._v2_attached_filenames, *filenames],
-                hosted_block=hosted_block,
-            )
-            return V2StaticView(components=[container]), self._v2_container_fits(
-                container=container
-            )
-
-        target_reply = self.last_reply if self._is_v2_reply else self.reply
         result = await InlineMediaAttacher(
             message=self.message,
             surface=self.surface,
@@ -1401,22 +1170,16 @@ class ResponseStreamer(BaseModel):
             music_generator=self.music_generator,
             video_generator=self.video_generator,
         ).attach(
-            reply=target_reply,
+            reply=self._final_chunk_target(),
             reply_deleted=self._reply_deleted,
             render_with_hosted=lambda hosted_block: self._render_reply_content(
-                hosted_block=hosted_block
+                body=self._final_chunk_body(), hosted_block=hosted_block
             ),
-            render_v2_view=_render_v2_media if self._is_v2_reply else None,
         )
         self.inline_media_telemetry = result.telemetry
-        if self._is_v2_reply and result.attached_filenames:
-            self._v2_attached_filenames.extend(result.attached_filenames)
         if result.hosted_block is not None:
             self._hosted_block = result.hosted_block
-            if self._is_v2_reply:
-                self.stored_content = self._render_reply_content()
-            elif result.updated_content is not None:
-                self.stored_content = result.updated_content
+            self.stored_content = self._render_reply_content()
         if result.follow_up_message is not None:
             self.reply_messages.append(result.follow_up_message)
         return result.failure_notices
@@ -1446,11 +1209,8 @@ class ResponseStreamer(BaseModel):
         self._schedule_note = ""
         self._cooldown_note = ""
         self._quota_note = ""
-        self._last_chunk_content = ""
+        self._last_chunk_body = None
         self._hint_line = ""
-        self._is_v2_reply = False
-        self._v2_final_card_body = ""
-        self._v2_attached_filenames = []
         self._answer_seconds = 0.0
 
     async def consume(self, responses: AsyncIterator[ResponseStreamEvent]) -> None:

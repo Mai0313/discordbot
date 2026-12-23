@@ -20,7 +20,7 @@ from discordbot.utils.llm_errors import (
     llm_status_code,
     extract_friendly_error,
 )
-from discordbot.utils.discord_embeds import DISCORD_V2_BYTE_LIMIT
+from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT, DISCORD_V2_BYTE_LIMIT
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.pipeline import ReplyPipeline
 from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
@@ -169,7 +169,7 @@ async def test_a_failure_over_a_thinking_preview_clears_it() -> None:
 
 
 async def test_a_failure_keeps_a_partial_answer_longer_than_one_message() -> None:
-    """Partial text past one V2 card continues in follow-up cards, with the red error on the last."""
+    """Partial text past one V2 card splits into plain-text chunks with the red V2 error last."""
     message = FakeMessage()
     reply = FakeReply()
     streamer = _streamer(message=message, reply=as_message(fake=reply))
@@ -182,41 +182,52 @@ async def test_a_failure_keeps_a_partial_answer_longer_than_one_message() -> Non
         is True
     )
 
-    assert reply.deleted is True
-    chain = [message.replies[0]]
+    assert reply.deleted is False
+    chain = [reply]
     while chain[-1].replies:
         chain.append(chain[-1].replies[0])
-    assert len(chain) > 1
-    assert all(sent.embed is None and sent.flags and sent.flags.is_components_v2 for sent in chain)
-    accents = [
-        cast("Container", sent.components[0]).accent_color
-        for sent in chain
-        if cast("Container", sent.components[0]).accent_color is not None
-    ]
-    assert accents[-1] == DISCORD_RED
-    assert all(accent != DISCORD_RED for accent in accents[:-1])
-    tail_text = extract_component_text(components=chain[-1].components)
+    assert len(chain) > 2
+    for chunk in chain[:-1]:
+        assert chunk.flags is None
+        assert chunk.components == []
+        assert chunk.content is not None
+        assert len(chunk.content) <= DISCORD_MESSAGE_LIMIT
+    assert "".join(chunk.content or "" for chunk in chain[:-1]) == partial
+    tail = chain[-1]
+    assert tail.embed is None
+    assert tail.flags is not None
+    assert tail.flags.is_components_v2
+    assert isinstance(tail.components[0], Container)
+    assert tail.components[0].accent_color == DISCORD_RED
+    tail_text = extract_component_text(components=tail.components)
     assert "Connection reset" in tail_text
     assert "APIError" in tail_text
 
 
-async def test_a_reply_that_refuses_the_edit_sends_the_caller_back_to_a_fresh_message() -> None:
-    """Discord turning the V2 failure edit/send down must not cost the user the error entirely."""
+async def test_a_reply_that_refuses_the_edit_sends_the_caller_back_to_a_fresh_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discord turning the V2 failure send/edit down must not cost the user the error entirely."""
     message = FakeMessage()
     reply = FakeReply()
-    reply.edit_error = make_not_found()
     streamer = _streamer(message=message, reply=as_message(fake=reply))
-    streamer._is_v2_reply = True
+
+    async def fail_send(self: TurnSurface, **_kwargs: object) -> object:
+        del self
+        raise make_not_found()
+
+    monkeypatch.setattr(TurnSurface, "send_or_unparented", fail_send)
 
     assert await streamer.land_failure(friendly_error="boom", error_type="RuntimeError") is False
 
 
 async def test_land_failure_splits_cjk_partial_within_byte_limit() -> None:
-    """A 3,650-char CJK partial answer splits across V2 cards each within Discord's byte ceiling."""
+    """A 3,650-char CJK partial answer chunks as plain text followed by a compact red V2 card."""
     message = FakeMessage()
     reply = FakeReply()
     streamer = _streamer(message=message, reply=as_message(fake=reply))
-    streamer.stored_content = "繁體中文長文段落分析內容。" * 280
+    partial = "繁體中文長文段落分析內容。" * 280
+    streamer.stored_content = partial
     streamer.content_started = True
 
     assert (
@@ -226,11 +237,19 @@ async def test_land_failure_splits_cjk_partial_within_byte_limit() -> None:
         is True
     )
 
-    assert reply.deleted is True
-    assert len(streamer.reply_messages) >= 2
-    for sent in streamer.reply_messages:
-        assert v2_tree_utf8_bytes(components=sent.components) <= DISCORD_V2_BYTE_LIMIT
-    tail_text = extract_component_text(components=streamer.reply_messages[-1].components)
+    assert reply.deleted is False
+    assert len(streamer.reply_messages) >= 3
+    for chunk in streamer.reply_messages[:-1]:
+        assert chunk.flags is None
+        assert chunk.components == []
+        assert chunk.content is not None
+        assert len(chunk.content) <= DISCORD_MESSAGE_LIMIT
+    assert "".join(chunk.content or "" for chunk in streamer.reply_messages[:-1]) == partial
+    error_card_msg = streamer.reply_messages[-1]
+    assert error_card_msg.flags is not None
+    assert error_card_msg.flags.is_components_v2
+    assert v2_tree_utf8_bytes(components=error_card_msg.components) <= DISCORD_V2_BYTE_LIMIT
+    tail_text = extract_component_text(components=error_card_msg.components)
     assert "目前服務忙碌中" in tail_text
     assert "HTTPException" in tail_text
 
@@ -279,7 +298,7 @@ async def test_land_failure_drops_partial_body_when_discord_still_returns_40005(
 async def test_land_failure_posts_error_only_followup_when_partial_followup_hits_40005(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """If a partial follow-up card hits HTTP 413/40005, posts the compact error-only follow-up."""
+    """If a partial follow-up hits HTTP 413/40005, still posts the compact error-only V2 follow-up."""
     message = FakeMessage()
     reply = FakeReply()
     streamer = _streamer(message=message, reply=as_message(fake=reply))
@@ -292,9 +311,8 @@ async def test_land_failure_posts_error_only_followup_when_partial_followup_hits
     async def fail_partial_followup(self: TurnSurface, **kwargs: object) -> object:
         nonlocal attempts
         attempts += 1
-        view = kwargs.get("view")
-        text = extract_component_text(components=getattr(view, "v2_components", ()))
-        if "繁體中文長文段落分析內容" in text:
+        content = kwargs.get("content")
+        if isinstance(content, str) and "繁體中文長文段落分析內容" in content:
             raise make_payload_too_large()
         return await original_follow_up(self, **cast("dict[str, Any]", kwargs))
 
@@ -331,6 +349,30 @@ async def test_land_failure_drops_partial_when_cjk_friendly_error_fills_byte_cap
     text = extract_component_text(components=card)
     assert "已經輸出的部分回答文字" not in text
     assert "-# 錯誤類型: `RuntimeError`" in text
+
+
+async def test_land_failure_never_clips_partial_at_short_error_boundary() -> None:
+    """Partial text right below the single-card cap lands intact without ellipsis clipping."""
+    message = FakeMessage()
+    reply = FakeReply()
+    streamer = _streamer(message=message, reply=as_message(fake=reply))
+    partial = "a" * 3_910 + "TAIL_MARKER"
+    streamer.stored_content = partial
+    streamer.content_started = True
+
+    assert (
+        await streamer.land_failure(friendly_error=HIGH_DEMAND_ERROR_NOTICE, error_type="APIError")
+        is True
+    )
+
+    assert len(streamer.reply_messages) == 1
+    card = streamer.reply_messages[0].components
+    assert v2_tree_utf8_bytes(components=card) <= DISCORD_V2_BYTE_LIMIT
+    rendered = extract_component_text(components=card)
+    assert partial in rendered
+    assert "TAIL_MARKER" in rendered
+    assert HIGH_DEMAND_ERROR_NOTICE in rendered
+    assert "-# 錯誤類型: `APIError`" in rendered
 
 
 async def test_a_delivered_answer_stops_being_the_failure_paths_target() -> None:

@@ -266,7 +266,7 @@ async def test_downvote_modal_single_step_label_schema_and_submit() -> None:
 
 
 async def test_streamer_attaches_feedback_view_only_on_final_chunk() -> None:
-    """On a multi-card V2 reply, embedded feedback buttons land only on the final card."""
+    """On a chunked plain-text reply, feedback buttons land only on the final chunk."""
     message = FakeMessage(content="long question")
     view = ReplyFeedbackView()
     streamer = _streamer(message=message, feedback_view=view)
@@ -275,21 +275,19 @@ async def test_streamer_attaches_feedback_view_only_on_final_chunk() -> None:
 
     await _stream(
         streamer=streamer,
-        responses=_stream_events_from(events=[_text_event(delta="A" * 4300), completed]),
+        responses=_stream_events_from(events=[_text_event(delta="A" * 2300), completed]),
     )
 
     assert len(message.replies) == 1
     parent = message.replies[0]
-    assert parent.flags is not None
-    assert parent.flags.is_components_v2
-    assert FEEDBACK_UP_CUSTOM_ID not in str([c.to_dict() for c in parent.components])
+    assert parent.flags is None
+    assert parent.components == []
+    assert parent.view is None
     assert len(parent.replies) == 1
     tail = parent.replies[0]
-    assert tail.flags is not None
-    assert tail.flags.is_components_v2
-    tail_serialized = str([c.to_dict() for c in tail.components])
-    assert FEEDBACK_UP_CUSTOM_ID in tail_serialized
-    assert FEEDBACK_DOWN_CUSTOM_ID in tail_serialized
+    assert tail.flags is None
+    assert tail.components == []
+    assert tail.view is view
     assert streamer.last_reply is tail
 
 

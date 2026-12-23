@@ -17,7 +17,6 @@ from discordbot.cogs.gen_reply.answer import (
 )
 from discordbot.cogs.gen_reply.prompts import inline_tags_section
 from discordbot.cogs.gen_reply.streaming import MEMORY_PENDING_NOTE
-from discordbot.utils.discord_components import extract_component_text
 from discordbot.cogs.gen_reply.references import message_link_texts, authored_link_texts
 from discordbot.cogs.gen_reply.inline_media import InlineMediaAttacher
 
@@ -60,23 +59,20 @@ async def test_set_memory_note_splices_before_the_usage_footer() -> None:
 
 
 async def test_set_memory_note_declines_when_the_reply_is_already_full() -> None:
-    """A reply with no room left keeps what it has rather than being edited into an overflow.
-
-    This is also the chunked case: a reply chunks precisely when its content plus footer
-    already passes the limit, so one guard covers both and the streamer needs no separate
-    chunked flag.
-    """
+    """A reply whose final message has no room left keeps what it has rather than overflowing."""
     message = FakeMessage()
     streamer = _streamer(message=message)
+    footer = f"\n\n-# {TEST_LLM_MODEL} · ⬆ 3 ⬇ 4"
     await _stream(
         streamer=streamer,
         responses=_stream_events_from(
             events=[
-                _text_event(delta="x" * (DISCORD_MESSAGE_LIMIT - 5)),
+                _text_event(delta="x" * (DISCORD_MESSAGE_LIMIT - len(footer) - 5)),
                 _completed_event(input_tokens=3, output_tokens=4),
             ]
         ),
     )
+    assert len(streamer.reply_messages) == 1
     before = message.replies[0].content
     await streamer.set_memory_note(line="-# ✏️ 記下了 使用者偏好繁體中文")
     assert message.replies[0].content == before
@@ -278,32 +274,80 @@ async def test_an_outcome_too_long_to_splice_withdraws_the_pending_note() -> Non
     assert USAGE_FOOTER_RE.search(content) is not None
 
 
-async def test_pending_and_final_memory_notes_land_on_v2_card_and_multi_card_tail() -> None:
-    """Long replies upgrade to Components V2 cards whose final card carries and replaces memory notes."""
+async def test_pending_and_final_memory_notes_land_on_chunked_plain_text_tail() -> None:
+    """Long replies chunk as plain text whose final chunk carries and replaces post-finalization notes."""
     message = FakeMessage()
     streamer = _streamer(message=message)
     await _stream(
         streamer=streamer,
         responses=_stream_events_from(
             events=[
-                _text_event(delta="x" * 4300),
+                _text_event(delta="x" * 2300),
                 _text_event(delta="<write-memory>他喜歡繁體中文</write-memory>"),
                 _completed_event(input_tokens=3, output_tokens=4),
             ]
         ),
     )
 
-    cards = [message.replies[-1]]
-    while cards[-1].replies:
-        cards.append(cards[-1].replies[-1])
-    assert len(cards) >= 2, "the V2 reply did not split across cards, so this test proves nothing"
-    assert MEMORY_PENDING_NOTE not in extract_component_text(components=cards[0].components)
-    assert MEMORY_PENDING_NOTE in extract_component_text(components=cards[-1].components)
+    chunks = [message.replies[0]]
+    while chunks[-1].replies:
+        chunks.append(chunks[-1].replies[-1])
+    assert len(chunks) == 2, "the reply did not chunk, so this test proves nothing"
+    assert all(chunk.flags is None and chunk.components == [] for chunk in chunks)
+    assert MEMORY_PENDING_NOTE not in (chunks[0].content or "")
+    assert MEMORY_PENDING_NOTE in (chunks[-1].content or "")
 
+    await streamer.set_schedule_note(line="-# ⏰ 已設定每日提醒")
+    await streamer.set_cooldown_note(line="-# 🧊 已進入冷靜期")
+    await streamer.set_quota_note(line="-# ⏳ 剩餘額度 20%")
     await streamer.set_memory_note(line="-# ✏️ 記下了 他喜歡繁體中文")
-    tail_text = extract_component_text(components=cards[-1].components)
+    await streamer._write_hint_line(notices=("影片生成失敗",))
+
+    tail_text = chunks[-1].content or ""
+    assert len(tail_text) <= DISCORD_MESSAGE_LIMIT
     assert MEMORY_PENDING_NOTE not in tail_text
+    assert "-# 影片生成失敗" in tail_text
+    assert "-# ⏰ 已設定每日提醒" in tail_text
+    assert "-# 🧊 已進入冷靜期" in tail_text
     assert "-# ✏️ 記下了 他喜歡繁體中文" in tail_text
+    assert "-# ⏳ 剩餘額度 20%" in tail_text
+    assert tail_text.index("-# ✏️ 記下了 他喜歡繁體中文") < tail_text.index(f"-# {TEST_LLM_MODEL}")
+    assert tail_text.index(f"-# {TEST_LLM_MODEL}") < tail_text.index("-# ⏳ 剩餘額度 20%")
+    assert "✏️" not in streamer.final_answer_text()
+    assert "⏰" not in streamer.final_answer_text()
+    assert "🧊" not in streamer.final_answer_text()
+    assert "⏳" not in streamer.final_answer_text()
+    assert "影片生成失敗" not in streamer.final_answer_text()
+
+
+async def test_post_finalization_notes_land_cleanly_on_footer_only_tail_chunk() -> None:
+    """When body fits 2,000 chars alone and only the footer spills to chunk 2, notes land on chunk 2."""
+    message = FakeMessage()
+    streamer = _streamer(message=message)
+    body = "x" * (DISCORD_MESSAGE_LIMIT - 5)
+    await _stream(
+        streamer=streamer,
+        responses=_stream_events_from(
+            events=[_text_event(delta=body), _completed_event(input_tokens=3, output_tokens=4)]
+        ),
+    )
+
+    assert len(streamer.reply_messages) == 2
+    assert message.replies[0].content == body
+    tail = message.replies[0].replies[0]
+
+    await streamer.set_memory_note(line="-# ✏️ 記下了 偏好繁體中文")
+    await streamer.set_quota_note(line="-# ⏳ 剩餘額度 15%")
+
+    tail_content = tail.content or ""
+    assert message.replies[0].content == body
+    assert "-# ✏️ 記下了 偏好繁體中文" in tail_content
+    assert "-# ⏳ 剩餘額度 15%" in tail_content
+    assert len(tail_content) <= DISCORD_MESSAGE_LIMIT
+    bot_tail = as_message(
+        fake=FakeMessage(content=tail_content.strip(), author=FakeAuthor(bot=True, user_id=999))
+    )
+    assert _media_builder().get_cleaned_content(message=bot_tail) == ""
 
 
 async def test_memory_note_replacement_preserves_matching_body_text() -> None:
