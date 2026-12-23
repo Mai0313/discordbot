@@ -7,9 +7,11 @@ multiply a bound. Excluded by rule:
   and `[global.media_hosting].retention_hours` (not failures): stay beside their callers.
 - Deep research: intentionally unbounded at the job level; the agent settles server-side.
 - Pure liveness wrappers around single `AsyncOpenAI` calls: `openai` already defaults to
-  600s read/write/pool with `max_retries=2`. Direct `google-genai` calls default to
-  `timeout=None` and `xai-sdk` client-streaming uploads bypass its unary timeout
-  interceptors, so those paths require explicit bounds here.
+  600s read/write/pool with `max_retries=2`, which non-streaming calls keep; streaming answer
+  calls override the per-read timeout and SDK retry count here so silently hung connections
+  recover sooner. Direct `google-genai` calls default to `timeout=None` and `xai-sdk`
+  client-streaming uploads bypass its unary timeout interceptors, so those paths require
+  explicit bounds here.
 """
 
 from typing import Final
@@ -17,6 +19,14 @@ from typing import Final
 # --------------------------------------------------------------------------------------
 # Reply pipeline (`gen_reply`)
 # --------------------------------------------------------------------------------------
+
+# Per-chunk / initial-byte read bound on streaming QA and media-persona Responses calls;
+# overrides `openai`'s 600s default so silently hung upstream connections recover sooner.
+ANSWER_STREAM_READ_TIMEOUT_SECONDS: Final[float] = 240.0
+
+# SDK pre-header retry ceiling on streaming QA and media-persona Responses calls (1 retry =
+# 2 attempts, bounding hung handshakes to 2 * `ANSWER_STREAM_READ_TIMEOUT_SECONDS`).
+ANSWER_STREAM_MAX_RETRIES: Final[int] = 1
 
 # Overall grace for intent-selected linked-post context (read + media fetch/upload);
 # builders degrade to text before this fires.

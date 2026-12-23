@@ -402,6 +402,7 @@ class FakeResponses:
         self.create_reasonings: list[dict[str, str]] = []
         self.create_extra_bodies: list[dict[str, object] | None] = []
         self.create_prompt_cache_keys: list[str | None] = []
+        self.create_client_options: list[dict[str, object]] = []
         self.parse_models: list[str] = []
         self.parse_instructions: list[str] = []
         self.parse_inputs: list[ResponseInputParam] = []
@@ -614,6 +615,37 @@ class FakeOpenAIClient:
         self.files = files or FakeOpenAIFiles()
 
 
+class _ScopedFakeResponses:
+    """Thin view over `FakeResponses` that records which `with_options` scope invoked `create`."""
+
+    def __init__(self, responses: FakeResponses, options: dict[str, object]) -> None:
+        """Binds the shared `FakeResponses` instance and active client options."""
+        self._responses = responses
+        self._options = options
+
+    async def create(self, *args: Any, **kwargs: Any) -> object:  # noqa: ANN401 -- forwards directly to FakeResponses.create
+        """Records the active `with_options` scope and forwards to `FakeResponses.create`."""
+        self._responses.create_client_options.append(self._options)
+        return await self._responses.create(*args, **kwargs)
+
+
+class _ScopedFakeClient:
+    """Scoped client returned by `FakeClient.with_options`, sharing underlying resources."""
+
+    def __init__(self, parent: FakeClient, options: dict[str, object]) -> None:
+        """Binds scoped responses and shared images/options history to `parent`."""
+        self._parent = parent
+        self.responses = _ScopedFakeResponses(responses=parent.responses, options=options)
+        self.images = parent.images
+        self.options_calls = parent.options_calls
+
+    def with_options(
+        self, timeout: object = None, max_retries: int | None = None
+    ) -> _ScopedFakeClient:
+        """Forwards chained `with_options` calls onto the parent `FakeClient`."""
+        return self._parent.with_options(timeout=timeout, max_retries=max_retries)
+
+
 class FakeClient:
     """Fake OpenAI client with responses and images resources."""
 
@@ -621,6 +653,15 @@ class FakeClient:
         """Initializes fake OpenAI resource objects."""
         self.responses = FakeResponses()
         self.images = FakeImages()
+        self.options_calls: list[dict[str, object]] = []
+
+    def with_options(
+        self, timeout: object = None, max_retries: int | None = None
+    ) -> _ScopedFakeClient:
+        """Records per-request client options and returns a scoped client sharing resources."""
+        options: dict[str, object] = {"timeout": timeout, "max_retries": max_retries}
+        self.options_calls.append(options)
+        return _ScopedFakeClient(parent=self, options=options)
 
 
 def _png_bytes() -> bytes:

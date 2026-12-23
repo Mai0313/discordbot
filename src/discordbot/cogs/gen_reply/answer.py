@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 import contextlib
 from collections.abc import Callable, Sequence, Awaitable, AsyncIterator
 
-from openai import omit
+from openai import Timeout, omit
 import logfire
 from nextcord import Message, AllowedMentions
 from pydantic import Field, BaseModel, ConfigDict
@@ -42,6 +42,10 @@ from discordbot.typings.models import (
     clamp_slow_effort,
 )
 from discordbot.utils.ai_quota import get_user_quota_status, format_quota_warning_footer
+from discordbot.typings.timeouts import (
+    ANSWER_STREAM_MAX_RETRIES,
+    ANSWER_STREAM_READ_TIMEOUT_SECONDS,
+)
 from discordbot.utils.reply_users import extract_reply_user_identity
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.llm_transcript import (
@@ -130,6 +134,10 @@ class RegenOptions(BaseModel):
 
 
 _SYSTEM_RANDOM = secrets.SystemRandom()
+
+# Shortened per-read timeout for streaming QA and media-persona Responses calls (connect=5s,
+# write/pool=60s, read=240s), leaving non-streaming calls on the client's 600s default.
+_ANSWER_STREAM_TIMEOUT = Timeout(60.0, connect=5.0, read=ANSWER_STREAM_READ_TIMEOUT_SECONDS)
 
 
 def select_slow_model(
@@ -818,9 +826,12 @@ class AnswerTurn(BaseModel):
         self, model: ModelSettings, instructions: str, response_input: ResponseInputParam
     ) -> AsyncIterator[ResponseStreamEvent]:
         """Issues a streaming media-persona Responses call with provider-gated prompt caching."""
+        client = self.toolkit.openai_client.with_options(
+            timeout=_ANSWER_STREAM_TIMEOUT, max_retries=ANSWER_STREAM_MAX_RETRIES
+        )
         headers = {"x-litellm-end-user-id": self.message.author.name}
         if model.is_claude:
-            return await self.toolkit.openai_client.responses.create(
+            return await client.responses.create(
                 model=model.name,
                 instructions=instructions,
                 input=response_input,
@@ -831,7 +842,7 @@ class AnswerTurn(BaseModel):
                 extra_body={"cache_control": {"type": "ephemeral"}},
             )
         if model.is_openai:
-            return await self.toolkit.openai_client.responses.create(
+            return await client.responses.create(
                 model=model.name,
                 instructions=instructions,
                 input=response_input,
@@ -841,7 +852,7 @@ class AnswerTurn(BaseModel):
                 extra_headers=headers,
                 prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
             )
-        return await self.toolkit.openai_client.responses.create(
+        return await client.responses.create(
             model=model.name,
             instructions=instructions,
             input=response_input,
@@ -859,10 +870,13 @@ class AnswerTurn(BaseModel):
         selected_tools: Sequence[AnswerToolName],
     ) -> AsyncIterator[ResponseStreamEvent]:
         """Issues a streaming QA Responses call with provider-gated prompt caching."""
+        client = self.toolkit.openai_client.with_options(
+            timeout=_ANSWER_STREAM_TIMEOUT, max_retries=ANSWER_STREAM_MAX_RETRIES
+        )
         headers = {"x-litellm-end-user-id": self.message.author.name}
         tools = model.tools_for(selected=selected_tools) or omit
         if model.is_claude:
-            return await self.toolkit.openai_client.responses.create(
+            return await client.responses.create(
                 model=model.name,
                 instructions=instructions,
                 input=answer_input,
@@ -874,7 +888,7 @@ class AnswerTurn(BaseModel):
                 extra_body={"cache_control": {"type": "ephemeral"}},
             )
         if model.is_openai:
-            return await self.toolkit.openai_client.responses.create(
+            return await client.responses.create(
                 model=model.name,
                 instructions=instructions,
                 input=answer_input,
@@ -885,7 +899,7 @@ class AnswerTurn(BaseModel):
                 extra_headers=headers,
                 prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
             )
-        return await self.toolkit.openai_client.responses.create(
+        return await client.responses.create(
             model=model.name,
             instructions=instructions,
             input=answer_input,

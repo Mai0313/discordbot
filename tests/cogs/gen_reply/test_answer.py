@@ -9,7 +9,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import httpx2
-from openai import APIError, AsyncOpenAI
+from openai import Timeout, APIError, AsyncOpenAI
 import pytest
 from openai.types.responses.response_input_param import EasyInputMessageParam
 from openai.types.responses.response_input_file_param import ResponseInputFileParam
@@ -30,6 +30,10 @@ from discordbot.typings.models import (
     RouteClassification,
     RuntimeModelCatalog,
     RecallRouteClassification,
+)
+from discordbot.typings.timeouts import (
+    ANSWER_STREAM_MAX_RETRIES,
+    ANSWER_STREAM_READ_TIMEOUT_SECONDS,
 )
 from discordbot.utils.model_pricing import TokenPricing
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
@@ -1965,3 +1969,68 @@ async def test_react_marker_omitted_and_ignored_on_scheduled_turn() -> None:
     assert msg.added_reactions == []
     tc_item = cast("EasyInputMessageParam", _recorded(cog).responses.create_inputs[0][-2])
     assert "<react>" not in str(tc_item["content"])
+
+
+@pytest.mark.usefixtures("no_memory_review")
+@pytest.mark.parametrize("model_name", ["gemini-test", "claude-sonnet-4-6", "gpt-5.4"])
+async def test_qa_stream_overrides_read_timeout_and_max_retries(model_name: str) -> None:
+    """Streaming QA Responses calls override per-read timeout and SDK retries on every provider branch."""
+    cog = _cog()
+    msg = FakeMessage(content="<@999> hi", author=FakeAuthor(user_id=81))
+
+    await _answer(cog=cog, message=as_message(fake=msg)).stream_answer(
+        system_prompt="SYS",
+        context=ReplyContext(),
+        slow_model=SlowModelSettings(name=model_name, effort="low"),
+    )
+
+    options_calls = _recorded(cog).responses.create_client_options
+    assert len(options_calls) == 1
+    timeout = options_calls[0]["timeout"]
+    assert isinstance(timeout, Timeout)
+    assert timeout.connect == 5.0
+    assert timeout.read == ANSWER_STREAM_READ_TIMEOUT_SECONDS
+    assert timeout.write == 60.0
+    assert timeout.pool == 60.0
+    assert options_calls[0]["max_retries"] == ANSWER_STREAM_MAX_RETRIES
+
+
+@pytest.mark.usefixtures("no_memory_review")
+async def test_media_persona_stream_overrides_read_timeout_and_max_retries() -> None:
+    """Streaming media-persona Responses calls override per-read timeout and SDK retries."""
+    cog = _cog()
+    msg = FakeMessage(content="<@999> draw a cat", author=FakeAuthor(user_id=82))
+    delivered = await msg.reply(content="")
+    context_task = asyncio.create_task(coro=asyncio.sleep(delay=0, result=ReplyContext()))
+
+    await _answer(cog=cog, message=as_message(fake=msg)).stream_media_persona_reply(
+        reply=as_message(fake=delivered),
+        context_task=context_task,
+        system_prompt="SYS",
+        focus_part=ResponseInputImageParam(
+            detail="auto", image_url="data:image/png;base64,AA==", type="input_image"
+        ),
+        media_noun="image",
+    )
+
+    options_calls = _recorded(cog).responses.create_client_options
+    assert len(options_calls) == 1
+    timeout = options_calls[0]["timeout"]
+    assert isinstance(timeout, Timeout)
+    assert timeout.connect == 5.0
+    assert timeout.read == ANSWER_STREAM_READ_TIMEOUT_SECONDS
+    assert timeout.write == 60.0
+    assert timeout.pool == 60.0
+    assert options_calls[0]["max_retries"] == ANSWER_STREAM_MAX_RETRIES
+
+
+async def test_non_streaming_image_generator_keeps_default_client_timeout() -> None:
+    """Non-streaming `ImageGenerator` calls stay on the client's 600s default without `with_options`."""
+    cog = _cog()
+    image_gen = ImageGenerator(
+        client=cog.openai_client, image_model=RuntimeModelCatalog().image_model
+    )
+
+    data = await image_gen.generate(user_prompt="a cat", end_user_id="alice")
+    assert data is not None
+    assert _recorded(cog).options_calls == []
