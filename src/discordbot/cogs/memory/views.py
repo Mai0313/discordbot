@@ -181,13 +181,13 @@ def paginate_sections(
 
 
 def memory_footer_text(pending_count: int) -> str:
-    """Returns the footer line describing pending background observations.
+    """Returns the footer line describing buffered raw notes awaiting consolidation.
 
     Args:
         pending_count (int): Number of raw entries awaiting consolidation.
     """
     if pending_count:
-        return f"另有 {pending_count} 筆新觀察待整理，會在背景慢慢併入"
+        return f"另有 {pending_count} 筆近期筆記暫存中，之後累積足夠互動時會自動整理進長期記憶"
     return "記憶會在你與我對話後於背景慢慢更新"
 
 
@@ -270,7 +270,7 @@ def build_clear_confirm_container(action_row: ActionRow) -> Container:
                     "### ⚠️ 清除所有個人長期記憶\n"
                     "這個操作**無法復原**，將會移除以下個人資料：\n"
                     "- 我在所有伺服器和私訊裡對你的長期記憶與語氣偏好\n"
-                    "- 尚未整理的背景觀察與觀察記錄\n"
+                    "- 尚未整理的近期暫存筆記與歷史對話記錄\n"
                     "-# 伺服器記憶不受影響 · `/memory show` 只會列出目前這裡用得到的部分，清除則是全部"
                 )
             ),

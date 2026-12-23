@@ -294,6 +294,17 @@ def _confirm_button(view: MemoryClearConfirmView) -> "Button[Any]":
     return cast("Button[Any]", view.confirm_clear)
 
 
+def test_memory_footer_text_describes_buffered_notes_without_jargon() -> None:
+    """Pending footer explains buffered notes waiting for consolidation without implying a stuck job."""
+    pending = memory_footer_text(pending_count=2)
+    assert "2" in pending
+    assert "暫存中" in pending
+    assert "觀察" not in pending
+    assert "正在整理" not in pending
+    idle = memory_footer_text(pending_count=0)
+    assert "觀察" not in idle
+
+
 async def test_memory_clear_confirm_view_builds_red_accent_v2_card() -> None:
     """Confirmation prompt uses red accent with embedded danger confirm and secondary cancel."""
     view = MemoryClearConfirmView(scope=USER_SCOPE)
@@ -305,7 +316,10 @@ async def test_memory_clear_confirm_view_builds_red_accent_v2_card() -> None:
     assert buttons[0].label == "確認永久清除"
     assert buttons[1].style is ButtonStyle.secondary
     assert buttons[1].label == "取消"
-    assert any("無法復原" in text for text in _collect_texts(component=container))
+    texts = "\n".join(_collect_texts(component=container))
+    assert "無法復原" in texts
+    assert "暫存筆記" in texts
+    assert "觀察" not in texts
 
 
 async def test_memory_clear_confirm_button_erases_memory() -> None:

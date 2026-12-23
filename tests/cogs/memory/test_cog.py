@@ -9,7 +9,7 @@ import contextlib
 import subprocess
 
 import pytest
-from nextcord import Embed, InteractionContextType
+from nextcord import Embed, Locale, InteractionContextType
 from sqlalchemy import select
 from nextcord.components import Button as ComponentButton
 from nextcord.components import (
@@ -336,7 +336,14 @@ async def test_memory_regenerate_command_reports_no_evidence(
     assert interaction.response.deferred is False
     sent = interaction.response.sent[-1]
     assert sent["ephemeral"] is True
-    assert _v2_container(payload=sent).accent_color == DISCORD_YELLOW
+    container = _v2_container(payload=sent)
+    assert container.accent_color == DISCORD_YELLOW
+    notice = _container_texts(container=container)[1]
+    assert "歷史記憶筆記" in notice
+    assert "觀察" not in notice
+    zh_desc = (MemoryCogs.memory_regenerate.description_localizations or {}).get(Locale.zh_TW, "")
+    assert "歷史記憶筆記" in zh_desc
+    assert "觀察" not in zh_desc
 
 
 async def test_memory_regenerate_command_blocked_by_cooldown(
@@ -370,6 +377,9 @@ async def test_memory_show_reports_pending_observations_before_first_consolidati
         container=_v2_container(payload=interaction.response.sent[-1])
     )[1]
     assert "3" in pending_text
+    assert "暫存中" in pending_text
+    assert "觀察" not in pending_text
+    assert "正在整理" not in pending_text
     # Not the reply a scope with nothing staged gets.
     empty = FakeInteraction(user=FakeUser(user_id=USER_ID + 1))
     await MemoryCogs.memory_show.callback(cog, as_interaction(fake=empty))
@@ -499,6 +509,21 @@ async def test_memory_server_show_handles_empty_memory() -> None:
     texts = _container_texts(container=_v2_container(payload=sent))
     assert len(texts) >= 2
     assert texts[1]
+
+
+async def test_memory_server_show_reports_buffered_notes_before_first_consolidation() -> None:
+    """Buffered server notes report as temporarily stored rather than actively stuck writing."""
+    append_raw_entry(scope=SERVER_SCOPE, entry_text="社群資訊:\n- 大家每週五打遊戲")
+    cog = make_memory_cog()
+    interaction = FakeInteraction(guild_id=GUILD_ID)
+    await MemoryCogs.memory_server_show.callback(cog, as_interaction(fake=interaction))
+    sent = interaction.response.sent[-1]
+    assert sent["ephemeral"] is True
+    pending_text = _container_texts(container=_v2_container(payload=sent))[1]
+    assert "1" in pending_text
+    assert "暫存中" in pending_text
+    assert "觀察" not in pending_text
+    assert "正在整理" not in pending_text
 
 
 async def test_memory_server_show_blocks_dms() -> None:
