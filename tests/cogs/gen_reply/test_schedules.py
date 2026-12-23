@@ -37,11 +37,14 @@ from discordbot.cogs.gen_reply.markers import (
 from discordbot.cogs.gen_reply.prompts import inline_tags_section
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.cogs.gen_reply.scheduler import (
+    SCHEDULE_PREPARE_SECONDS,
     SCHEDULER_MAX_SLEEP_SECONDS,
     SCHEDULER_DEFER_RETRY_SECONDS,
     TaskScheduler,
+    ScheduledTurnRunner,
     build_scheduled_message,
 )
+from discordbot.cogs.gen_reply.streaming import SLOW_REPLY_NOTICE
 from discordbot.cogs.gen_reply.link_sources import defuse_markers
 from discordbot.cogs.gen_reply.schedule_spec import (
     ONCE_CATCHUP_WINDOW_SECONDS,
@@ -1701,3 +1704,227 @@ async def test_scheduler_loop_logs_and_recovers_after_transient_poll_error(
         scheduler.stop()
         with contextlib.suppress(asyncio.CancelledError):
             await runner
+
+
+# ---------------------------------------------------------------------------
+# Generating ahead of time and posting on time
+# ---------------------------------------------------------------------------
+
+
+def _dm_scheduler(
+    monkeypatch: pytest.MonkeyPatch, user_id: int, run: ScheduledTurnRunner
+) -> TaskScheduler:
+    """Returns a scheduler whose only user is `user_id`, running each turn through `run`."""
+    user = FakeAuthor(user_id=user_id)
+    monkeypatch.setattr(user, "dm_channel", _FakeScheduledChannel(channel_id=1), raising=False)
+
+    def _fake_build(
+        bot: object, channel: object, author: FakeAuthor, prompt: str, now: datetime
+    ) -> FakeMessage:
+        del bot, channel
+        msg = FakeMessage(content=prompt, author=author)
+        msg.created_at = now
+        return msg
+
+    monkeypatch.setattr("discordbot.cogs.gen_reply.scheduler.build_scheduled_message", _fake_build)
+    bot = SimpleNamespace(get_user=lambda _uid: user, get_cog=lambda name: None)
+    return TaskScheduler(bot=as_bot(fake=bot), config=_config_stub(), run_scheduled_turn=run)
+
+
+async def _seed_daily(user_id: int) -> datetime:
+    """Creates a daily 09:00 schedule for `user_id` and returns its first run."""
+    await apply_schedule_batch(
+        user_id=user_id,
+        guild_id=None,
+        channel_id=1,
+        source_message_id=1,
+        set_raws=['{"kind":"calendar","cadence":"daily","time_of_day":"09:00","prompt":"早安"}'],
+        now=_taipei(2026, 12, 20, 12, 0),
+    )
+    return _taipei(2026, 12, 21, 9, 0)
+
+
+async def test_scheduler_prepares_early_and_delivers_on_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn starts early as if already due, waits for its time, and advances to the next day."""
+    due = await _seed_daily(user_id=990)
+    loop = asyncio.get_running_loop()
+    seen: dict[str, object] = {}
+
+    async def _run(surface: TurnSurface, content: str, task_id: int) -> None:
+        del content, task_id
+        assert surface.claim_delivery is not None
+        seen["now"] = surface.message.created_at
+        # Untouched until delivery, so a restart in between generates it again.
+        waiting = await list_user_schedules(user_id=990)
+        seen["waiting"] = (waiting[0].next_run_at, waiting[0].run_count)
+        seen["claimed"] = await surface.claim_delivery()
+
+    scheduler = _dm_scheduler(monkeypatch=monkeypatch, user_id=990, run=_run)
+    prepare_at = due - timedelta(seconds=SCHEDULE_PREPARE_SECONDS)
+    early = prepare_at - timedelta(seconds=60)
+    assert await scheduler._compute_wait_seconds(now=early) == pytest.approx(60)
+    assert await scheduler.poll_once(now=early, await_tasks=True) == 0
+
+    started = loop.time()
+    assert await scheduler.poll_once(now=due - timedelta(seconds=0.3), await_tasks=True) == 1
+    assert loop.time() - started >= 0.29
+    assert seen == {"now": due, "waiting": (due, 0), "claimed": True}
+    task = (await list_user_schedules(user_id=990))[0]
+    assert (task.next_run_at, task.run_count) == (due + timedelta(days=1), 1)
+
+
+async def test_schedule_stopped_while_preparing_is_not_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopping a schedule after its answer started generating refuses the delivery."""
+    due = await _seed_daily(user_id=991)
+    claims: list[bool] = []
+
+    async def _run(surface: TurnSurface, content: str, task_id: int) -> None:
+        del content
+        assert surface.claim_delivery is not None
+        await apply_schedule_batch(
+            user_id=991, guild_id=None, channel_id=1, source_message_id=2, stop_raws=[str(task_id)]
+        )
+        claims.append(await surface.claim_delivery())
+
+    scheduler = _dm_scheduler(monkeypatch=monkeypatch, user_id=991, run=_run)
+    await scheduler.poll_once(now=due, await_tasks=True)
+    assert claims == [False]
+    task = (await list_user_schedules(user_id=991))[0]
+    assert (task.status, task.run_count) == ("stopped", 0)
+
+
+async def test_schedule_replaced_while_preparing_is_not_delivered_and_keeps_its_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replacement that took over the removed row's id is neither claimed nor advanced."""
+    due = await _seed_daily(user_id=994)
+    claims: list[bool] = []
+    replaced_ids: set[int] = set()
+
+    async def _run(surface: TurnSurface, content: str, task_id: int) -> None:
+        del content
+        assert surface.claim_delivery is not None
+        replaced_ids.add(task_id)
+        await apply_schedule_batch(
+            user_id=994,
+            guild_id=None,
+            channel_id=1,
+            source_message_id=2,
+            remove_raws=[str(task_id)],
+            set_raws=['{"kind":"once","run_at":"2026-12-21T10:00:00+08:00","prompt":"new"}'],
+            now=due - timedelta(minutes=2),
+        )
+        claims.append(await surface.claim_delivery())
+
+    scheduler = _dm_scheduler(monkeypatch=monkeypatch, user_id=994, run=_run)
+    await scheduler.poll_once(now=due, await_tasks=True)
+    assert claims == [False]
+    task = (await list_user_schedules(user_id=994))[0]
+    assert {task.id} == replaced_ids
+    assert (task.prompt, task.next_run_at) == ("new", _taipei(2026, 12, 21, 10, 0))
+
+
+async def test_failed_claim_write_backs_off_instead_of_regenerating_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A database error at delivery leaves the task deferred, not immediately due again."""
+    due = await _seed_daily(user_id=995)
+
+    async def _run(surface: TurnSurface, content: str, task_id: int) -> None:
+        del content, task_id
+        assert surface.claim_delivery is not None
+        # The real runner logs whatever ends the turn.
+        with contextlib.suppress(OSError):
+            await surface.claim_delivery()
+
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.scheduler.update_schedule_after_fire",
+        AsyncMock(side_effect=OSError("disk full")),
+    )
+    scheduler = _dm_scheduler(monkeypatch=monkeypatch, user_id=995, run=_run)
+    with pytest.raises(OSError, match="disk full"):
+        await scheduler.poll_once(now=due, await_tasks=True)
+    assert await scheduler._compute_wait_seconds(now=due) == SCHEDULER_DEFER_RETRY_SECONDS
+
+
+@pytest.mark.parametrize(argnames="raises", argvalues=[False, True])
+async def test_turn_failing_while_preparing_uses_up_its_run(
+    monkeypatch: pytest.MonkeyPatch, raises: bool
+) -> None:
+    """A turn that ends before delivery advances the schedule instead of regenerating in a loop."""
+    due = await _seed_daily(user_id=992)
+    run = AsyncMock(side_effect=RuntimeError("boom") if raises else None)
+    scheduler = _dm_scheduler(monkeypatch=monkeypatch, user_id=992, run=run)
+    prepare_at = due - timedelta(seconds=SCHEDULE_PREPARE_SECONDS)
+    with pytest.raises(RuntimeError) if raises else contextlib.nullcontext():
+        await scheduler.poll_once(now=prepare_at, await_tasks=True)
+    assert await scheduler.poll_once(now=due, await_tasks=True) == 0
+    assert (await list_user_schedules(user_id=992))[0].next_run_at == due + timedelta(days=1)
+
+
+@pytest.mark.parametrize(argnames=("ends_after_due_minutes", "runs"), argvalues=[(10, 0), (-1, 1)])
+async def test_cooldown_blocks_a_run_only_when_it_lasts_past_the_due_time(
+    monkeypatch: pytest.MonkeyPatch, ends_after_due_minutes: int, runs: int
+) -> None:
+    """A cooldown still on at the due time skips that run; one ending while it prepares does not."""
+    due = await _seed_daily(user_id=993)
+    await record_user_restriction(
+        target_user_id=993,
+        kind="cooldown",
+        source="ai",
+        reason="spam",
+        created_at=due.astimezone(tz=UTC) - timedelta(minutes=10),
+        expires_at=due.astimezone(tz=UTC) + timedelta(minutes=ends_after_due_minutes),
+    )
+    run = AsyncMock()
+    scheduler = _dm_scheduler(monkeypatch=monkeypatch, user_id=993, run=run)
+    await scheduler.poll_once(
+        now=due - timedelta(seconds=SCHEDULE_PREPARE_SECONDS), await_tasks=True
+    )
+    assert run.await_count == runs
+    assert (await list_user_schedules(user_id=993))[0].next_run_at == due + timedelta(days=1)
+
+
+@pytest.mark.usefixtures("no_memory_review", "memory_isolated_dir")
+@pytest.mark.parametrize(argnames="claimed", argvalues=[True, False])
+async def test_scheduled_answer_posts_only_when_its_delivery_is_claimed(
+    monkeypatch: pytest.MonkeyPatch, claimed: bool
+) -> None:
+    """The finished answer waits on the claim, posts without a slow notice, or is dropped."""
+    monkeypatch.setattr("discordbot.cogs.gen_reply.streaming.SLOW_REPLY_NOTICE_SECONDS", 0.0)
+    cog = _cog()
+    _recorded(cog).responses.stream_queue.append([
+        _text_event(delta="該開會囉"),
+        _completed_event(input_tokens=12, output_tokens=15),
+    ])
+    channel = _FakeScheduledChannel(channel_id=770)
+    sent_before_claim: list[int] = []
+
+    async def _claim() -> bool:
+        sent_before_claim.append(len(channel.sent))
+        return claimed
+
+    message = FakeMessage(content="提醒開會", author=FakeAuthor(user_id=701))
+    message.channel = cast("Any", channel)
+    surface = TurnSurface.for_scheduled(
+        message=as_message(fake=message),
+        trigger=ScheduledTurnTrigger(
+            task_id=1,
+            owner_id=701,
+            schedule_summary="daily at 09:00",
+            scheduled_for=database_now() + timedelta(minutes=3),
+        ),
+        guild_id=77,
+        is_direct_message=False,
+        claim_delivery=_claim,
+    )
+    await cog._run_scheduled_turn(surface=surface, content="提醒開會", task_id=1)
+
+    assert sent_before_claim == [0]
+    assert [SLOW_REPLY_NOTICE in str(sent["content"]) for sent in channel.sent] == [
+        False
+    ] * claimed

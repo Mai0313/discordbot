@@ -699,6 +699,7 @@ async def _apply_create_in_session(  # noqa: PLR0913 -- maps directly to schedul
 
 async def update_schedule_after_fire(  # noqa: PLR0913 -- maps directly to post-fire schedule columns
     task_id: int,
+    created_at: datetime,
     status: ScheduleStatus,
     next_run_at: datetime | None,
     last_run_at: datetime | None,
@@ -706,10 +707,12 @@ async def update_schedule_after_fire(  # noqa: PLR0913 -- maps directly to post-
     updated_at: datetime | None = None,
     engine: AsyncEngine | None = None,
 ) -> bool:
-    """Claims/advances an active schedule row before firing; returns False if no longer active.
+    """Advances an active schedule row past one run; returns False if stopped, removed or replaced.
 
     Args:
         task_id (int): Primary key of the schedule row.
+        created_at (datetime): When the claimed schedule was created. SQLite hands a deleted row's
+            id to the next one, so the id alone would also match its replacement.
         status (ScheduleStatus): Resulting lifecycle status (`active` or `completed`).
         next_run_at (datetime | None): Next Asia/Taipei execution timestamp, or None when done.
         last_run_at (datetime | None): Asia/Taipei execution timestamp to stamp (or None on skip).
@@ -720,7 +723,11 @@ async def update_schedule_after_fire(  # noqa: PLR0913 -- maps directly to post-
     now_taipei = as_taipei(dt=updated_at) if updated_at is not None else _database_now()
     async with open_reply_session(engine=engine) as session:
         row = await session.get(entity=ScheduledTaskRow, ident=task_id)
-        if row is None or row.status != "active":
+        if (
+            row is None
+            or row.status != "active"
+            or as_taipei(dt=row.created_at) != as_taipei(dt=created_at)
+        ):
             return False
         row.status = status
         row.next_run_at = as_taipei(dt=next_run_at) if next_run_at is not None else None
