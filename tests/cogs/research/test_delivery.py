@@ -397,3 +397,26 @@ async def test_a_refused_report_is_a_warn_even_on_its_completion_card(
             "error_type": "Forbidden",
         },
     ]
+
+
+async def test_delivery_sanitizes_discord_chunks_while_keeping_raw_research_md() -> None:
+    """Discord chunks drop horizontal rules and fix CJK bold while `research.md` stays raw."""
+    thread = _RunThread(name="研究測試")
+    status = _RunStatus(thread=thread, flags=MessageFlags(is_components_v2=True))
+    raw_report = "## 第一節\n\n這是**「結論（甲）」**：說明\n\n***\n\n第二段"
+
+    await deliver_report(
+        thread=cast("Thread", thread),
+        status=as_message(fake=status),
+        owner_id=1,
+        result=_completed_result(report_text=raw_report),
+        footer="-# footer",
+        media_delivery=hosting_off_planner(),
+    )
+
+    body_write, card_write = thread.writes
+    assert body_write["content"] == "## 第一節\n\n這是 **「結論（甲）」** ：說明\n\n第二段"
+    attached = cast("list[File]", card_write["files"])
+    assert len(attached) == 1
+    assert attached[0].filename == "research.md"
+    assert attached[0].fp.read().decode("utf-8") == raw_report

@@ -29,6 +29,7 @@ from discordbot.cogs.gen_reply.prompts import (
     inline_tags_section,
 )
 from discordbot.typings.context_budgets import LINK_REPLY_CHAIN_MAX_DEPTH
+from discordbot.typings.discord_markdown import DISCORD_MARKDOWN_RULES
 from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
 from tests.helpers.casting import as_message
@@ -270,3 +271,12 @@ def test_react_instruction_enforces_restrained_single_unicode_emoji_policy() -> 
     assert "single standard Unicode emoji" in REACT_INSTRUCTION
     assert "custom Discord emoji" in REACT_INSTRUCTION
     assert "never omit your reply" in REACT_INSTRUCTION
+
+
+def test_discord_markdown_rules_allows_horizontal_rules_for_code_sanitization() -> None:
+    """`DISCORD_MARKDOWN_RULES` omits horizontal-rule bans while keeping other Discord limits."""
+    assert "horizontal rules" not in DISCORD_MARKDOWN_RULES
+    assert "`---`" not in DISCORD_MARKDOWN_RULES
+    assert "###" in DISCORD_MARKDOWN_RULES
+    assert "tables" in DISCORD_MARKDOWN_RULES
+    assert "__text__" in DISCORD_MARKDOWN_RULES

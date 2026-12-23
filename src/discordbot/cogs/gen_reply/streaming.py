@@ -45,6 +45,7 @@ from discordbot.cogs.gen_reply.markers import (
     scrub_markers_for_preview,
 )
 from discordbot.cogs.gen_reply.surface import TurnSurface
+from discordbot.utils.discord_markdown import sanitize_discord_markdown
 from discordbot.cogs.gen_reply.chunking import split_reply_for_discord, split_reply_for_v2_cards
 from discordbot.cogs.gen_reply.tool_use import AnswerToolUse
 from discordbot.utils.discord_components import v2_tree_utf8_bytes, v2_components_utf8_bytes
@@ -380,7 +381,9 @@ class ResponseStreamer(BaseModel):
     def _render_preview(self) -> str:
         """Returns the preview text: scrubbed content once started, else a reasoning tail."""
         if self.content_started:
-            return scrub_markers_for_preview(text=self.stored_content)[:DISCORD_MESSAGE_LIMIT]
+            return sanitize_discord_markdown(
+                text=scrub_markers_for_preview(text=self.stored_content)
+            )[:DISCORD_MESSAGE_LIMIT]
         if not self.reasoning_content:
             return ""
         # Escape mentions so transient thinking text never pings.
@@ -792,7 +795,9 @@ class ResponseStreamer(BaseModel):
         if self.reply is None:
             return False
         partial = (
-            scrub_markers_for_preview(text=self.stored_content) if self.content_started else ""
+            sanitize_discord_markdown(text=scrub_markers_for_preview(text=self.stored_content))
+            if self.content_started
+            else ""
         )
         error_only = build_failure_notice_container(
             friendly_error=friendly_error, error_type=error_type
@@ -980,7 +985,7 @@ class ResponseStreamer(BaseModel):
 
         self.stored_content = CODED_MENTION_RE.sub(r"\1", self.stored_content)
         self.markers = extract_inline_markers(text=self.stored_content)
-        self._body_text = self.markers.cleaned_text
+        self._body_text = sanitize_discord_markdown(text=self.markers.cleaned_text)
         self.stored_content = self._body_text
         self.voice_text = (
             speechify_discord_markup(

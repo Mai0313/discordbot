@@ -835,3 +835,25 @@ async def test_a_slow_answer_keeps_its_notice_on_the_last_chunk_within_the_limit
     )
     assert SLOW_REPLY_NOTICE not in extract_component_text(components=chain[0].components)
     assert SLOW_REPLY_NOTICE in extract_component_text(components=chain[-1].components)
+
+
+async def test_streaming_sanitizes_markdown_in_preview_and_final_reply() -> None:
+    """Live previews and finalized replies strip horizontal rules and fix CJK bold outside code."""
+    message = FakeMessage()
+    streamer = _streamer(message=message)
+    raw = "第一段\n\n---\n\n這是**「重點（一）」**的說明\n```yaml\n---\n**「保留」**的程式\n```"
+    expected = "第一段\n\n這是 **「重點（一）」** 的說明\n```yaml\n---\n**「保留」**的程式\n```"
+
+    streamer._on_content_delta(delta=raw)
+    assert streamer._render_preview() == expected
+
+    streamer.reset_for_retry()
+    await streamer.consume(
+        responses=_stream_events_from(
+            events=[_text_event(delta=raw), _completed_event(input_tokens=1, output_tokens=1)]
+        )
+    )
+    result = await streamer.finalize_reply()
+
+    assert USAGE_FOOTER_RE.sub("", result) == expected
+    assert message.replies[0].content == result
