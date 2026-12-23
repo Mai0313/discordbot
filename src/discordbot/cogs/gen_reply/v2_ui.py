@@ -1,29 +1,21 @@
-"""Components V2 builders for long AI replies and error/restriction system notice cards."""
+"""Components V2 builders for error/restriction system notice cards and V2 text readback."""
 
-from typing import TYPE_CHECKING, Any, Final, cast
-from pathlib import Path
-from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Final, cast
+from collections.abc import Sequence
 
 from nextcord import Interaction, MessageFlags, AllowedMentions
-from nextcord.ui import View
 from nextcord.ext import commands
 from nextcord.components import (
     Section,
-    ActionRow,
     Component,
     Container,
     Separator,
-    FileDisplay,
     TextDisplay,
-    MediaGallery,
-    UnfurledMedia,
-    MediaGalleryItem,
     SeparatorSpacingSize,
-    resolve_component,
 )
 
 from discordbot.utils.ai_ban import AccessRestriction
-from discordbot.typings.colors import DISCORD_RED, NEUTRAL_BLUE
+from discordbot.typings.colors import DISCORD_RED
 from discordbot.utils.logged_ui import LoggedView
 from discordbot.utils.discord_embeds import (
     DISCORD_MESSAGE_LIMIT,
@@ -31,6 +23,7 @@ from discordbot.utils.discord_embeds import (
     utf16_length,
     clip_to_v2_limits,
     clip_to_utf16_limit,
+    json_utf8_byte_length,
 )
 from discordbot.utils.llm_transcript import without_usage_footer
 from discordbot.utils.discord_components import v2_tree_utf8_bytes
@@ -38,14 +31,11 @@ from discordbot.utils.discord_components import v2_tree_utf8_bytes
 if TYPE_CHECKING:
     from nextcord.types.components import ActionRow as ActionRowPayload
 
-# Discord per-message Components V2 limits across TextDisplay UTF-16 code units and total nodes.
+# Discord per-message Components V2 TextDisplay UTF-16 cap.
 DISCORD_V2_TEXT_LIMIT: Final[int] = 4_000
-DISCORD_V2_MAX_COMPONENTS: Final[int] = 40
-# Neutral blurple accent for long AI reply V2 cards and amber warning for cooldown / over-quota.
-V2_REPLY_ACCENT_COLOR: Final[int] = NEUTRAL_BLUE
+# Amber warning accent for cooldown / over-quota system notice cards.
 SYSTEM_WARN_COLOR: Final[int] = 0xF0B232
 
-_IMAGE_EXTENSIONS: Final[frozenset[str]] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 _FAILURE_HEADING: Final[str] = "### ⚠️ 暫時無法產生回覆"
 _DEFAULT_FAILURE_NOTICE: Final[str] = "發生未知錯誤，請稍後再試。"
 _MIN_FAILURE_ERROR_UTF16: Final[int] = 64
@@ -93,49 +83,6 @@ def v2_message_flags(ephemeral: bool = False) -> MessageFlags:
     return MessageFlags(is_components_v2=True, ephemeral=ephemeral)
 
 
-def count_v2_components(components: Sequence[Mapping[str, Any]]) -> int:
-    """Returns the total Discord component count across serialized Components V2 dicts.
-
-    Counts every component node recursively, including nested `"components"`, `Section`
-    `"accessory"`, and `MediaGallery` `"items"` entries against Discord's 40-component cap.
-
-    Args:
-        components (Sequence[Mapping[str, Any]]): Serialized top-level component payloads.
-    """
-    total = 0
-    for component in components:
-        total += 1
-        accessory = component.get("accessory")
-        if isinstance(accessory, Mapping):
-            total += count_v2_components(components=(accessory,))
-        children = component.get("components")
-        if isinstance(children, Sequence) and not isinstance(children, (str, bytes)):
-            total += count_v2_components(components=children)
-        gallery_items = component.get("items")
-        if isinstance(gallery_items, Sequence) and not isinstance(gallery_items, (str, bytes)):
-            total += len(gallery_items)
-    return total
-
-
-def container_text_utf16_length(container: Container) -> int:
-    """Returns total UTF-16 code units across every `TextDisplay` inside `container`.
-
-    Args:
-        container (Container): Components V2 container to measure.
-    """
-
-    def _measure(components: Sequence[Component]) -> int:
-        length = 0
-        for component in components:
-            if isinstance(component, TextDisplay):
-                length += utf16_length(value=component.content)
-            elif isinstance(component, (Section, Container)):
-                length += _measure(components=component.components)
-        return length
-
-    return _measure(components=container.components)
-
-
 def _collect_text_displays(components: Sequence[Component], parts: list[str]) -> None:
     """Appends non-empty stripped `TextDisplay.content` strings in reading order."""
     for component in components:
@@ -169,86 +116,6 @@ def extract_component_text_without_usage_footer(components: Sequence[Component])
     if not parts:
         return ""
     return without_usage_footer(text="\n".join(parts))
-
-
-def _resolve_feedback_rows(feedback_view: View | None) -> list[ActionRow]:
-    """Converts `feedback_view`'s persistent controls into V2 `ActionRow` components."""
-    if feedback_view is None:
-        return []
-    return [
-        cast("ActionRow", resolve_component(cast("Any", row)))
-        for row in feedback_view.to_components()
-    ]
-
-
-def _media_components(media_filenames: Sequence[str]) -> list[Component]:
-    """Routes image attachments to one `MediaGallery` and other files to `FileDisplay` items."""
-    image_names = [
-        name for name in media_filenames if Path(name).suffix.lower() in _IMAGE_EXTENSIONS
-    ]
-    file_names = [
-        name for name in media_filenames if Path(name).suffix.lower() not in _IMAGE_EXTENSIONS
-    ]
-    components: list[Component] = []
-    if image_names:
-        components.append(
-            MediaGallery(
-                items=[
-                    MediaGalleryItem(media=UnfurledMedia(url=f"attachment://{name}"))
-                    for name in image_names
-                ]
-            )
-        )
-    components.extend(
-        FileDisplay(file=UnfurledMedia(url=f"attachment://{name}")) for name in file_names
-    )
-    return components
-
-
-def build_v2_reply_container(  # noqa: PLR0913 -- mirrors the distinct card sections on a V2 reply
-    body: str,
-    media_filenames: Sequence[str] = (),
-    hosted_block: str = "",
-    status_notes: Sequence[str] = (),
-    footer_lines: str = "",
-    feedback_view: View | None = None,
-    accent_color: int = V2_REPLY_ACCENT_COLOR,
-) -> Container:
-    """Builds a Components V2 `Container` card for a long AI reply (or one chunk of it).
-
-    Embeds image attachments as a `MediaGallery`, non-image files as `FileDisplay`, optional
-    hosted links, a divider, persistent feedback buttons (keeping exact `custom_id`s), and the
-    bottom status/usage footer `TextDisplay`.
-
-    Args:
-        body (str): Reply markdown body for this card.
-        media_filenames (Sequence[str]): Native Discord filenames attached to this message.
-        hosted_block (str): Optional hosted media URL block shown below the body/media.
-        status_notes (Sequence[str]): Optional `-#` status/hint lines placed above the usage footer.
-        footer_lines (str): Usage/slow/memory-credit/policy/quota footer lines (leading newlines
-            are stripped).
-        feedback_view (View | None): Optional persistent `ReplyFeedbackView` whose buttons are
-            embedded inside the card.
-        accent_color (int): Left accent strip RGB color (`0x5865F2` by default).
-    """
-    items: list[Component] = []
-    if body:
-        items.append(TextDisplay(content=body))
-    items.extend(_media_components(media_filenames=media_filenames))
-    if hosted_block:
-        items.append(TextDisplay(content=hosted_block))
-
-    notes_block = "\n".join(note for note in status_notes if note)
-    footer_text = "\n\n".join(part for part in (notes_block, footer_lines.lstrip("\n")) if part)
-    action_rows = _resolve_feedback_rows(feedback_view=feedback_view)
-    if action_rows or footer_text:
-        if items:
-            items.append(Separator(divider=True, spacing=SeparatorSpacingSize.small))
-        items.extend(action_rows)
-        if footer_text:
-            items.append(TextDisplay(content=footer_text))
-
-    return Container(accent_color=accent_color, components=items or [TextDisplay(content=" ")])
 
 
 def failure_notice_overhead_utf16(friendly_error: str, error_type: str) -> int:
@@ -321,10 +188,12 @@ def build_failure_notice_container(
         )
         base_bytes = v2_tree_utf8_bytes(components=[skeleton_with_partial]) - 1
         # Preserve partial answer text when fitting alongside the error block under UTF-16 and byte caps.
-        max_partial_utf16 = max(
-            0, DISCORD_V2_TEXT_LIMIT - reserved_utf16 - _MIN_FAILURE_ERROR_UTF16
+        error_reserve_utf16 = min(utf16_length(value=clean_error), _MIN_FAILURE_ERROR_UTF16)
+        error_reserve_bytes = min(
+            json_utf8_byte_length(value=clean_error), _MIN_FAILURE_ERROR_BYTES
         )
-        max_partial_bytes = max(0, DISCORD_V2_BYTE_LIMIT - base_bytes - _MIN_FAILURE_ERROR_BYTES)
+        max_partial_utf16 = max(0, DISCORD_V2_TEXT_LIMIT - reserved_utf16 - error_reserve_utf16)
+        max_partial_bytes = max(0, DISCORD_V2_BYTE_LIMIT - base_bytes - error_reserve_bytes)
         clean_partial = clip_to_v2_limits(
             text=clean_partial,
             max_utf16=max_partial_utf16,

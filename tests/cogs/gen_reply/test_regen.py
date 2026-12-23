@@ -1184,8 +1184,8 @@ async def test_regen_single_override_candidate_never_escapes_to_multi_candidate_
 
 
 @pytest.mark.usefixtures("no_memory_review")
-async def test_regen_works_on_v2_long_reply_and_replaces_with_v2_card() -> None:
-    """Clicking `🔄` on a long Components V2 reply deletes old V2 cards and delivers a new V2 card."""
+async def test_regen_works_on_multi_chunk_long_reply_and_replaces_with_plain_text_chunks() -> None:
+    """Clicking `🔄` on a chunked or legacy V2 long reply deletes old chunks and sends plain-text chunks."""
     cog = _cog()
     source = FakeMessage(content="<@999> write a long essay", author=FakeAuthor(user_id=100))
     channel = _FakeRegenChannel(messages={source.id: source})
@@ -1213,15 +1213,25 @@ async def test_regen_works_on_v2_long_reply_and_replaces_with_v2_card() -> None:
     await cog.regenerator.handle(interaction=as_interaction(fake=click))
 
     assert click.edits[-1]["content"] == "已重新生成回覆"
-    # order-contract: old multi-card V2 reply chunks are deleted in reverse order after replacement lands.
+    # order-contract: old reply chunks (plain-text or legacy V2) are deleted in reverse order.
     assert channel.deleted_ids == [4202, 4201]
     assert len(source.replies) == 1
-    replacement = source.replies[0]
-    assert replacement.flags is not None
-    assert replacement.flags.is_components_v2
-    assert isinstance(replacement.components[0], Container)
-    assert "B" * 100 in extract_component_text(components=replacement.components)
-    serialized = str([component.to_dict() for component in replacement.components])
-    assert FEEDBACK_UP_CUSTOM_ID in serialized
-    assert FEEDBACK_DOWN_CUSTOM_ID in serialized
-    assert FEEDBACK_REGEN_CUSTOM_ID not in serialized
+    parent = source.replies[0]
+    assert parent.flags is None
+    assert parent.components == []
+    assert parent.view is None
+    assert len(parent.replies) == 1
+    tail = parent.replies[0]
+    assert tail.flags is None
+    assert tail.components == []
+    assert "B" * 100 in (parent.content or "")
+    assert "B" * 100 in (tail.content or "")
+    assert isinstance(tail.view, ReplyFeedbackView)
+    button_ids = [
+        item.custom_id
+        for item in tail.view.children
+        if isinstance(item, Button) and item.custom_id is not None
+    ]
+    assert FEEDBACK_UP_CUSTOM_ID in button_ids
+    assert FEEDBACK_DOWN_CUSTOM_ID in button_ids
+    assert FEEDBACK_REGEN_CUSTOM_ID not in button_ids

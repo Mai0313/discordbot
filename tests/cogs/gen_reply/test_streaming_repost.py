@@ -12,11 +12,7 @@ import pytest
 from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
 from discordbot.cogs.gen_reply.streaming import ResponseStreamer, stream_answer
-from discordbot.cogs.gen_reply.feedback_views import (
-    FEEDBACK_UP_CUSTOM_ID,
-    FEEDBACK_DOWN_CUSTOM_ID,
-    ReplyFeedbackView,
-)
+from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView
 
 from tests.helpers.casting import (
     as_message,
@@ -278,7 +274,7 @@ async def test_a_streamed_turn_moves_its_buried_preview_and_finishes_on_the_fres
         preview_interval_seconds=0.01,
     )
     opened = 0
-    long_answer = "word " * 900
+    long_answer = "word " * 500
 
     async def first_attempt() -> AsyncIterator[SimpleNamespace]:
         yield SimpleNamespace(type="response.reasoning_summary_text.delta", delta="thinking")
@@ -310,25 +306,20 @@ async def test_a_streamed_turn_moves_its_buried_preview_and_finishes_on_the_fres
     await stream_answer(streamer=streamer, open_stream=open_stream)
 
     assert opened == 2
-    # 1) Thinking preview is buried and replaced by a fresh plain-text streaming preview;
-    # 2) At finalization (> 2,000 chars), the streaming preview upgrades to a chained V2 card.
-    thinking_preview, stream_preview, v2_parent = message.replies
-    assert thinking_preview.deleted
-    assert stream_preview.deleted
-    assert not v2_parent.deleted
-    assert v2_parent.flags is not None
-    assert v2_parent.flags.is_components_v2
-    assert streamer.reply is as_message(fake=v2_parent)
-    assert streamer.reply_messages[0] is as_message(fake=v2_parent)
+    preview, fresh = message.replies
+    assert preview.deleted
+    assert not fresh.deleted
+    assert fresh.flags is None
+    assert fresh.components == []
+    assert streamer.reply is as_message(fake=fresh)
+    assert streamer.reply_messages[0] is as_message(fake=fresh)
     assert len(streamer.reply_messages) == 2
-    assert v2_parent.replies == [streamer.reply_messages[1]]
+    assert fresh.replies == [streamer.reply_messages[1]]
     assert streamer.last_reply is streamer.reply_messages[1]
-    tail = v2_parent.replies[0]
-    assert tail.flags is not None
-    assert tail.flags.is_components_v2
-    tail_serialized = str([component.to_dict() for component in tail.components])
-    assert FEEDBACK_UP_CUSTOM_ID in tail_serialized
-    assert FEEDBACK_DOWN_CUSTOM_ID in tail_serialized
+    assert fresh.view is None
+    assert fresh.replies[0].flags is None
+    assert fresh.replies[0].components == []
+    assert fresh.replies[0].view is view
 
 
 async def test_a_streamed_turn_with_nobody_speaking_keeps_one_reply() -> None:

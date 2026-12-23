@@ -503,27 +503,7 @@ async def test_streamer_set_quota_note_respects_2000_char_limit_and_handles_chun
     await streamer_full.set_quota_note(line="-# 本輪 AI 額度已用 90% (可用 /usage 查看重置時間)")
     assert msg_full.replies[0].content == before_content
 
-    # 2. Long reply (> 2,000 chars, <= 3,750 chars): single V2 card carries quota warning on edit.
-    msg_v2 = FakeMessage(content="<@999> long v2", author=FakeAuthor(user_id=7010))
-    surface_v2 = TurnSurface.for_message(message=as_message(fake=msg_v2))
-    streamer_v2 = ResponseStreamer(
-        message=as_message(fake=msg_v2), surface=surface_v2, media_delivery=cog.media_delivery
-    )
-    streamer_v2.stored_content = "a" * 2100
-    streamer_v2.model_name = "gemini-4-neon"
-    streamer_v2.input_tokens = 10
-    streamer_v2.output_tokens = 5
-    await streamer_v2.finalize_reply()
-    assert len(streamer_v2.reply_messages) == 1
-    assert streamer_v2.last_reply is streamer_v2.reply
-    warning = "-# 本輪 AI 額度已用 88% (可用 /usage 查看重置時間)"
-    await streamer_v2.set_quota_note(line=warning)
-    assert msg_v2.replies[-1].flags is not None
-    assert msg_v2.replies[-1].flags.is_components_v2
-    assert warning in extract_component_text(components=msg_v2.replies[-1].components)
-    assert warning not in streamer_v2.final_answer_text()
-
-    # 3. Multi-card V2 reply (> 4,000 chars): `set_quota_note` edits `last_reply` (the tail card).
+    # 2. Long reply (> 2,000 chars): plain-text chunks carry quota warning on `last_reply`.
     msg_chunked = FakeMessage(content="<@999> very long", author=FakeAuthor(user_id=7011))
     surface_chunked = TurnSurface.for_message(message=as_message(fake=msg_chunked))
     streamer_chunked = ResponseStreamer(
@@ -531,15 +511,18 @@ async def test_streamer_set_quota_note_respects_2000_char_limit_and_handles_chun
         surface=surface_chunked,
         media_delivery=cog.media_delivery,
     )
-    streamer_chunked.stored_content = "b" * 4300
+    streamer_chunked.stored_content = "b" * 2300
     streamer_chunked.model_name = "gemini-4-neon"
     streamer_chunked.input_tokens = 10
     streamer_chunked.output_tokens = 5
     await streamer_chunked.finalize_reply()
-    assert len(streamer_chunked.reply_messages) >= 2
+    assert len(streamer_chunked.reply_messages) == 2
     assert streamer_chunked.last_reply is not streamer_chunked.reply
+    warning = "-# 本輪 AI 額度已用 88% (可用 /usage 查看重置時間)"
     await streamer_chunked.set_quota_note(line=warning)
-    tail_reply = msg_chunked.replies[-1].replies[-1]
-    assert warning in extract_component_text(components=tail_reply.components)
-    assert warning not in extract_component_text(components=msg_chunked.replies[-1].components)
+    tail_reply = msg_chunked.replies[0].replies[0]
+    assert tail_reply.flags is None
+    assert tail_reply.components == []
+    assert warning in (tail_reply.content or "")
+    assert warning not in (msg_chunked.replies[0].content or "")
     assert warning not in streamer_chunked.final_answer_text()
