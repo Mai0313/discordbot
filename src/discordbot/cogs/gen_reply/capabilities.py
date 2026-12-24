@@ -65,7 +65,10 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to "
             "regenerate the answer in place. In a server whose year-in-review page the operator has "
             "finished, replies also carry a link button to it (`2026 回顧`) through the end of "
-            "January; the page is made by hand, so nobody can request one through the bot.\n\n",
+            "January. Someone whose personal page the operator has finished also gets a "
+            "`🔒 我的 2026 (只有本人能開)` button on replies to them through the same date, in "
+            "servers and DMs alike, which shows the link privately to its owner and to nobody else. "
+            "The pages are made by hand, so nobody can request one through the bot.\n\n",
             config.feedback_enabled,
             "",
         ),

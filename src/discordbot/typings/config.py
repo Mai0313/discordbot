@@ -210,7 +210,7 @@ class EconomyConfig(BaseModel):
 
 
 class RecapConfig(BaseModel):
-    """Year-in-review link button settings loaded from `[global.recap]`."""
+    """Year-in-review button settings loaded from `[global.recap]`."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -218,15 +218,23 @@ class RecapConfig(BaseModel):
         default="2026 回顧",
         min_length=1,
         max_length=80,
-        description="Text on the link button; Discord caps a button label at 80 characters.",
+        description="Text on the server link button; Discord caps a button label at 80 characters.",
     )
     until: date = Field(
         default=date(2027, 1, 31),
-        description="Last day in Asia/Taipei on which new replies carry the button.",
+        description="Last day in Asia/Taipei on which new replies carry the buttons.",
     )
     links: dict[int, HttpUrl] = Field(
         default_factory=dict,
         description="Page URL per Discord server ID; a server without an entry shows no button.",
+        examples=[{123456789012345678: "https://recap.example.com/token.html"}],
+    )
+    user_links: dict[int, HttpUrl] = Field(
+        default_factory=dict,
+        description=(
+            "Personal page URL per Discord user ID. A page can quote direct messages, so its URL "
+            "goes only in a message that user alone can see."
+        ),
         examples=[{123456789012345678: "https://recap.example.com/token.html"}],
     )
 
@@ -235,6 +243,11 @@ class RecapConfig(BaseModel):
         if guild_id is None or today > self.until:
             return None
         url = self.links.get(guild_id)
+        return None if url is None else str(url)
+
+    def personal_url_for(self, user_id: int) -> str | None:
+        """Returns this user's own page URL, if any, whatever the day: buttons outlive `until`."""
+        url = self.user_links.get(user_id)
         return None if url is None else str(url)
 
 
@@ -1070,7 +1083,7 @@ class GlobalConfig(BaseModel):
         default_factory=EconomyConfig, description="Economy feature settings."
     )
     recap: RecapConfig = Field(
-        default_factory=RecapConfig, description="Year-in-review link button on replies."
+        default_factory=RecapConfig, description="Year-in-review buttons on replies."
     )
     emojis: EmojiConfig = Field(
         default_factory=EmojiConfig, description="Reaction and status emoji markers."
@@ -1133,7 +1146,9 @@ class ServerDefaultsConfig(BaseModel):
 class BotConfig(BaseModel):
     """Root TOML configuration combining packaged defaults and optional local overrides."""
 
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    # A validation error is logged and would otherwise quote the bad value, which can be a private
+    # `[global.recap.user_links]` URL. Pydantic reads this only from the root model.
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, hide_input_in_errors=True)
 
     global_config: GlobalConfig = Field(
         default_factory=GlobalConfig,

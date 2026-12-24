@@ -19,4 +19,8 @@ Be kind about it. A line sent at two in the morning was not written for a page: 
 
 ## Handing it over
 
-It goes to that person and nobody else, and only when the operator says so. It is not for the public host a server's page uses: an unguessable link is still a link, and this page holds private conversations. If the person should be able to share it, make a separate cut from public channels only.
+It goes to that person and nobody else, and only when the operator says so. It is published on the same host as a server's page (`server.md`), under a token of its own. 破貓's button is the only place its URL is handed out: never paste it into a channel or list it anywhere.
+
+Whoever holds the URL can open the page, so the page says near its start that it is for that person alone and may quote private conversations. A version meant for sharing is a separate cut from public channels only.
+
+Once the page is up, `<user id> = "<page url>"` under `[global.recap.user_links]` in `./data/config.toml` has 破貓 hand it to that person alone, through a button on its replies to them; the running bot picks the entry up by itself. Leave the entry in place while the page is up: the button on an old reply looks it up on every click, and without it tells even its owner that the page is someone else's. The URL never goes into the tracked `config.toml`, since the repository is public.

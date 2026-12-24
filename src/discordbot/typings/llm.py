@@ -95,7 +95,7 @@ class LLMConfig(BaseModel):
             "Whether finalized replies attach persistent thumbs-up/thumbs-down feedback buttons "
             "(plus a `🔄` regenerate button on normal gateway QA replies) and persist turn "
             "snapshots in `reply.db`; when false replies omit the buttons and the year-in-review "
-            "link beside them, skip turn snapshots, and refuse `🔄` regeneration clicks."
+            "buttons beside them, skip turn snapshots, and refuse `🔄` regeneration clicks."
         ),
     )
     feedback_context_enabled: bool = Field(

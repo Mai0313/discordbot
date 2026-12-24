@@ -9,6 +9,7 @@ import contextlib
 from collections.abc import AsyncIterator
 
 import pytest
+from nextcord import DMChannel, GroupChannel
 from sqlalchemy import select
 from nextcord.ui import Button
 from nextcord.components import Container
@@ -51,18 +52,21 @@ from discordbot.cogs.gen_reply.feedback_views import (
     FEEDBACK_UP_CUSTOM_ID,
     FEEDBACK_DOWN_CUSTOM_ID,
     FEEDBACK_REGEN_CUSTOM_ID,
+    PERSONAL_RECAP_CUSTOM_ID,
     DOWNVOTE_REASON_TAG_CUSTOM_ID,
     DOWNVOTE_REASON_TEXT_CUSTOM_ID,
     DownvoteModal,
     ReplyFeedbackView,
     UpvoteConfirmView,
     DownvoteConfirmView,
+    PersonalRecapButton,
     _CancelVoteButton,
 )
 
 from tests.helpers.casting import as_message, as_interaction
 from tests.helpers.reply_fakes import (
     FakeGuild,
+    FakeAuthor,
     FakeMessage,
     _cog,
     _stream,
@@ -440,7 +444,13 @@ async def test_on_ready_registers_persistent_feedback_view_once(
     assert len(added) == 1
     assert isinstance(added[0], ReplyFeedbackView)
     custom_ids = [child.custom_id for child in added[0].children if isinstance(child, Button)]
-    assert custom_ids == [FEEDBACK_UP_CUSTOM_ID, FEEDBACK_DOWN_CUSTOM_ID, FEEDBACK_REGEN_CUSTOM_ID]
+    assert custom_ids == [
+        FEEDBACK_UP_CUSTOM_ID,
+        FEEDBACK_DOWN_CUSTOM_ID,
+        FEEDBACK_REGEN_CUSTOM_ID,
+        PERSONAL_RECAP_CUSTOM_ID,
+    ]
+    assert added[0].is_persistent() is True
     assert added[0]._on_regen is not None
 
 
@@ -546,6 +556,109 @@ async def test_recap_link_is_the_rightmost_button_only_where_and_while_it_applie
         [] if expected_url is None else [("2026 回顧", expected_url)]
     )
     assert view.is_persistent() is True
+
+
+def _config_with_personal_recaps() -> BotConfig:
+    """Builds a config where users 100 and 300 have a page of their own and server 10 has one."""
+    config = BotConfig()
+    config.global_config.recap = RecapConfig.model_validate(
+        obj={
+            "until": "2027-01-31",
+            "links": {"10": "https://recap.example/server.html"},
+            "user_links": {
+                "100": "https://recap.example/private-100.html",
+                "300": "https://recap.example/private-300.html",
+            },
+        }
+    )
+    return config
+
+
+@pytest.mark.parametrize(
+    argnames=("author_id", "place", "day", "expected"),
+    argvalues=[
+        (
+            100,
+            "server",
+            31,
+            [
+                ("2026 回顧", "https://recap.example/server.html", None),
+                ("🔒 我的 2026 (只有本人能開)", None, PERSONAL_RECAP_CUSTOM_ID),
+            ],
+        ),
+        (200, "server", 31, [("2026 回顧", "https://recap.example/server.html", None)]),
+        (100, "bot_dm", 31, [("🔒 我的 2026 (只有本人能開)", None, PERSONAL_RECAP_CUSTOM_ID)]),
+        (100, "group_dm", 31, [("🔒 我的 2026 (只有本人能開)", None, PERSONAL_RECAP_CUSTOM_ID)]),
+        (100, "server", 32, []),
+    ],
+    ids=["server", "server_no_page", "dm", "group_dm", "server_day_after"],
+)
+async def test_personal_recap_button_never_puts_the_url_on_a_reply(
+    monkeypatch: pytest.MonkeyPatch,
+    author_id: int,
+    place: str,
+    day: int,
+    expected: list[tuple[str, str | None, str | None]],
+) -> None:
+    """Everywhere the asker has a page, the reply carries the private button and no URL of theirs."""
+    config = _config_with_personal_recaps()
+    today = datetime(2026, 12, 31, 12, 0, tzinfo=TAIWAN_TIMEZONE) + timedelta(days=day)
+    monkeypatch.setattr("discordbot.cogs.gen_reply.answer.load_bot_config", lambda: config)
+    monkeypatch.setattr("discordbot.cogs.gen_reply.answer.database_now", lambda: today)
+    cog = _cog()
+    message = FakeMessage(author=FakeAuthor(user_id=author_id))
+    message.guild = FakeGuild(guild_id=10) if place == "server" else None
+    if place != "server":
+        channel_type = DMChannel if place == "bot_dm" else GroupChannel
+        message.channel = cast("Any", channel_type.__new__(channel_type))
+    turn = AnswerTurn(
+        config=cog.config,
+        media_delivery=hosting_off_planner(),
+        toolkit=cog.toolkit,
+        surface=TurnSurface.for_message(message=as_message(fake=message)),
+    )
+
+    view = turn._feedback_view(allow_regen=True)
+
+    assert view is not None
+    buttons = [child for child in view.children if isinstance(child, Button)]
+    assert [(button.label, button.url, button.custom_id) for button in buttons[3:]] == expected
+    # Discord allows five buttons in a row.
+    assert len(view.to_components()) == 1
+    assert view.is_persistent() is True
+
+
+@pytest.mark.parametrize(
+    argnames=("clicker_id", "expected_content", "expected_url"),
+    argvalues=[
+        (100, "這是你的 2026 回顧, 別人看不到這則訊息", "https://recap.example/private-100.html"),
+        (200, "這是別人的 2026 回顧, 只有本人能開", None),
+        (300, "這是你的 2026 回顧, 別人看不到這則訊息", "https://recap.example/private-300.html"),
+    ],
+    ids=["owner", "someone_else", "someone_else_with_their_own_page"],
+)
+async def test_personal_recap_click_answers_by_who_clicked_and_only_to_them(
+    monkeypatch: pytest.MonkeyPatch,
+    clicker_id: int,
+    expected_content: str,
+    expected_url: str | None,
+) -> None:
+    """Whoever clicks gets their own page or a refusal, always ephemerally."""
+    config = _config_with_personal_recaps()
+    monkeypatch.setattr("discordbot.cogs.gen_reply.feedback_views.load_bot_config", lambda: config)
+    interaction = _feedback_interaction(reply_message_id=7001, user_id=clicker_id)
+
+    await PersonalRecapButton().callback(as_interaction(fake=interaction))
+
+    assert len(interaction.response.sent) == 1
+    sent = interaction.response.sent[0]
+    assert sent.get("ephemeral") is True
+    assert sent.get("content") == expected_content
+    view = sent.get("view")
+    links = [] if view is None else [child for child in view.children if isinstance(child, Button)]
+    assert [(link.label, link.url) for link in links] == (
+        [] if expected_url is None else [("打開我的回顧", expected_url)]
+    )
 
 
 async def test_answer_turn_attaches_regen_button_only_for_gateway_qa_under_cap(
