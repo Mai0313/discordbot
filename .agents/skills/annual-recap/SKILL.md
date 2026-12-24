@@ -1,7 +1,7 @@
 ---
 name: annual-recap
 description: >-
-  Make a year-in-review web page for one Discord server or one user of this bot: a single self-contained HTML file that plays like a short film, directed from their real messages and stored memory. Use when the operator wants a recap made, redone, checked or put online for a server, a person or a batch of either, including a request that only names a server or a user and asks for its year. Not for usage statistics or operational health.
+  Make a year-in-review web page for one Discord server or one user of this bot: a single self-contained interactive HTML file that you direct from their real messages and stored memory. Use when the operator wants a recap made, redone, checked or put online for a server, a person or a batch of either, including a request that only names a server or a user and asks for its year. Not for usage statistics or operational health.
 ---
 
 # Annual recap
@@ -21,15 +21,15 @@ Before touching data, read [references/data.md](references/data.md), then the re
 - **It could only be theirs.** If another server's names could be swapped in and the page still worked, it is not finished. This holds for the pictures as much as the words: show what happened, not a chart that would suit anyone.
 - **It needs no homework.** Members have forgotten most of the year, and some viewers were never there. The title and every heading make sense by themselves and cannot be taken for bigger news than they are, and an in-joke gets one line of explanation where it appears.
 - **The words are theirs.** Every quote is pulled from the database by message id when the page is built, never retyped, and shows who said it and when. A gap in a shortened quote is marked with ⋯. Read what surrounds it first: a game term or a typo can turn a line into its opposite, and a text someone pasted is not their own words. Narration is short, never looks like a quote, and claims nothing the data does not show, motives included.
-- **It plays like a film.** The viewer follows a story from the first scene to the last, and moving on is all it asks of them. No options to pick, questions to answer or small games to pass: they stop the story and change nothing in it. A touch belongs only where it shows something watching cannot, and the story goes on just the same without it. On a phone and on a desktop it should feel made for this story by someone with taste.
+- **It looks directed.** On a phone and on a desktop it should feel made for this story by someone with taste, and be worth touching. The one thing to leave out is a multiple-choice question whose answer changes nothing: it stops the story for no reason.
 
 ## Where weak ones come from
 
 They fail in the reading, before any design. Counts tell you where to look, not what happened, so spend your effort in the conversations until you can say in one sentence what this year was about. The sentence comes from what happened, never from a label: a server's or channel's name, a role or a nickname is where people happened to talk, and a theme taken from one bends the rest of the year to fit it. Leads that have paid off: minutes when several people laughed at once (custom emoji and GIFs count), what they pinned, the day the crowd or the volume changed, a promise and what became of it, someone contradicting themselves months later, a word only these people use, one line posted by several of them, the names they gave themselves.
 
-They also stop at the first cut. Render every scene at phone and desktop size, with motion on as well as reduced, since a cut-off title or a picture that moves by itself shows only then. Look at it as a viewer, and cut or reshoot whatever is dull, generic or already seen in another recap. Then give the finished page, and nothing else, to a reader who saw none of your research, and ask what it was about, where they were bored, where they were lost, and what they would not want said about them. A reader who cannot open the page gets every scene as a screenshot, in order. When their answer to the first is not your sentence, the page is not finished. After real changes, find a new reader; the last one already knows the story.
+They also stop at the first cut. Render every scene at phone and desktop size, with motion on as well as reduced, since a cut-off title or a picture that moves by itself shows only then. Look at it as a viewer, and cut or reshoot whatever is dull or generic. Then give the finished page, and nothing else, to a reader who saw none of your research, and ask what it was about, where they were bored, where they were lost, and what they would not want said about them. A reader who cannot open the page gets every scene as a screenshot, in order. When their answer to the first is not your sentence, the page is not finished. After real changes, find a new reader; the last one already knows the story.
 
-Finished recaps are in `data/recaps/<year>/`. Open a couple before starting: they set the level, and each page carries its own code to learn technique from. Several from 2026 stop to offer choices or small games; that part is not to be repeated. Making this one resemble them is the failure, not the goal.
+Do not open the finished recaps in `data/recaps/` for reference: a page made after looking at another ends up resembling it, and this one should come from its own subject.
 
 ## What always holds
 
