@@ -27,11 +27,12 @@ They fail in the reading, before any design. Counts tell you where to look, not 
 
 They also stop at the first cut. Render every scene at phone and desktop size, look at it as a viewer, and cut or reshoot whatever is dull, generic or already seen in another recap. Then give the finished page, and nothing else, to a reader who saw none of your research, and ask what it was about, where they were bored, where they were lost, and what they would not want said about them. When their answer to the first is not your sentence, the page is not finished. After real changes, find a new reader; the last one already knows the story.
 
-Finished recaps are in `data/recaps/<year>/`. Open a couple before starting: they set the level, and their source is there to learn technique from. Making this one resemble them is the failure, not the goal.
+Finished recaps are in `data/recaps/<year>/`. Open a couple before starting: they set the level, and each page carries its own code to learn technique from. Making this one resemble them is the failure, not the goal.
 
 ## What always holds
 
-- Databases are read-only, Discord is only read, no model or media API is called, and nothing is written outside `data/recaps/<year>/<server|user>-<id>/` and a temporary directory. Raw message dumps stay in the temporary directory, and nothing under `data/` is ever committed. Keep what it takes to rebuild the page in `src/` beside it, since someone will ask for a change.
+- Databases are read-only, Discord is only read, and no model or media API is called.
+- All the work happens in a temporary directory: scripts, message dumps, fonts, drafts and screenshots stay there and go with it. Only the finished page comes back, as `data/recaps/<year>/<server|user>-<id>/recap.html`, plus `preview.png` once it is published. It holds everything it needs, so a later change, such as taking someone out, is made to the page itself. Nothing under `data/` is ever committed.
 - The page is one HTML file that works from disk: fonts, images and data inside it, no outside requests, sound only after a click, usable with reduced motion.
 - Whoever has the file can read all of it, shown or not. Embed as text only the lines you have read and chosen; any other mark carries at most a time and a speaker.
 - Check everyone you quote or describe against the `### forget_request` entries in their own memory folder, in every compartment, and silently leave out what matches. Some entries are only the bot retiring a fact that moved on, such as an old score; those rule out the stale fact, not a topic the person kept raising in the open afterwards. A personal forget never reaches server memory, so a server's memory can still state what a member asked to be forgotten.

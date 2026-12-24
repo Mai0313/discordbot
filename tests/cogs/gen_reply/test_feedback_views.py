@@ -23,8 +23,14 @@ from discordbot.utils.ai_ban import (
     persist_button_spam_cooldown,
 )
 from discordbot.typings.colors import DISCORD_RED
-from discordbot.typings.config import CooldownConfig, clear_bot_config_cache
+from discordbot.typings.config import (
+    BotConfig,
+    RecapConfig,
+    CooldownConfig,
+    clear_bot_config_cache,
+)
 from discordbot.typings.models import SlowModelSettings
+from discordbot.utils.timezone import TAIWAN_TIMEZONE
 from discordbot.utils.logged_ui import LABEL_COMPONENT_TYPE
 from discordbot.cogs.gen_reply.v2_ui import SYSTEM_WARN_COLOR
 from discordbot.cogs.gen_reply.answer import AnswerTurn, RegenOptions
@@ -56,6 +62,7 @@ from discordbot.cogs.gen_reply.feedback_views import (
 
 from tests.helpers.casting import as_message, as_interaction
 from tests.helpers.reply_fakes import (
+    FakeGuild,
     FakeMessage,
     _cog,
     _stream,
@@ -486,6 +493,59 @@ async def test_persistent_feedback_view_skips_per_message_view_store() -> None:
     assert unwired_click.response.sent == [
         {"content": "目前無法重新生成這則回覆", "ephemeral": True}
     ]
+
+
+@pytest.mark.parametrize(
+    argnames=("guild_id", "today", "expected_url"),
+    argvalues=[
+        (
+            100,
+            datetime(2027, 1, 31, 23, 59, tzinfo=TAIWAN_TIMEZONE),
+            "https://recap.example/t.html",
+        ),
+        (100, datetime(2027, 2, 1, 0, 0, tzinfo=TAIWAN_TIMEZONE), None),
+        (200, datetime(2027, 1, 1, tzinfo=TAIWAN_TIMEZONE), None),
+        (None, datetime(2027, 1, 1, tzinfo=TAIWAN_TIMEZONE), None),
+    ],
+    ids=["last_day", "day_after", "server_without_a_page", "direct_message"],
+)
+async def test_recap_link_is_the_rightmost_button_only_where_and_while_it_applies(
+    monkeypatch: pytest.MonkeyPatch,
+    guild_id: int | None,
+    today: datetime,
+    expected_url: str | None,
+) -> None:
+    """The recap link follows `👍`/`👎`/`🔄` in listed servers through its last Taipei day."""
+    config = BotConfig()
+    config.global_config.recap = RecapConfig.model_validate(
+        obj={
+            "label": "2026 回顧",
+            "until": "2027-01-31",
+            "links": {"100": "https://recap.example/t.html"},
+        }
+    )
+    monkeypatch.setattr("discordbot.cogs.gen_reply.answer.load_bot_config", lambda: config)
+    monkeypatch.setattr("discordbot.cogs.gen_reply.answer.database_now", lambda: today)
+    cog = _cog()
+    message = FakeMessage()
+    message.guild = None if guild_id is None else FakeGuild(guild_id=guild_id)
+    turn = AnswerTurn(
+        config=cog.config,
+        media_delivery=hosting_off_planner(),
+        toolkit=cog.toolkit,
+        surface=TurnSurface.for_message(message=as_message(fake=message)),
+    )
+
+    view = turn._feedback_view(allow_regen=True)
+
+    assert view is not None
+    buttons = [child for child in view.children if isinstance(child, Button)]
+    votes = [FEEDBACK_UP_CUSTOM_ID, FEEDBACK_DOWN_CUSTOM_ID, FEEDBACK_REGEN_CUSTOM_ID]
+    assert [button.custom_id for button in buttons[:3]] == votes
+    assert [(button.label, button.url) for button in buttons[3:]] == (
+        [] if expected_url is None else [("2026 回顧", expected_url)]
+    )
+    assert view.is_persistent() is True
 
 
 async def test_answer_turn_attaches_regen_button_only_for_gateway_qa_under_cap(

@@ -52,6 +52,21 @@ def test_logging_retention_days_accepts_zero_and_positive_overrides(tmp_path: Pa
     assert custom.global_config.logging.level == "debug"
 
 
+def test_recap_links_parse_from_toml_and_reject_a_url_discord_would_refuse(tmp_path: Path) -> None:
+    """`[global.recap.links]` maps server IDs to URLs, since a bad button URL fails the whole reply."""
+    valid = tmp_path / "valid.toml"
+    valid.write_text(
+        data='[global.recap.links]\n123 = "https://recap.example/t.html"\n', encoding="utf-8"
+    )
+    recap = load_bot_config(local_path=valid).global_config.recap
+    assert recap.url_for(guild_id=123, today=recap.until) == "https://recap.example/t.html"
+
+    invalid = tmp_path / "invalid.toml"
+    invalid.write_text(data='[global.recap.links]\n123 = "recap.example"\n', encoding="utf-8")
+    with pytest.raises(expected_exception=ValidationError):
+        load_bot_config(local_path=invalid)
+
+
 def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     """Packaged `src/discordbot/config.toml` validates cleanly with neutral defaults."""
     assert DEFAULT_CONFIG_PATH.is_file()

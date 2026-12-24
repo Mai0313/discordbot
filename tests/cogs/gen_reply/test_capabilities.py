@@ -76,7 +76,11 @@ def _added_words(before: str, after: str) -> list[str]:
 @pytest.mark.parametrize(
     argnames=("switched_off", "promises", "says_instead"),
     argvalues=[
-        ({"feedback_enabled": False}, ("feedback buttons", "regenerate the answer"), False),
+        (
+            {"feedback_enabled": False},
+            ("feedback buttons", "regenerate the answer", "year-in-review"),
+            False,
+        ),
         (
             {"cooldown": CooldownConfig(enabled=False)},
             ("AI-only cooldown", "cooldown notice"),

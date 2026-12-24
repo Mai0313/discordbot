@@ -63,7 +63,9 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "Replies include 👍 and 👎 feedback buttons (👎 opens a private feedback form to "
             "pick a reason category with optional details; non-askers provide brief details). "
             "Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to "
-            "regenerate the answer in place.\n\n",
+            "regenerate the answer in place. In a server whose year-in-review page the operator has "
+            "finished, replies also carry a link button to it (`2026 回顧`) through the end of "
+            "January; the page is made by hand, so nobody can request one through the bot.\n\n",
             config.feedback_enabled,
             "",
         ),
