@@ -72,6 +72,19 @@ DOWNVOTE_REASONS: tuple[tuple[DownvoteReasonTag, str], ...] = (
 REASON_LABELS: dict[DownvoteReasonTag, str] = dict(DOWNVOTE_REASONS)
 
 
+def _log_personal_recap_click(interaction: Interaction[commands.Bot], has_recap: bool) -> None:
+    """Logs who clicked the personal recap button and whether they had a page."""
+    user = interaction.user
+    logfire.info(
+        "gen_reply personal recap click",
+        user_id=user.id if user else None,
+        user_name=user.name if user else None,
+        guild_id=interaction.guild_id,
+        channel_id=interaction.channel_id,
+        has_recap=has_recap,
+    )
+
+
 class PersonalRecapButton(Button[View]):
     """Hands the person who clicks their own year-in-review link, visible to them alone."""
 
@@ -93,12 +106,14 @@ class PersonalRecapButton(Button[View]):
             await interaction.response.send_message(
                 content="這是別人的 2026 回顧, 只有本人能開", ephemeral=True
             )
+            _log_personal_recap_click(interaction=interaction, has_recap=False)
             return
         view = LoggedView(timeout=None, prevent_update=False)
         view.add_item(item=Button(label="打開我的回顧", url=url))
         await interaction.response.send_message(
             content="這是你的 2026 回顧, 別人看不到這則訊息", view=view, ephemeral=True
         )
+        _log_personal_recap_click(interaction=interaction, has_recap=True)
 
 
 class _CancelVoteButton(Button[View]):

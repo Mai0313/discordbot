@@ -215,7 +215,9 @@ class LogMessageCog(commands.Cog):
         self._dm_partners: dict[int, tuple[int, str]] = {}
 
     def _should_log(self, message: Message) -> bool:
-        """Returns whether `message` is from a human or from this bot itself."""
+        """Returns whether `message` is non-ephemeral and from a human or this bot itself."""
+        if message.flags.ephemeral:
+            return False
         if not message.author.bot:
             return True
         return bool(self.bot.user and message.author.id == self.bot.user.id)
