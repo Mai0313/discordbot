@@ -82,6 +82,7 @@ from tests.helpers.discord_mocks import (
     FakeInteraction,
     FakeDiscordMessage,
 )
+from tests.helpers.logfire_capture import capture_logs
 
 
 def _feedback_interaction(
@@ -647,8 +648,14 @@ async def test_personal_recap_click_answers_by_who_clicked_and_only_to_them(
     config = _config_with_personal_recaps()
     monkeypatch.setattr("discordbot.cogs.gen_reply.feedback_views.load_bot_config", lambda: config)
     interaction = _feedback_interaction(reply_message_id=7001, user_id=clicker_id)
+    infos = capture_logs(monkeypatch=monkeypatch, level="info")
 
     await PersonalRecapButton().callback(as_interaction(fake=interaction))
+
+    clicks = [fields for message, fields in infos if message == "gen_reply personal recap click"]
+    assert len(clicks) == 1
+    assert clicks[0]["user_id"] == clicker_id
+    assert clicks[0]["has_recap"] is (expected_url is not None)
 
     assert len(interaction.response.sent) == 1
     sent = interaction.response.sent[0]

@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
-from nextcord import Embed, Message, DMChannel, ButtonStyle
+from nextcord import Embed, Message, DMChannel, ButtonStyle, MessageFlags
 from sqlalchemy import text
 from nextcord.ext import commands
 from nextcord.components import Button, Section, ActionRow, Component, Container, TextDisplay
@@ -176,6 +176,7 @@ def _dm_message(
     msg.stickers = []
     msg.embeds = []
     msg.components = components or []
+    msg.flags = MessageFlags()
     return msg
 
 
@@ -339,3 +340,23 @@ async def test_log_msg_preserves_content_precedence_and_legacy_embed_only_behavi
         )
     )
     assert rows == [("9002", "plain text wins"), ("9003", "")]
+
+
+async def test_cog_skips_ephemeral_messages_on_send_and_edit() -> None:
+    """Ephemeral bot messages are never logged, while normal bot messages still are."""
+    bot_user = FakeUser(user_id=999, name="bot", display_name="Bot", bot=True)
+    dm_channel = MagicMock(spec=DMChannel)
+    dm_channel.id = 555
+    dm_channel.recipient = FakeUser(user_id=800, name="alice", display_name="Alice")
+    cog = log_msg.LogMessageCog(bot=as_bot(fake=SimpleNamespace(user=bot_user)))
+    hidden = _dm_message(channel=dm_channel, author=bot_user, message_id=20)
+    hidden.flags = MessageFlags(ephemeral=True)
+    shown = _dm_message(channel=dm_channel, author=bot_user, message_id=21)
+
+    await cog.on_message(message=hidden)
+    await cog.on_message_edit(_before=hidden, after=hidden)
+    await cog.on_message(message=shown)
+    await asyncio.gather(*cog._tasks)
+
+    rows = await _query(sql='SELECT discord_message_id FROM "messages"')
+    assert rows == [("21",)]
