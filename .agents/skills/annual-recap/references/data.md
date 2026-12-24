@@ -10,7 +10,9 @@ Everything said in servers the bot is in, and in its direct messages. It is seve
 - `author_id` and `channel_id` are text. There is no server column.
 - Server rows logged before 2026-05-11 15:11 UTC carry the channel's id as their author (`source_type = 'guild' AND author_id = channel_id`) and have no `discord_message_id`. Leave them out; for a server the bot was already in, the usable record starts there.
 - In direct messages (`source_type = 'dm'`) a person's own rows have their user id as the channel. 破貓's replies to everyone share one `channel_id`, 破貓's own id, until 2026-11-22, with nothing but the account named in a reply's footer and the timing to tell whose they are; later ones are under the person's id or the DM channel's.
-- `author` is the account name. `attachments` is a `;`-separated list of URLs, most of them expired. Mentions and custom emoji are raw (`<@id>`, `<:name:id>`), and other bots' embeds are not recorded.
+- `author` is the account name. `attachments` is a `;`-separated list of URLs, most of them expired; fetching the message from Discord returns working ones, 破貓's generated pictures included. Mentions and custom emoji are raw (`<@id>`, `<:name:id>`), and other bots' embeds are not recorded.
+- Who a message replies to is not recorded; Discord's copy has it in `message_reference`.
+- 破貓 swore at everyone by default until 2026-09-27. Since then its tone follows what each person asked for, so a softer voice after that day is a setting that changed before it is a story.
 - Edits overwrite the stored text. Deletions are not recorded at all: a message deleted on Discord is still here.
 
 ## `data/database/reply.db`
@@ -27,3 +29,7 @@ Which cards a place may use is decided in `src/discordbot/services/memory/usable
 ## Discord itself
 
 Channel lists, visibility, roles, server nicknames, icons and whether a message still exists are only on Discord. Ask from inside the `discordbot-bot-1` container with its own `DISCORD_BOT_TOKEN`, so the token never appears in a command or in output: pipe a script to `docker exec -i discordbot-bot-1 python -` that calls `https://discord.com/api/v10`, GET only, and waits out a 429 by its `Retry-After`.
+
+- Check quotes with `GET /channels/<id>/messages?around=<message id>&limit=100`, which covers many at once; one call per message spends minutes on the rate limit.
+- A message built from components has an empty `content` there, with its text inside `components`.
+- Other bots' join and leave notices can be read there, often with the member's id in the avatar link. A member's `joined_at` shows a return, and a role's id holds the time it was created.
