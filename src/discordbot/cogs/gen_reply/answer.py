@@ -96,6 +96,10 @@ from discordbot.cogs.gen_reply.interactions import (
     to_interactions_input,
     create_interactions_answer_stream,
 )
+from discordbot.cogs.gen_reply.recap_bridge import (
+    trigger_recap_prewarm,
+    consume_recap_ready_footer,
+)
 from discordbot.cogs.gen_reply.status_marks import (
     YOUTUBE_EMOJI,
     MEMORY_WRITE_EMOJI,
@@ -1257,10 +1261,23 @@ class AnswerTurn(BaseModel):
         return streamer.last_reply.id if streamer.last_reply is not None else None
 
     async def _sync_post_stream_reply(self, streamer: ResponseStreamer) -> None:
-        """Persists extra chunk IDs and inline-media cost, then applies any quota warning footer."""
+        """Persists extra chunk IDs and inline-media cost, then applies quota and recap hooks."""
         await self._sync_extra_reply_chunk_ids(streamer=streamer)
         await self._sync_inline_media_cost(streamer=streamer)
         await self._apply_quota_warning_footer(streamer=streamer)
+        await self._apply_recap_hooks(streamer=streamer)
+
+    async def _apply_recap_hooks(self, streamer: ResponseStreamer) -> None:
+        """Appends a best-effort recap ready footer and triggers background prewarm on QA turns."""
+        if self.surface.is_scheduled:
+            return
+        user_id = self.message.author.id
+        can_append = getattr(streamer, "can_append_footer_line", None)
+        if streamer.last_reply is not None and (can_append is None or can_append()):
+            recap_line = await consume_recap_ready_footer(bot=self.toolkit.bot, user_id=user_id)
+            if recap_line is not None:
+                await streamer.set_recap_note(line=recap_line)
+        trigger_recap_prewarm(bot=self.toolkit.bot, user_id=user_id)
 
     async def _apply_quota_warning_footer(self, streamer: ResponseStreamer) -> None:
         """Appends a near-limit AI quota warning line after QA and inline-media cost is saved."""
