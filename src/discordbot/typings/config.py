@@ -221,7 +221,7 @@ class RecapConfig(BaseModel):
         description="Text on the server link button; Discord caps a button label at 80 characters.",
     )
     until: date = Field(
-        default=date(2027, 1, 31),
+        default=date(2027, 6, 30),
         description="Last day in Asia/Taipei on which new replies carry the buttons.",
     )
     links: dict[int, HttpUrl] = Field(

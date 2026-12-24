@@ -44,7 +44,7 @@ allow_central_bank_self_approval = false
 # Text on the server's link button.
 label = "2026 回顧"
 # Last day (Asia/Taipei) on which new replies carry the buttons.
-until = 2027-01-31
+until = 2027-06-30
 
 [global.recap.links]
 # Page URL per server ID; a server without an entry shows no button. List them in ./data/config.toml:
