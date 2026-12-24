@@ -19,15 +19,30 @@ from discordbot.services.recap.stats import (
     list_eligible_user_ids,
     collect_user_recap_stats,
 )
-from discordbot.services.recap.models import RecapMeta, BatchPrewarmReport, RecapEnsureOutcome
+from discordbot.services.recap.models import (
+    RecapMeta,
+    RecapScopeType,
+    GuildFetchContext,
+    BatchPrewarmReport,
+    RecapEnsureOutcome,
+)
 from discordbot.services.recap.writer import RecapCopyWriter
 from discordbot.services.recap.artwork import RecapArtworkGenerator
 from discordbot.services.recap.storage import RecapStorage
 from discordbot.services.recap.database import RecapDatabase
 from discordbot.services.recap.renderer import render_user_recap_bundle
+from discordbot.services.recap.guild_stats import (
+    list_eligible_guild_ids,
+    collect_guild_recap_stats,
+    count_guild_human_messages,
+)
+from discordbot.services.recap.guild_renderer import render_guild_recap_bundle
 
 type AvatarFetcher = Callable[[int], Awaitable[tuple[bytes | None, bytes | None]]]
 type OnReadyCallback = Callable[[int, int, list[Path], RecapMeta], Awaitable[bool | None]]
+type GuildContextFetcher = Callable[[int], Awaitable[GuildFetchContext | None]]
+type TalkerAvatarFetcher = Callable[[int, Sequence[int]], Awaitable[dict[int, bytes]]]
+type OnGuildReadyCallback = Callable[[int, int, list[Path], RecapMeta], Awaitable[bool | None]]
 
 
 def _default_recap_config() -> RecapConfig:
@@ -80,6 +95,18 @@ class RecapOrchestrator(BaseModel):
         default=None,
         description="Optional async hook invoked when a `notify_on_ready` recap finishes.",
     )
+    guild_context_fetcher: SkipValidation[GuildContextFetcher | None] = Field(
+        default=None,
+        description="Optional async `(guild_id) -> GuildFetchContext | None` hook for guild recaps.",
+    )
+    talker_avatar_fetcher: SkipValidation[TalkerAvatarFetcher | None] = Field(
+        default=None,
+        description="Optional async `(guild_id, user_ids) -> dict[int, bytes]` hook for Top 5 talker avatars.",
+    )
+    on_guild_ready_callback: SkipValidation[OnGuildReadyCallback | None] = Field(
+        default=None,
+        description="Optional async hook invoked when a `notify_on_ready` guild recap finishes.",
+    )
     now_provider: Callable[[], datetime] = Field(
         default=database_now,
         description="Clock returning the current Asia/Taipei datetime (injectable in tests).",
@@ -92,7 +119,7 @@ class RecapOrchestrator(BaseModel):
 
     _owned_client: AsyncOpenAI | None = PrivateAttr(default=None)
     _semaphore: LoopLocalSemaphore | None = PrivateAttr(default=None)
-    _tasks: LoopLocalRegistry[tuple[int, int], asyncio.Task[None]] = PrivateAttr(
+    _tasks: LoopLocalRegistry[tuple[RecapScopeType, int, int], asyncio.Task[None]] = PrivateAttr(
         default_factory=LoopLocalRegistry
     )
 
@@ -161,16 +188,18 @@ class RecapOrchestrator(BaseModel):
             and now.day >= config.prewarm_start_day
         )
 
-    def _has_saved_bundle(self, user_id: int, year: int) -> bool:
+    def _has_saved_bundle(
+        self, scope_id: int, year: int, scope_type: RecapScopeType = "user"
+    ) -> bool:
         """Returns whether both `meta.json` and at least one rendered PNG card exist on disk."""
         return bool(
-            self.storage.load_meta(scope_type="user", scope_id=user_id, year=year) is not None
-            and self.storage.load_card_paths(scope_type="user", scope_id=user_id, year=year)
+            self.storage.load_meta(scope_type=scope_type, scope_id=scope_id, year=year) is not None
+            and self.storage.load_card_paths(scope_type=scope_type, scope_id=scope_id, year=year)
         )
 
     def _schedule_background(self, user_id: int, year: int, force: bool = False) -> bool:
         """Schedules a deduplicated background generation task for `(user_id, year)`."""
-        key = (user_id, year)
+        key: tuple[RecapScopeType, int, int] = ("user", user_id, year)
         existing = self._tasks.get(key=key)
         if existing is not None and not existing.done():
             return False
@@ -198,6 +227,53 @@ class RecapOrchestrator(BaseModel):
 
         task.add_done_callback(_cleanup)
         return True
+
+    def _schedule_guild_background(self, guild_id: int, year: int, force: bool = False) -> bool:
+        """Schedules a deduplicated background generation task for `('guild', guild_id, year)`."""
+        key: tuple[RecapScopeType, int, int] = ("guild", guild_id, year)
+        existing = self._tasks.get(key=key)
+        if existing is not None and not existing.done():
+            return False
+
+        task = asyncio.create_task(
+            coro=self._run_guild_background_job(guild_id=guild_id, year=year, force=force),
+            name=f"recap-guild-{guild_id}-{year}",
+        )
+        self._tasks.set(key=key, value=task)
+
+        def _cleanup(finished: asyncio.Task[None]) -> None:
+            if self._tasks.get(key=key) is finished:
+                self._tasks.pop(key=key)
+            if finished.cancelled():
+                return
+            exc = finished.exception()
+            if exc is not None:
+                logfire.error(
+                    "Unhandled exception escaped guild recap background task",
+                    guild_id=guild_id,
+                    year=year,
+                    error_type=type(exc).__name__,
+                    _exc_info=exc,
+                )
+
+        task.add_done_callback(_cleanup)
+        return True
+
+    async def _run_guild_background_job(
+        self, guild_id: int, year: int, force: bool = False
+    ) -> None:
+        """Runs `generate_guild_recap` in the background, logging final failure cleanly."""
+        try:
+            await self.generate_guild_recap(guild_id=guild_id, year=year, force=force)
+        except Exception as exc:
+            # Broad on purpose: background fire-and-forget job records final failure in DB and logs.
+            logfire.error(
+                "Guild recap background generation failed after retries",
+                guild_id=guild_id,
+                year=year,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
 
     async def _run_background_job(self, user_id: int, year: int, force: bool = False) -> None:
         """Runs `generate_user_recap` in the background, logging final failure cleanly."""
@@ -284,7 +360,7 @@ class RecapOrchestrator(BaseModel):
             if (
                 existing is not None
                 and existing.status == "ready"
-                and self._has_saved_bundle(user_id=user_id, year=year)
+                and self._has_saved_bundle(scope_id=user_id, year=year, scope_type="user")
             ):
                 meta = self.storage.load_meta(scope_type="user", scope_id=user_id, year=year)
                 if meta is not None:
@@ -420,7 +496,7 @@ class RecapOrchestrator(BaseModel):
             not force
             and existing is not None
             and existing.status == "ready"
-            and self._has_saved_bundle(user_id=user_id, year=year)
+            and self._has_saved_bundle(scope_id=user_id, year=year, scope_type="user")
         ):
             return "ready"
 
@@ -443,7 +519,7 @@ class RecapOrchestrator(BaseModel):
         if (
             not force
             and record.status == "ready"
-            and self._has_saved_bundle(user_id=user_id, year=year)
+            and self._has_saved_bundle(scope_id=user_id, year=year, scope_type="user")
         ):
             return "ready"
 
@@ -462,7 +538,7 @@ class RecapOrchestrator(BaseModel):
         )
         if existing is not None:
             if existing.status == "ready" and self._has_saved_bundle(
-                user_id=user_id, year=target_year
+                scope_id=user_id, year=target_year, scope_type="user"
             ):
                 return False
             if existing.status in ("pending", "generating"):
@@ -491,7 +567,7 @@ class RecapOrchestrator(BaseModel):
         if not config.enabled or config.max_prompt_shows <= 0:
             return None
         target_year = self.default_year() if year is None else year
-        if not self._has_saved_bundle(user_id=user_id, year=target_year):
+        if not self._has_saved_bundle(scope_id=user_id, year=target_year, scope_type="user"):
             return None
         claimed = await self.database.consume_ready_prompt(
             scope_type="user",
@@ -545,7 +621,7 @@ class RecapOrchestrator(BaseModel):
                 not force
                 and existing is not None
                 and existing.status == "ready"
-                and self._has_saved_bundle(user_id=uid, year=year)
+                and self._has_saved_bundle(scope_id=uid, year=year, scope_type="user")
             ):
                 skipped_ready += 1
                 continue
@@ -597,6 +673,400 @@ class RecapOrchestrator(BaseModel):
         tasks: list[asyncio.Task[None]] = []
         for uid in to_generate:
             tasks.append(asyncio.create_task(coro=_worker(uid=uid), name=f"prewarm-{uid}-{year}"))
+        await asyncio.gather(*tasks)
+
+        return BatchPrewarmReport(
+            year=year,
+            eligible_count=len(candidates),
+            skipped_ready=skipped_ready,
+            generated=generated,
+            failed=len(failed_ids),
+            dry_run=False,
+            user_ids=candidates,
+            failed_user_ids=sorted(failed_ids),
+            total_cost_usd=round(total_cost, 6),
+        )
+
+    async def _fetch_guild_context(self, guild_id: int) -> GuildFetchContext | None:
+        """Fetches `GuildFetchContext` via the injected fetcher, returning None on absence/error."""
+        if self.guild_context_fetcher is None:
+            return None
+        try:
+            return await self.guild_context_fetcher(guild_id)
+        except Exception as exc:
+            # Broad on purpose: unavailable or failing guild context lookups degrade cleanly.
+            logfire.warn(
+                "Failed to fetch guild context for recap",
+                guild_id=guild_id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            return None
+
+    async def _fetch_talker_avatars_best_effort(
+        self, guild_id: int, user_ids: Sequence[int]
+    ) -> dict[int, bytes]:
+        """Fetches Top 5 talker avatar bytes best-effort, degrading to `{}` on error."""
+        if self.talker_avatar_fetcher is None or not user_ids:
+            return {}
+        try:
+            return dict(await self.talker_avatar_fetcher(guild_id, user_ids))
+        except Exception as exc:
+            # Broad on purpose: avatar fetch failures must never block guild card rendering.
+            logfire.warn(
+                "Failed to fetch talker avatars for guild recap; continuing with monograms",
+                guild_id=guild_id,
+                user_ids=list(user_ids),
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            return {}
+
+    async def _notify_guild_ready_best_effort(
+        self, guild_id: int, year: int, card_paths: list[Path], meta: RecapMeta
+    ) -> None:
+        """Invokes `on_guild_ready_callback` once when `notify_on_ready=True` and not yet sent."""
+        if self.on_guild_ready_callback is None:
+            return
+        record = await self.database.get_record(scope_type="guild", scope_id=guild_id, year=year)
+        if record is None or not record.notify_on_ready or record.notified_dm_at is not None:
+            return
+        try:
+            delivered = await self.on_guild_ready_callback(guild_id, year, card_paths, meta)
+        except Exception as exc:
+            # Broad on purpose: notification failures must not fail an already-completed recap.
+            logfire.warn(
+                "Guild recap on_guild_ready_callback failed; recap remains available via command",
+                guild_id=guild_id,
+                year=year,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            return
+        if delivered is not False:
+            await self.database.mark_dm_notified(scope_type="guild", scope_id=guild_id, year=year)
+
+    async def generate_guild_recap(
+        self,
+        guild_id: int,
+        year: int,
+        force: bool = False,
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> RecapMeta:
+        """Executes the full guild recap pipeline with semaphore bounding and retry backoff.
+
+        Args:
+            guild_id (int): Discord guild ID.
+            year (int): Target calendar year.
+            force (bool): Whether to regenerate and atomically overwrite an already-ready bundle.
+            semaphore (asyncio.Semaphore | None): Optional concurrency semaphore override.
+        """
+        config = self._get_config()
+        max_retries = max(1, config.max_retries)
+        active_sem = semaphore if semaphore is not None else self._get_semaphore()
+        last_error: Exception | None = None
+
+        if not force:
+            existing = await self.database.get_record(
+                scope_type="guild", scope_id=guild_id, year=year
+            )
+            if (
+                existing is not None
+                and existing.status == "ready"
+                and self._has_saved_bundle(scope_id=guild_id, year=year, scope_type="guild")
+            ):
+                meta = self.storage.load_meta(scope_type="guild", scope_id=guild_id, year=year)
+                if meta is not None:
+                    return meta
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                async with active_sem:
+                    return await self._run_guild_generation_attempt(
+                        guild_id=guild_id, year=year, force=force
+                    )
+            except Exception as exc:
+                last_error = exc
+                await self.database.mark_failed(
+                    scope_type="guild",
+                    scope_id=guild_id,
+                    year=year,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                if attempt < max_retries:
+                    delay = self.retry_base_delay_seconds * (2 ** (attempt - 1))
+                    logfire.warn(
+                        "Guild recap generation attempt failed; retrying with backoff",
+                        guild_id=guild_id,
+                        year=year,
+                        attempt=attempt,
+                        max_retries=max_retries,
+                        retry_delay_seconds=delay,
+                        error_type=type(exc).__name__,
+                        _exc_info=exc,
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay=delay)
+                else:
+                    logfire.error(
+                        "Guild recap generation exhausted retries",
+                        guild_id=guild_id,
+                        year=year,
+                        attempts=attempt,
+                        error_type=type(exc).__name__,
+                        _exc_info=exc,
+                    )
+        if last_error is None:
+            raise RuntimeError("Guild recap generation failed without capturing an exception")
+        raise last_error
+
+    async def _run_guild_generation_attempt(
+        self, guild_id: int, year: int, force: bool
+    ) -> RecapMeta:
+        """Executes one end-to-end guild recap attempt while the caller holds the semaphore."""
+        await self.database.mark_generating(
+            scope_type="guild", scope_id=guild_id, year=year, force=force
+        )
+        context = await self._fetch_guild_context(guild_id=guild_id)
+        if context is None:
+            raise ValueError(f"Guild context unavailable for guild {guild_id}")
+
+        stats = await collect_guild_recap_stats(
+            guild_id=guild_id,
+            year=year,
+            context=context,
+            messages_db_path=self.messages_db_path,
+            reply_db_path=self.reply_db_path,
+        )
+        written = await self._get_writer().write_guild(stats=stats)
+
+        talker_avatars = dict(context.talker_avatars)
+        missing_talker_ids = [
+            talker.user_id
+            for talker in stats.top_talkers[:5]
+            if talker.user_id not in talker_avatars
+        ]
+        if missing_talker_ids:
+            fetched = await self._fetch_talker_avatars_best_effort(
+                guild_id=guild_id, user_ids=missing_talker_ids
+            )
+            talker_avatars.update(fetched)
+
+        artwork = await self._get_artwork_generator().generate_guild_all(
+            cover_prompt=written.recap_copy.cover_art_prompt,
+            highlights_prompt=written.recap_copy.highlights_art_prompt,
+            guild_id=guild_id,
+            guild_icon_bytes=context.guild_icon_bytes,
+            bot_avatar_bytes=context.bot_avatar_bytes,
+        )
+        cards, share_card = await asyncio.to_thread(
+            render_guild_recap_bundle,
+            stats=stats,
+            copy=written.recap_copy,
+            cover_art=artwork.cover_art,
+            highlights_art=artwork.highlights_art,
+            guild_icon=context.guild_icon_bytes,
+            bot_avatar=context.bot_avatar_bytes,
+            talker_avatars=talker_avatars,
+        )
+        costs = [cost for cost in (written.cost_usd, artwork.cost_usd) if cost is not None]
+        total_cost = sum(costs) if costs else None
+        meta = RecapMeta(
+            scope_type="guild",
+            scope_id=guild_id,
+            year=year,
+            title=written.recap_copy.annual_title,
+            card_count=len(cards),
+            generated_at=self._now(),
+            model_name=written.model_name,
+            image_model_name=artwork.image_model_name,
+            cost_usd=total_cost,
+            total_msgs=stats.total_human_msgs,
+            has_cover_art=artwork.cover_art is not None,
+            has_highlights_art=artwork.highlights_art is not None,
+            has_share_card=True,
+        )
+        card_paths = await asyncio.to_thread(
+            self.storage.save_recap,
+            scope_type="guild",
+            scope_id=guild_id,
+            year=year,
+            meta=meta,
+            cards=cards,
+            share_card=share_card,
+        )
+        await self.database.mark_ready(
+            scope_type="guild",
+            scope_id=guild_id,
+            year=year,
+            title=meta.title,
+            card_count=meta.card_count,
+            cost_usd=meta.cost_usd,
+        )
+        await self._notify_guild_ready_best_effort(
+            guild_id=guild_id, year=year, card_paths=card_paths, meta=meta
+        )
+        return meta
+
+    async def ensure_guild_recap(
+        self, guild_id: int, year: int, notify_on_ready: bool = False, force: bool = False
+    ) -> RecapEnsureOutcome:
+        """Checks or queues a guild recap for `(guild_id, year)` and returns its status.
+
+        Args:
+            guild_id (int): Discord guild ID.
+            year (int): Target calendar year.
+            notify_on_ready (bool): Whether to trigger `on_guild_ready_callback` on completion.
+            force (bool): Whether to bypass an already-ready recap and regenerate it cleanly.
+        """
+        config = self._get_config()
+        if not config.enabled:
+            return "closed"
+
+        existing = await self.database.get_record(scope_type="guild", scope_id=guild_id, year=year)
+        if (
+            not force
+            and existing is not None
+            and existing.status == "ready"
+            and self._has_saved_bundle(scope_id=guild_id, year=year, scope_type="guild")
+        ):
+            return "ready"
+
+        if not force and not self.is_generation_open(year=year):
+            return "closed"
+
+        context = await self._fetch_guild_context(guild_id=guild_id)
+        msg_count = (
+            await count_guild_human_messages(
+                channel_ids=context.channel_ids,
+                year=year,
+                bot_user_ids=context.bot_user_ids,
+                messages_db_path=self.messages_db_path,
+            )
+            if context is not None
+            else 0
+        )
+        if context is None or msg_count < config.manual_min_messages:
+            return "ineligible"
+
+        record = await self.database.upsert_pending(
+            scope_type="guild",
+            scope_id=guild_id,
+            year=year,
+            notify_on_ready=notify_on_ready,
+            force=force,
+        )
+        if (
+            not force
+            and record.status == "ready"
+            and self._has_saved_bundle(scope_id=guild_id, year=year, scope_type="guild")
+        ):
+            return "ready"
+
+        self._schedule_guild_background(guild_id=guild_id, year=year, force=force)
+        return "queued"
+
+    async def prewarm_eligible_guilds(  # noqa: PLR0913 -- operator batch entrypoint options
+        self,
+        year: int,
+        limit: int | None = None,
+        guild_ids: Sequence[int] | None = None,
+        min_usage: int = 100,
+        min_active_users: int = 3,
+        concurrency: int | None = None,
+        dry_run: bool = False,
+        force: bool = False,
+    ) -> BatchPrewarmReport:
+        """Batch pre-generates guild recaps for eligible servers (or explicit `guild_ids`).
+
+        Populates `BatchPrewarmReport.user_ids` and `failed_user_ids` with guild IDs so existing
+        CLI reporting works seamlessly across both scopes.
+
+        Args:
+            year (int): Target calendar year.
+            limit (int | None): Optional cap on how many eligible guilds to process.
+            guild_ids (Sequence[int] | None): Optional explicit guild IDs overriding DB discovery.
+            min_usage (int): Minimum yearly `feature_usage` events required in `reply.db`.
+            min_active_users (int): Minimum distinct active users in `feature_usage` (filters solo servers).
+            concurrency (int | None): Optional concurrency override (defaults to `max_concurrency`).
+            dry_run (bool): When True, reports eligible guilds without generating anything.
+            force (bool): When True, regenerates even guilds whose recaps are already `ready`.
+        """
+        config = self._get_config()
+        if guild_ids is not None:
+            candidates = list(dict.fromkeys(guild_ids))
+        else:
+            candidates = await list_eligible_guild_ids(
+                year=year,
+                min_usage=min_usage,
+                min_active_users=min_active_users,
+                reply_db_path=self.reply_db_path,
+            )
+        if limit is not None and limit >= 0:
+            candidates = candidates[:limit]
+
+        to_generate: list[int] = []
+        skipped_ready = 0
+        for gid in candidates:
+            existing = await self.database.get_record(scope_type="guild", scope_id=gid, year=year)
+            if (
+                not force
+                and existing is not None
+                and existing.status == "ready"
+                and self._has_saved_bundle(scope_id=gid, year=year, scope_type="guild")
+            ):
+                skipped_ready += 1
+                continue
+            to_generate.append(gid)
+
+        if dry_run or not to_generate:
+            return BatchPrewarmReport(
+                year=year,
+                eligible_count=len(candidates),
+                skipped_ready=skipped_ready,
+                generated=0,
+                failed=0,
+                dry_run=dry_run,
+                user_ids=candidates,
+                failed_user_ids=[],
+                total_cost_usd=0.0,
+            )
+
+        batch_limit = max(1, concurrency or config.max_concurrency)
+        batch_sem = asyncio.Semaphore(value=batch_limit)
+        generated = 0
+        failed_ids: list[int] = []
+        total_cost = 0.0
+
+        async def _worker(gid: int) -> None:
+            nonlocal generated, total_cost
+            await self.database.upsert_pending(
+                scope_type="guild", scope_id=gid, year=year, notify_on_ready=False, force=force
+            )
+            try:
+                meta = await self.generate_guild_recap(
+                    guild_id=gid, year=year, force=force, semaphore=batch_sem
+                )
+            except Exception as exc:
+                # Broad on purpose: batch prewarm isolates per-guild failures and continues.
+                logfire.warn(
+                    "Batch guild prewarm failed for guild",
+                    guild_id=gid,
+                    year=year,
+                    error_type=type(exc).__name__,
+                    _exc_info=exc,
+                )
+                failed_ids.append(gid)
+                return
+            generated += 1
+            if meta.cost_usd is not None:
+                total_cost += meta.cost_usd
+
+        tasks: list[asyncio.Task[None]] = []
+        for gid in to_generate:
+            tasks.append(
+                asyncio.create_task(coro=_worker(gid=gid), name=f"prewarm-guild-{gid}-{year}")
+            )
         await asyncio.gather(*tasks)
 
         return BatchPrewarmReport(
