@@ -31,6 +31,7 @@ from discordbot.utils.expansion_cog import (
     TRUNCATION_NOTICE,
     POST_CARD_MAX_IMAGES,
     DISCORD_V2_TEXT_LIMIT,
+    AUTO_EXPAND_DISABLE_HINT,
     DISCORD_V2_COMPONENT_LIMIT,
     ExpansionDelivery,
     ConversationExpansionCog,
@@ -165,16 +166,39 @@ def test_v2_builders_follow_3b_contracts() -> None:
         stats="", open_label="在 X 開啟 ↗", post_url="https://x.com/a/status/1", fallback_label="X"
     )
     assert isinstance(bottom_with_url, Section)
-    assert component_texts(components=[bottom_with_url]) == ["-# X"]
+    assert component_texts(components=[bottom_with_url]) == [
+        f"-# X\n-# {AUTO_EXPAND_DISABLE_HINT}"
+    ]
     assert component_link_buttons(components=[bottom_with_url]) == [
         ("在 X 開啟 ↗", "https://x.com/a/status/1")
+    ]
+
+    bottom_with_url_and_stats = build_bottom_bar(
+        stats="♥ 10",
+        open_label="在 X 開啟 ↗",
+        post_url="https://x.com/a/status/1",
+        fallback_label="X",
+    )
+    assert isinstance(bottom_with_url_and_stats, Section)
+    assert component_texts(components=[bottom_with_url_and_stats]) == [
+        f"-# ♥ 10\n-# {AUTO_EXPAND_DISABLE_HINT}"
     ]
 
     bottom_without_url = build_bottom_bar(
         stats="♥ 10", open_label="在 X 開啟 ↗", post_url="", fallback_label="X"
     )
     assert isinstance(bottom_without_url, TextDisplay)
-    assert component_texts(components=[bottom_without_url]) == ["-# ♥ 10"]
+    assert component_texts(components=[bottom_without_url]) == [
+        f"-# ♥ 10\n-# {AUTO_EXPAND_DISABLE_HINT}"
+    ]
+
+    bottom_without_url_fallback = build_bottom_bar(
+        stats="   ", open_label="在 X 開啟 ↗", post_url="", fallback_label="X"
+    )
+    assert isinstance(bottom_without_url_fallback, TextDisplay)
+    assert component_texts(components=[bottom_without_url_fallback]) == [
+        f"-# X\n-# {AUTO_EXPAND_DISABLE_HINT}"
+    ]
 
     short_urls = [f"https://cdn.test/{index}.mp4" for index in range(6)]
     long_url = "https://cdn.test/" + "a" * 520 + ".mp4"

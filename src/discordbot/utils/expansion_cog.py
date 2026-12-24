@@ -95,6 +95,7 @@ POST_CARD_MAX_IMAGES = DISCORD_MEDIA_GALLERY_MAX_ITEMS
 
 TRUNCATION_NOTICE = "\n\n⋯（全文請看原貼文）"
 VIDEO_HINT = "\n\n🎬 [點此觀看影片]({url})"
+AUTO_EXPAND_DISABLE_HINT = "管理員可在 /settings 關閉自動展開"
 
 # UTF-16 and compact JSON UTF-8 byte budgets reserved so a singled-out comment always fits.
 _COMMENT_RESERVE = 1400
@@ -313,7 +314,7 @@ def build_nested_container(
 
 
 def build_bottom_bar(stats: str, open_label: str, post_url: str, fallback_label: str) -> Component:
-    """Builds the unified 3B bottom bar `Section` with stats subtext and platform Link `Button`.
+    """Builds the unified 3B bottom bar `Section` with stats subtext, disable hint, and platform Link `Button`.
 
     Falls back to a plain `TextDisplay` when `post_url` is absent or not a valid button URL.
 
@@ -323,7 +324,9 @@ def build_bottom_bar(stats: str, open_label: str, post_url: str, fallback_label:
         post_url (str): Canonical post URL opened by the button.
         fallback_label (str): Concise non-empty subtext used when `stats` is blank.
     """
-    subtext = TextDisplay(content=f"-# {stats.strip() or fallback_label}")
+    subtext = TextDisplay(
+        content=f"-# {stats.strip() or fallback_label}\n-# {AUTO_EXPAND_DISABLE_HINT}"
+    )
     if post_url and is_valid_button_url(url=post_url):
         return Section(
             components=[subtext],

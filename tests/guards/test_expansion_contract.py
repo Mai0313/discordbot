@@ -37,6 +37,7 @@ from nextcord import Message, Forbidden
 from discordbot.typings.emojis import LINK_SOURCE_EMOJIS
 from discordbot.utils.link_errors import LinkRetryableError, LinkUnavailableError
 from discordbot.utils.expansion_cog import (
+    AUTO_EXPAND_DISABLE_HINT,
     ExpansionCog,
     ConversationExpansionCog,
     report_expansion_read_failure,
@@ -66,7 +67,9 @@ from tests.helpers.link_sources import (
     facebook_post,
     guild_message,
     instagram_post,
+    component_texts,
     xiaohongshu_post,
+    expansion_components,
     stub_conversation_cog,
 )
 from tests.helpers.discord_mocks import (
@@ -604,6 +607,20 @@ async def test_the_platform_marker_is_the_only_reaction(cog: type[ExpansionCog[A
 
     assert staged.message.reactions == [marker]
     assert staged.message.removed == []
+
+
+@pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
+async def test_every_expansion_card_footer_hints_settings_disable(
+    cog: type[ExpansionCog[Any]],
+) -> None:
+    """Every auto-expansion cog's rendered footer reminds server admins they can disable it in `/settings`."""
+    staged = _stage(cog=cog, outcome="readable")
+
+    await staged.cog.on_message(message=as_message(fake=staged.message))
+
+    components = expansion_components(message=staged.message)
+    footer = component_texts(components=components)[-1]
+    assert footer.endswith(f"\n-# {AUTO_EXPAND_DISABLE_HINT}")
 
 
 @pytest.mark.parametrize(argnames="cog", argvalues=_COGS, ids=_cog_id)
