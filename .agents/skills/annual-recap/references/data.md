@@ -9,15 +9,15 @@ Everything said in servers the bot is in, and in its direct messages. It is seve
 - `created_at` is naive UTC text. Taipei is 8 hours ahead, so its 2026 starts at `2025-12-31 16:00:00`.
 - `author_id` and `channel_id` are text. There is no server column.
 - Server rows logged before 2026-05-11 15:11 UTC carry the channel's id as their author (`source_type = 'guild' AND author_id = channel_id`) and have no `discord_message_id`. Leave them out; for a server the bot was already in, the usable record starts there.
-- In direct messages (`source_type = 'dm'`) a person's own rows have their user id as the channel. 破貓's replies to everyone share one `channel_id`, 破貓's own id, until 2026-11-22, with nothing but the account named in a reply's footer and the timing to tell whose they are; later ones are under the person's id or the DM channel's.
+- In direct messages (`source_type = 'dm'`) a person's own rows have their user id as the channel. 破貓's replies to everyone share one `channel_id`, 破貓's own id, until 2026-11-22, with nothing but the account named in a reply's footer and the timing to tell whose they are; later ones are under the person's id or the DM channel's. Discord still has the whole conversation, both sides in order: read it from the DM channel, whose id is the `channel_id` of their direct-message rows in `reply_turn`.
 - `author` is the account name. `attachments` is a `;`-separated list of URLs, most of them expired; fetching the message from Discord returns working ones, 破貓's generated pictures included. Mentions and custom emoji are raw (`<@id>`, `<:name:id>`), and other bots' embeds are not recorded.
 - Who a message replies to is not recorded; Discord's copy has it in `message_reference`.
 - 破貓 swore at everyone by default until 2026-09-27. Since then its tone follows what each person asked for, so a softer voice after that day is a setting that changed before it is a story.
-- Edits overwrite the stored text. Deletions are not recorded at all: a message deleted on Discord is still here.
+- An edit overwrites the stored text only while the bot still has the message cached, so what Discord shows is the wording to quote. Deletions are not recorded at all: a message deleted on Discord is still here.
 
 ## `data/database/reply.db`
 
-Times here are Taipei, not UTC. `reply_turn` has each question to 破貓 and its answer since 2026-11-21, with `guild_id`, `channel_id` and the asker's `author_display_name`; for a direct message its `channel_id` is the real channel, which Discord needs to check a quote from there. `feature_usage` has commands and routes since 2026-08-03. `reply_user` maps user ids to names and avatars. Both of the first two tie channels to servers, but only channels where someone used the bot.
+Times here are Taipei, not UTC. `reply_turn` has each question to 破貓 and its answer since 2026-11-21, with `guild_id`, `channel_id` and the asker's `author_display_name`; for a direct message its `channel_id` is the real channel, which Discord needs to check a quote from there. `feature_usage` has commands and routes since 2026-08-03. `reply_user` maps user ids to names and avatars. Both of the first two tie channels to servers, but only channels where someone used the bot. `reply_feedback` has the votes people gave a reply and the reason they typed, and `scheduled_task` the reminders they set, some of them still to come.
 
 ## `data/memories/`
 
