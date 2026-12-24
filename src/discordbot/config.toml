@@ -39,6 +39,16 @@ retention_hours = 168.0
 # Allow central-bank borrowers to approve their own loans (local testing only; keep false in production).
 allow_central_bank_self_approval = false
 
+[global.recap]
+# Year-in-review link button shown to the right of the feedback buttons on replies (gone with them when feedback_enabled is false).
+label = "2026 回顧"
+# Last day (Asia/Taipei) on which new replies carry the button.
+until = 2027-01-31
+
+[global.recap.links]
+# Page URL per server ID; a server without an entry shows no button. List them in ./data/config.toml:
+# 123456789012345678 = "https://recap.example.com/token.html"
+
 [global.emojis]
 # Standard Unicode defaults; override with custom `<:name:id>` Discord Application Emojis.
 facebook = "📘"
@@ -60,7 +70,7 @@ research = "🔬"
 # Operator-only AI reply switches (servers cannot override these).
 # When false, attachments inline as base64 and linked-post media is skipped.
 file_api_enabled = true
-# When false, finalized replies omit 👍/👎/🔄 buttons and skip reply.db turn snapshots.
+# When false, finalized replies omit 👍/👎/🔄 and the year-in-review link, and skip reply.db turn snapshots.
 feedback_enabled = true
 # When false, omits per-participant feedback history from Current Turn Context.
 feedback_context_enabled = true

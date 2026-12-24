@@ -18,6 +18,7 @@ from openai import Timeout, omit
 import logfire
 from nextcord import Message, AllowedMentions
 from pydantic import Field, BaseModel, ConfigDict
+from nextcord.ui import Button
 from openai.types.responses import ResponseStreamEvent
 from openai.types.responses.response_input_param import ResponseInputParam, EasyInputMessageParam
 from openai.types.responses.response_input_file_param import ResponseInputFileParam
@@ -42,6 +43,7 @@ from discordbot.typings.models import (
     clamp_slow_effort,
 )
 from discordbot.utils.ai_quota import get_user_quota_status, format_quota_warning_footer
+from discordbot.utils.timezone import database_now
 from discordbot.typings.timeouts import (
     ANSWER_STREAM_MAX_RETRIES,
     ANSWER_STREAM_READ_TIMEOUT_SECONDS,
@@ -490,6 +492,17 @@ class AnswerTurn(BaseModel):
         """Returns the message being answered, read off `self.surface`."""
         return self.surface.message
 
+    def _feedback_view(self, allow_regen: bool) -> ReplyFeedbackView | None:
+        """Builds the final message's button row, ending with the server's recap link if it has one."""
+        if not self.config.feedback_enabled:
+            return None
+        view = ReplyFeedbackView(allow_regen=allow_regen)
+        recap = load_bot_config().global_config.recap
+        url = recap.url_for(guild_id=self.surface.guild_id, today=database_now().date())
+        if url is not None:
+            view.add_item(item=Button(label=recap.label, url=url, row=0))
+        return view
+
     async def _record_feedback_turn(  # noqa: PLR0913 -- maps directly to reply_turn columns
         self,
         streamer: ResponseStreamer,
@@ -651,9 +664,7 @@ class AnswerTurn(BaseModel):
                 memory_lookups=context.memory_credits,
                 model_effort=model.effort or "",
                 media_delivery=self.media_delivery,
-                feedback_view=(
-                    ReplyFeedbackView(allow_regen=False) if self.config.feedback_enabled else None
-                ),
+                feedback_view=self._feedback_view(allow_regen=False),
                 on_final_message=self._feedback_hook(
                     route="IMAGE" if media_noun == "image" else "VIDEO",
                     default_model=model.name,
@@ -1125,11 +1136,7 @@ class AnswerTurn(BaseModel):
             video_generator=video_generator,
             media_delivery=self.media_delivery,
             input_builder=toolkit.input_builder_for(model=resolved_slow_model),
-            feedback_view=(
-                ReplyFeedbackView(allow_regen=allow_regen)
-                if self.config.feedback_enabled
-                else None
-            ),
+            feedback_view=self._feedback_view(allow_regen=allow_regen),
             on_final_message=self._feedback_hook(
                 route="QA",
                 default_model=resolved_slow_model.name,

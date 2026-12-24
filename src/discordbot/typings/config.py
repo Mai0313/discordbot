@@ -6,9 +6,18 @@ import stat
 from typing import Any, Final, Literal
 from pathlib import Path
 import tomllib
+from datetime import date
 
 import logfire
-from pydantic import Field, BaseModel, ConfigDict, AliasChoices, ValidationError, field_validator
+from pydantic import (
+    Field,
+    HttpUrl,
+    BaseModel,
+    ConfigDict,
+    AliasChoices,
+    ValidationError,
+    field_validator,
+)
 from pydantic_settings import BaseSettings
 
 AutoExpandPlatform = Literal[
@@ -198,6 +207,35 @@ class EconomyConfig(BaseModel):
         description="Allow central-bank borrowers to approve their own loan requests for local testing.",
         examples=[False],
     )
+
+
+class RecapConfig(BaseModel):
+    """Year-in-review link button settings loaded from `[global.recap]`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(
+        default="2026 回顧",
+        min_length=1,
+        max_length=80,
+        description="Text on the link button; Discord caps a button label at 80 characters.",
+    )
+    until: date = Field(
+        default=date(2027, 1, 31),
+        description="Last day in Asia/Taipei on which new replies carry the button.",
+    )
+    links: dict[int, HttpUrl] = Field(
+        default_factory=dict,
+        description="Page URL per Discord server ID; a server without an entry shows no button.",
+        examples=[{123456789012345678: "https://recap.example.com/token.html"}],
+    )
+
+    def url_for(self, guild_id: int | None, today: date) -> str | None:
+        """Returns the page URL a reply in this server links to on this day, if any."""
+        if guild_id is None or today > self.until:
+            return None
+        url = self.links.get(guild_id)
+        return None if url is None else str(url)
 
 
 class BotAppearanceConfig(BaseModel):
@@ -1030,6 +1068,9 @@ class GlobalConfig(BaseModel):
     )
     economy: EconomyConfig = Field(
         default_factory=EconomyConfig, description="Economy feature settings."
+    )
+    recap: RecapConfig = Field(
+        default_factory=RecapConfig, description="Year-in-review link button on replies."
     )
     emojis: EmojiConfig = Field(
         default_factory=EmojiConfig, description="Reaction and status emoji markers."
