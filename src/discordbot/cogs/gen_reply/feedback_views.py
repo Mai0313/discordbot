@@ -75,11 +75,10 @@ REASON_LABELS: dict[DownvoteReasonTag, str] = dict(DOWNVOTE_REASONS)
 def _log_personal_recap_click(interaction: Interaction[commands.Bot], has_recap: bool) -> None:
     """Logs who clicked the personal recap button and whether they had a page."""
     user = interaction.user
-    assert user is not None
     logfire.info(
         "gen_reply personal recap click",
-        user_id=user.id,
-        user_name=user.name,
+        user_id=user.id if user else None,
+        user_name=user.name if user else None,
         guild_id=interaction.guild_id,
         channel_id=interaction.channel_id,
         has_recap=has_recap,
