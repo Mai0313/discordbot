@@ -33,6 +33,12 @@ _COVER_GENERATE_PREFIX: Final[str] = (
     "gold and cyan accents, keeping dark uncluttered negative space at the very top and bottom "
     "edges. "
 )
+_GUILD_COVER_EDIT_PREFIX: Final[str] = (
+    "Vertical 2:3 editorial guild poster illustration stylizing and fusing the attached server "
+    "emblem and mischievous black-cat companion into a dramatic dark-crimson and warm-gold "
+    "night scene with dark uncluttered negative space at the very top and bottom edges for "
+    "poster legibility. "
+)
 _HIGHLIGHTS_PREFIX: Final[str] = (
     "Widescreen 16:9 panoramic editorial banner illustration in a deep emerald-teal and warm gold "
     "night palette with rich storytelling detail. "
@@ -249,3 +255,97 @@ class RecapArtworkGenerator(BaseModel):
             image_model_name=self.image_model.name,
             cost_usd=sum(costs) if costs else None,
         )
+
+    async def generate_guild_cover_art(
+        self,
+        prompt: str,
+        end_user_id: str,
+        guild_icon_bytes: bytes | None = None,
+        bot_avatar_bytes: bytes | None = None,
+    ) -> tuple[bytes | None, float | None]:
+        """Generates 2:3 guild cover art via emblem-fused `images.edit`, falling back to generate then None."""
+        if guild_icon_bytes:
+            edit_images = [guild_icon_bytes]
+            if bot_avatar_bytes:
+                edit_images.append(bot_avatar_bytes)
+            edit_prompt = f"{_GUILD_COVER_EDIT_PREFIX}{prompt.strip()} {_ZERO_TEXT_GUARD}"
+            try:
+                return await self._call_image_endpoint(
+                    prompt=edit_prompt, end_user_id=end_user_id, image_bytes_list=edit_images
+                )
+            except Exception as exc:
+                # Broad on purpose: icon-edit refusals or proxy errors fall back to text-only art.
+                logfire.warn(
+                    "Guild recap emblem-fused cover edit failed; falling back to text-only generate",
+                    model=self.image_model.name,
+                    end_user_id=end_user_id,
+                    error_type=type(exc).__name__,
+                    _exc_info=exc,
+                )
+
+        gen_prompt = f"{_COVER_GENERATE_PREFIX}{prompt.strip()} {_ZERO_TEXT_GUARD}"
+        try:
+            return await self._call_image_endpoint(
+                prompt=gen_prompt, end_user_id=end_user_id, image_bytes_list=None
+            )
+        except Exception as exc:
+            # Broad on purpose: best-effort cover art degrades cleanly to geometric Pillow cover.
+            logfire.warn(
+                "Guild recap cover art generation failed; renderer will use geometric backdrop",
+                model=self.image_model.name,
+                end_user_id=end_user_id,
+                error_type=type(exc).__name__,
+                _exc_info=exc,
+            )
+            return None, None
+
+    async def generate_guild_all(
+        self,
+        cover_prompt: str,
+        highlights_prompt: str,
+        guild_id: int,
+        guild_icon_bytes: bytes | None = None,
+        bot_avatar_bytes: bytes | None = None,
+    ) -> RecapArtworkResult:
+        """Generates guild cover and highlights artwork and combines their estimated USD costs."""
+        end_user_id = f"guild:{guild_id}"
+        cover_art, cover_cost = await self.generate_guild_cover_art(
+            prompt=cover_prompt,
+            end_user_id=end_user_id,
+            guild_icon_bytes=guild_icon_bytes,
+            bot_avatar_bytes=bot_avatar_bytes,
+        )
+        highlights_art, highlights_cost = await self.generate_highlights_art(
+            prompt=highlights_prompt, end_user_id=end_user_id
+        )
+        costs = [c for c in (cover_cost, highlights_cost) if c is not None]
+        return RecapArtworkResult(
+            cover_art=cover_art,
+            highlights_art=highlights_art,
+            image_model_name=self.image_model.name,
+            cost_usd=sum(costs) if costs else None,
+        )
+
+
+async def generate_guild_recap_artwork(  # noqa: PLR0913 -- explicit artwork inputs for standalone callers
+    client: AsyncOpenAI,
+    cover_prompt: str,
+    highlights_prompt: str,
+    guild_id: int,
+    guild_icon_bytes: bytes | None = None,
+    bot_avatar_bytes: bytes | None = None,
+    image_model: ModelSettings | None = None,
+) -> RecapArtworkResult:
+    """Generates best-effort guild cover (2:3) and highlights (16:9) artwork via LiteLLM proxy."""
+    generator = (
+        RecapArtworkGenerator(client=client, image_model=image_model)
+        if image_model is not None
+        else RecapArtworkGenerator(client=client)
+    )
+    return await generator.generate_guild_all(
+        cover_prompt=cover_prompt,
+        highlights_prompt=highlights_prompt,
+        guild_id=guild_id,
+        guild_icon_bytes=guild_icon_bytes,
+        bot_avatar_bytes=bot_avatar_bytes,
+    )
