@@ -17,7 +17,7 @@ Everything said in servers the bot is in, and in its direct messages. It is seve
 
 ## `data/database/reply.db`
 
-Times here are Taipei, not UTC. `reply_turn` has each question to 破貓 and its answer since 2026-11-21, with `guild_id`, `channel_id` and the asker's `author_display_name`. `feature_usage` has commands and routes since 2026-08-03. `reply_user` maps user ids to names and avatars. Both of the first two tie channels to servers, but only channels where someone used the bot.
+Times here are Taipei, not UTC. `reply_turn` has each question to 破貓 and its answer since 2026-11-21, with `guild_id`, `channel_id` and the asker's `author_display_name`; for a direct message its `channel_id` is the real channel, which Discord needs to check a quote from there. `feature_usage` has commands and routes since 2026-08-03. `reply_user` maps user ids to names and avatars. Both of the first two tie channels to servers, but only channels where someone used the bot.
 
 ## `data/memories/`
 
