@@ -16,6 +16,7 @@ from discordbot.utils.link_errors import LinkRetryableError
 from discordbot.utils.expansion_cog import (
     POST_CARD_MAX_IMAGES,
     DISCORD_V2_TEXT_LIMIT,
+    AUTO_EXPAND_DISABLE_HINT,
     DISCORD_V2_COMPONENT_LIMIT,
     v2_text_length,
     v2_component_count,
@@ -97,7 +98,7 @@ async def test_zero_counters_fall_back_to_platform_footer() -> None:
     )
 
     footer = component_texts(components=expansion_components(message=message))[-1]
-    assert footer == "-# 小紅書"
+    assert footer == f"-# 小紅書\n-# {AUTO_EXPAND_DISABLE_HINT}"
 
 
 async def test_a_video_note_downloads_mp4_into_media_gallery_and_omits_video_button(
