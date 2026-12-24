@@ -39,19 +39,6 @@ retention_hours = 168.0
 # Allow central-bank borrowers to approve their own loans (local testing only; keep false in production).
 allow_central_bank_self_approval = false
 
-[global.recap]
-# Annual personal recap generation, prewarm, and ready-footer settings.
-enabled = true
-directory = "./data/recaps"
-generation_month = 12
-prewarm_enabled = true
-prewarm_start_day = 20
-min_messages = 100
-manual_min_messages = 5
-max_concurrency = 4
-max_retries = 3
-max_prompt_shows = 5
-
 [global.emojis]
 # Standard Unicode defaults; override with custom `<:name:id>` Discord Application Emojis.
 facebook = "📘"
