@@ -1,4 +1,4 @@
-"""Components V2 builders and interactive views for personal annual recaps."""
+"""Components V2 builders and interactive views for personal and guild annual recaps."""
 
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -40,23 +40,30 @@ from discordbot.utils.logged_ui import LoggedView
 from discordbot.utils.asyncio_locks import LoopLocalLock
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.media_delivery import MEDIA_ENVELOPE_MARGIN, upload_limit_for
+from discordbot.services.recap.models import RecapScopeType
 
 if TYPE_CHECKING:
     from nextcord.types.components import ActionRow as ActionRowPayload
 
 RECAP_ACCENT_COLOR: Final[int] = 0x7C5CFF
+GUILD_RECAP_ACCENT_COLOR: Final[int] = 0xF59E0B
 RECAP_VIEW_IDLE_SECONDS: Final[float] = 600.0
 
 # Discord caps a single message at 10 attachments and StringSelect at 25 options.
 _DISCORD_MAX_ATTACHMENTS: Final[int] = 10
 _DISCORD_MAX_SELECT_OPTIONS: Final[int] = 25
 
-_CARD_PAGE_TITLES: Final[tuple[str, ...]] = (
+_USER_CARD_PAGE_TITLES: Final[tuple[str, ...]] = (
     "封面 · 年度稱號",
     "年度節奏 · 活躍脈動",
     "年度熱詞 · 社群軌跡",
     "年度名場面 · 4 大獎項",
-    "破貓鑑定頁 · 2027 觀察重點",
+)
+_GUILD_CARD_PAGE_TITLES: Final[tuple[str, ...]] = (
+    "群組年度稱號",
+    "群組脈搏與暴走節律",
+    "話癆榜 · 群組熱詞 · 連結戰場",
+    "破貓欽點四大群組名場面",
 )
 
 _PAGE_INDICATOR_CUSTOM_ID: Final[str] = "recap_page_indicator"
@@ -141,11 +148,35 @@ def _component_select(select: StringSelect[Any]) -> ComponentStringSelect:
     return ComponentStringSelect.from_dict(select.to_component_dict())
 
 
-def _card_page_label(page_index: int) -> str:
+def _card_page_label(
+    page_index: int, scope_type: RecapScopeType = "user", year: int = 2026
+) -> str:
     """Returns the concise Traditional Chinese caption for `page_index`."""
-    if 0 <= page_index < len(_CARD_PAGE_TITLES):
-        return _CARD_PAGE_TITLES[page_index]
+    next_year = year + 1
+    if scope_type == "guild":
+        if 0 <= page_index < len(_GUILD_CARD_PAGE_TITLES):
+            return _GUILD_CARD_PAGE_TITLES[page_index]
+        if page_index == len(_GUILD_CARD_PAGE_TITLES):
+            return f"群組破貓鑑定頁 & {next_year} 觀察重點"
+        return f"第 {page_index + 1} 張卡片"
+    if 0 <= page_index < len(_USER_CARD_PAGE_TITLES):
+        return _USER_CARD_PAGE_TITLES[page_index]
+    if page_index == len(_USER_CARD_PAGE_TITLES):
+        return f"破貓鑑定頁 · {next_year} 觀察重點"
     return f"第 {page_index + 1} 張卡片"
+
+
+def _short_status_tag(
+    year: int, status: str, current_year: int, in_generation_window: bool
+) -> str:
+    """Returns a compact Traditional Chinese status tag for combined personal + guild options."""
+    if status == "ready":
+        return "已就緒"
+    if status in {"pending", "generating"}:
+        return "整理中"
+    if year == current_year and in_generation_window:
+        return "可生成"
+    return "未開放"
 
 
 def _year_status_description(
@@ -188,10 +219,10 @@ class _YearSelect(StringSelect["RecapEntryView"]):
 
 
 class _EntryActionButton(Button["RecapEntryView"]):
-    """Primary action button in `RecapEntryView` (view ready recap or queue generation)."""
+    """Primary personal action button in `RecapEntryView` (view ready recap or queue generation)."""
 
     def __init__(self, label: str, style: ButtonStyle, disabled: bool) -> None:
-        """Initializes the entry action button.
+        """Initializes the personal entry action button.
 
         Args:
             label (str): Initial button label.
@@ -207,9 +238,31 @@ class _EntryActionButton(Button["RecapEntryView"]):
         await self.view.handle_action(interaction=interaction)
 
 
-class RecapEntryView(LoggedView):
-    """Components V2 entry panel letting a user pick a year and view or generate their recap.
+class _GuildEntryActionButton(Button["RecapEntryView"]):
+    """Guild action button in `RecapEntryView` (shown only in member servers)."""
 
+    def __init__(self, label: str, style: ButtonStyle, disabled: bool) -> None:
+        """Initializes the guild entry action button.
+
+        Args:
+            label (str): Initial button label.
+            style (ButtonStyle): Initial button style.
+            disabled (bool): Whether the button starts disabled.
+        """
+        super().__init__(label=label, style=style, disabled=disabled)
+
+    async def callback(self, interaction: Interaction[commands.Bot]) -> None:
+        """Forwards the guild button press to the owning `RecapEntryView`."""
+        if self.view is None:
+            return
+        await self.view.handle_guild_action(interaction=interaction)
+
+
+class RecapEntryView(LoggedView):
+    """Components V2 entry panel letting a user pick a year and view or generate recaps.
+
+    In member servers (`guild_id is not None`), exposes a second action button for the server's
+    guild annual recap while keeping the entry panel and personal recap strictly ephemeral.
     Never exposes a regeneration control: once a year is ready, the only action is viewing it.
 
     Attributes:
@@ -220,9 +273,11 @@ class RecapEntryView(LoggedView):
         selectable_years (tuple[int, ...]): Ordered years offered in the year selector.
         selected_year (int): Currently highlighted year.
         ephemeral (bool): Whether this view was sent ephemerally (True in guilds).
+        guild_id (int | None): Optional member-server guild id enabling guild recap controls.
+        guild_name (str | None): Optional server name shown in guild recap copy.
     """
 
-    def __init__(  # noqa: PLR0913 -- carries per-year status/title maps plus open/generate callbacks
+    def __init__(  # noqa: PLR0913 -- carries personal and optional guild per-year status maps plus callbacks
         self,
         user_id: int,
         display_name: str,
@@ -234,20 +289,32 @@ class RecapEntryView(LoggedView):
         ephemeral: bool,
         on_open_recap: OpenRecapCallback,
         on_generate_recap: GenerateRecapCallback,
+        guild_id: int | None = None,
+        guild_name: str | None = None,
+        guild_year_statuses: Mapping[int, str] | None = None,
+        guild_year_titles: Mapping[int, str | None] | None = None,
+        on_open_guild_recap: OpenRecapCallback | None = None,
+        on_generate_guild_recap: GenerateRecapCallback | None = None,
     ) -> None:
-        """Initializes the recap entry selector and action button.
+        """Initializes the recap entry selector and personal (plus optional guild) action buttons.
 
         Args:
-            user_id (int): Discord user id owning this personal recap view.
+            user_id (int): Discord user id owning this entry panel.
             display_name (str): Display name shown in the card heading.
             current_year (int): Current Taipei calendar year.
             in_generation_window (bool): Whether generation is currently open for `current_year`.
             selectable_years (Sequence[int]): Non-empty years shown in descending order.
-            year_statuses (Mapping[int, str]): Status string per year (`ready`, `generating`, etc.).
-            year_titles (Mapping[int, str | None]): Optional annual title per ready year.
+            year_statuses (Mapping[int, str]): Personal status per year (`ready`, `generating`, etc.).
+            year_titles (Mapping[int, str | None]): Optional personal annual title per ready year.
             ephemeral (bool): Whether responses stay ephemeral (True outside 1:1 bot DM).
-            on_open_recap (OpenRecapCallback): Async callback invoked to open a ready recap.
-            on_generate_recap (GenerateRecapCallback): Async callback invoked to queue generation.
+            on_open_recap (OpenRecapCallback): Async callback invoked to open a ready personal recap.
+            on_generate_recap (GenerateRecapCallback): Async callback invoked to queue personal generation.
+            guild_id (int | None): Member-server guild id; None hides all guild controls (DMs / non-member servers).
+            guild_name (str | None): Optional server display name for guild status lines.
+            guild_year_statuses (Mapping[int, str] | None): Guild recap status per year.
+            guild_year_titles (Mapping[int, str | None] | None): Optional guild title per ready year.
+            on_open_guild_recap (OpenRecapCallback | None): Async callback invoked to open a ready guild recap.
+            on_generate_guild_recap (GenerateRecapCallback | None): Async callback invoked to queue guild generation.
         """
         super().__init__(timeout=RECAP_VIEW_IDLE_SECONDS)
         if not selectable_years:
@@ -265,6 +332,12 @@ class RecapEntryView(LoggedView):
         self.ephemeral = ephemeral
         self._on_open_recap = on_open_recap
         self._on_generate_recap = on_generate_recap
+        self.guild_id = guild_id
+        self.guild_name = guild_name
+        self._guild_year_statuses: dict[int, str] = dict(guild_year_statuses or {})
+        self._guild_year_titles: dict[int, str | None] = dict(guild_year_titles or {})
+        self._on_open_guild_recap = on_open_guild_recap
+        self._on_generate_guild_recap = on_generate_guild_recap
         self._origin: Interaction[commands.Bot] | None = None
         self._lock = LoopLocalLock()
 
@@ -275,15 +348,23 @@ class RecapEntryView(LoggedView):
         self._action_button = _EntryActionButton(label=label, style=style, disabled=disabled)
         self.add_item(item=self._action_button)
 
+        self._guild_action_button: _GuildEntryActionButton | None = None
+        if self.guild_id is not None:
+            g_label, g_style, g_disabled = self._guild_action_button_spec()
+            self._guild_action_button = _GuildEntryActionButton(
+                label=g_label, style=g_style, disabled=g_disabled
+            )
+            self.add_item(item=self._guild_action_button)
+
     async def interaction_check(self, interaction: Interaction[commands.Bot]) -> bool:
-        """Allows only the recap owner to operate this view."""
+        """Allows only the recap owner to operate this entry panel."""
         if interaction.user is not None and interaction.user.id == self.user_id:
             return True
         with contextlib.suppress(HTTPException):
             await interaction.response.send_message(
                 components=[
                     build_recap_notice_container(
-                        title="個人年度回顧",
+                        title="年度回顧",
                         description="這份年度回顧面板只屬於原本呼叫的使用者。",
                         accent_color=DISCORD_YELLOW,
                     )
@@ -302,8 +383,12 @@ class RecapEntryView(LoggedView):
         self._origin = interaction
 
     def _selected_status(self) -> str:
-        """Returns the status string for `self.selected_year`."""
+        """Returns the personal status string for `self.selected_year`."""
         return self._year_statuses.get(self.selected_year, "none")
+
+    def _guild_selected_status(self) -> str:
+        """Returns the guild status string for `self.selected_year`."""
+        return self._guild_year_statuses.get(self.selected_year, "none")
 
     def _build_select_options(self) -> list[SelectOption]:
         """Builds `SelectOption` entries with `default=True` on `self.selected_year`."""
@@ -311,24 +396,43 @@ class RecapEntryView(LoggedView):
         for year in self.selectable_years:
             status = self._year_statuses.get(year, "none")
             title = self._year_titles.get(year)
+            if self.guild_id is not None:
+                guild_status = self._guild_year_statuses.get(year, "none")
+                personal_tag = _short_status_tag(
+                    year=year,
+                    status=status,
+                    current_year=self.current_year,
+                    in_generation_window=self.in_generation_window,
+                )
+                guild_tag = _short_status_tag(
+                    year=year,
+                    status=guild_status,
+                    current_year=self.current_year,
+                    in_generation_window=self.in_generation_window,
+                )
+                label = f"{year} 年度回顧"
+                description = f"個人：{personal_tag} | 本群：{guild_tag}"[:100]
+            else:
+                label = f"{year} 個人年度回顧"
+                description = _year_status_description(
+                    year=year,
+                    status=status,
+                    title=title,
+                    current_year=self.current_year,
+                    in_generation_window=self.in_generation_window,
+                )
             options.append(
                 SelectOption(
-                    label=f"{year} 個人年度回顧",
+                    label=label,
                     value=str(year),
-                    description=_year_status_description(
-                        year=year,
-                        status=status,
-                        title=title,
-                        current_year=self.current_year,
-                        in_generation_window=self.in_generation_window,
-                    ),
+                    description=description,
                     default=year == self.selected_year,
                 )
             )
         return options
 
     def _action_button_spec(self) -> tuple[str, ButtonStyle, bool]:
-        """Returns `(label, style, disabled)` for the primary action button on `selected_year`."""
+        """Returns `(label, style, disabled)` for the personal action button on `selected_year`."""
         status = self._selected_status()
         if status == "ready":
             return f"查看 {self.selected_year} 個人回顧", ButtonStyle.primary, False
@@ -336,50 +440,98 @@ class RecapEntryView(LoggedView):
             return f"{self.selected_year} 個人回顧整理中⋯", ButtonStyle.secondary, True
         if self.selected_year == self.current_year and self.in_generation_window:
             return f"生成 {self.selected_year} 個人回顧", ButtonStyle.success, False
-        return f"{self.selected_year} 回顧尚未開放", ButtonStyle.secondary, True
+        return f"{self.selected_year} 個人回顧尚未開放", ButtonStyle.secondary, True
+
+    def _guild_action_button_spec(self) -> tuple[str, ButtonStyle, bool]:
+        """Returns `(label, style, disabled)` for the guild action button on `selected_year`."""
+        status = self._guild_selected_status()
+        if status == "ready":
+            return f"🏠 查看本群 {self.selected_year} 回顧", ButtonStyle.primary, False
+        if status in {"pending", "generating"}:
+            return f"⏳ 本群 {self.selected_year} 回顧整理中", ButtonStyle.secondary, True
+        if self.selected_year == self.current_year and self.in_generation_window:
+            return f"🏠 生成本群 {self.selected_year} 回顧", ButtonStyle.success, False
+        return f"🏠 本群 {self.selected_year} 回顧尚未開放", ButtonStyle.secondary, True
 
     def _sync_controls(self) -> None:
-        """Synchronizes select defaults and action button state to `self.selected_year`."""
+        """Synchronizes select defaults and action button states to `self.selected_year`."""
         self._year_select.options = self._build_select_options()
         label, style, disabled = self._action_button_spec()
         self._action_button.label = label
         self._action_button.style = style
         self._action_button.disabled = disabled
+        if self._guild_action_button is not None:
+            g_label, g_style, g_disabled = self._guild_action_button_spec()
+            self._guild_action_button.label = g_label
+            self._guild_action_button.style = g_style
+            self._guild_action_button.disabled = g_disabled
 
-    def build_container(self) -> Container:
-        """Builds the Components V2 `Container` for the current year selection."""
+    def _build_personal_detail(self) -> str:
+        """Returns the personal status summary paragraph for `self.selected_year`."""
         status = self._selected_status()
         title = self._year_titles.get(self.selected_year)
         if status == "ready":
-            detail = (
-                f"**{self.selected_year} 年度稱號：** {title}\n"
-                "點擊下方按鈕即可翻閱全部 5 張個人年度回顧卡片。"
-                if title
-                else f"你的 **{self.selected_year} 個人年度回顧**已經準備好了，點擊下方按鈕即可開始翻閱。"
-            )
-        elif status in {"pending", "generating"}:
-            detail = (
-                f"破貓正在背景整理你的 **{self.selected_year} 年度回顧**，"
+            if title:
+                return (
+                    f"**{self.selected_year} 個人年度稱號：** {title}\n"
+                    "點擊下方按鈕即可翻閱全部 5 張個人年度回顧卡片。"
+                )
+            return f"你的 **{self.selected_year} 個人年度回顧**已經準備好了，點擊下方按鈕即可開始翻閱。"
+        if status in {"pending", "generating"}:
+            return (
+                f"破貓正在背景整理你的 **{self.selected_year} 個人年度回顧**，"
                 "完成後會直接私訊通知你，稍後也可以再回來查看。"
             )
-        elif self.selected_year == self.current_year and self.in_generation_window:
-            detail = (
+        if self.selected_year == self.current_year and self.in_generation_window:
+            return (
                 f"**{self.selected_year} 個人年度回顧**已開放生成。"
                 "點擊下方按鈕後，破貓會在背景幫你整理 5 張專屬年度回顧卡片並私訊給你。"
             )
-        else:
-            detail = f"**{self.selected_year}** 年度回顧目前沒有已儲存的紀錄，且不在開放生成期間。"
+        return f"**{self.selected_year}** 個人年度回顧目前沒有已儲存的紀錄，且不在開放生成期間。"
 
-        privacy_note = (
-            "伺服器內僅你可見，私人私訊記憶不會外流到公開頻道"
-            if self.ephemeral
-            else "1 對 1 私訊模式 · 翻閱完成後可一鍵保存全部原圖"
-        )
+    def _build_guild_detail(self) -> str:
+        """Returns the guild status summary line for `self.selected_year`."""
+        guild_label = self.guild_name or "本群"
+        status = self._guild_selected_status()
+        title = self._guild_year_titles.get(self.selected_year)
+        if status == "ready":
+            if title:
+                return f"🏠 **{guild_label} {self.selected_year} 群組回顧：** 已就緒（{title}）"
+            return f"🏠 **{guild_label} {self.selected_year} 群組回顧：** 已就緒，點擊下方按鈕即可查看"
+        if status in {"pending", "generating"}:
+            return f"⏳ **{guild_label} {self.selected_year} 群組回顧：** 破貓正在整理中，完成後會張貼到頻道"
+        if self.selected_year == self.current_year and self.in_generation_window:
+            return f"🏠 **{guild_label} {self.selected_year} 群組回顧：** 已開放生成，僅採用本群公開訊息與群組記憶"
+        return f"🏠 **{guild_label} {self.selected_year} 群組回顧：** 目前沒有已儲存的紀錄，且不在開放生成期間"
+
+    def build_container(self) -> Container:
+        """Builds the Components V2 `Container` for the current year selection."""
+        personal_detail = self._build_personal_detail()
+        if self._guild_action_button is not None:
+            heading = f"### 🎁 {self.display_name} 的破貓年度回顧"
+            body = f"{personal_detail}\n\n{self._build_guild_detail()}"
+            action_buttons: list[Component] = [
+                _component_button(button=self._action_button),
+                _component_button(button=self._guild_action_button),
+            ]
+            privacy_note = (
+                "個人回顧僅你可見，絕不外流；本群回顧查看後會公開張貼到頻道（權限不足時僅你可見）"
+            )
+        else:
+            heading = f"### 🎁 {self.display_name} 的破貓個人年度回顧"
+            body = personal_detail
+            action_buttons = [_component_button(button=self._action_button)]
+            privacy_note = (
+                "伺服器內僅你可見，私人私訊記憶不會外流到公開頻道"
+                if self.ephemeral
+                else "1 對 1 私訊模式 · 翻閱完成後可一鍵保存全部原圖"
+            )
+
         items: list[Component] = [
-            TextDisplay(content=f"### 🎁 {self.display_name} 的破貓個人年度回顧\n{detail}"),
+            TextDisplay(content=f"{heading}\n{body}"),
             Separator(divider=True, spacing=SeparatorSpacingSize.small),
             ActionRow(components=[_component_select(select=self._year_select)]),
-            ActionRow(components=[_component_button(button=self._action_button)]),
+            ActionRow(components=action_buttons),
             TextDisplay(content=f"-# {privacy_note}"),
         ]
         return Container(accent_color=RECAP_ACCENT_COLOR, components=items)
@@ -405,13 +557,13 @@ class RecapEntryView(LoggedView):
             self.bind_origin(interaction=interaction)
 
     async def handle_action(self, interaction: Interaction[commands.Bot]) -> None:
-        """Opens a ready recap or queues generation for `self.selected_year`.
+        """Opens a ready personal recap or queues personal generation for `self.selected_year`.
 
         Stops this entry view before transitioning so its idle timeout cannot later overwrite the
         flipper or confirmation card.
 
         Args:
-            interaction (Interaction[commands.Bot]): Action button interaction.
+            interaction (Interaction[commands.Bot]): Personal action button interaction.
         """
         if self.is_finished():
             await interaction.response.defer()
@@ -431,12 +583,42 @@ class RecapEntryView(LoggedView):
             return
         await interaction.response.defer()
 
+    async def handle_guild_action(self, interaction: Interaction[commands.Bot]) -> None:
+        """Opens a ready guild recap or queues guild generation for `self.selected_year`.
+
+        Stops this entry view before transitioning so its idle timeout cannot later overwrite the
+        confirmation card or ephemeral fallback flipper.
+
+        Args:
+            interaction (Interaction[commands.Bot]): Guild action button interaction.
+        """
+        if self.is_finished() or self.guild_id is None:
+            await interaction.response.defer()
+            return
+        status = self._guild_selected_status()
+        if status == "ready" and self._on_open_guild_recap is not None:
+            self.stop()
+            await self._on_open_guild_recap(interaction, self.selected_year)
+            return
+        if (
+            status not in {"pending", "generating"}
+            and self.selected_year == self.current_year
+            and self.in_generation_window
+            and self._on_generate_guild_recap is not None
+        ):
+            self.stop()
+            await self._on_generate_guild_recap(interaction, self.selected_year)
+            return
+        await interaction.response.defer()
+
     async def on_timeout(self) -> None:
-        """Disables the entry selector and button once idle, ignoring cleanup errors."""
+        """Disables the entry selector and action buttons once idle, ignoring cleanup errors."""
         if self._origin is None:
             return
         self._year_select.disabled = True
         self._action_button.disabled = True
+        if self._guild_action_button is not None:
+            self._guild_action_button.disabled = True
         # Broad on purpose: inert cleanup when an ephemeral panel may already be dismissed.
         with contextlib.suppress(Exception):
             await self._origin.edit_original_message(view=self)
@@ -449,16 +631,20 @@ class RecapFlipperView(LoggedView):
     Flipping rebuilds a fresh `nextcord.File` and clears prior attachments with `attachments=[]`.
 
     Attributes:
-        user_id (int): Owner Discord user id allowed to flip pages or download the bundle.
+        user_id (int): Owner Discord user id (used for personal recaps and ephemeral guild fallbacks).
         year (int): Recap calendar year.
         title (str | None): Optional annual title shown in the card header.
         card_paths (tuple[Path, ...]): Ordered PNG paths for the recap cards.
         share_card_path (Path | None): Optional 5-in-1 share poster PNG path (`share_card.png`).
-        ephemeral (bool): Whether bundle followups stay ephemeral (True in guilds).
+        ephemeral (bool): Whether the flipper itself is ephemeral (True for guild personal recaps
+            or guild fallback when channel send is denied).
+        scope_type (RecapScopeType): `'user'` for personal recaps, `'guild'` for server recaps.
+        guild_name (str | None): Optional server display name rendered in guild flipper headers.
+        guild_id (int | None): Optional server id recorded in guild flipper failure logs.
         page_index (int): Zero-based index of the currently displayed card.
     """
 
-    def __init__(  # noqa: PLR0913 -- carries owner, year, optional title, ordered card paths, share card, viewed hook, and privacy flag
+    def __init__(  # noqa: PLR0913 -- carries owner, scope metadata, ordered card paths, share card, viewed hook, and privacy flag
         self,
         user_id: int,
         year: int,
@@ -468,19 +654,25 @@ class RecapFlipperView(LoggedView):
         share_card_path: Path | None = None,
         page_index: int = 0,
         on_viewed: ViewedRecapCallback | None = None,
+        scope_type: RecapScopeType = "user",
+        guild_name: str | None = None,
+        guild_id: int | None = None,
     ) -> None:
         """Initializes the flipper view on `page_index`.
 
         Args:
-            user_id (int): Discord user id owning this recap.
+            user_id (int): Discord user id owning this recap (0 allowed for public guild cards).
             year (int): Recap calendar year.
             title (str | None): Optional annual title displayed in the header.
             card_paths (Sequence[Path]): Non-empty ordered PNG paths for the cards.
-            ephemeral (bool): Whether followups remain ephemeral (True in guilds, False in 1:1 DM).
+            ephemeral (bool): Whether the flipper is ephemeral.
             share_card_path (Path | None): Optional 5-in-1 shareable poster PNG path.
             page_index (int): Zero-based starting page index.
             on_viewed (ViewedRecapCallback | None): Optional one-shot async callback invoked on
-                first user interaction (marks DM-delivered recaps viewed so QA footers stop).
+                first user interaction (marks DM- or channel-delivered recaps viewed).
+            scope_type (RecapScopeType): `'user'` (personal) or `'guild'` (server recap).
+            guild_name (str | None): Optional guild display name for guild card headers.
+            guild_id (int | None): Optional guild id for structured error logging.
         """
         super().__init__(timeout=RECAP_VIEW_IDLE_SECONDS)
         if not card_paths:
@@ -491,6 +683,9 @@ class RecapFlipperView(LoggedView):
         self.card_paths: tuple[Path, ...] = tuple(card_paths)
         self.share_card_path = share_card_path
         self.ephemeral = ephemeral
+        self.scope_type: RecapScopeType = scope_type
+        self.guild_name = guild_name
+        self.guild_id = guild_id
         self.page_index = max(0, min(page_index, len(self.card_paths) - 1))
         self._origin: Interaction[commands.Bot] | None = None
         self._message: Message | None = None
@@ -509,15 +704,19 @@ class RecapFlipperView(LoggedView):
         except Exception as exc:
             # Broad on purpose: best-effort viewed timestamp must never break card interaction.
             logfire.warn(
-                "Failed to mark DM-delivered recap viewed on interaction",
+                "Failed to mark delivered recap viewed on interaction",
+                scope_type=self.scope_type,
                 user_id=self.user_id,
+                guild_id=self.guild_id,
                 year=self.year,
                 error_type=type(exc).__name__,
                 _exc_info=exc,
             )
 
     async def interaction_check(self, interaction: Interaction[commands.Bot]) -> bool:
-        """Allows only the recap owner to flip pages or request all cards."""
+        """Allows any member on a public guild recap, or only the owner on personal/ephemeral recaps."""
+        if self.scope_type == "guild" and not self.ephemeral:
+            return True
         if interaction.user is not None and interaction.user.id == self.user_id:
             return True
         with contextlib.suppress(HTTPException):
@@ -543,10 +742,10 @@ class RecapFlipperView(LoggedView):
         self._origin = interaction
 
     def bind_message(self, message: Message) -> None:
-        """Records a DM message handle for timeout cleanup when sent outside an interaction.
+        """Records a DM or guild channel message handle for timeout cleanup.
 
         Args:
-            message (Message): DM message returned by `user.send`.
+            message (Message): Message returned by `user.send` or `channel.send`.
         """
         self._message = message
 
@@ -557,6 +756,17 @@ class RecapFlipperView(LoggedView):
     def current_file(self) -> File:
         """Builds a fresh `nextcord.File` for the currently displayed card."""
         return build_card_file(path=self.current_card_path())
+
+    def _download_ephemeral(self) -> bool:
+        """Returns whether share/bundle followups should be ephemeral (always True for guild recaps)."""
+        return True if self.scope_type == "guild" else self.ephemeral
+
+    def _recap_label(self) -> str:
+        """Returns the short Traditional Chinese label naming this personal or guild recap."""
+        if self.scope_type == "guild":
+            prefix = f"{self.guild_name} · " if self.guild_name else ""
+            return f"{prefix}{self.year} 群組年度大回顧"
+        return f"{self.year} 個人年度回顧"
 
     def _sync_buttons(self) -> None:
         """Updates boundary disabled states, share availability, and bundle button label."""
@@ -575,12 +785,21 @@ class RecapFlipperView(LoggedView):
         total = len(self.card_paths)
         page_num = self.page_index + 1
         current_path = self.current_card_path()
-        header_lines = [f"### 🎁 {self.year} 個人年度回顧"]
-        if self.title:
-            header_lines.append(f"**{self.title}**")
-        header_lines.append(
-            f"-# 第 {page_num} / {total} 張 · {_card_page_label(page_index=self.page_index)}"
+        page_label = _card_page_label(
+            page_index=self.page_index, scope_type=self.scope_type, year=self.year
         )
+        if self.scope_type == "guild":
+            header_lines = [f"### 🏠 {self._recap_label()}"]
+            if self.title:
+                header_lines.append(f"**{self.title}**")
+            header_lines.append(f"-# {page_num:02d} / {total:02d} · {page_label}")
+            accent_color = GUILD_RECAP_ACCENT_COLOR
+        else:
+            header_lines = [f"### 🎁 {self._recap_label()}"]
+            if self.title:
+                header_lines.append(f"**{self.title}**")
+            header_lines.append(f"-# 第 {page_num} / {total} 張 · {page_label}")
+            accent_color = RECAP_ACCENT_COLOR
 
         pager_row = ActionRow(
             components=[
@@ -603,7 +822,7 @@ class RecapFlipperView(LoggedView):
         )
         export_row = ActionRow(components=export_buttons)
         return Container(
-            accent_color=RECAP_ACCENT_COLOR,
+            accent_color=accent_color,
             components=[
                 TextDisplay(content="\n".join(header_lines)),
                 MediaGallery(
@@ -650,7 +869,9 @@ class RecapFlipperView(LoggedView):
                     not_found_message="Recap flipper message gone during page flip",
                     forbidden_message="Recap flipper refused page edit",
                     other_message="Recap flipper failed to flip page",
+                    scope_type=self.scope_type,
                     user_id=self.user_id,
+                    guild_id=self.guild_id,
                     year=self.year,
                     target_page=clamped + 1,
                 )
@@ -727,9 +948,9 @@ class RecapFlipperView(LoggedView):
             try:
                 share_file = await asyncio.to_thread(build_card_file, share_path)
                 await interaction.followup.send(
-                    content=f"📤 **{self.year} 個人年度回顧 · 一圖分享卡**",
+                    content=f"📤 **{self._recap_label()} · 一圖分享卡**",
                     file=share_file,
-                    ephemeral=self.ephemeral,
+                    ephemeral=self._download_ephemeral(),
                     allowed_mentions=AllowedMentions.none(),
                 )
             except Exception as exc:
@@ -739,7 +960,9 @@ class RecapFlipperView(LoggedView):
                     not_found_message="Recap interaction expired before share card send",
                     forbidden_message="Recap share card send refused by Discord",
                     other_message="Recap share card send failed",
+                    scope_type=self.scope_type,
                     user_id=self.user_id,
+                    guild_id=self.guild_id,
                     year=self.year,
                 )
                 with contextlib.suppress(HTTPException):
@@ -774,17 +997,19 @@ class RecapFlipperView(LoggedView):
             try:
                 batches = await asyncio.to_thread(batch_card_files, self.card_paths, max_bytes)
                 total = len(self.card_paths)
+                recap_label = self._recap_label()
+                followup_ephemeral = self._download_ephemeral()
                 for batch_index, batch in enumerate(batches):
                     files = await asyncio.to_thread(_build_card_files, batch)
                     header = (
-                        f"📦 **{self.year} 個人年度回顧**（全部 {total} 張原圖）"
+                        f"📦 **{recap_label}**（全部 {total} 張原圖）"
                         if len(batches) == 1
-                        else f"📦 **{self.year} 個人年度回顧**（第 {batch_index + 1}/{len(batches)} 批，共 {total} 張）"
+                        else f"📦 **{recap_label}**（第 {batch_index + 1}/{len(batches)} 批，共 {total} 張）"
                     )
                     await interaction.followup.send(
                         content=header,
                         files=files,
-                        ephemeral=self.ephemeral,
+                        ephemeral=followup_ephemeral,
                         allowed_mentions=AllowedMentions.none(),
                     )
             except Exception as exc:
@@ -795,7 +1020,9 @@ class RecapFlipperView(LoggedView):
                     not_found_message="Recap interaction expired before bundle send",
                     forbidden_message="Recap bundle send refused by Discord",
                     other_message="Recap bundle send failed",
+                    scope_type=self.scope_type,
                     user_id=self.user_id,
+                    guild_id=self.guild_id,
                     year=self.year,
                 )
                 with contextlib.suppress(HTTPException):
@@ -817,9 +1044,14 @@ class RecapFlipperView(LoggedView):
         for child in self.children:
             if isinstance(child, Button):
                 child.disabled = True
-        # Broad on purpose: inert cleanup when the ephemeral or DM message may be unreachable.
-        with contextlib.suppress(Exception):
-            if self._origin is not None:
+        # Broad on purpose: inert cleanup when the ephemeral, DM, or channel message may be unreachable.
+        if self._origin is not None:
+            try:
                 await self._origin.edit_original_message(view=self)
-            elif self._message is not None:
+                return
+            except Exception:
+                if self._message is None:
+                    return
+        if self._message is not None:
+            with contextlib.suppress(Exception):
                 await self._message.edit(view=self)

@@ -80,7 +80,7 @@ The central bank shares one global pool (grown by interest) sized per server by 
 - `/settings`: server administrators only: toggle link auto-expansion per platform (member servers only)
 - `/download_video`: download a video or Douyin photo post (up to Nitro or server upload limit)
 - `/usage`: check your current AI usage quota progress and reset time (public)
-- `/recap`: view or generate your personal annual recap (5 visual cards plus a shareable summary card; always private in servers, or direct in 1:1 DMs; generation opens in December)
+- `/recap`: view or generate your personal annual recap (always private in servers, direct in 1:1 DMs) or the current server's annual recap (member servers only; posted publicly to the channel with a private fallback if channel send permission is missing; 5 visual cards plus a shareable summary card; generation opens in December)
 - `/ping`: response latency
 
 ## Contacting the developer
