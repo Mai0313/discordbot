@@ -63,12 +63,13 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "Replies include 👍 and 👎 feedback buttons (👎 opens a private feedback form to "
             "pick a reason category with optional details; non-askers provide brief details). "
             "Normal server and DM text replies (not scheduled, image, or video) also carry 🔄 to "
-            "regenerate the answer in place. In a server whose year-in-review page the operator has "
-            "finished, replies also carry a link button to it (`2026 回顧`) through the end of "
-            "June. Someone whose personal page the operator has finished also gets a "
-            "`🔒 我的 2026 (只有本人能開)` button on replies to them through the same date, in "
-            "servers and DMs alike, which shows the link privately to its owner and to nobody else. "
-            "The pages are made by hand, so nobody can request one through the bot.\n\n",
+            "regenerate the answer in place. In a server whose year-in-review page is published, replies also carry a "
+            "link button to it (`2026 回顧`) through the end of June. Someone whose personal page is published "
+            "also gets a `🔒 我的 2026 (只有本人能開)` button on replies to them through the same date, in "
+            "servers and DMs alike, which shows the link privately to its owner and to nobody "
+            "else. Each page is put together offline by a separate pass over our year of chats and "
+            "memory (essentially an offline version of me) and published by the operator, so I "
+            "cannot see the finished page or make one on demand here.\n\n",
             config.feedback_enabled,
             "",
         ),
