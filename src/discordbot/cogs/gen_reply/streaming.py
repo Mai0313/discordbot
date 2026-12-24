@@ -356,6 +356,8 @@ class ResponseStreamer(BaseModel):
     _cooldown_note: str = PrivateAttr(default="")
     # Active near-limit AI quota warning line rendered after `_usage_footer` so USAGE_FOOTER_RE strips it.
     _quota_note: str = PrivateAttr(default="")
+    # Active annual-recap ready prompt rendered after `_usage_footer` so USAGE_FOOTER_RE strips it.
+    _recap_note: str = PrivateAttr(default="")
     # Reply body portion on `last_reply` before notes/footer; None falls back to `_body_text`.
     _last_chunk_body: str | None = PrivateAttr(default=None)
     # Active inline-media failure notice lines, stripped from returned text like _memory_note.
@@ -945,16 +947,18 @@ class ResponseStreamer(BaseModel):
         cooldown_note: str | None = None,
         memory_note: str | None = None,
         quota_note: str | None = None,
+        recap_note: str | None = None,
         include_added_lines: bool = True,
         include_footer: bool = True,
     ) -> str:
-        """Renders reply text from `body` (default `_body_text`), hosted links, notes, footer, and quota warning."""
+        """Renders reply text from `body` (default `_body_text`), hosted links, notes, footer, and trailing notices."""
         hosted = self._hosted_block if hosted_block is None else hosted_block
         hint = self._hint_line if hint_line is None else hint_line
         schedule = self._schedule_note if schedule_note is None else schedule_note
         cooldown = self._cooldown_note if cooldown_note is None else cooldown_note
         memory = self._memory_note if memory_note is None else memory_note
         quota = self._quota_note if quota_note is None else quota_note
+        recap = self._recap_note if recap_note is None else recap_note
         text = self._body_text if body is None else body
         if hosted:
             text = f"{text}\n{hosted}"
@@ -971,6 +975,8 @@ class ResponseStreamer(BaseModel):
             text = f"{text}{self._usage_footer}"
             if include_added_lines and quota:
                 text = f"{text}\n{quota}"
+            if include_added_lines and recap:
+                text = f"{text}\n{recap}"
         return text
 
     def final_answer_text(self) -> str:
@@ -1098,6 +1104,44 @@ class ResponseStreamer(BaseModel):
         ):
             self._quota_note = line
 
+    def can_append_footer_line(self, max_chars: int = 120) -> bool:
+        """Returns whether the final reply chunk has room for one extra trailing subtext line.
+
+        Args:
+            max_chars (int): Conservative character length reserved for the candidate footer line.
+        """
+        if self.last_reply is None or not self._usage_footer:
+            return False
+        current = self._render_reply_content(body=self._final_chunk_body())
+        return len(current) + 1 + max_chars <= DISCORD_MESSAGE_LIMIT
+
+    async def set_recap_note(self, line: str) -> None:
+        """Appends a personal annual-recap ready prompt subtext line after `_usage_footer`.
+
+        No-ops when no delivered reply or usage footer exists, when `line` matches the active note,
+        or when appending it would exceed Discord's limit.
+
+        Args:
+            line (str): Formatted Discord subtext prompt line starting with `-# `.
+        """
+        if (
+            self.last_reply is None
+            or not self._usage_footer
+            or not line
+            or line == self._recap_note
+        ):
+            return
+        updated = self._render_reply_content(body=self._final_chunk_body(), recap_note=line)
+        if len(updated) > DISCORD_MESSAGE_LIMIT:
+            return
+        if await self._edit_reply_text(
+            reply=self.last_reply,
+            content=updated,
+            failure="Failed to write the recap ready note onto the reply",
+            rendered_content=self._render_reply_content(recap_note=line),
+        ):
+            self._recap_note = line
+
     async def _edit_reply_text(
         self, reply: Message, content: str, failure: str, rendered_content: str | None = None
     ) -> bool:
@@ -1209,6 +1253,7 @@ class ResponseStreamer(BaseModel):
         self._schedule_note = ""
         self._cooldown_note = ""
         self._quota_note = ""
+        self._recap_note = ""
         self._last_chunk_body = None
         self._hint_line = ""
         self._answer_seconds = 0.0

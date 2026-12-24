@@ -113,6 +113,7 @@ flowchart TD
 | `/memory server catchup`                    | 把这个频道上次整理后的聊天整理进服务器社群记忆，结果公开贴出；每个服务器 10 分钟一次。                                          |
 | `/settings`                                 | 私密打开本服务器的社交链接自动展开开关面板（Twitter、Threads、Facebook、Instagram、Douyin、小红书、TikTok）；仅限服务器管理员。 |
 | `/usage`                                    | 公开显示你当前的 AI 额度使用进度、本轮 token 消耗与重置时间。                                                                   |
+| `/recap`                                    | 私密查看或生成你的个人年度回顾（5 张视觉卡片与一图分享卡；每年 12 月开放生成）。                                                |
 | `/ping`                                     | 检查机器人响应延迟。                                                                                                            |
 
 ## 快速开始

@@ -102,6 +102,7 @@ regen-memories = "discordbot.admin.regen_memories:main"
 usage-report = "discordbot.admin.usage_report:main"
 feedback-report = "discordbot.admin.feedback_report:main"
 sync-card-emojis = "discordbot.admin.sync_card_emojis:main"
+prewarm-recaps = "discordbot.admin.prewarm_recaps:main"
 
 [dependency-groups]
 dev = [

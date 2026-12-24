@@ -27,6 +27,7 @@ _SECTION_METADATA: dict[str, tuple[tuple[str, str, bool], ...]] = {
         ("discordbot.utils.usage_log", "Base", False),
         ("discordbot.utils.expansion_placeholder", "Base", False),
         ("discordbot.services.memory.database", "Base", False),
+        ("discordbot.services.recap.database", "Base", False),
     ),
     "messages": (("discordbot.cogs.log_msg.cog", "metadata", False),),
     "settings": (("discordbot.utils.server_settings", "Base", False),),
