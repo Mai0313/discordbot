@@ -67,6 +67,41 @@ def test_recap_links_parse_from_toml_and_reject_a_url_discord_would_refuse(tmp_p
         load_bot_config(local_path=invalid)
 
 
+def test_a_bad_personal_recap_link_is_refused_without_quoting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The error text reaches the logs on a hot reload, so it names the user ID and never the URL."""
+    local = tmp_path / "config.toml"
+    monkeypatch.setattr("discordbot.typings.config.LOCAL_CONFIG_PATH", local)
+    monkeypatch.delenv(name="DISCORDBOT_LOCAL_CONFIG_DISABLED", raising=False)
+    warnings: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "discordbot.typings.config.logfire.warn",
+        lambda _message, **fields: warnings.append(fields),
+    )
+    clear_bot_config_cache()
+    try:
+        local.write_text(
+            data='[global.recap.user_links]\n123 = "https://recap.example/t.html"\n',
+            encoding="utf-8",
+        )
+        recap = load_bot_config().global_config.recap
+        assert recap.personal_url_for(user_id=123) == "https://recap.example/t.html"
+        assert recap.personal_url_for(user_id=456) is None
+
+        local.write_text(
+            data='[global.recap.user_links]\n123 = "recap.example/private-token"\n',
+            encoding="utf-8",
+        )
+        assert load_bot_config().global_config.recap == recap
+    finally:
+        clear_bot_config_cache()
+
+    (fields,) = warnings
+    assert "user_links.123" in str(fields["error"])
+    assert "private-token" not in f"{fields['error']}{fields['_exc_info']}"
+
+
 def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
     """Packaged `src/discordbot/config.toml` validates cleanly with neutral defaults."""
     assert DEFAULT_CONFIG_PATH.is_file()

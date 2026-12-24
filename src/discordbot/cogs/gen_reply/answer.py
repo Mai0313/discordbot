@@ -112,7 +112,7 @@ from discordbot.cogs.gen_reply.feedback_store import (
     add_reply_turn_cost,
     update_reply_message_ids,
 )
-from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView
+from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView, PersonalRecapButton
 from discordbot.cogs.gen_reply.schedule_store import apply_schedule_batch
 from discordbot.cogs.gen_reply.research_bridge import maybe_launch_research
 
@@ -493,14 +493,18 @@ class AnswerTurn(BaseModel):
         return self.surface.message
 
     def _feedback_view(self, allow_regen: bool) -> ReplyFeedbackView | None:
-        """Builds the final message's button row, ending with the server's recap link if it has one."""
+        """Builds the final message's button row, ending with the server's and the asker's recap buttons."""
         if not self.config.feedback_enabled:
             return None
         view = ReplyFeedbackView(allow_regen=allow_regen)
         recap = load_bot_config().global_config.recap
-        url = recap.url_for(guild_id=self.surface.guild_id, today=database_now().date())
+        today = database_now().date()
+        url = recap.url_for(guild_id=self.surface.guild_id, today=today)
         if url is not None:
             view.add_item(item=Button(label=recap.label, url=url, row=0))
+        # Never the URL itself, not even in a DM: forwarding a message carries its link buttons along.
+        if today <= recap.until and recap.personal_url_for(user_id=self.message.author.id):
+            view.add_item(item=PersonalRecapButton())
         return view
 
     async def _record_feedback_turn(  # noqa: PLR0913 -- maps directly to reply_turn columns

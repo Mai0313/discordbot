@@ -40,13 +40,18 @@ retention_hours = 168.0
 allow_central_bank_self_approval = false
 
 [global.recap]
-# Year-in-review link button shown to the right of the feedback buttons on replies (gone with them when feedback_enabled is false).
+# Year-in-review buttons shown to the right of the feedback buttons on replies (gone with them when feedback_enabled is false).
+# Text on the server's link button.
 label = "2026 回顧"
-# Last day (Asia/Taipei) on which new replies carry the button.
+# Last day (Asia/Taipei) on which new replies carry the buttons.
 until = 2027-01-31
 
 [global.recap.links]
 # Page URL per server ID; a server without an entry shows no button. List them in ./data/config.toml:
+# 123456789012345678 = "https://recap.example.com/token.html"
+
+[global.recap.user_links]
+# Personal page URL per user ID. Replies to that user carry a button that hands the URL to its owner alone, in a message nobody else can see. Buttons on old replies look the entry up on every click, so keep it after `until`. List them in ./data/config.toml:
 # 123456789012345678 = "https://recap.example.com/token.html"
 
 [global.emojis]
@@ -70,7 +75,7 @@ research = "🔬"
 # Operator-only AI reply switches (servers cannot override these).
 # When false, attachments inline as base64 and linked-post media is skipped.
 file_api_enabled = true
-# When false, finalized replies omit 👍/👎/🔄 and the year-in-review link, and skip reply.db turn snapshots.
+# When false, finalized replies omit 👍/👎/🔄 and the year-in-review buttons, and skip reply.db turn snapshots.
 feedback_enabled = true
 # When false, omits per-participant feedback history from Current Turn Context.
 feedback_context_enabled = true

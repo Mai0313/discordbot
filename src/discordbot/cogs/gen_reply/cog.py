@@ -61,7 +61,7 @@ from discordbot.cogs.gen_reply.turn_state import (
 )
 from discordbot.services.memory.git_history import memory_git
 from discordbot.cogs.gen_reply.feedback_store import record_reply_failure
-from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView
+from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView, PersonalRecapButton
 from discordbot.cogs.gen_reply.schedule_store import stop_schedule_by_system
 from discordbot.cogs.gen_reply.research_bridge import in_active_research_thread
 
@@ -168,14 +168,11 @@ class ReplyGeneratorCogs(commands.Cog):
         if self._resume_started:
             return
         # Register once regardless of `feedback_enabled` so buttons on earlier replies keep working.
-        self.bot.add_view(
-            ReplyFeedbackView(
-                allow_regen=True,
-                on_regen=self.regenerator.handle,
-                config=self.config,
-                bot=self.bot,
-            )
+        view = ReplyFeedbackView(
+            allow_regen=True, on_regen=self.regenerator.handle, config=self.config, bot=self.bot
         )
+        view.add_item(item=PersonalRecapButton())
+        self.bot.add_view(view)
         memory_git.start()
         if not self.price_table_task.is_running():
             self.price_table_task.start()
