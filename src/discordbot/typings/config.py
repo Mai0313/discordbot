@@ -200,100 +200,6 @@ class EconomyConfig(BaseModel):
     )
 
 
-class RecapConfig(BaseModel):
-    """Annual personal recap generation, prewarm, and prompt settings loaded from `[global.recap]`."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    enabled: bool = Field(
-        default=True,
-        strict=True,
-        description="Whether annual recap generation, prewarming, and ready footers are enabled.",
-        examples=[True],
-    )
-    directory: str = Field(
-        default="./data/recaps",
-        description="Root directory where rendered recap PNG cards and metadata are stored.",
-        examples=["./data/recaps"],
-    )
-    generation_month: int = Field(
-        default=12,
-        ge=1,
-        le=12,
-        description="Calendar month (1..12, Asia/Taipei) during which current-year recaps can be generated.",
-        examples=[12],
-    )
-    prewarm_enabled: bool = Field(
-        default=True,
-        strict=True,
-        description="Whether background prewarming runs automatically during the prewarm window.",
-        examples=[True],
-    )
-    prewarm_start_day: int = Field(
-        default=20,
-        ge=1,
-        le=31,
-        description="Day of `generation_month` (1..31, Asia/Taipei) on which automatic prewarming begins.",
-        examples=[20],
-    )
-    min_messages: int = Field(
-        default=100,
-        ge=1,
-        description="Minimum messages in the target year required for automatic or batch prewarming.",
-        examples=[100],
-    )
-    manual_min_messages: int = Field(
-        default=5,
-        ge=1,
-        description="Minimum messages in the target year required when a user manually requests a recap.",
-        examples=[5],
-    )
-    max_concurrency: int = Field(
-        default=4,
-        ge=1,
-        description="Maximum number of recap generation jobs allowed to run concurrently.",
-        examples=[4],
-    )
-    max_retries: int = Field(
-        default=3,
-        ge=1,
-        description="Maximum generation attempts per recap before parking the record as failed.",
-        examples=[3],
-    )
-    max_prompt_shows: int = Field(
-        default=5,
-        ge=0,
-        description="Maximum number of QA reply footers shown for an unviewed ready recap (0 disables footers).",
-        examples=[5],
-    )
-
-    @field_validator("directory")
-    @classmethod
-    def _validate_directory(cls, value: str) -> str:
-        """Strips surrounding whitespace and rejects blank recap directory paths."""
-        return _require_non_blank(value=value)
-
-    @field_validator(
-        "generation_month",
-        "prewarm_start_day",
-        "min_messages",
-        "manual_min_messages",
-        "max_concurrency",
-        "max_retries",
-        mode="before",
-    )
-    @classmethod
-    def _validate_positive_ints(cls, value: object) -> int:
-        """Rejects booleans, floats, strings, and non-positive integers."""
-        return validate_positive_int(value=value)
-
-    @field_validator("max_prompt_shows", mode="before")
-    @classmethod
-    def _validate_max_prompt_shows(cls, value: object) -> int:
-        """Rejects booleans, floats, strings, and negative integers."""
-        return validate_non_negative_int(value=value)
-
-
 class BotAppearanceConfig(BaseModel):
     """Bot-wide presence settings loaded from `[global.bot]`."""
 
@@ -1124,9 +1030,6 @@ class GlobalConfig(BaseModel):
     )
     economy: EconomyConfig = Field(
         default_factory=EconomyConfig, description="Economy feature settings."
-    )
-    recap: RecapConfig = Field(
-        default_factory=RecapConfig, description="Annual recap generation and prewarm settings."
     )
     emojis: EmojiConfig = Field(
         default_factory=EmojiConfig, description="Reaction and status emoji markers."
