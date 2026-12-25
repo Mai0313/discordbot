@@ -91,7 +91,7 @@ class PersonalRecapButton(Button[View]):
     def __init__(self) -> None:
         """Initializes the button with the `custom_id` that keeps it working across restarts."""
         super().__init__(
-            label="🔒 我的 2026 (只有本人能開)",
+            label="我的 2026 年度回顧",
             style=ButtonStyle.secondary,
             custom_id=PERSONAL_RECAP_CUSTOM_ID,
             row=0,
@@ -112,7 +112,7 @@ class PersonalRecapButton(Button[View]):
         view = LoggedView(timeout=None, prevent_update=False)
         view.add_item(item=Button(label="打開我的回顧", url=url))
         await interaction.response.send_message(
-            content="這是你的 2026 回顧, 別人看不到這則訊息", view=view, ephemeral=True
+            content="這是你的 2026 年度回顧", view=view, ephemeral=True
         )
         _log_personal_recap_click(interaction=interaction, has_recap=True)
 
