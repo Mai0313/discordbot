@@ -584,12 +584,12 @@ def _config_with_personal_recaps() -> BotConfig:
             31,
             [
                 ("2026 回顧", "https://recap.example/server.html", None),
-                ("🔒 我的 2026 (只有本人能開)", None, PERSONAL_RECAP_CUSTOM_ID),
+                ("我的 2026 年度回顧", None, PERSONAL_RECAP_CUSTOM_ID),
             ],
         ),
         (200, "server", 31, [("2026 回顧", "https://recap.example/server.html", None)]),
-        (100, "bot_dm", 31, [("🔒 我的 2026 (只有本人能開)", None, PERSONAL_RECAP_CUSTOM_ID)]),
-        (100, "group_dm", 31, [("🔒 我的 2026 (只有本人能開)", None, PERSONAL_RECAP_CUSTOM_ID)]),
+        (100, "bot_dm", 31, [("我的 2026 年度回顧", None, PERSONAL_RECAP_CUSTOM_ID)]),
+        (100, "group_dm", 31, [("我的 2026 年度回顧", None, PERSONAL_RECAP_CUSTOM_ID)]),
         (100, "server", 32, []),
     ],
     ids=["server", "server_no_page", "dm", "group_dm", "server_day_after"],
@@ -632,13 +632,13 @@ async def test_personal_recap_button_never_puts_the_url_on_a_reply(
 @pytest.mark.parametrize(
     argnames=("clicker_id", "expected_content", "expected_url"),
     argvalues=[
-        (100, "這是你的 2026 回顧, 別人看不到這則訊息", "https://recap.example/private-100.html"),
+        (100, "這是你的 2026 年度回顧", "https://recap.example/private-100.html"),
         (
             200,
             "目前還沒有你的 2026 回顧, 可能是平常跟我聊得比較少, 或還在整理中, 以後多來找我聊吧",
             None,
         ),
-        (300, "這是你的 2026 回顧, 別人看不到這則訊息", "https://recap.example/private-300.html"),
+        (300, "這是你的 2026 年度回顧", "https://recap.example/private-300.html"),
     ],
     ids=["owner", "someone_else", "someone_else_with_their_own_page"],
 )
