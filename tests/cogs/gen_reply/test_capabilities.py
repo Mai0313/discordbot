@@ -78,7 +78,7 @@ def _added_words(before: str, after: str) -> list[str]:
     argvalues=[
         (
             {"feedback_enabled": False},
-            ("feedback buttons", "regenerate the answer", "year-in-review"),
+            ("feedback buttons", "regenerate the answer", "year-in-review", "recap button"),
             False,
         ),
         (

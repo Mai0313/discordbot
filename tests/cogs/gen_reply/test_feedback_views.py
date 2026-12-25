@@ -633,7 +633,11 @@ async def test_personal_recap_button_never_puts_the_url_on_a_reply(
     argnames=("clicker_id", "expected_content", "expected_url"),
     argvalues=[
         (100, "這是你的 2026 回顧, 別人看不到這則訊息", "https://recap.example/private-100.html"),
-        (200, "這是別人的 2026 回顧, 只有本人能開", None),
+        (
+            200,
+            "目前還沒有你的 2026 回顧, 可能是平常跟我聊得比較少, 或還在整理中, 以後多來找我聊吧",
+            None,
+        ),
         (300, "這是你的 2026 回顧, 別人看不到這則訊息", "https://recap.example/private-300.html"),
     ],
     ids=["owner", "someone_else", "someone_else_with_their_own_page"],
