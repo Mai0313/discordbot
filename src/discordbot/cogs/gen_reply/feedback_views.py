@@ -104,7 +104,8 @@ class PersonalRecapButton(Button[View]):
         url = load_bot_config().global_config.recap.personal_url_for(user_id=interaction.user.id)
         if url is None:
             await interaction.response.send_message(
-                content="這是別人的 2026 回顧, 只有本人能開", ephemeral=True
+                content="目前還沒有你的 2026 回顧, 可能是平常跟我聊得比較少, 或還在整理中, 以後多來找我聊吧",
+                ephemeral=True,
             )
             _log_personal_recap_click(interaction=interaction, has_recap=False)
             return

@@ -68,8 +68,12 @@ def render_capabilities_block(config: LLMConfig) -> EasyInputMessageParam:
             "also gets a `🔒 我的 2026 (只有本人能開)` button on replies to them through the same date, in "
             "servers and DMs alike, which shows the link privately to its owner and to nobody "
             "else. Each page is put together offline by a separate pass over our year of chats and "
-            "memory (essentially an offline version of me) and published by the operator, so I "
-            "cannot see the finished page or make one on demand here.\n\n",
+            "memory (essentially an offline version of me) and published by the operator, "
+            "prioritizing active servers and people who chat with me regularly, so I cannot see "
+            "the finished page or make one on demand here. If someone does not see a recap button "
+            "yet, it may be because they have not chatted with me much yet or their page is still "
+            "being put together, and chatting with me regularly makes it more likely to have one "
+            "in the future.\n\n",
             config.feedback_enabled,
             "",
         ),
