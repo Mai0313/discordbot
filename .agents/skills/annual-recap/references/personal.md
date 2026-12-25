@@ -16,11 +16,12 @@ The subject is one person, and they are also the audience. Speak to them. The be
 - What they asked 破貓 late at night, and what they said about the same thing weeks later.
 - How they and 破貓 talk to each other: the first exchange on record, what they taught it, when its tone changed.
 - The display names they went through. `reply_turn.author_display_name` has the recent ones, and earlier replies from 破貓 name the account they were answering in the footer. That footer also carries token counts and cost, which never go on the page.
+- Whom they mention and who mentions them, counted both ways. Someone who complains of being left out may be the one mentioned most.
 - When they are awake. Count a day from early morning, not midnight, or the last thing said at night lands on the wrong day. Give it a line at most: readers took an hour-by-hour chart of someone's messages for surveillance.
 
 They may still be talking to 破貓 while the page is made. Read what is new before finishing, and say on the page where the record ends.
 
-Be kind about it. A line sent at two in the morning was not written for a page: use one only where it is met by something later that answers it, and never to diagnose them.
+Be kind about it. A line sent at two in the morning was not written for a page: use one only where it is met by something later that answers it, and never to diagnose them. When an interview, an application or an exam they were waiting on went badly, leave that whole thread out.
 
 ## Handing it over
 

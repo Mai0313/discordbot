@@ -15,7 +15,7 @@ A server needs at least three people talking and enough record to hold a story. 
 Ask Discord for the server's channels, active threads, roles and the members you will name. `reply.db` only knows channels where someone talked to the bot, which can miss the busiest one.
 
 - Use channels `@everyone` can view, and public threads under them. Leave out private threads. An age restriction does not rule a channel out: admins turn it on for convenience, and it is often the main chat.
-- Many servers hide everything behind a verification role, so `@everyone` sees almost nothing. There, a channel counts as public when the widest ordinary member role can view it (`GET /guilds/<id>/roles/member-counts` gives the sizes) and that role covers a good share of the members. When it does not, or the wide role is an admin role, ask the operator which channels to use.
+- Many servers hide everything behind a verification role, so `@everyone` sees almost nothing. There, a channel counts as public when the widest ordinary member role can view it (`GET /guilds/<id>/roles/member-counts` gives the sizes) and that role covers a good share of the members. Two roles that split the members between them count together. When it does not, or the wide role is an admin role, ask the operator which channels to use.
 - A busy channel can drop off the list during the year. Asked for by id, it answers 404 when it was deleted and 403 when 破貓 lost access. Nothing in the databases names its server once `reply.db` has no row for it; the same people talking in an unlisted channel is the sign. Its messages belong to the same story as wherever they moved.
 
 ## Who is who
