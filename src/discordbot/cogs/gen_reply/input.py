@@ -32,12 +32,16 @@ from discordbot.utils.llm_transcript import (
     render_author_identity,
     defuse_separator_fences,
 )
-from discordbot.typings.context_budgets import HISTORY_EARLIER_REPLY_MAX_CHARS
+from discordbot.typings.context_budgets import (
+    MAX_SUPPLEMENTARY_EMBED_CHARS,
+    HISTORY_EARLIER_REPLY_MAX_CHARS,
+)
 from discordbot.utils.discord_components import (
     ComponentMedia,
     extract_component_text,
     extract_component_media,
 )
+from discordbot.cogs.gen_reply.link_sources import defuse_markers
 from discordbot.cogs.gen_reply.attachment.base import (
     AttachmentSource,
     AttachmentRenderer,
@@ -248,6 +252,44 @@ def shorten_earlier_reply(text: str) -> str:
     return f"{text[:HISTORY_EARLIER_REPLY_MAX_CHARS].rstrip()} [… rest of this reply omitted]"
 
 
+def _extract_supplementary_embed_text(embeds: "Sequence[Embed]", content: str) -> str:
+    """Returns bounded, sanitized, non-redundant author/title/description text from `embeds`.
+
+    Omits `embed.url`, fields, and footer so captioned messages keep link preview titles and
+    summaries without re-introducing embed-only URLs or verbose card chrome.
+    """
+    seen_folded = " ".join(content.split()).casefold()
+    embed_summaries: list[str] = []
+    for embed in embeds:
+        author = getattr(embed, "author", None)
+        author_name = getattr(author, "name", None) if author is not None else None
+        title = getattr(embed, "title", None)
+        description = getattr(embed, "description", None)
+        raw_fields = (
+            author_name if isinstance(author_name, str) else "",
+            title if isinstance(title, str) else "",
+            description if isinstance(description, str) else "",
+        )
+        pieces: list[str] = []
+        for raw in raw_fields:
+            cleaned = " ".join(defuse_separator_fences(text=defuse_markers(text=raw)).split())
+            if not cleaned:
+                continue
+            folded = cleaned.casefold()
+            if folded in seen_folded:
+                continue
+            pieces.append(cleaned)
+            seen_folded = f"{seen_folded} {folded}"
+        if pieces:
+            embed_summaries.append(" | ".join(pieces))
+    if not embed_summaries:
+        return ""
+    summary = " ; ".join(embed_summaries)
+    if len(summary) > MAX_SUPPLEMENTARY_EMBED_CHARS:
+        summary = f"{summary[: MAX_SUPPLEMENTARY_EMBED_CHARS - 1].rstrip()}…"
+    return f"[embed: {summary}]"
+
+
 class MessageInputBuilder(BaseModel):
     """Converts Discord messages into Responses API input parts."""
 
@@ -324,13 +366,19 @@ class MessageInputBuilder(BaseModel):
     def snapshot_text(snapshot: MessageSnapshot) -> str:
         """Returns the rendered text of `snapshot`: content (minus usage footer), embed, or V2 text.
 
-        Strips the usage footer unconditionally (snapshots carry no `author`).
+        Strips the usage footer unconditionally (snapshots carry no `author`). Appends bounded,
+        non-redundant embed text when human content is present alongside embeds.
 
         Args:
             snapshot (MessageSnapshot): Forwarded message snapshot to render.
         """
-        content_present = bool(snapshot.content.strip())
+        raw_stripped = snapshot.content.strip()
+        content_present = bool(raw_stripped)
         text = without_usage_footer(text=snapshot.content)
+        if content_present and text and text == raw_stripped and snapshot.embeds:
+            supplementary = _extract_supplementary_embed_text(embeds=snapshot.embeds, content=text)
+            if supplementary:
+                text = f"{text}\n{supplementary}"
         if not content_present and snapshot.embeds:
             text = MessageInputBuilder.extract_embed_text(embeds=list(snapshot.embeds))
         if not content_present and not text and snapshot.components:
@@ -372,9 +420,16 @@ class MessageInputBuilder(BaseModel):
         content = message.content
         content_present = bool(content.strip())
         is_own_message = bool(self.bot.user and message.author.id == self.bot.user.id)
+        is_bot_author = is_own_message or bool(getattr(message.author, "bot", False))
         if content and is_own_message:
             content = without_usage_footer(text=content)
         content = content.strip()
+        if content_present and content and not is_bot_author and message.embeds:
+            supplementary = _extract_supplementary_embed_text(
+                embeds=message.embeds, content=content
+            )
+            if supplementary:
+                content = f"{content}\n{supplementary}"
         if not content_present and message.embeds:
             content = self.extract_embed_text(embeds=list(message.embeds))
         if not content_present and not content and message.components:

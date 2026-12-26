@@ -40,6 +40,9 @@ HISTORY_PER_MESSAGE_OVERHEAD: Final[int] = 40
 # Chars kept from each earlier bot reply (the most recent bot reply stays whole).
 HISTORY_EARLIER_REPLY_MAX_CHARS: Final[int] = 300
 
+# Max chars of deduplicated embed author/title/description appended to a human message that already has text content.
+MAX_SUPPLEMENTARY_EMBED_CHARS: Final[int] = 300
+
 # Max history attachments uploaded as media parts on a fresh snap; older ones degrade to text markers.
 MAX_HISTORY_MEDIA_PARTS: Final[int] = 3
 
