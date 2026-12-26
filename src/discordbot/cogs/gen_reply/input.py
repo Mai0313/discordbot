@@ -15,6 +15,7 @@ from openai.types.responses.response_input_text_param import ResponseInputTextPa
 
 from discordbot.utils.lru import BoundedLRU
 from discordbot.typings.media import (
+    USAGE_BAR_FILENAME,
     VOICE_REPLY_FILENAME,
     LoadedMedia,
     RenderedPart,
@@ -31,12 +32,16 @@ from discordbot.utils.llm_transcript import (
     render_author_identity,
     defuse_separator_fences,
 )
-from discordbot.typings.context_budgets import HISTORY_EARLIER_REPLY_MAX_CHARS
+from discordbot.typings.context_budgets import (
+    MAX_SUPPLEMENTARY_EMBED_CHARS,
+    HISTORY_EARLIER_REPLY_MAX_CHARS,
+)
 from discordbot.utils.discord_components import (
     ComponentMedia,
     extract_component_text,
     extract_component_media,
 )
+from discordbot.cogs.gen_reply.link_sources import defuse_markers
 from discordbot.cogs.gen_reply.attachment.base import (
     AttachmentSource,
     AttachmentRenderer,
@@ -69,18 +74,20 @@ def _resolve_component_media(
     media: ComponentMedia, is_own_message: bool, seen_attachment_ids: set[int], seen_urls: set[str]
 ) -> AttachmentSource | None:
     """Classifies one `ComponentMedia` into an `AttachmentSource`, or `None` when skipped."""
-    if media.attachment_id is not None and media.attachment_id in seen_attachment_ids:
-        return None
     candidates = [candidate for candidate in (media.proxy_url, media.url) if candidate]
-    if any(candidate in seen_urls for candidate in candidates):
-        return None
-    if is_own_message and any(is_embed_spacer_url(url=candidate) for candidate in candidates):
+    # Skip bot UI chrome (decorative V2 thumbnails, transparent spacers) and already-seen items.
+    if (
+        (is_own_message and media.source == "thumbnail")
+        or (media.attachment_id is not None and media.attachment_id in seen_attachment_ids)
+        or any(candidate in seen_urls for candidate in candidates)
+        or (is_own_message and any(is_embed_spacer_url(url=candidate) for candidate in candidates))
+    ):
         return None
 
     filename = _url_basename(url=media.url) or (
         _url_basename(url=media.proxy_url) if media.proxy_url else ""
     )
-    if is_own_message and filename == VOICE_REPLY_FILENAME:
+    if is_own_message and filename in {VOICE_REPLY_FILENAME, USAGE_BAR_FILENAME}:
         return None
 
     content_type = (
@@ -142,10 +149,11 @@ def _record_attachment_identities(
 def _embed_sources(
     embeds: list[Embed], is_own_message: bool, seen_urls: set[str]
 ) -> list[AttachmentSource]:
-    """Classifies `embeds`' image and thumbnail URLs while recording them in `seen_urls`."""
+    """Classifies `embeds`' image (and non-bot thumbnail) URLs while recording them in `seen_urls`."""
     sources: list[AttachmentSource] = []
     for embed in embeds:
-        for media in (embed.image, embed.thumbnail):
+        media_items = (embed.image,) if is_own_message else (embed.image, embed.thumbnail)
+        for media in media_items:
             if media and (url := media.proxy_url or media.url):
                 candidates = [c for c in (media.proxy_url, media.url) if c]
                 if is_own_message and any(is_embed_spacer_url(url=c) for c in candidates):
@@ -233,6 +241,26 @@ def _build_archive_meta(
     )
 
 
+def _format_text_only_marker(source: AttachmentSource, detailed: bool) -> str:
+    """Formats the `[attachment: ...]` text marker for `source`.
+
+    Routing (`detailed=False`) emits bare `[attachment: image|sticker|file]` to match
+    `ROUTE_PROMPT`; degraded passive history (`detailed=True`) appends a sanitized label when
+    the sticker name or filename is non-generic.
+    """
+    if not detailed:
+        return f"[attachment: {source.marker_kind}]"
+    raw_detail = source.marker_detail
+    if not raw_detail:
+        return f"[attachment: {source.marker_kind}]"
+    safe_detail = " ".join(defuse_separator_fences(text=defuse_markers(text=raw_detail)).split())
+    if len(safe_detail) > 80:
+        safe_detail = f"{safe_detail[:79].rstrip()}…"
+    if not safe_detail:
+        return f"[attachment: {source.marker_kind}]"
+    return f"[attachment: {source.marker_kind}: {safe_detail}]"
+
+
 def shorten_earlier_reply(text: str) -> str:
     """Returns `text` cut to `HISTORY_EARLIER_REPLY_MAX_CHARS` with a mark saying so, or unchanged when it fits.
 
@@ -242,6 +270,44 @@ def shorten_earlier_reply(text: str) -> str:
     if len(text) <= HISTORY_EARLIER_REPLY_MAX_CHARS:
         return text
     return f"{text[:HISTORY_EARLIER_REPLY_MAX_CHARS].rstrip()} [… rest of this reply omitted]"
+
+
+def _extract_supplementary_embed_text(embeds: "Sequence[Embed]", content: str) -> str:
+    """Returns bounded, sanitized, non-redundant author/title/description text from `embeds`.
+
+    Omits `embed.url`, fields, and footer so captioned messages keep link preview titles and
+    summaries without re-introducing embed-only URLs or verbose card chrome.
+    """
+    seen_folded = " ".join(content.split()).casefold()
+    embed_summaries: list[str] = []
+    for embed in embeds:
+        author = getattr(embed, "author", None)
+        author_name = getattr(author, "name", None) if author is not None else None
+        title = getattr(embed, "title", None)
+        description = getattr(embed, "description", None)
+        raw_fields = (
+            author_name if isinstance(author_name, str) else "",
+            title if isinstance(title, str) else "",
+            description if isinstance(description, str) else "",
+        )
+        pieces: list[str] = []
+        for raw in raw_fields:
+            cleaned = " ".join(defuse_separator_fences(text=defuse_markers(text=raw)).split())
+            if not cleaned:
+                continue
+            folded = cleaned.casefold()
+            if folded in seen_folded:
+                continue
+            pieces.append(cleaned)
+            seen_folded = f"{seen_folded} {folded}"
+        if pieces:
+            embed_summaries.append(" | ".join(pieces))
+    if not embed_summaries:
+        return ""
+    summary = " ; ".join(embed_summaries)
+    if len(summary) > MAX_SUPPLEMENTARY_EMBED_CHARS:
+        summary = f"{summary[: MAX_SUPPLEMENTARY_EMBED_CHARS - 1].rstrip()}…"
+    return f"[embed: {summary}]"
 
 
 class MessageInputBuilder(BaseModel):
@@ -320,13 +386,19 @@ class MessageInputBuilder(BaseModel):
     def snapshot_text(snapshot: MessageSnapshot) -> str:
         """Returns the rendered text of `snapshot`: content (minus usage footer), embed, or V2 text.
 
-        Strips the usage footer unconditionally (snapshots carry no `author`).
+        Strips the usage footer unconditionally (snapshots carry no `author`). Appends bounded,
+        non-redundant embed text when human content is present alongside embeds.
 
         Args:
             snapshot (MessageSnapshot): Forwarded message snapshot to render.
         """
-        content_present = bool(snapshot.content.strip())
+        raw_stripped = snapshot.content.strip()
+        content_present = bool(raw_stripped)
         text = without_usage_footer(text=snapshot.content)
+        if content_present and text and text == raw_stripped and snapshot.embeds:
+            supplementary = _extract_supplementary_embed_text(embeds=snapshot.embeds, content=text)
+            if supplementary:
+                text = f"{text}\n{supplementary}"
         if not content_present and snapshot.embeds:
             text = MessageInputBuilder.extract_embed_text(embeds=list(snapshot.embeds))
         if not content_present and not text and snapshot.components:
@@ -368,9 +440,16 @@ class MessageInputBuilder(BaseModel):
         content = message.content
         content_present = bool(content.strip())
         is_own_message = bool(self.bot.user and message.author.id == self.bot.user.id)
+        is_bot_author = is_own_message or bool(getattr(message.author, "bot", False))
         if content and is_own_message:
             content = without_usage_footer(text=content)
         content = content.strip()
+        if content_present and content and not is_bot_author and message.embeds:
+            supplementary = _extract_supplementary_embed_text(
+                embeds=message.embeds, content=content
+            )
+            if supplementary:
+                content = f"{content}\n{supplementary}"
         if not content_present and message.embeds:
             content = self.extract_embed_text(embeds=list(message.embeds))
         if not content_present and not content and message.components:
@@ -452,10 +531,11 @@ class MessageInputBuilder(BaseModel):
             _record_attachment_identities(
                 attachment=attachment, seen_attachment_ids=seen_attachment_ids, seen_urls=seen_urls
             )
-            # Skip the bot's own voice clip (already in transcript) and transparent embed spacer.
+            # Skip the bot's own voice clip (already in transcript), embed spacer, and /usage bar.
             if is_own_message and attachment.filename in {
                 VOICE_REPLY_FILENAME,
                 DEFAULT_EMBED_SPACER_FILENAME,
+                USAGE_BAR_FILENAME,
             }:
                 continue
             content_type = attachment_mime(attachment=attachment)
@@ -851,22 +931,29 @@ class MessageInputBuilder(BaseModel):
         sources: list[AttachmentSource],
         shorten: bool = False,
         extra_text: str = "",
+        detailed_markers: bool = False,
     ) -> EasyInputMessageParam:
         """Returns `message` rendered as cleaned text plus `[attachment: ...]` markers without uploading.
 
-        Names stickers `[attachment: sticker]` rather than `[attachment: image]`.
+        Names stickers `[attachment: sticker]` rather than `[attachment: image]`. Keeps bare
+        markers by default so `ROUTE_PROMPT` stays unaffected, and appends sanitized sticker names
+        or non-generic filenames only when `detailed_markers=True` (degraded passive history).
 
         Args:
             message (Message): Message to render.
             sources (list[AttachmentSource]): Modality-filtered attachment sources for `message`.
             shorten (bool): Whether to cut the text to its opening (`shorten_earlier_reply`).
             extra_text (str): Optional notice appended after cleaned text (e.g. omitted history files).
+            detailed_markers (bool): Whether to append sanitized sticker/filename details to markers.
         """
         content = self.get_cleaned_content(message=message, shorten=shorten)
         if extra_text:
             content = f"{content}\n{extra_text}" if content else extra_text
         markers: list[ResponseInputTextParam] = [
-            ResponseInputTextParam(text=f"[attachment: {source.marker_kind}]", type="input_text")
+            ResponseInputTextParam(
+                text=_format_text_only_marker(source=source, detailed=detailed_markers),
+                type="input_text",
+            )
             for source in sources
         ]
         return self._assemble_input_message(
@@ -882,6 +969,7 @@ class MessageInputBuilder(BaseModel):
         supported_sources: list[AttachmentSource] | None = None,
         guild_id: int | None = None,
         extra_text: str = "",
+        detailed_markers: bool = False,
     ) -> EasyInputMessageParam:
         """Returns `message` rendered as a Responses API input message, degrading to empty text on error.
 
@@ -896,6 +984,8 @@ class MessageInputBuilder(BaseModel):
                 `message` when the caller already classified it, avoiding duplicate skip logs.
             guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
             extra_text (str): Optional notice appended after cleaned text (e.g. omitted history files).
+            detailed_markers (bool): Whether `text_only=True` appends sanitized sticker/filename
+                details (enabled for degraded passive history only, never for routing).
         """
         try:
             sources = (
@@ -905,7 +995,11 @@ class MessageInputBuilder(BaseModel):
             )
             if text_only:
                 return self.render_text_only(
-                    message=message, sources=sources, shorten=shorten, extra_text=extra_text
+                    message=message,
+                    sources=sources,
+                    shorten=shorten,
+                    extra_text=extra_text,
+                    detailed_markers=detailed_markers,
                 )
             content = self.get_cleaned_content(message=message, shorten=shorten)
             if extra_text:

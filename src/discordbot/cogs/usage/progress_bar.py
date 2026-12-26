@@ -10,7 +10,6 @@ from discordbot.utils.ai_quota import used_percent
 
 type _Font = ImageFont.ImageFont | ImageFont.FreeTypeFont
 
-USAGE_BAR_FILENAME: Final[str] = "usage_bar.png"
 PROGRESS_BAR_WIDTH: Final[int] = 600
 PROGRESS_BAR_HEIGHT: Final[int] = 60
 

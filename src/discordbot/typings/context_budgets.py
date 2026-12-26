@@ -26,13 +26,13 @@ HISTORY_MESSAGE_LIMIT: Final[int] = 50
 
 # Max channel history messages fetched from Discord in one request, giving active anchored windows
 # append-only headroom past `HISTORY_MESSAGE_LIMIT`.
-HISTORY_ANCHOR_MESSAGE_LIMIT: Final[int] = 100
+HISTORY_ANCHOR_MESSAGE_LIMIT: Final[int] = 60
 
 # Max rendered history chars on a fresh window snap; the bot's most recent reply is kept whole past it.
 HISTORY_CHAR_BUDGET: Final[int] = 4000
 
 # High-water char ceiling for an anchored append-only history window before snapping forward.
-HISTORY_ANCHOR_MAX_CHARS: Final[int] = 16000
+HISTORY_ANCHOR_MAX_CHARS: Final[int] = 8000
 
 # Per-message char floor covering author headers and attachment-only markers.
 HISTORY_PER_MESSAGE_OVERHEAD: Final[int] = 40
@@ -40,15 +40,18 @@ HISTORY_PER_MESSAGE_OVERHEAD: Final[int] = 40
 # Chars kept from each earlier bot reply (the most recent bot reply stays whole).
 HISTORY_EARLIER_REPLY_MAX_CHARS: Final[int] = 300
 
+# Max chars of deduplicated embed author/title/description appended to a human message that already has text content.
+MAX_SUPPLEMENTARY_EMBED_CHARS: Final[int] = 300
+
 # Max history attachments uploaded as media parts on a fresh snap; older ones degrade to text markers.
-MAX_HISTORY_MEDIA_PARTS: Final[int] = 3
+MAX_HISTORY_MEDIA_PARTS: Final[int] = 2
 
 # High-water active media part ceiling for an anchored history window before snapping forward.
-MAX_HISTORY_ANCHOR_MEDIA_PARTS: Final[int] = 6
+MAX_HISTORY_ANCHOR_MEDIA_PARTS: Final[int] = 4
 
 # Max age (seconds) of history attachments kept as media parts; older history messages degrade to
 # text-only markers, while direct replies (`reference_messages`) and `current_message` stay exempt.
-MAX_HISTORY_MEDIA_AGE_SECONDS: Final[int] = 24 * 60 * 60
+MAX_HISTORY_MEDIA_AGE_SECONDS: Final[int] = 6 * 60 * 60
 
 # Max cumulative raw bytes across the current turn's non-PDF text/document/code file attachments
 # (`source.kind == "file"`, excluding `video/`, `audio/`, and `application/pdf`), counting the

@@ -30,6 +30,7 @@ from nextcord.components import (
     SeparatorSpacingSize,
 )
 
+from discordbot.typings.media import USAGE_BAR_FILENAME
 from discordbot.utils.ai_quota import (
     QuotaStatus,
     used_percent,
@@ -39,7 +40,7 @@ from discordbot.utils.ai_quota import (
 from discordbot.utils.usage_log import UsageRecorder
 from discordbot.typings.commands import INSTALL_CONTEXTS, INTERACTION_CONTEXTS
 from discordbot.utils.sqlite_config import ensure_database_upgraded
-from discordbot.cogs.usage.progress_bar import USAGE_BAR_FILENAME, render_usage_progress_bar
+from discordbot.cogs.usage.progress_bar import render_usage_progress_bar
 
 if TYPE_CHECKING:
     from nextcord.types.interactions import ApplicationCommandInteractionData

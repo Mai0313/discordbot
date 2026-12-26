@@ -463,8 +463,8 @@ def history_media_over_budget(
         supported_by_id (dict[int, list[AttachmentSource]] | None): Pre-classified supported
             sources keyed by message id; messages absent from it are skipped so their later render
             fails and logs once.
-        current_at (datetime | None): Timestamp of the current message for 24h attachment age
-            decay, or None to skip age decay.
+        current_at (datetime | None): Timestamp of the current message for attachment age decay,
+            or None to skip age decay.
     """
     over: dict[int, int] = {}
     spent = 0
@@ -1181,6 +1181,7 @@ class ReplyContextBuilder(BaseModel):
                     supported_sources=kept_sources,
                     guild_id=guild_id,
                     extra_text=omitted_notice,
+                    detailed_markers=True,
                 )
             )
         return await asyncio.gather(*tasks)
@@ -1319,6 +1320,7 @@ class ReplyContextBuilder(BaseModel):
                 supported_sources=kept_sources,
                 guild_id=self.surface.guild_id,
                 extra_text=omitted_notice,
+                detailed_markers=True,
             )
         new_anchor = HistoryWindowAnchor(
             anchor_message_id=kept[0].id,

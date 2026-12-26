@@ -1,5 +1,6 @@
 """Media payloads passed between fetch, provider upload, and request rendering."""
 
+from typing import Final
 from datetime import datetime
 
 from pydantic import Field, BaseModel
@@ -11,6 +12,8 @@ from openai.types.responses.response_input_image_param import ResponseInputImage
 VOICE_REPLY_FILENAME = "reply.wav"
 INLINE_IMAGE_FILENAME = "generated.png"
 INLINE_VIDEO_FILENAME = "generated.mp4"
+# Shared between /usage rendering and history ingestion so the bot skips re-ingesting its own bar.
+USAGE_BAR_FILENAME: Final[str] = "usage_bar.png"
 
 
 def music_filename(mime_type: str | None) -> str:

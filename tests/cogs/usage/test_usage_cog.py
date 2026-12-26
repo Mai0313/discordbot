@@ -13,6 +13,7 @@ from nextcord import File, MessageFlags
 from nextcord.components import Section, Container, Separator, Thumbnail, TextDisplay, MediaGallery
 from nextcord.webhook.async_ import handle_message_parameters
 
+from discordbot.typings.media import USAGE_BAR_FILENAME
 from discordbot.cogs.usage.cog import UsageCogs, setup, build_usage_message, format_window_hours
 from discordbot.typings.config import QuotaWindowMode
 from discordbot.utils.ai_quota import (
@@ -26,7 +27,6 @@ from discordbot.utils.timezone import TAIWAN_TIMEZONE, database_now
 from discordbot.utils.sqlite_config import open_reply_session
 from discordbot.cogs.usage.progress_bar import (
     PROGRESS_BAR_WIDTH,
-    USAGE_BAR_FILENAME,
     PROGRESS_BAR_HEIGHT,
     _load_bold_font,
     render_usage_progress_bar,

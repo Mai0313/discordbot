@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 import asyncio
 from datetime import UTC, datetime, timedelta
@@ -55,6 +56,7 @@ from discordbot.typings.context_budgets import (
     MAX_HISTORY_FILE_BYTES,
     MAX_HISTORY_MEDIA_PARTS,
     HISTORY_ANCHOR_MAX_CHARS,
+    HISTORY_ANCHOR_MESSAGE_LIMIT,
     HISTORY_PER_MESSAGE_OVERHEAD,
     MAX_RESTRICTION_REASON_CHARS,
     MAX_HISTORY_MEDIA_AGE_SECONDS,
@@ -311,7 +313,7 @@ def test_history_media_budget_counts_only_the_supported_half_of_a_mixed_post() -
 
 @pytest.mark.parametrize(
     ("file_api_enabled", "budget", "kept"),
-    [(True, 5_000, 3), (False, 5_000, 1), (False, 2_000, 0)],
+    [(True, 5_000, 2), (False, 5_000, 1), (False, 2_000, 0)],
     ids=["files-api", "inline", "inline-newest-alone-over"],
 )
 async def test_render_history_holds_inlined_attachment_bytes_to_the_budget(
@@ -334,7 +336,7 @@ async def test_render_history_holds_inlined_attachment_bytes_to_the_budget(
     )
     monkeypatch.setattr("discordbot.cogs.gen_reply.context.MAX_HISTORY_INLINE_BYTES", budget)
     cog = _cog(file_api_enabled=file_api_enabled)
-    posts = [FakeMessage(content=f"notes {i}", author=FakeAuthor(user_id=1)) for i in range(3)]
+    posts = [FakeMessage(content=f"notes {i}", author=FakeAuthor(user_id=1)) for i in range(2)]
     for index, post in enumerate(posts):
         post.attachments = [
             FakeAttachment(
@@ -353,14 +355,14 @@ async def test_render_history_holds_inlined_attachment_bytes_to_the_budget(
     # rendered[0] is the history header; the rest follow the posts, oldest first.
     assert [
         step_dicts(steps=message["content"])[1:]
-        == [{"type": "input_text", "text": "[attachment: image]"}]
-        for message in rendered[1:]
-    ] == [True] * (3 - kept) + [False] * kept
+        == [{"type": "input_text", "text": f"[attachment: image: {index}.gif]"}]
+        for index, message in enumerate(rendered[1:])
+    ] == [True] * (2 - kept) + [False] * kept
     assert [
         fields["payload_capped_messages"]
         for text, fields in logged
         if text == "gen_reply history render done"
-    ] == [3 - kept]
+    ] == [2 - kept]
 
 
 def test_reply_context_message_list_orders_hist_ref_current() -> None:
@@ -561,7 +563,8 @@ async def test_an_earlier_reply_degraded_to_markers_is_still_shortened(
     ).render_history(hist_messages=[as_message(fake=m) for m in (earlier, latest)])
 
     assert _text(block=rendered[1]) == (
-        f"Tester (tester) [id: {BOT_ID}]: {shorten_earlier_reply(text=reply)}[attachment: image]"
+        f"Tester (tester) [id: {BOT_ID}]: {shorten_earlier_reply(text=reply)}"
+        "[attachment: image: 0.gif]"
     )
 
 
@@ -599,7 +602,7 @@ async def test_render_history_logs_unsupported_attachment_once_when_payload_capp
         message=as_message(fake=_said(content="hi")),
     ).render_history(hist_messages=[as_message(fake=post)])
 
-    assert "[attachment: image]" in _text(block=rendered[1])
+    assert "[attachment: image: 0.gif]" in _text(block=rendered[1])
     skips = [
         fields["cache_key"]
         for text, fields in logged
@@ -633,7 +636,7 @@ async def test_anchored_history_keeps_shared_prefix_byte_identical_across_turns(
         author_id=BOT_ID,
         minutes=1,
     )
-    img1 = _image_post(index=1, count=3)
+    img1 = _image_post(index=1, count=2)
     img1.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=2)
     t1_current = _said(content="q2", author_id=1, minutes=3)
 
@@ -641,10 +644,10 @@ async def test_anchored_history_keeps_shared_prefix_byte_identical_across_turns(
         cog=cog, message=as_message(fake=t1_current)
     ).render_history(hist_messages=[as_message(fake=m) for m in (m1, b1, img1)])
 
-    # Turn 2 appends a new bot reply and another 3 images (total 6 > 3, <= 6) and pushes total
-    # chars past HISTORY_CHAR_BUDGET (4000) while staying under HISTORY_ANCHOR_MAX_CHARS (16000).
+    # Turn 2 appends a new bot reply and another 2 images (total 4 > 2, <= 4) and pushes total
+    # chars past HISTORY_CHAR_BUDGET (4000) while staying under HISTORY_ANCHOR_MAX_CHARS (8000).
     b2 = _said(content="b2 " + "回" * 1600 + FOOTER, author_id=BOT_ID, minutes=4)
-    img2 = _image_post(index=2, count=3)
+    img2 = _image_post(index=2, count=2)
     img2.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=5)
     t2_current = _said(content="q3", author_id=1, minutes=6)
 
@@ -697,8 +700,8 @@ async def test_anchored_history_snaps_forward_past_char_and_media_high_water_mar
     rendered_media_snap = await _context_builder(
         cog=cog2, message=as_message(fake=c2)
     ).render_history(hist_messages=[as_message(fake=p1), as_message(fake=p2)])
-    # On fresh snap, p1 + p2 exceeds MAX_HISTORY_MEDIA_PARTS (3) so p1 degrades to marker.
-    assert "[attachment: image]" in _text(block=rendered_media_snap[1])
+    # On fresh snap, p1 + p2 exceeds MAX_HISTORY_MEDIA_PARTS so p1 degrades to marker.
+    assert "[attachment: image: 1-0.png]" in _text(block=rendered_media_snap[1])
 
 
 async def test_anchored_history_single_large_media_post_does_not_infinite_snap(
@@ -1693,8 +1696,8 @@ def _file_post(
     return message
 
 
-def test_history_media_budget_enforces_24h_age_decay_and_naive_aware_mix() -> None:
-    """Attachments older than 24h degrade even when newest; naive/aware timestamps mix safely."""
+def test_history_media_budget_enforces_age_decay_and_naive_aware_mix() -> None:
+    """Attachments older than 6h degrade even when newest; naive/aware timestamps mix safely."""
     builder = _cog().toolkit.input_builder
     now = FAKE_MESSAGE_CREATED_AT + timedelta(days=3)
 
@@ -1704,9 +1707,9 @@ def test_history_media_budget_enforces_24h_age_decay_and_naive_aware_mix() -> No
         builder=builder, hist_messages=[as_message(fake=stale_only)], current_at=now
     ) == {stale_only.id: 1}
 
-    # Exact 24h boundary stays active; one second older degrades, along with every older post.
+    # Exact 6h boundary stays active; one second older degrades, along with every older post.
     older = _image_post(index=1, count=1)
-    older.created_at = now - timedelta(hours=30)
+    older.created_at = now - timedelta(hours=10)
     stale = _image_post(index=2, count=1)
     stale.created_at = now - timedelta(seconds=MAX_HISTORY_MEDIA_AGE_SECONDS + 1)
     boundary = _image_post(index=3, count=1)
@@ -1719,7 +1722,7 @@ def test_history_media_budget_enforces_24h_age_decay_and_naive_aware_mix() -> No
 
     # Naive created_at vs UTC-aware current_at (and vice versa) must not raise TypeError.
     naive_stale = _image_post(index=4, count=1)
-    naive_stale.created_at = (now - timedelta(hours=25)).replace(tzinfo=None)
+    naive_stale.created_at = (now - timedelta(hours=7)).replace(tzinfo=None)
     naive_fresh = _image_post(index=5, count=1)
     naive_fresh.created_at = (now - timedelta(hours=1)).replace(tzinfo=None)
     assert history_media_over_budget(
@@ -1742,8 +1745,11 @@ def test_history_media_budget_enforces_raw_media_file_byte_cap_and_ignores_docs(
         "discordbot.cogs.gen_reply.input.get_supported_modalities",
         lambda model_name: {"text", "image", "video", "audio"},
     )
-    assert MAX_HISTORY_MEDIA_PARTS == 3
-    assert MAX_HISTORY_ANCHOR_MEDIA_PARTS == 6
+    assert HISTORY_ANCHOR_MESSAGE_LIMIT == 60
+    assert HISTORY_ANCHOR_MAX_CHARS == 8000
+    assert MAX_HISTORY_MEDIA_PARTS == 2
+    assert MAX_HISTORY_ANCHOR_MEDIA_PARTS == 4
+    assert MAX_HISTORY_MEDIA_AGE_SECONDS == 6 * 60 * 60
     builder = _cog().toolkit.input_builder
 
     # Omitted document/text files never count against media parts or raw file bytes.
@@ -1803,7 +1809,7 @@ def test_history_media_budget_enforces_raw_media_file_byte_cap_and_ignores_docs(
 async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalidates_anchor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Files API media obeys 24h age decay and 20 MB caps on fresh snap and anchor reuse."""
+    """Files API media obeys 6h age decay and 20 MB caps on fresh snap and anchor reuse."""
     monkeypatch.setattr(
         RuntimeModelCatalog,
         "slow_candidates",
@@ -1820,17 +1826,17 @@ async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalid
     img = _image_post(index=1, count=1)
     img.created_at = FAKE_MESSAGE_CREATED_AT
     c1 = _said(content="c1", author_id=1, minutes=5)
-    c2 = _said(content="c2", author_id=1, minutes=24 * 60 + 5)
-    c3 = _said(content="c3", author_id=1, minutes=24 * 60 + 10)
+    c2 = _said(content="c2", author_id=1, minutes=6 * 60 + 5)
+    c3 = _said(content="c3", author_id=1, minutes=6 * 60 + 10)
 
     r1 = await _context_builder(cog=cog_age, message=as_message(fake=c1)).render_history(
         hist_messages=[as_message(fake=img)]
     )
-    assert "[attachment: image]" not in _text(block=r1[1])
+    assert "[attachment: image: 1-0.png]" not in _text(block=r1[1])
     r2 = await _context_builder(cog=cog_age, message=as_message(fake=c2)).render_history(
         hist_messages=[as_message(fake=img), as_message(fake=c1)]
     )
-    assert "[attachment: image]" in _text(block=r2[1])
+    assert "[attachment: image: 1-0.png]" in _text(block=r2[1])
     await _context_builder(cog=cog_age, message=as_message(fake=c3)).render_history(
         hist_messages=[as_message(fake=img), as_message(fake=c1), as_message(fake=c2)]
     )
@@ -1841,7 +1847,7 @@ async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalid
     ]
     assert age_flags == [False, False, True]
 
-    # Text-only and doc-only messages older than 24h do not invalidate an anchor.
+    # Text-only and doc-only messages older than 6h do not invalidate an anchor.
     logged.clear()
     cog_text_only = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
     old_doc = _file_post(
@@ -1879,8 +1885,8 @@ async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalid
     r_bin = await _context_builder(cog=cog_bin, message=as_message(fake=cur2)).render_history(
         hist_messages=[as_message(fake=aud1), as_message(fake=cur1), as_message(fake=vid2)]
     )
-    assert "[attachment: file]" in _text(block=r_bin[1])
-    assert "[attachment: file]" not in _text(block=r_bin[3])
+    assert "[attachment: file: one.mp3]" in _text(block=r_bin[1])
+    assert "[attachment: file: two.mp4]" not in _text(block=r_bin[3])
     assert [
         fields["anchor_reused"]
         for text, fields in logged
@@ -1939,7 +1945,7 @@ async def test_direct_reply_reference_message_stays_unaffected_by_history_media_
     vid_builder = _context_builder(cog=cog, message=as_message(fake=current_vid))
     vid_hist = await vid_builder.render_history(hist_messages=[as_message(fake=old_vid)])
     vid_ref, _ = await vid_builder.render_parts(text_only=False)
-    assert "[attachment: file]" in _text(block=vid_hist[1])
+    assert "[attachment: file: clip.mp4]" in _text(block=vid_hist[1])
     assert any(
         part.get("type") == "input_file" for part in step_dicts(steps=vid_ref[1]["content"])
     )
@@ -2080,6 +2086,8 @@ async def test_render_history_omits_docs_keeps_media_and_handles_mixed_messages(
     mixed_msg.attachments = [img_att, txt_att]
 
     # Pure media messages: video and audio stay uploaded untouched.
+    # Allow all 3 media kinds (image, video, audio) to render together in one history pass.
+    monkeypatch.setattr("discordbot.cogs.gen_reply.context.MAX_HISTORY_MEDIA_PARTS", 3)
     vid_msg = _file_post(index=70, filename="clip.mp4", content_type="video/mp4", size=500_000)
     vid_msg.created_at = FAKE_MESSAGE_CREATED_AT + timedelta(minutes=3)
     aud_msg = _file_post(index=71, filename="song.mp3", content_type="audio/mpeg", size=300_000)
@@ -2162,25 +2170,72 @@ async def test_mixed_history_message_preserves_omitted_doc_marker_when_image_deg
     md_att.size = 5120
     mixed.attachments = [gif_att, md_att]
 
-    # Payload-capped inline re-render preserves both `[attachment: image]` and omitted-doc marker.
+    # Payload-capped inline re-render preserves both `[attachment: image: ...]` and omitted-doc marker.
     rendered = await _context_builder(
         cog=cog, message=as_message(fake=_said(content="hi", author_id=2, minutes=1))
     ).render_history(hist_messages=[as_message(fake=mixed)])
     assert md_att.read_count == 0
-    assert "[attachment: image]" in _text(block=rendered[1])
+    assert "[attachment: image: big.gif]" in _text(block=rendered[1])
     assert "[earlier file omitted: notes.md (5 KB); reply to that message to include it]" in (
         _text(block=rendered[1])
     )
 
-    # 24h-expired mixed message also degrades image to marker while keeping omitted-doc marker.
+    # Expired mixed message also degrades image to marker while keeping omitted-doc marker.
     cog2 = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
     stale_rendered = await _context_builder(
         cog=cog2, message=as_message(fake=_said(content="hi later", author_id=2, minutes=30 * 60))
     ).render_history(hist_messages=[as_message(fake=mixed)])
-    assert "[attachment: image]" in _text(block=stale_rendered[1])
+    assert "[attachment: image: big.gif]" in _text(block=stale_rendered[1])
     assert "[earlier file omitted: notes.md (5 KB); reply to that message to include it]" in (
         _text(block=stale_rendered[1])
     )
+
+
+async def test_render_parts_text_only_stays_bare_while_degraded_history_adds_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Routing `render_parts(text_only=True)` keeps bare markers while degraded history adds labels."""
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image"},
+    )
+    cog = _cog(bot_user_id=BOT_ID)
+    sticker_post = _said(content="", author_id=1, minutes=0)
+    sticker_post.stickers = [
+        cast(
+            "FakeAttachment",
+            SimpleNamespace(
+                id=8101, name="笑鼠", url="https://media.discordapp.net/stickers/8101.png"
+            ),
+        )
+    ]
+    sticker_post.attachments = [
+        FakeAttachment(filename="IMG_0232.png", content_type="image/png", attachment_id=8102),
+        FakeAttachment(filename="image.png", content_type="image/png", attachment_id=8103),
+    ]
+    current = _said(content="<@999> 剛剛那是什麼", author_id=2, minutes=30 * 60)
+    current.attachments = [
+        FakeAttachment(filename="IMG_9999.png", content_type="image/png", attachment_id=8104)
+    ]
+    current.reference = FakeReference(resolved=sticker_post)
+
+    builder = _context_builder(cog=cog, message=as_message(fake=current))
+    ref_blocks, cur_blocks = await builder.render_parts(text_only=True)
+    assert [part["text"] for part in step_dicts(steps=ref_blocks[1]["content"])[1:]] == [
+        "[attachment: image]",
+        "[attachment: image]",
+        "[attachment: sticker]",
+    ]
+    assert [part["text"] for part in step_dicts(steps=cur_blocks[1]["content"])[1:]] == [
+        "[attachment: image]"
+    ]
+
+    hist_blocks = await builder.render_history(hist_messages=[as_message(fake=sticker_post)])
+    assert [part["text"] for part in step_dicts(steps=hist_blocks[1]["content"])[1:]] == [
+        "[attachment: image: IMG_0232.png]",
+        "[attachment: image]",
+        "[attachment: sticker: 笑鼠]",
+    ]
 
 
 async def test_current_and_reference_attach_docs_without_poisoning_history_cache(

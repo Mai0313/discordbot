@@ -108,6 +108,36 @@ class AttachmentSource(BaseModel):
         """The name an `[attachment: ...]` marker gives this source: a sticker as such, else its kind."""
         return "sticker" if self.is_sticker else self.kind
 
+    @property
+    def marker_detail(self) -> str:
+        """Returns the raw descriptive name for a degraded passive-history marker, or `""` if generic.
+
+        Stickers prefer `handle.name` (falling back to the stem of `filename`), skipping the generic
+        `"sticker"` placeholder. Images and files return `filename` unless it is a generic fallback
+        name such as `"image.png"` or `"file"`.
+        """
+        if self.is_sticker:
+            handle_name = getattr(self.handle, "name", None)
+            raw = (
+                handle_name.strip()
+                if isinstance(handle_name, str) and handle_name.strip()
+                else Path(self.filename).stem.strip()
+            )
+            return "" if raw.casefold() in {"", "sticker"} else raw
+
+        raw = self.filename.strip()
+        generic_names = {
+            "",
+            "file",
+            "image",
+            "image.png",
+            "image.jpg",
+            "image.jpeg",
+            "image.webp",
+            "image.gif",
+        }
+        return "" if raw.casefold() in generic_names else raw
+
 
 class AttachmentRenderer(BaseModel):
     """Strategy that turns one classified `AttachmentSource` into a Responses API content part.
