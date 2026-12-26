@@ -1181,6 +1181,7 @@ class ReplyContextBuilder(BaseModel):
                     supported_sources=kept_sources,
                     guild_id=guild_id,
                     extra_text=omitted_notice,
+                    detailed_markers=True,
                 )
             )
         return await asyncio.gather(*tasks)
@@ -1319,6 +1320,7 @@ class ReplyContextBuilder(BaseModel):
                 supported_sources=kept_sources,
                 guild_id=self.surface.guild_id,
                 extra_text=omitted_notice,
+                detailed_markers=True,
             )
         new_anchor = HistoryWindowAnchor(
             anchor_message_id=kept[0].id,

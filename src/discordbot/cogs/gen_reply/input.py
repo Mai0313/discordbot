@@ -241,6 +241,26 @@ def _build_archive_meta(
     )
 
 
+def _format_text_only_marker(source: AttachmentSource, detailed: bool) -> str:
+    """Formats the `[attachment: ...]` text marker for `source`.
+
+    Routing (`detailed=False`) emits bare `[attachment: image|sticker|file]` to match
+    `ROUTE_PROMPT`; degraded passive history (`detailed=True`) appends a sanitized label when
+    the sticker name or filename is non-generic.
+    """
+    if not detailed:
+        return f"[attachment: {source.marker_kind}]"
+    raw_detail = source.marker_detail
+    if not raw_detail:
+        return f"[attachment: {source.marker_kind}]"
+    safe_detail = " ".join(defuse_separator_fences(text=defuse_markers(text=raw_detail)).split())
+    if len(safe_detail) > 80:
+        safe_detail = f"{safe_detail[:79].rstrip()}…"
+    if not safe_detail:
+        return f"[attachment: {source.marker_kind}]"
+    return f"[attachment: {source.marker_kind}: {safe_detail}]"
+
+
 def shorten_earlier_reply(text: str) -> str:
     """Returns `text` cut to `HISTORY_EARLIER_REPLY_MAX_CHARS` with a mark saying so, or unchanged when it fits.
 
@@ -911,22 +931,29 @@ class MessageInputBuilder(BaseModel):
         sources: list[AttachmentSource],
         shorten: bool = False,
         extra_text: str = "",
+        detailed_markers: bool = False,
     ) -> EasyInputMessageParam:
         """Returns `message` rendered as cleaned text plus `[attachment: ...]` markers without uploading.
 
-        Names stickers `[attachment: sticker]` rather than `[attachment: image]`.
+        Names stickers `[attachment: sticker]` rather than `[attachment: image]`. Keeps bare
+        markers by default so `ROUTE_PROMPT` stays unaffected, and appends sanitized sticker names
+        or non-generic filenames only when `detailed_markers=True` (degraded passive history).
 
         Args:
             message (Message): Message to render.
             sources (list[AttachmentSource]): Modality-filtered attachment sources for `message`.
             shorten (bool): Whether to cut the text to its opening (`shorten_earlier_reply`).
             extra_text (str): Optional notice appended after cleaned text (e.g. omitted history files).
+            detailed_markers (bool): Whether to append sanitized sticker/filename details to markers.
         """
         content = self.get_cleaned_content(message=message, shorten=shorten)
         if extra_text:
             content = f"{content}\n{extra_text}" if content else extra_text
         markers: list[ResponseInputTextParam] = [
-            ResponseInputTextParam(text=f"[attachment: {source.marker_kind}]", type="input_text")
+            ResponseInputTextParam(
+                text=_format_text_only_marker(source=source, detailed=detailed_markers),
+                type="input_text",
+            )
             for source in sources
         ]
         return self._assemble_input_message(
@@ -942,6 +969,7 @@ class MessageInputBuilder(BaseModel):
         supported_sources: list[AttachmentSource] | None = None,
         guild_id: int | None = None,
         extra_text: str = "",
+        detailed_markers: bool = False,
     ) -> EasyInputMessageParam:
         """Returns `message` rendered as a Responses API input message, degrading to empty text on error.
 
@@ -956,6 +984,8 @@ class MessageInputBuilder(BaseModel):
                 `message` when the caller already classified it, avoiding duplicate skip logs.
             guild_id (int | None): Fallback guild ID from `TurnSurface` when `message.guild` is None.
             extra_text (str): Optional notice appended after cleaned text (e.g. omitted history files).
+            detailed_markers (bool): Whether `text_only=True` appends sanitized sticker/filename
+                details (enabled for degraded passive history only, never for routing).
         """
         try:
             sources = (
@@ -965,7 +995,11 @@ class MessageInputBuilder(BaseModel):
             )
             if text_only:
                 return self.render_text_only(
-                    message=message, sources=sources, shorten=shorten, extra_text=extra_text
+                    message=message,
+                    sources=sources,
+                    shorten=shorten,
+                    extra_text=extra_text,
+                    detailed_markers=detailed_markers,
                 )
             content = self.get_cleaned_content(message=message, shorten=shorten)
             if extra_text:

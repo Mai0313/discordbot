@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 import asyncio
 from datetime import UTC, datetime, timedelta
@@ -353,8 +354,8 @@ async def test_render_history_holds_inlined_attachment_bytes_to_the_budget(
     # rendered[0] is the history header; the rest follow the posts, oldest first.
     assert [
         step_dicts(steps=message["content"])[1:]
-        == [{"type": "input_text", "text": "[attachment: image]"}]
-        for message in rendered[1:]
+        == [{"type": "input_text", "text": f"[attachment: image: {index}.gif]"}]
+        for index, message in enumerate(rendered[1:])
     ] == [True] * (3 - kept) + [False] * kept
     assert [
         fields["payload_capped_messages"]
@@ -561,7 +562,8 @@ async def test_an_earlier_reply_degraded_to_markers_is_still_shortened(
     ).render_history(hist_messages=[as_message(fake=m) for m in (earlier, latest)])
 
     assert _text(block=rendered[1]) == (
-        f"Tester (tester) [id: {BOT_ID}]: {shorten_earlier_reply(text=reply)}[attachment: image]"
+        f"Tester (tester) [id: {BOT_ID}]: {shorten_earlier_reply(text=reply)}"
+        "[attachment: image: 0.gif]"
     )
 
 
@@ -599,7 +601,7 @@ async def test_render_history_logs_unsupported_attachment_once_when_payload_capp
         message=as_message(fake=_said(content="hi")),
     ).render_history(hist_messages=[as_message(fake=post)])
 
-    assert "[attachment: image]" in _text(block=rendered[1])
+    assert "[attachment: image: 0.gif]" in _text(block=rendered[1])
     skips = [
         fields["cache_key"]
         for text, fields in logged
@@ -697,8 +699,8 @@ async def test_anchored_history_snaps_forward_past_char_and_media_high_water_mar
     rendered_media_snap = await _context_builder(
         cog=cog2, message=as_message(fake=c2)
     ).render_history(hist_messages=[as_message(fake=p1), as_message(fake=p2)])
-    # On fresh snap, p1 + p2 exceeds MAX_HISTORY_MEDIA_PARTS (3) so p1 degrades to marker.
-    assert "[attachment: image]" in _text(block=rendered_media_snap[1])
+    # On fresh snap, p1 + p2 exceeds MAX_HISTORY_MEDIA_PARTS so p1 degrades to marker.
+    assert "[attachment: image: 1-0.png]" in _text(block=rendered_media_snap[1])
 
 
 async def test_anchored_history_single_large_media_post_does_not_infinite_snap(
@@ -1826,11 +1828,11 @@ async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalid
     r1 = await _context_builder(cog=cog_age, message=as_message(fake=c1)).render_history(
         hist_messages=[as_message(fake=img)]
     )
-    assert "[attachment: image]" not in _text(block=r1[1])
+    assert "[attachment: image: 1-0.png]" not in _text(block=r1[1])
     r2 = await _context_builder(cog=cog_age, message=as_message(fake=c2)).render_history(
         hist_messages=[as_message(fake=img), as_message(fake=c1)]
     )
-    assert "[attachment: image]" in _text(block=r2[1])
+    assert "[attachment: image: 1-0.png]" in _text(block=r2[1])
     await _context_builder(cog=cog_age, message=as_message(fake=c3)).render_history(
         hist_messages=[as_message(fake=img), as_message(fake=c1), as_message(fake=c2)]
     )
@@ -1879,8 +1881,8 @@ async def test_render_history_caps_files_api_attachments_by_raw_size_and_invalid
     r_bin = await _context_builder(cog=cog_bin, message=as_message(fake=cur2)).render_history(
         hist_messages=[as_message(fake=aud1), as_message(fake=cur1), as_message(fake=vid2)]
     )
-    assert "[attachment: file]" in _text(block=r_bin[1])
-    assert "[attachment: file]" not in _text(block=r_bin[3])
+    assert "[attachment: file: one.mp3]" in _text(block=r_bin[1])
+    assert "[attachment: file: two.mp4]" not in _text(block=r_bin[3])
     assert [
         fields["anchor_reused"]
         for text, fields in logged
@@ -1939,7 +1941,7 @@ async def test_direct_reply_reference_message_stays_unaffected_by_history_media_
     vid_builder = _context_builder(cog=cog, message=as_message(fake=current_vid))
     vid_hist = await vid_builder.render_history(hist_messages=[as_message(fake=old_vid)])
     vid_ref, _ = await vid_builder.render_parts(text_only=False)
-    assert "[attachment: file]" in _text(block=vid_hist[1])
+    assert "[attachment: file: clip.mp4]" in _text(block=vid_hist[1])
     assert any(
         part.get("type") == "input_file" for part in step_dicts(steps=vid_ref[1]["content"])
     )
@@ -2162,25 +2164,72 @@ async def test_mixed_history_message_preserves_omitted_doc_marker_when_image_deg
     md_att.size = 5120
     mixed.attachments = [gif_att, md_att]
 
-    # Payload-capped inline re-render preserves both `[attachment: image]` and omitted-doc marker.
+    # Payload-capped inline re-render preserves both `[attachment: image: ...]` and omitted-doc marker.
     rendered = await _context_builder(
         cog=cog, message=as_message(fake=_said(content="hi", author_id=2, minutes=1))
     ).render_history(hist_messages=[as_message(fake=mixed)])
     assert md_att.read_count == 0
-    assert "[attachment: image]" in _text(block=rendered[1])
+    assert "[attachment: image: big.gif]" in _text(block=rendered[1])
     assert "[earlier file omitted: notes.md (5 KB); reply to that message to include it]" in (
         _text(block=rendered[1])
     )
 
-    # 24h-expired mixed message also degrades image to marker while keeping omitted-doc marker.
+    # Expired mixed message also degrades image to marker while keeping omitted-doc marker.
     cog2 = _cog(bot_user_id=BOT_ID, file_api_enabled=True)
     stale_rendered = await _context_builder(
         cog=cog2, message=as_message(fake=_said(content="hi later", author_id=2, minutes=30 * 60))
     ).render_history(hist_messages=[as_message(fake=mixed)])
-    assert "[attachment: image]" in _text(block=stale_rendered[1])
+    assert "[attachment: image: big.gif]" in _text(block=stale_rendered[1])
     assert "[earlier file omitted: notes.md (5 KB); reply to that message to include it]" in (
         _text(block=stale_rendered[1])
     )
+
+
+async def test_render_parts_text_only_stays_bare_while_degraded_history_adds_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Routing `render_parts(text_only=True)` keeps bare markers while degraded history adds labels."""
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities",
+        lambda model_name: {"text", "image"},
+    )
+    cog = _cog(bot_user_id=BOT_ID)
+    sticker_post = _said(content="", author_id=1, minutes=0)
+    sticker_post.stickers = [
+        cast(
+            "FakeAttachment",
+            SimpleNamespace(
+                id=8101, name="笑鼠", url="https://media.discordapp.net/stickers/8101.png"
+            ),
+        )
+    ]
+    sticker_post.attachments = [
+        FakeAttachment(filename="IMG_0232.png", content_type="image/png", attachment_id=8102),
+        FakeAttachment(filename="image.png", content_type="image/png", attachment_id=8103),
+    ]
+    current = _said(content="<@999> 剛剛那是什麼", author_id=2, minutes=30 * 60)
+    current.attachments = [
+        FakeAttachment(filename="IMG_9999.png", content_type="image/png", attachment_id=8104)
+    ]
+    current.reference = FakeReference(resolved=sticker_post)
+
+    builder = _context_builder(cog=cog, message=as_message(fake=current))
+    ref_blocks, cur_blocks = await builder.render_parts(text_only=True)
+    assert [part["text"] for part in step_dicts(steps=ref_blocks[1]["content"])[1:]] == [
+        "[attachment: image]",
+        "[attachment: image]",
+        "[attachment: sticker]",
+    ]
+    assert [part["text"] for part in step_dicts(steps=cur_blocks[1]["content"])[1:]] == [
+        "[attachment: image]"
+    ]
+
+    hist_blocks = await builder.render_history(hist_messages=[as_message(fake=sticker_post)])
+    assert [part["text"] for part in step_dicts(steps=hist_blocks[1]["content"])[1:]] == [
+        "[attachment: image: IMG_0232.png]",
+        "[attachment: image]",
+        "[attachment: sticker: 笑鼠]",
+    ]
 
 
 async def test_current_and_reference_attach_docs_without_poisoning_history_cache(
