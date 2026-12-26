@@ -15,6 +15,7 @@ from openai.types.responses.response_input_text_param import ResponseInputTextPa
 
 from discordbot.utils.lru import BoundedLRU
 from discordbot.typings.media import (
+    USAGE_BAR_FILENAME,
     VOICE_REPLY_FILENAME,
     LoadedMedia,
     RenderedPart,
@@ -69,18 +70,20 @@ def _resolve_component_media(
     media: ComponentMedia, is_own_message: bool, seen_attachment_ids: set[int], seen_urls: set[str]
 ) -> AttachmentSource | None:
     """Classifies one `ComponentMedia` into an `AttachmentSource`, or `None` when skipped."""
-    if media.attachment_id is not None and media.attachment_id in seen_attachment_ids:
-        return None
     candidates = [candidate for candidate in (media.proxy_url, media.url) if candidate]
-    if any(candidate in seen_urls for candidate in candidates):
-        return None
-    if is_own_message and any(is_embed_spacer_url(url=candidate) for candidate in candidates):
+    # Skip bot UI chrome (decorative V2 thumbnails, transparent spacers) and already-seen items.
+    if (
+        (is_own_message and media.source == "thumbnail")
+        or (media.attachment_id is not None and media.attachment_id in seen_attachment_ids)
+        or any(candidate in seen_urls for candidate in candidates)
+        or (is_own_message and any(is_embed_spacer_url(url=candidate) for candidate in candidates))
+    ):
         return None
 
     filename = _url_basename(url=media.url) or (
         _url_basename(url=media.proxy_url) if media.proxy_url else ""
     )
-    if is_own_message and filename == VOICE_REPLY_FILENAME:
+    if is_own_message and filename in {VOICE_REPLY_FILENAME, USAGE_BAR_FILENAME}:
         return None
 
     content_type = (
@@ -142,10 +145,11 @@ def _record_attachment_identities(
 def _embed_sources(
     embeds: list[Embed], is_own_message: bool, seen_urls: set[str]
 ) -> list[AttachmentSource]:
-    """Classifies `embeds`' image and thumbnail URLs while recording them in `seen_urls`."""
+    """Classifies `embeds`' image (and non-bot thumbnail) URLs while recording them in `seen_urls`."""
     sources: list[AttachmentSource] = []
     for embed in embeds:
-        for media in (embed.image, embed.thumbnail):
+        media_items = (embed.image,) if is_own_message else (embed.image, embed.thumbnail)
+        for media in media_items:
             if media and (url := media.proxy_url or media.url):
                 candidates = [c for c in (media.proxy_url, media.url) if c]
                 if is_own_message and any(is_embed_spacer_url(url=c) for c in candidates):
@@ -452,10 +456,11 @@ class MessageInputBuilder(BaseModel):
             _record_attachment_identities(
                 attachment=attachment, seen_attachment_ids=seen_attachment_ids, seen_urls=seen_urls
             )
-            # Skip the bot's own voice clip (already in transcript) and transparent embed spacer.
+            # Skip the bot's own voice clip (already in transcript), embed spacer, and /usage bar.
             if is_own_message and attachment.filename in {
                 VOICE_REPLY_FILENAME,
                 DEFAULT_EMBED_SPACER_FILENAME,
+                USAGE_BAR_FILENAME,
             }:
                 continue
             content_type = attachment_mime(attachment=attachment)

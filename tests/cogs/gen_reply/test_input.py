@@ -25,7 +25,12 @@ from nextcord.components import (
 from openai.types.responses.response_input_param import EasyInputMessageParam
 
 from discordbot.typings.llm import LLMConfig
-from discordbot.typings.media import LoadedMedia, RenderedPart, RenderedAttachment
+from discordbot.typings.media import (
+    USAGE_BAR_FILENAME,
+    LoadedMedia,
+    RenderedPart,
+    RenderedAttachment,
+)
 from discordbot.typings.models import SlowModelSettings, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.utils.discord_embeds import DEFAULT_EMBED_SPACER_FILENAME, embed_spacer_url
@@ -1365,7 +1370,7 @@ def test_forwarded_components_v2_snapshot_reads_text_and_media() -> None:
 
 
 def test_collect_sources_reads_components_v2_media_with_classification_and_dedupe() -> None:
-    """Collects V2 Thumbnail, MediaGallery (image + video), and FileDisplay while deduping and filtering."""
+    """Collects V2 MediaGallery (image + video) and FileDisplay while skipping bot chrome and dupes."""
     builder = _media_builder()  # bot user id 999
 
     dup_attachment = FakeAttachment(
@@ -1472,13 +1477,6 @@ def test_collect_sources_reads_components_v2_media_with_classification_and_dedup
         ),
         (
             "image",
-            "image/png",
-            "avatar.png",
-            "https://media.discordapp.net/attachments/1/2/avatar.png?ex=1",
-            "https://media.discordapp.net/attachments/1/2/avatar.png?ex=1",
-        ),
-        (
-            "image",
             "image/jpeg",
             "pic.jpg",
             502,
@@ -1498,6 +1496,110 @@ def test_collect_sources_reads_components_v2_media_with_classification_and_dedup
             504,
             "https://cdn.discordapp.com/attachments/1/2/doc.pdf?ex=1",
         ),
+    ]
+
+
+def test_collect_sources_skips_bot_decorative_ui_chrome_and_keeps_real_media() -> None:
+    """Bot `/usage` bar and decorative thumbnails are skipped; real bot media and human thumbnails survive."""
+    builder = _media_builder()  # bot user id 999
+
+    card_embed = Embed(description="expansion")
+    card_embed.set_image(url="https://cdn.discordapp.com/attachments/1/2/card_image_0.jpg")
+    card_embed.set_thumbnail(url="https://cdn.discordapp.com/avatars/1/author_avatar.png")
+
+    bot_msg = FakeMessage(content="", author=FakeAuthor(bot=True, user_id=999))
+    bot_msg.attachments = [
+        FakeAttachment(filename=USAGE_BAR_FILENAME, content_type="image/png", attachment_id=10),
+        FakeAttachment(filename="generated.png", content_type="image/png", attachment_id=11),
+        FakeAttachment(filename="generated.mp4", content_type="video/mp4", attachment_id=12),
+        FakeAttachment(filename="card_image_1.jpg", content_type="image/jpeg", attachment_id=13),
+        FakeAttachment(filename="music.mp3", content_type="audio/mpeg", attachment_id=14),
+    ]
+    bot_msg.embeds = [card_embed]
+    bot_msg.components = [
+        Container(
+            components=[
+                Section(
+                    accessory=Thumbnail(
+                        media=UnfurledMedia(
+                            url="https://cdn.discordapp.com/avatars/1/v2_avatar.png",
+                            proxy_url="https://media.discordapp.net/avatars/1/v2_avatar.png",
+                            content_type="image/png",
+                        )
+                    ),
+                    components=[TextDisplay(content="Quota card")],
+                ),
+                MediaGallery(
+                    items=[
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url=f"https://cdn.discordapp.com/attachments/1/2/{USAGE_BAR_FILENAME}?ex=1",
+                                proxy_url=f"https://media.discordapp.net/attachments/1/2/{USAGE_BAR_FILENAME}?ex=1",
+                                content_type="image/png",
+                                attachment_id=20,
+                            )
+                        ),
+                        MediaGalleryItem(
+                            media=UnfurledMedia(
+                                url="https://cdn.discordapp.com/attachments/1/2/real_gallery.jpg?ex=1",
+                                proxy_url="https://media.discordapp.net/attachments/1/2/real_gallery.jpg?ex=1",
+                                content_type="image/jpeg",
+                                attachment_id=21,
+                            )
+                        ),
+                    ]
+                ),
+                FileDisplay(
+                    file=UnfurledMedia(
+                        url="https://cdn.discordapp.com/attachments/1/2/report.pdf?ex=1",
+                        content_type="application/pdf",
+                        attachment_id=22,
+                    )
+                ),
+            ]
+        )
+    ]
+
+    bot_sources = builder.collect_attachment_sources(message=as_message(fake=bot_msg))
+    assert [s.cache_key for s in bot_sources] == [
+        11,
+        12,
+        13,
+        14,
+        "https://cdn.discordapp.com/attachments/1/2/card_image_0.jpg",
+        21,
+        22,
+    ]
+
+    # Non-bot messages retain `usage_bar.png`, classic `embed.thumbnail`, and V2 `Thumbnail`.
+    human_embed = Embed(description="link")
+    human_embed.set_thumbnail(url="https://cdn.discordapp.com/attachments/1/2/thumb.png")
+    human_msg = FakeMessage(content="", author=FakeAuthor(user_id=1))
+    human_msg.attachments = [
+        FakeAttachment(filename=USAGE_BAR_FILENAME, content_type="image/png", attachment_id=30)
+    ]
+    human_msg.embeds = [human_embed]
+    human_msg.components = [
+        Container(
+            components=[
+                Section(
+                    accessory=Thumbnail(
+                        media=UnfurledMedia(
+                            url="https://cdn.discordapp.com/attachments/1/2/v2_thumb.png",
+                            proxy_url="https://media.discordapp.net/attachments/1/2/v2_thumb.png",
+                            content_type="image/png",
+                        )
+                    ),
+                    components=[TextDisplay(content="Human card")],
+                )
+            ]
+        )
+    ]
+    human_sources = builder.collect_attachment_sources(message=as_message(fake=human_msg))
+    assert [s.cache_key for s in human_sources] == [
+        30,
+        "https://cdn.discordapp.com/attachments/1/2/thumb.png",
+        "https://media.discordapp.net/attachments/1/2/v2_thumb.png",
     ]
 
 
