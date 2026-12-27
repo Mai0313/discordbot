@@ -16,13 +16,14 @@ from pydantic import Field, BaseModel, ConfigDict, SkipValidation
 from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
 from discordbot.typings.media import INLINE_IMAGE_FILENAME, INLINE_VIDEO_FILENAME
+from discordbot.typings.config import load_persona_reference_image
 from discordbot.typings.timeouts import GENERATED_VIDEO_ACTIVATION_TIMEOUT_SECONDS
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.llm_transcript import without_usage_footer, defuse_separator_fences
 from discordbot.utils.media_delivery import MediaItem, upload_limit_for
 from discordbot.cogs.gen_reply.answer import AnswerTurn
-from discordbot.cogs.gen_reply.images import to_data_uri
+from discordbot.cogs.gen_reply.images import to_data_uri, append_video_reference
 from discordbot.cogs.gen_reply.context import ReplyContext
 from discordbot.cogs.gen_reply.prompts import (
     IMAGE_PROMPT,
@@ -303,19 +304,24 @@ class MediaReplyRoutes(BaseModel):
             # A refine failure fails the turn and is attributed to the director on Responses.
             dispatched_model.set(toolkit.prompt_generator.prompt_model.name)
             set_turn_diagnostics(backend="responses")
-            refined_prompt = await toolkit.prompt_generator.refine(
+            refined = await toolkit.prompt_generator.refine(
                 user_prompt=user_prompt,
                 instructions=IMAGE_PROMPT,
                 end_user_id=message.author.name,
                 image_bytes_list=image_bytes_list or None,
                 conversation_context=conversation_context,
             )
+            render_images = list(image_bytes_list)
+            if refined.include_self_reference:
+                persona_ref = load_persona_reference_image()
+                if persona_ref is not None:
+                    render_images.append(persona_ref.data)
             # Failures past refinement belong to image_model.
             dispatched_model.set(toolkit.runtime_models.image_model.name)
             rendered = await toolkit.image_generator.render(
-                prompt=refined_prompt,
+                prompt=refined.prompt,
                 end_user_id=message.author.name,
-                image_bytes_list=image_bytes_list or None,
+                image_bytes_list=render_images or None,
             )
             image_bytes = rendered.data
             delivery = await self._deliver(data=image_bytes, filename=INLINE_IMAGE_FILENAME)
@@ -403,17 +409,24 @@ class MediaReplyRoutes(BaseModel):
                 # A refine failure fails the turn and is attributed to the director on Responses.
                 dispatched_model.set(toolkit.prompt_generator.prompt_model.name)
                 set_turn_diagnostics(backend="responses")
-                refined_prompt = await toolkit.prompt_generator.refine(
+                refined = await toolkit.prompt_generator.refine(
                     user_prompt=user_prompt,
                     instructions=VIDEO_PROMPT,
                     end_user_id=message.author.name,
                     image_bytes_list=[loaded.data for loaded in images] or None,
                     conversation_context=conversation_context,
                 )
+                render_images = list(images)
+                if refined.include_self_reference:
+                    persona_ref = load_persona_reference_image()
+                    if persona_ref is not None:
+                        render_images = append_video_reference(
+                            sources=images, reference=persona_ref
+                        )
                 dispatched_model.set(toolkit.runtime_models.video_model.name)
                 set_turn_diagnostics(backend="interactions")
                 rendered = await toolkit.video_generator.render(
-                    prompt=refined_prompt, reference_image_sources=images
+                    prompt=refined.prompt, reference_image_sources=render_images
                 )
             video_bytes = rendered.data
             delivery = await self._deliver(data=video_bytes, filename=INLINE_VIDEO_FILENAME)

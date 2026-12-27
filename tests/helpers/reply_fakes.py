@@ -496,6 +496,7 @@ class FakeImages:
         self.edit_calls = 0
         self.generate_prompts: list[str] = []
         self.edit_prompts: list[str] = []
+        self.edit_images: list[list[bytes]] = []
         self.usage: object | None = None
 
     async def generate(  # noqa: PLR0913 -- mirrors Images API generate signature
@@ -527,9 +528,10 @@ class FakeImages:
         extra_headers: dict[str, str],
     ) -> SimpleNamespace:
         """Records an image edit call and returns a tiny PNG."""
-        del image, model, n, response_format, quality, size, extra_headers
+        del model, n, response_format, quality, size, extra_headers
         self.edit_calls += 1
         self.edit_prompts.append(prompt)
+        self.edit_images.append(list(image))
         png = base64.b64encode(s=_png_bytes()).decode(encoding="utf-8")
         return SimpleNamespace(data=[SimpleNamespace(b64_json=png)], usage=self.usage)
 

@@ -15,12 +15,15 @@ from discordbot.typings.media import LoadedMedia, music_filename
 from discordbot.typings.models import ModelSettings, RuntimeModelCatalog
 from discordbot.cogs.gen_reply.prompts import IMAGE_PROMPT
 from discordbot.cogs.gen_reply.generation import (
+    SELF_REFERENCE_TAG,
+    RefinedPrompt,
     ImageGenerator,
     MusicGenerator,
     VideoGenerator,
     VoiceGenerator,
     PromptGenerator,
     MediaRenderTelemetry,
+    parse_refined_prompt,
     speechify_discord_markup,
 )
 
@@ -242,7 +245,7 @@ async def test_prompt_generator_refines_with_grounding() -> None:
         user_prompt="draw a cat", instructions=IMAGE_PROMPT, end_user_id="alice"
     )
 
-    assert refined == "a rich, detailed scene"
+    assert refined == RefinedPrompt(prompt="a rich, detailed scene", include_self_reference=False)
     assert client.responses.create_models == [RuntimeModelCatalog().fast_model.name]
     assert client.responses.create_streams == [False]
     assert client.responses.create_instructions == [IMAGE_PROMPT]
@@ -261,7 +264,7 @@ async def test_prompt_generator_empty_draft_falls_back_to_raw() -> None:
         user_prompt="draw a cat", instructions=IMAGE_PROMPT, end_user_id="alice"
     )
 
-    assert refined == "draw a cat"
+    assert refined == RefinedPrompt(prompt="draw a cat", include_self_reference=False)
 
 
 async def test_prompt_generator_error_propagates() -> None:
@@ -315,7 +318,7 @@ async def test_prompt_generator_prepends_defused_conversation_context() -> None:
         ),
     )
 
-    assert refined == "diagram of items 1 to 3"
+    assert refined == RefinedPrompt(prompt="diagram of items 1 to 3", include_self_reference=False)
     request_text = _recorded_content_parts(request=client.responses.create_inputs[0])[0]["text"]
     assert request_text.startswith("==== Recent conversation (reference only) ====\n")
     assert "\n==== Current generation request ====\n" in request_text
@@ -344,6 +347,33 @@ async def test_prompt_generator_omits_context_block_when_blank() -> None:
     request_text = _recorded_content_parts(request=client.responses.create_inputs[0])[0]["text"]
     assert request_text == "User generation request:\ndraw a cat"
     assert "Recent conversation" not in request_text
+
+
+async def test_prompt_generator_parses_self_reference_tag_and_strips_it() -> None:
+    """`<self-reference/>` sets `include_self_reference=True` and is stripped from the prompt."""
+    client = FakeClient()
+    client.responses.refine_output_text = f"{SELF_REFERENCE_TAG}\nPocat sipping coffee at a cafe"
+    generator = PromptGenerator(client=client, prompt_model=RuntimeModelCatalog().fast_model)
+
+    refined = await generator.refine(
+        user_prompt="畫破貓喝咖啡", instructions=IMAGE_PROMPT, end_user_id="alice"
+    )
+
+    assert refined == RefinedPrompt(
+        prompt="Pocat sipping coffee at a cafe", include_self_reference=True
+    )
+    assert SELF_REFERENCE_TAG not in refined.prompt
+
+    # Variant casing, spacing, and tag-only fallback all parse cleanly.
+    assert parse_refined_prompt(raw="<SELF-REFERENCE />  waving", fallback="raw") == RefinedPrompt(
+        prompt="waving", include_self_reference=True
+    )
+    assert parse_refined_prompt(raw="<self-reference/>", fallback="raw") == RefinedPrompt(
+        prompt="raw", include_self_reference=True
+    )
+    assert parse_refined_prompt(raw="just a red apple", fallback="raw") == RefinedPrompt(
+        prompt="just a red apple", include_self_reference=False
+    )
 
 
 async def test_download_output_video_retries_until_ready(monkeypatch: pytest.MonkeyPatch) -> None:
