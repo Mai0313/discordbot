@@ -263,6 +263,8 @@ def bot_config_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     monkeypatch.setattr("discordbot.typings.config.LOCAL_CONFIG_PATH", local_config)
     monkeypatch.setattr("discordbot.typings.config._cached_bot_config", None)
     monkeypatch.setattr("discordbot.typings.config._cached_bot_config_signature", None)
+    monkeypatch.setattr("discordbot.typings.config._cached_persona_reference", None)
+    monkeypatch.setattr("discordbot.typings.config._cached_persona_reference_signature", None)
     return local_config
 
 

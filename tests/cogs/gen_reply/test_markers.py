@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from discordbot.cogs.gen_reply.markers import (
     MAX_MEMORY_NOTES,
     MAX_INLINE_IMAGES,
     CooldownRequest,
+    InlineMediaPrompt,
     extract_inline_markers,
     scrub_markers_for_preview,
 )
@@ -48,7 +54,9 @@ def test_extract_inline_markers_image_block_removed() -> None:
     markers = extract_inline_markers(
         text="看這張\n<generate-image>a red cat on a sofa</generate-image>"
     )
-    assert markers.image_prompts == ["a red cat on a sofa"]
+    assert markers.image_prompts == [
+        InlineMediaPrompt(prompt="a red cat on a sofa", use_self_reference=False)
+    ]
     assert "<generate-image>" not in markers.cleaned_text
     assert "a red cat" not in markers.cleaned_text
     assert markers.cleaned_text == "看這張"
@@ -60,7 +68,10 @@ def test_extract_inline_markers_multiple_image_blocks_in_order() -> None:
     markers = extract_inline_markers(
         text="先看\n<generate-image>a red cat</generate-image>\n再看\n<generate-image>a blue dog</generate-image>"
     )
-    assert markers.image_prompts == ["a red cat", "a blue dog"]
+    assert markers.image_prompts == [
+        InlineMediaPrompt(prompt="a red cat"),
+        InlineMediaPrompt(prompt="a blue dog"),
+    ]
     assert "<generate-image>" not in markers.cleaned_text
     assert "red cat" not in markers.cleaned_text
     assert "blue dog" not in markers.cleaned_text
@@ -71,50 +82,63 @@ def test_extract_inline_markers_closed_then_unclosed_image_both_pulled() -> None
     markers = extract_inline_markers(
         text="看\n<generate-image>a red cat</generate-image>\n還有\n<generate-image>a blue dog"
     )
-    assert markers.image_prompts == ["a red cat", "a blue dog"]
+    assert markers.image_prompts == [
+        InlineMediaPrompt(prompt="a red cat"),
+        InlineMediaPrompt(prompt="a blue dog"),
+    ]
     assert "<generate-image>" not in markers.cleaned_text
 
 
 def test_extract_inline_markers_unclosed_image_is_pulled() -> None:
     """An unclosed trailing <generate-image> (model forgot to close) never leaks its description."""
     markers = extract_inline_markers(text="來囉\n<generate-image>a sunset over the sea")
-    assert markers.image_prompts == ["a sunset over the sea"]
+    assert markers.image_prompts == [InlineMediaPrompt(prompt="a sunset over the sea")]
     assert "<generate-image>" not in markers.cleaned_text
     assert "sunset" not in markers.cleaned_text
     assert markers.cleaned_text == "來囉"
 
 
 _CLIP_MARKERS = pytest.mark.parametrize(
-    ("tag", "field"), [("generate-music", "music_prompt"), ("generate-video", "video_prompt")]
+    ("tag", "field", "expected"),
+    [
+        ("generate-music", "music_prompt", lambda body: body),
+        ("generate-video", "video_prompt", lambda body: InlineMediaPrompt(prompt=body)),
+    ],
 )
 
 
 @_CLIP_MARKERS
-def test_extract_inline_markers_clip_block_removed(tag: str, field: str) -> None:
+def test_extract_inline_markers_clip_block_removed(
+    tag: str, field: str, expected: Callable[[str], object]
+) -> None:
     """A `<generate-music>` / `<generate-video>` block (tags AND content) is pulled from the reply."""
     markers = extract_inline_markers(text=f"動起來\n<{tag}>a wave crashing on rocks</{tag}>")
-    assert getattr(markers, field) == "a wave crashing on rocks"
+    assert getattr(markers, field) == expected("a wave crashing on rocks")
     assert f"<{tag}>" not in markers.cleaned_text
     assert "wave" not in markers.cleaned_text
     assert markers.cleaned_text == "動起來"
 
 
 @_CLIP_MARKERS
-def test_extract_inline_markers_only_first_clip_block_kept(tag: str, field: str) -> None:
+def test_extract_inline_markers_only_first_clip_block_kept(
+    tag: str, field: str, expected: Callable[[str], object]
+) -> None:
     """Only the first non-empty clip block is kept (a single clip per reply)."""
     markers = extract_inline_markers(
         text=f"<{tag}>first scene</{tag}>中間<{tag}>second scene</{tag}>"
     )
-    assert getattr(markers, field) == "first scene"
+    assert getattr(markers, field) == expected("first scene")
     assert f"<{tag}>" not in markers.cleaned_text
     assert "second scene" not in markers.cleaned_text
 
 
 @_CLIP_MARKERS
-def test_extract_inline_markers_unclosed_clip_is_pulled(tag: str, field: str) -> None:
+def test_extract_inline_markers_unclosed_clip_is_pulled(
+    tag: str, field: str, expected: Callable[[str], object]
+) -> None:
     """An unclosed trailing clip tag (model forgot to close) never leaks its description."""
     markers = extract_inline_markers(text=f"等我一下\n<{tag}>a slow zoom over a city")
-    assert getattr(markers, field) == "a slow zoom over a city"
+    assert getattr(markers, field) == expected("a slow zoom over a city")
     assert f"<{tag}>" not in markers.cleaned_text
     assert "zoom" not in markers.cleaned_text
     assert markers.cleaned_text == "等我一下"
@@ -194,7 +218,9 @@ def test_extract_inline_markers_caps_images_but_counts_every_request() -> None:
         f"<generate-image>image {index}</generate-image>" for index in range(MAX_INLINE_IMAGES + 3)
     )
     markers = extract_inline_markers(text=text)
-    assert markers.image_prompts == [f"image {index}" for index in range(MAX_INLINE_IMAGES)]
+    assert markers.image_prompts == [
+        InlineMediaPrompt(prompt=f"image {index}") for index in range(MAX_INLINE_IMAGES)
+    ]
     assert markers.image_requests == MAX_INLINE_IMAGES + 3
 
 
@@ -416,3 +442,99 @@ def test_scrub_markers_for_preview_and_defuse_markers_handle_react() -> None:
 
     assert defuse_markers(text="<react>😂</react>") == "(react)😂(react)"
     assert defuse_markers(text="<REACT>💀</REACT>") == "(REACT)💀(REACT)"
+
+
+def test_media_markers_parse_self_attribute_variants_and_mixed_blocks() -> None:
+    """`<generate-image>` and `<generate-video>` support optional `self="true"` cleanly."""
+    for tag in (
+        '<generate-image self="true">drinking coffee</generate-image>',
+        "<generate-image self='true'>drinking coffee</generate-image>",
+        "<generate-image self=true>drinking coffee</generate-image>",
+        '<GENERATE-IMAGE  SELF = "TRUE" >drinking coffee</GENERATE-IMAGE>',
+    ):
+        parsed = extract_inline_markers(text=f"來囉\n{tag}")
+        assert parsed.cleaned_text == "來囉"
+        assert parsed.image_prompts == [
+            InlineMediaPrompt(prompt="drinking coffee", use_self_reference=True)
+        ]
+
+    for tag in (
+        '<generate-image self="false">a plain apple</generate-image>',
+        '<generate-image notself="true">a plain apple</generate-image>',
+        '<generate-image self="trueish">a plain apple</generate-image>',
+    ):
+        parsed = extract_inline_markers(text=f"看\n{tag}")
+        assert parsed.cleaned_text == "看"
+        assert parsed.image_prompts == [
+            InlineMediaPrompt(prompt="a plain apple", use_self_reference=False)
+        ]
+
+    mixed = extract_inline_markers(
+        text=(
+            '兩張<generate-image self="true">pocat smiling</generate-image>'
+            "<generate-image>an apple</generate-image>"
+        )
+    )
+    assert mixed.cleaned_text == "兩張"
+    assert mixed.image_prompts == [
+        InlineMediaPrompt(prompt="pocat smiling", use_self_reference=True),
+        InlineMediaPrompt(prompt="an apple", use_self_reference=False),
+    ]
+
+    unclosed_img = extract_inline_markers(text='看\n<generate-image self="true">pocat waving')
+    assert unclosed_img.cleaned_text == "看"
+    assert unclosed_img.image_prompts == [
+        InlineMediaPrompt(prompt="pocat waving", use_self_reference=True)
+    ]
+
+    video = extract_inline_markers(
+        text='動起來<generate-video self="true">pocat dancing</generate-video>'
+    )
+    assert video.cleaned_text == "動起來"
+    assert video.video_prompt == InlineMediaPrompt(prompt="pocat dancing", use_self_reference=True)
+
+    unclosed_vid = extract_inline_markers(text="動起來\n<generate-video self='true'>pocat waving")
+    assert unclosed_vid.cleaned_text == "動起來"
+    assert unclosed_vid.video_prompt == InlineMediaPrompt(
+        prompt="pocat waving", use_self_reference=True
+    )
+
+    for stray in (
+        '嗯 <generate-image self="true">',
+        '嗯 <generate-image self="tr',
+        "嗯 </generate-image>",
+        '嗯 <generate-video self="true">',
+        '嗯 <generate-video self="tr',
+        "嗯 </generate-video>",
+    ):
+        parsed = extract_inline_markers(text=stray)
+        assert parsed.cleaned_text == "嗯"
+        assert parsed.image_prompts == []
+        assert parsed.video_prompt is None
+
+
+def test_scrub_markers_for_preview_and_defuse_markers_handle_media_self_attributes() -> None:
+    """Streaming preview hides partial attribute-bearing media tags and `defuse_markers` neutralizes them."""
+    for partial in (
+        "看 <generate-im",
+        "看 <generate-image",
+        "看 <generate-image ",
+        '看 <generate-image self="tr',
+        '看 <generate-image self="true">pocat',
+        '看 <generate-image self="true">pocat</generate-image>',
+        "動 <generate-vi",
+        "動 <generate-video",
+        '動 <generate-video self="tr',
+        '動 <generate-video self="true">pocat',
+        '動 <generate-video self="true">pocat</generate-video>',
+    ):
+        assert scrub_markers_for_preview(text=partial) == partial[0]
+
+    assert (
+        defuse_markers(text='<generate-image self="true">pocat</generate-image>')
+        == "(generate-image)pocat(generate-image)"
+    )
+    assert (
+        defuse_markers(text="<GENERATE-VIDEO SELF='true'>pocat</GENERATE-VIDEO>")
+        == "(GENERATE-VIDEO)pocat(GENERATE-VIDEO)"
+    )

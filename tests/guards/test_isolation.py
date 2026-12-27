@@ -74,6 +74,8 @@ def _assert_bot_config_isolated(tmp_path: Path) -> None:
     assert tmp_path / "config.toml" == bot_config.LOCAL_CONFIG_PATH
     assert bot_config._cached_bot_config is None
     assert bot_config._cached_bot_config_signature is None
+    assert bot_config._cached_persona_reference is None
+    assert bot_config._cached_persona_reference_signature is None
     assert "DISCORDBOT_LOCAL_CONFIG_DISABLED" not in os.environ
 
 

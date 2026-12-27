@@ -15,6 +15,7 @@ from discordbot.typings.media import (
     LoadedMedia,
     music_filename,
 )
+from discordbot.typings.config import load_persona_reference_image
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.utils.discord_embeds import DISCORD_MESSAGE_LIMIT
 from discordbot.utils.discord_errors import report_discord_failure
@@ -24,6 +25,7 @@ from discordbot.utils.media_delivery import (
     MediaDeliveryPlanner,
     upload_limit_for,
 )
+from discordbot.cogs.gen_reply.images import append_video_reference
 from discordbot.cogs.gen_reply.markers import MAX_INLINE_IMAGES, InlineMarkers
 from discordbot.cogs.gen_reply.surface import TurnSurface
 from discordbot.cogs.gen_reply.generation import (
@@ -215,13 +217,21 @@ class InlineMediaAttacher(BaseModel):
         )
         source_images = await source_images_task if source_images_task is not None else []
         source_bytes = [loaded.data for loaded in source_images]
+        persona_ref = (
+            load_persona_reference_image()
+            if any(item.use_self_reference for item in self.markers.image_prompts)
+            else None
+        )
         tasks = []
-        for prompt in self.markers.image_prompts:
+        for item in self.markers.image_prompts:
+            prompt_images = list(source_bytes)
+            if item.use_self_reference and persona_ref is not None:
+                prompt_images.append(persona_ref.data)
             tasks.append(
                 self.image_generator.generate_with_telemetry(
-                    user_prompt=prompt,
+                    user_prompt=item.prompt,
                     end_user_id=self.message.author.name,
-                    image_bytes_list=source_bytes or None,
+                    image_bytes_list=prompt_images or None,
                 )
             )
         rendered_images = await asyncio.gather(*tasks)
@@ -279,8 +289,16 @@ class InlineMediaAttacher(BaseModel):
         await self.surface.mark(emoji=VIDEO_EMOJI)
         logfire.info("Generating inline video reply", message_id=self.message.id)
         source_images = await source_images_task if source_images_task is not None else []
+        video_sources = list(source_images)
+        if self.markers.video_prompt.use_self_reference:
+            persona_ref = load_persona_reference_image()
+            if persona_ref is not None:
+                video_sources = append_video_reference(
+                    sources=source_images, reference=persona_ref
+                )
         rendered = await self.video_generator.generate_with_telemetry(
-            user_prompt=self.markers.video_prompt, reference_image_sources=source_images or None
+            user_prompt=self.markers.video_prompt.prompt,
+            reference_image_sources=video_sources or None,
         )
         if rendered is None:
             self._record_failure(notice=VIDEO_FAILURE_NOTICE)

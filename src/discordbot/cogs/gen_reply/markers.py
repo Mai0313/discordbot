@@ -11,7 +11,7 @@ import re
 from typing import Final
 from functools import cached_property
 
-from pydantic import Field, BaseModel
+from pydantic import Field, BaseModel, ConfigDict
 
 # Voice clip + 9 images fills Discord's 10-attachment cap; MediaDeliveryPlanner clamps extras.
 MAX_INLINE_IMAGES = 9
@@ -78,6 +78,110 @@ class _Marker(BaseModel):
         return self.trailing.sub("", self.block.sub("", text))
 
 
+class InlineMediaPrompt(BaseModel):
+    """Parsed `<generate-image>` or `<generate-video>` payload with optional self-reference flag."""
+
+    model_config = ConfigDict(frozen=True)
+
+    prompt: str = Field(..., description="Non-empty media generation description.")
+    use_self_reference: bool = Field(
+        default=False,
+        description=(
+            'Whether `self="true"` was set on the tag so the configured persona reference image '
+            "is appended as the final reference."
+        ),
+    )
+
+
+_SELF_TRUE_ATTR_RE = re.compile(
+    pattern=r"""(?:^|\s)self\s*=\s*(?:"true"|'true'|true)(?=\s|$)""", flags=re.IGNORECASE
+)
+
+
+def _parse_self_attr(raw_attr: str | None) -> bool:
+    """Returns whether an opening media tag's attribute string sets `self="true"`."""
+    if raw_attr is None or not raw_attr.strip():
+        return False
+    return _SELF_TRUE_ATTR_RE.search(string=raw_attr) is not None
+
+
+class _MediaMarker(BaseModel):
+    """Attribute-bearing inline media marker (`<generate-image>` / `<generate-video>`)."""
+
+    name: str = Field(
+        ..., description="The tag name the model writes.", examples=["generate-image"]
+    )
+
+    @property
+    def open(self) -> str:
+        """The bare opening tag."""
+        return f"<{self.name}>"
+
+    @property
+    def close(self) -> str:
+        """The closing tag."""
+        return f"</{self.name}>"
+
+    @cached_property
+    def block(self) -> re.Pattern[str]:
+        """A complete block with optional attributes, capturing `(attrs, body)`."""
+        return re.compile(
+            pattern=rf"<{self.name}(\s+[^>]*)?>(.*?)</{self.name}>",
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+
+    @cached_property
+    def trailing(self) -> re.Pattern[str]:
+        """An unclosed opening tag (with optional attributes) and everything after it."""
+        return re.compile(
+            pattern=rf"<{self.name}(\s+[^>]*)?>(.*)\Z", flags=re.IGNORECASE | re.DOTALL
+        )
+
+    @cached_property
+    def tag(self) -> re.Pattern[str]:
+        """A bare, unpaired tag (with optional attributes), scrubbed from the visible reply."""
+        return re.compile(pattern=rf"</?{self.name}(?:\s+[^>]*)?>", flags=re.IGNORECASE)
+
+    @cached_property
+    def partial_open(self) -> re.Pattern[str]:
+        """A partially streamed opening tag at the tail of `text`, hidden during live previews."""
+        return re.compile(pattern=rf"<{self.name}(?:\s+[^>]*)?\Z", flags=re.IGNORECASE)
+
+    def pull(self, text: str) -> tuple[list[InlineMediaPrompt], str]:
+        """Removes blocks and unclosed trailing opens, returning non-empty prompts and remaining text."""
+        prompts: list[InlineMediaPrompt] = []
+        for match in self.block.finditer(string=text):
+            if body := match.group(2).strip():
+                prompts.append(
+                    InlineMediaPrompt(
+                        prompt=body, use_self_reference=_parse_self_attr(raw_attr=match.group(1))
+                    )
+                )
+        cleaned = self.block.sub(repl="", string=text)
+        trailing = self.trailing.search(string=cleaned)
+        if trailing is not None:
+            if body := trailing.group(2).strip():
+                prompts.append(
+                    InlineMediaPrompt(
+                        prompt=body,
+                        use_self_reference=_parse_self_attr(raw_attr=trailing.group(1)),
+                    )
+                )
+            cleaned = self.trailing.sub(repl="", string=cleaned)
+        return prompts, cleaned
+
+    def scrub(self, text: str) -> str:
+        """Removes stray unpaired tags and partial trailing opening tags from `text`."""
+        cleaned = self.tag.sub(repl="", string=text)
+        return self.partial_open.sub(repl="", string=cleaned)
+
+    def hide(self, text: str) -> str:
+        """Removes complete, unclosed, stray, and partially streamed tags for live previews."""
+        cleaned = self.block.sub(repl="", string=text)
+        cleaned = self.trailing.sub(repl="", string=cleaned)
+        return self.scrub(text=cleaned)
+
+
 _MARKERS: Final[list[_Marker]] = []
 
 
@@ -90,9 +194,9 @@ def _declare(name: str) -> _Marker:
 
 _VOICE = _declare(name="generate-voice")
 _VOICE_STYLE = _declare(name="voice-style")
-_IMAGE = _declare(name="generate-image")
+_IMAGE = _MediaMarker(name="generate-image")
 _MUSIC = _declare(name="generate-music")
-_VIDEO = _declare(name="generate-video")
+_VIDEO = _MediaMarker(name="generate-video")
 _DEEP_RESEARCH = _declare(name="deep-research")
 _WRITE_MEMORY = _declare(name="write-memory")
 _FORGET_MEMORY = _declare(name="forget-memory")
@@ -102,12 +206,15 @@ _STOP_SCHEDULE = _declare(name="stop-schedule")
 _REMOVE_SCHEDULE = _declare(name="remove-schedule")
 _REACT = _declare(name="react")
 
+_MEDIA_MARKERS: Final[tuple[_MediaMarker, ...]] = (_IMAGE, _VIDEO)
+
 COOLDOWN_TAG_NAME: Final[str] = "cooldown"
 COOLDOWN_OPEN: Final[str] = f"<{COOLDOWN_TAG_NAME}>"
 COOLDOWN_CLOSE: Final[str] = f"</{COOLDOWN_TAG_NAME}>"
 
 MARKER_TAG_NAMES: Final[tuple[str, ...]] = (
     *(marker.name for marker in _MARKERS),
+    *(marker.name for marker in _MEDIA_MARKERS),
     COOLDOWN_TAG_NAME,
 )
 
@@ -142,7 +249,11 @@ REACT_CLOSE = _REACT.close
 _PULLED = tuple(marker for marker in _MARKERS if marker is not _VOICE)
 
 _ALL_TAGS = (
-    *(literal for marker in (*_PULLED, _VOICE) for literal in (marker.open, marker.close)),
+    *(
+        literal
+        for marker in (*_PULLED, _VOICE, *_MEDIA_MARKERS)
+        for literal in (marker.open, marker.close)
+    ),
     COOLDOWN_OPEN,
     COOLDOWN_CLOSE,
 )
@@ -273,10 +384,10 @@ class InlineMarkers(BaseModel):
         default=None,
         description="First <voice-style> delivery direction for the spoken clip, or None when absent.",
     )
-    image_prompts: list[str] = Field(
+    image_prompts: list[InlineMediaPrompt] = Field(
         default_factory=list,
         description=(
-            "The <generate-image> descriptions to generate, in order, up to MAX_INLINE_IMAGES; "
+            "The `<generate-image>` requests to render, in order, up to MAX_INLINE_IMAGES; "
             "empty when none."
         ),
     )
@@ -288,9 +399,11 @@ class InlineMarkers(BaseModel):
         default=None,
         description="First <generate-music> description to generate a single clip, or None when absent.",
     )
-    video_prompt: str | None = Field(
+    video_prompt: InlineMediaPrompt | None = Field(
         default=None,
-        description="First <generate-video> description to generate a single clip, or None when absent.",
+        description=(
+            "First `<generate-video>` request to generate a single clip, or None when absent."
+        ),
     )
     research_brief: str | None = Field(
         default=None,
@@ -365,6 +478,8 @@ def extract_inline_markers(text: str) -> InlineMarkers:
     pulled: dict[str, list[str]] = {}
     for marker in _PULLED:
         pulled[marker.open], cleaned = marker.pull(text=cleaned)
+    image_items, cleaned = _IMAGE.pull(text=cleaned)
+    video_items, cleaned = _VIDEO.pull(text=cleaned)
     cooldown, cleaned = _pull_cooldown(text=cleaned)
 
     # Complete voice blocks only: an unclosed <generate-voice> stays visible, so speaking it would
@@ -375,6 +490,8 @@ def extract_inline_markers(text: str) -> InlineMarkers:
     cleaned = _VOICE.block.sub(r"\1", cleaned)
     for marker in (*_PULLED, _VOICE):
         cleaned = marker.tag.sub("", cleaned)
+    for media_marker in _MEDIA_MARKERS:
+        cleaned = media_marker.scrub(text=cleaned)
     cleaned = _COOLDOWN_TAG_RE.sub(repl="", string=cleaned)
     cleaned = _COOLDOWN_PARTIAL_OPEN_RE.sub(repl="", string=cleaned)
     # Collapse extra blank lines only when markers were removed, preserving whitespace otherwise.
@@ -386,10 +503,10 @@ def extract_inline_markers(text: str) -> InlineMarkers:
         voice_text="\n".join(voice_segments),
         voice_requested=bool(voice_segments),
         voice_style=next(iter(pulled[VOICE_STYLE_OPEN]), None),
-        image_prompts=pulled[IMAGE_OPEN][:MAX_INLINE_IMAGES],
-        image_requests=len(pulled[IMAGE_OPEN]),
+        image_prompts=image_items[:MAX_INLINE_IMAGES],
+        image_requests=len(image_items),
         music_prompt=next(iter(pulled[MUSIC_OPEN]), None),
-        video_prompt=next(iter(pulled[VIDEO_OPEN]), None),
+        video_prompt=next(iter(video_items), None),
         research_brief=next(iter(pulled[DEEP_RESEARCH_OPEN]), None),
         memory_notes=pulled[WRITE_MEMORY_OPEN][:MAX_MEMORY_NOTES],
         forget_notes=pulled[FORGET_MEMORY_OPEN][:MAX_MEMORY_NOTES],
@@ -418,6 +535,8 @@ def scrub_markers_for_preview(text: str) -> str:
     cleaned = text
     for marker in _PULLED:
         cleaned = marker.hide(text=cleaned)
+    for media_marker in _MEDIA_MARKERS:
+        cleaned = media_marker.hide(text=cleaned)
     cleaned = _COOLDOWN_BLOCK_RE.sub(repl="", string=cleaned)
     cleaned = _COOLDOWN_TRAILING_RE.sub(repl="", string=cleaned)
     cleaned = _COOLDOWN_TAG_RE.sub(repl="", string=cleaned)

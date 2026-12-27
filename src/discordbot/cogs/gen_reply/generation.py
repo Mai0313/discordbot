@@ -3,7 +3,7 @@
 import re
 import time
 import base64
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
 import asyncio
 from collections.abc import Mapping, Sequence
 
@@ -53,6 +53,12 @@ if TYPE_CHECKING:
     from openai.types.responses.response_input_file_param import ResponseInputFileParam
 
 TTS_VOICE = "Despina"
+
+# Deterministic tag emitted by `PromptGenerator` when depicting 破貓 herself; keeps plain
+# `responses.create` so Gemini built-in search/URL tools keep grounding (structured JSON schema
+# drops grounding on Gemini and `responses.parse` rejects Gemini's non-typed tool dicts).
+SELF_REFERENCE_TAG: Final[str] = "<self-reference/>"
+_SELF_REFERENCE_TAG_RE = re.compile(pattern=r"</?self-reference\s*/?>", flags=re.IGNORECASE)
 
 _MENTION_RE = re.compile(r"<(?:@[!&]?|#)(\d+)>")
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:\w+:\d+>")
@@ -400,6 +406,30 @@ class ImageGenerator(BaseModel):
         return rendered.data if rendered is not None else None
 
 
+class RefinedPrompt(BaseModel):
+    """Refined media generation prompt paired with whether to append the persona reference image."""
+
+    model_config = ConfigDict(frozen=True)
+
+    prompt: str = Field(
+        ..., description="Final self-contained prompt handed to the media renderer."
+    )
+    include_self_reference: bool = Field(
+        default=False,
+        description=(
+            "Whether the refined request depicts 破貓 herself and should append the configured "
+            "persona reference image as the final reference."
+        ),
+    )
+
+
+def parse_refined_prompt(raw: str, fallback: str) -> RefinedPrompt:
+    """Parses optional `SELF_REFERENCE_TAG` out of `raw`, falling back to `fallback` when empty."""
+    include_self_reference = _SELF_REFERENCE_TAG_RE.search(string=raw) is not None
+    cleaned = _SELF_REFERENCE_TAG_RE.sub(repl="", string=raw).strip()
+    return RefinedPrompt(prompt=cleaned or fallback, include_self_reference=include_self_reference)
+
+
 class PromptGenerator(BaseModel):
     """Prompt director that expands a user request into a grounded generation prompt on the proxy."""
 
@@ -419,8 +449,8 @@ class PromptGenerator(BaseModel):
         end_user_id: str,
         image_bytes_list: list[bytes] | None = None,
         conversation_context: str | None = None,
-    ) -> str:
-        """Returns a refined generation prompt, or `user_prompt` when the draft comes back empty.
+    ) -> RefinedPrompt:
+        """Returns a `RefinedPrompt`, falling back to `user_prompt` when the draft is empty.
 
         Errors and timeouts propagate so the turn fails instead of rendering an ungrounded prompt.
 
@@ -464,14 +494,16 @@ class PromptGenerator(BaseModel):
                 service_tier="auto",
                 extra_headers={"x-litellm-end-user-id": end_user_id},
             )
-        refined = output_text_or_empty(responses=responses).strip()
+        raw_output = output_text_or_empty(responses=responses).strip()
+        result = parse_refined_prompt(raw=raw_output, fallback=user_prompt)
         logfire.info(
             "gen_reply prompt refine done",
             elapsed_seconds=time.monotonic() - started,
             model=self.prompt_model.name,
-            refined=bool(refined),
+            refined=bool(raw_output),
+            include_self_reference=result.include_self_reference,
         )
-        return refined or user_prompt
+        return result
 
 
 class VoiceGenerator(BaseModel):

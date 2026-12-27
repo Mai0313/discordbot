@@ -22,7 +22,9 @@ from discordbot.cogs.gen_reply.prompts import (
     REPLY_PROMPT,
     VIDEO_PROMPT,
     PERSONA_CHOICES,
+    POCAT_APPEARANCE,
     REACT_INSTRUCTION,
+    VIDEO_INSTRUCTION,
     ROUTE_RECALL_SECTION,
     INLINE_IMAGE_INSTRUCTION,
     route_prompt,
@@ -30,6 +32,7 @@ from discordbot.cogs.gen_reply.prompts import (
 )
 from discordbot.typings.context_budgets import LINK_REPLY_CHAIN_MAX_DEPTH
 from discordbot.typings.discord_markdown import DISCORD_MARKDOWN_RULES
+from discordbot.cogs.gen_reply.generation import SELF_REFERENCE_TAG
 from discordbot.cogs.gen_reply.link_sources.registry import LINK_CONTEXT_SOURCES
 
 from tests.helpers.casting import as_message
@@ -280,3 +283,31 @@ def test_discord_markdown_rules_allows_horizontal_rules_for_code_sanitization() 
     assert "###" in DISCORD_MARKDOWN_RULES
     assert "tables" in DISCORD_MARKDOWN_RULES
     assert "__text__" in DISCORD_MARKDOWN_RULES
+
+
+def test_persona_choices_carries_visual_appearance_with_voice_and_outfit_guardrails() -> None:
+    """`PERSONA_CHOICES` embeds Pocat's static appearance without altering her natural voice."""
+    assert POCAT_APPEARANCE in PERSONA_CHOICES
+    assert "describes appearance ONLY" in PERSONA_CHOICES
+    assert 'verbal tics (such as "喵")' in PERSONA_CHOICES
+    assert "Do not bring up your own appearance unprompted" in PERSONA_CHOICES
+    assert "change clothes freely whenever the user asks for another outfit" in PERSONA_CHOICES
+
+
+def test_media_instructions_and_director_prompts_cover_self_reference_and_concise_refs() -> None:
+    """Inline and standalone media prompts cover self-reference, single-scene framing, and concise refs."""
+    for instruction in (INLINE_IMAGE_INSTRUCTION, VIDEO_INSTRUCTION):
+        assert 'self="true"' in instruction
+        assert "3-view character turnaround reference sheet" in instruction
+        assert "without redundantly re-describing visual details already clearly visible" in (
+            instruction
+        )
+
+    for director in (IMAGE_PROMPT, VIDEO_PROMPT):
+        assert POCAT_APPEARANCE in director
+        assert SELF_REFERENCE_TAG in director
+        assert "FINAL reference image" in director
+        assert "never a 3-view turnaround sheet layout" in director
+        assert "without redundantly re-describing visual details already clearly visible" in (
+            director
+        )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+import base64
 from typing import TYPE_CHECKING, Any, Literal, cast
 import asyncio
 
@@ -23,6 +24,7 @@ from discordbot.typings.context_budgets import (
     MEDIA_REFINE_HISTORY_LIMIT,
     MEDIA_REFINE_CONTEXT_MAX_CHARS,
 )
+from discordbot.cogs.gen_reply.generation import SELF_REFERENCE_TAG
 from discordbot.cogs.gen_reply.turn_state import (
     TurnDiagnostics,
     dispatched_model,
@@ -1147,3 +1149,145 @@ async def test_media_routes_record_cost_and_usage_in_reply_turn(
 
     assert img_unpriced_row is not None
     assert img_unpriced_row.cost_usd is None
+
+
+def _configure_persona_sheet(
+    config_path: Path, asset_path: Path | None = None, payload: bytes = b""
+) -> None:
+    """Writes an optional persona asset and `[global.persona]` TOML entry synchronously."""
+    if asset_path is not None:
+        asset_path.write_bytes(data=payload)
+    value = str(asset_path) if asset_path is not None else ""
+    config_path.write_text(
+        data=f'[global.persona]\nreference_image = "{value}"\n', encoding="utf-8"
+    )
+
+
+async def test_handle_image_self_reference_appends_persona_sheet_last_and_skips_for_normal(
+    bot_config_isolated: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """IMAGE route appends the persona sheet only when refine outputs `<self-reference/>`."""
+    persona_bytes = b"\xff\xd8\xff\xe0" + b"pocat-turnaround"
+    _configure_persona_sheet(
+        config_path=bot_config_isolated, asset_path=tmp_path / "pocat.jpg", payload=persona_bytes
+    )
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.get_supported_modalities", lambda model_name: {"image"}
+    )
+
+    # 1. Self-reference without user images -> routes to images.edit with [persona_bytes].
+    cog = _cog()
+    _recorded(
+        cog
+    ).responses.refine_output_text = (
+        f"{SELF_REFERENCE_TAG}\nSingle-scene portrait of the character drinking coffee."
+    )
+    msg = FakeMessage(content="畫破貓喝咖啡", author=FakeAuthor(user_id=1))
+    await _media_routes(cog=cog, message=as_message(fake=msg)).handle_image(
+        user_prompt="畫破貓喝咖啡", context_task=_ready_context_task()
+    )
+    assert _recorded(cog).images.edit_calls == 1
+    assert _recorded(cog).images.generate_calls == 0
+    assert _recorded(cog).images.edit_prompts == [
+        "Single-scene portrait of the character drinking coffee."
+    ]
+    assert _recorded(cog).images.edit_images == [[persona_bytes]]
+
+    # 2. Self-reference WITH user image -> user image first, persona sheet final.
+    cog2 = _cog()
+    _recorded(
+        cog2
+    ).responses.refine_output_text = f"{SELF_REFERENCE_TAG}\nReplace the subject in the first image with the character from the final image."
+    user_png = _png_bytes()
+    msg2 = FakeMessage(content="把這張圖換成破貓", author=FakeAuthor(user_id=1))
+    msg2.attachments = [
+        FakeAttachment(filename="meme.png", content_type="image/png", payload=user_png)
+    ]
+    await _media_routes(cog=cog2, message=as_message(fake=msg2)).handle_image(
+        user_prompt="把這張圖換成破貓", context_task=_ready_context_task()
+    )
+    assert _recorded(cog2).images.edit_calls == 1
+    assert len(_recorded(cog2).images.edit_images[0]) == 2
+    assert _recorded(cog2).images.edit_images[0][-1] == persona_bytes
+
+    # 3. Normal request -> never appends persona sheet.
+    cog3 = _cog()
+    _recorded(cog3).responses.refine_output_text = "A single red apple on a white background."
+    msg3 = FakeMessage(content="畫一顆蘋果", author=FakeAuthor(user_id=1))
+    await _media_routes(cog=cog3, message=as_message(fake=msg3)).handle_image(
+        user_prompt="畫一顆蘋果", context_task=_ready_context_task()
+    )
+    assert _recorded(cog3).images.generate_calls == 1
+    assert _recorded(cog3).images.edit_calls == 0
+
+    # 4. Self-reference when unconfigured -> degrades to plain images.generate.
+    _configure_persona_sheet(config_path=bot_config_isolated)
+    cog4 = _cog()
+    _recorded(
+        cog4
+    ).responses.refine_output_text = (
+        f"{SELF_REFERENCE_TAG}\nSingle-scene portrait of Pocat smiling."
+    )
+    msg4 = FakeMessage(content="畫破貓", author=FakeAuthor(user_id=1))
+    await _media_routes(cog=cog4, message=as_message(fake=msg4)).handle_image(
+        user_prompt="畫破貓", context_task=_ready_context_task()
+    )
+    assert _recorded(cog4).images.generate_calls == 1
+    assert _recorded(cog4).images.generate_prompts == ["Single-scene portrait of Pocat smiling."]
+
+
+async def test_handle_video_self_reference_reserves_final_slot_and_skips_video_edit(
+    bot_config_isolated: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VIDEO route appends the persona sheet in the final slot (within cap) for non-edit clips."""
+    persona_bytes = b"\xff\xd8\xff\xe0" + b"pocat-turnaround"
+    _configure_persona_sheet(
+        config_path=bot_config_isolated, asset_path=tmp_path / "pocat.jpg", payload=persona_bytes
+    )
+
+    # 1. Self-reference with MAX_VIDEO_REFERENCE_IMAGES user attachments reserves the final slot.
+    cog = _cog()
+    _recorded(
+        cog
+    ).responses.refine_output_text = (
+        f"{SELF_REFERENCE_TAG}\nSingle shot of the character waving happily."
+    )
+    msg = FakeMessage(content="讓破貓跟這些圖一起動起來", author=FakeAuthor(user_id=1))
+    msg.attachments = [
+        FakeAttachment(filename=f"pic{idx}.png", content_type="image/png", payload=_png_bytes())
+        for idx in range(MAX_VIDEO_REFERENCE_IMAGES)
+    ]
+    await _media_routes(cog=cog, message=as_message(fake=msg)).handle_video(
+        user_prompt="讓破貓跟這些圖一起動起來", context_task=_ready_context_task()
+    )
+    create_input = _recorded_video(cog).create_inputs[0]
+    text_parts = [part["text"] for part in create_input if part["type"] == "text"]
+    image_parts = [part for part in create_input if part["type"] == "image"]
+    assert text_parts == ["Single shot of the character waving happily."]
+    assert len(image_parts) == MAX_VIDEO_REFERENCE_IMAGES
+    assert image_parts[-1]["mime_type"] == "image/jpeg"
+    assert base64.b64decode(image_parts[-1]["data"]) == persona_bytes
+
+    # 2. Normal request never attaches the persona reference image.
+    cog2 = _cog()
+    _recorded(cog2).responses.refine_output_text = "Ocean waves gently crashing at sunset."
+    msg2 = FakeMessage(content="拍海浪影片", author=FakeAuthor(user_id=1))
+    await _media_routes(cog=cog2, message=as_message(fake=msg2)).handle_video(
+        user_prompt="拍海浪影片", context_task=_ready_context_task()
+    )
+    create_input2 = _recorded_video(cog2).create_inputs[0]
+    assert not any(part["type"] == "image" for part in create_input2)
+
+    # 3. Source video edit skips refinement and never attaches persona reference images.
+    cog3 = _cog()
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.MessageInputBuilder.get_turn_video_source",
+        _one_source_clip,
+    )
+    msg3 = FakeMessage(content="把這部影片加上破貓風格", author=FakeAuthor(user_id=1))
+    await _media_routes(cog=cog3, message=as_message(fake=msg3)).handle_video(
+        user_prompt="把這部影片加上破貓風格", context_task=_ready_context_task()
+    )
+    create_input3 = _recorded_video(cog3).create_inputs[0]
+    assert any(part["type"] == "video" for part in create_input3)
+    assert not any(part["type"] == "image" for part in create_input3)

@@ -2,6 +2,7 @@
 
 from io import BytesIO
 import base64
+from collections.abc import Sequence
 
 from PIL import Image
 import logfire
@@ -9,6 +10,7 @@ import requests
 
 from discordbot.typings.media import LoadedMedia
 from discordbot.typings.timeouts import IMAGE_FETCH_TIMEOUT_SECONDS
+from discordbot.typings.context_budgets import MAX_VIDEO_REFERENCE_IMAGES
 
 # Gemini downscales inputs past 3072x3072 server-side; cap locally to avoid wasted upload bytes.
 _MAX_IMAGE_DIMENSION = 3072
@@ -88,6 +90,20 @@ def get_image_data(image_file: str) -> LoadedMedia:
             return LoadedMedia(data=buffered.getvalue(), mime_type="image/png")
         image.convert("RGB").save(fp=buffered, format="JPEG", quality=95)
         return LoadedMedia(data=buffered.getvalue(), mime_type="image/jpeg")
+
+
+def append_video_reference(
+    sources: Sequence[LoadedMedia], reference: LoadedMedia
+) -> list[LoadedMedia]:
+    """Appends `reference` as the final video reference slot within `MAX_VIDEO_REFERENCE_IMAGES`.
+
+    Args:
+        sources (Sequence[LoadedMedia]): User-supplied reference images in turn order.
+        reference (LoadedMedia): Character reference image guaranteed to occupy the final slot.
+    """
+    kept = list(sources[: max(0, MAX_VIDEO_REFERENCE_IMAGES - 1)])
+    kept.append(reference)
+    return kept
 
 
 def to_data_uri(data: bytes, mime_type: str | None = None) -> str:
