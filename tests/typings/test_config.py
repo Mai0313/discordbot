@@ -16,12 +16,15 @@ from discordbot.typings.config import (
     BotConfig,
     QuotaConfig,
     LoggingConfig,
+    PersonaConfig,
     CooldownConfig,
     SlowModelsConfig,
     SlowUserOverrideConfig,
     QuotaUserOverrideConfig,
     load_bot_config,
     clear_bot_config_cache,
+    load_persona_reference_image,
+    clear_persona_reference_cache,
 )
 from discordbot.utils.usage_log import UsageRecorder
 from discordbot.cogs.economy.cog import EconomyCogs
@@ -110,6 +113,7 @@ def test_packaged_config_toml_parses_cleanly_with_expected_defaults() -> None:
 
     assert isinstance(config, BotConfig)
     assert config.global_config.bot.activity == "Discord"
+    assert config.global_config.persona == PersonaConfig(reference_image="")
     assert config.global_config.logging.level == "debug"
     assert config.global_config.logging.retention_days == 14
     assert config.global_config.usage.enabled is True
@@ -237,6 +241,8 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "unknown_top = true\n",
         "[global]\nunknown_global = true\n",
         "[global.bot]\nunknown_bot = true\n",
+        "[global.persona]\nunknown_persona = true\n",
+        '[global.persona]\nreference_image = "line1\\nline2"\n',
         "[global.logging]\nunknown_logging = true\n",
         "[global.logging]\nretention_days = -1\n",
         "[global.logging]\nretention_days = true\n",
@@ -302,6 +308,8 @@ def test_local_config_toml_deep_merges_partial_overrides(bot_config_isolated: Pa
         "root",
         "global",
         "bot",
+        "persona-extra",
+        "persona-multiline",
         "logging",
         "logging-negative-retention-days",
         "logging-bool-true-retention-days",
@@ -849,3 +857,106 @@ def test_load_bot_config_hot_reloads_and_preserves_last_good_config_on_error(
     monkeypatch.setenv(name="DISCORDBOT_LOCAL_CONFIG_DISABLED", value="1")
     disabled_local = load_bot_config()
     assert disabled_local.global_config.reply.quota.enabled is False
+
+
+def test_persona_reference_image_loader_formats_and_caching(
+    bot_config_isolated: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`load_persona_reference_image` validates JPEG/PNG/WebP and caches by `(path, mtime, size)`."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "discordbot.typings.config.logfire.warn",
+        lambda message, **_kwargs: warnings.append(message),
+    )
+
+    # Blank default returns None silently with no warning.
+    assert load_persona_reference_image() is None
+    assert warnings == []
+
+    # JPEG, PNG, and WebP payloads resolve their real MIME types.
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"jpeg-body"
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"png-body"
+    webp_bytes = b"RIFF\x10\x00\x00\x00WEBP" + b"webp-body"
+    for filename, payload, expected_mime in (
+        ("ref.jpg", jpeg_bytes, "image/jpeg"),
+        ("ref.png", png_bytes, "image/png"),
+        ("ref.webp", webp_bytes, "image/webp"),
+    ):
+        asset = tmp_path / filename
+        asset.write_bytes(data=payload)
+        loaded = load_persona_reference_image(reference_image=asset)
+        assert loaded is not None
+        assert loaded.data == payload
+        assert loaded.mime_type == expected_mime
+    assert warnings == []
+
+    # Reads from `[global.persona].reference_image` and caches by `(path, mtime_ns, size)`.
+    sheet = tmp_path / "turnaround.jpg"
+    sheet.write_bytes(data=jpeg_bytes)
+    bot_config_isolated.write_text(
+        data=f'[global.persona]\nreference_image = "  {sheet}  "\n', encoding="utf-8"
+    )
+    first = load_persona_reference_image()
+    second = load_persona_reference_image()
+    assert first is not None
+    assert second is first
+
+    # Replacing the file invalidates the cache on size or mtime change.
+    updated_bytes = b"\xff\xd8\xff\xe0" + b"updated-jpeg-body"
+    sheet.write_bytes(data=updated_bytes)
+    st = sheet.stat()
+    os.utime(path=sheet, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+    third = load_persona_reference_image()
+    assert third is not None
+    assert third is not first
+    assert third.data == updated_bytes
+
+    clear_persona_reference_cache()
+    reloaded = load_persona_reference_image()
+    assert reloaded is not None
+    assert reloaded is not third
+    assert reloaded.data == updated_bytes
+
+
+def test_persona_reference_image_loader_degrades_gracefully(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing, directory, unreadable, or unsupported persona assets warn and degrade to None."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "discordbot.typings.config.logfire.warn",
+        lambda message, **_kwargs: warnings.append(message),
+    )
+
+    # Missing path degrades to None at warn and never creates missing parent directories.
+    missing = tmp_path / "never_created" / "missing.jpg"
+    assert load_persona_reference_image(reference_image=missing) is None
+    assert not missing.parent.exists()
+    assert len(warnings) == 1
+
+    # Directory path degrades cleanly.
+    assert load_persona_reference_image(reference_image=tmp_path) is None
+    assert len(warnings) == 2
+
+    # Unsupported format (GIF / empty) degrades cleanly.
+    gif = tmp_path / "anim.gif"
+    gif.write_bytes(data=b"GIF89a" + b"body")
+    assert load_persona_reference_image(reference_image=gif) is None
+    assert len(warnings) == 3
+
+    empty = tmp_path / "empty.jpg"
+    empty.write_bytes(data=b"")
+    assert load_persona_reference_image(reference_image=empty) is None
+    assert len(warnings) == 4
+
+    # Read errors (`OSError`) degrade cleanly.
+    sheet = tmp_path / "turnaround.jpg"
+    sheet.write_bytes(data=b"\xff\xd8\xff\xe0" + b"jpeg-body")
+
+    def _fail_read(_self: Path) -> bytes:
+        raise PermissionError("denied")
+
+    clear_persona_reference_cache()
+    monkeypatch.setattr(Path, "read_bytes", _fail_read)
+    assert load_persona_reference_image(reference_image=sheet) is None
+    assert len(warnings) == 5

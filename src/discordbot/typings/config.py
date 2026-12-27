@@ -20,6 +20,8 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings
 
+from discordbot.typings.media import LoadedMedia
+
 AutoExpandPlatform = Literal[
     "twitter", "threads", "facebook", "instagram", "douyin", "xiaohongshu", "tiktok"
 ]
@@ -27,6 +29,7 @@ QuotaWindowMode = Literal["anchored", "rolling"]
 ReasoningEffortGrade = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 SlowEffortGrade = Literal["low", "medium", "high"]
 LocalConfigSignature = tuple[str | None, bool, int, int]
+PersonaReferenceSignature = tuple[str, int, int]
 
 DEFAULT_CONFIG_PATH: Final[Path] = Path(__file__).resolve().parents[1] / "config.toml"
 LOCAL_CONFIG_PATH: Path = Path("./data/config.toml")
@@ -45,6 +48,8 @@ DEFAULT_QUOTA_NOTICE: Final[str] = (
 
 _cached_bot_config: "BotConfig | None" = None
 _cached_bot_config_signature: LocalConfigSignature | None = None
+_cached_persona_reference: LoadedMedia | None = None
+_cached_persona_reference_signature: PersonaReferenceSignature | None = None
 
 
 class DiscordConfig(BaseSettings):
@@ -261,6 +266,29 @@ class BotAppearanceConfig(BaseModel):
         description="Playing-activity label shown in the bot's Discord presence.",
         examples=["Discord"],
     )
+
+
+class PersonaConfig(BaseModel):
+    """Bot visual-persona reference asset settings loaded from `[global.persona]`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reference_image: str = Field(
+        default="",
+        description=(
+            "Optional path to a local character reference image appended when generating media "
+            "depicting the bot itself; blank disables reference-image injection."
+        ),
+        examples=["", "./data/assets/pocat_turnaround.jpg"],
+    )
+
+    @field_validator("reference_image")
+    @classmethod
+    def _validate_reference_image(cls, value: str) -> str:
+        """Strips surrounding whitespace and rejects multiline paths."""
+        if "\n" in value or "\r" in value:
+            raise ValueError("reference_image must be a single line")
+        return value.strip()
 
 
 class EmojiConfig(BaseModel):
@@ -1061,6 +1089,9 @@ class GlobalConfig(BaseModel):
     bot: BotAppearanceConfig = Field(
         default_factory=BotAppearanceConfig, description="Bot presence settings."
     )
+    persona: PersonaConfig = Field(
+        default_factory=PersonaConfig, description="Bot visual-persona reference asset settings."
+    )
     logging: LoggingConfig = Field(
         default_factory=LoggingConfig, description="Console and log-file verbosity settings."
     )
@@ -1242,3 +1273,91 @@ def load_bot_config(local_path: Path | None = None) -> BotConfig:
         _cached_bot_config = config
         _cached_bot_config_signature = current_signature
     return config
+
+
+def _detect_persona_image_mime(data: bytes) -> str | None:
+    """Returns the MIME type for JPEG, PNG, or WebP bytes, or None for unsupported payloads."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def clear_persona_reference_cache() -> None:
+    """Clears the cached persona reference image so the next load re-reads from disk."""
+    global _cached_persona_reference, _cached_persona_reference_signature  # noqa: PLW0603 -- process-wide asset cache reset seam
+    _cached_persona_reference = None
+    _cached_persona_reference_signature = None
+
+
+def _stat_persona_file(path: Path) -> os.stat_result | None:
+    """Returns `stat` for regular file `path`, logging a warning and returning None otherwise."""
+    try:
+        st = path.stat()
+    except OSError as exc:
+        logfire.warn(
+            "Persona reference image is missing or inaccessible; continuing without it",
+            path=str(path),
+            error_type=type(exc).__name__,
+        )
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        logfire.warn(
+            "Persona reference image path is not a regular file; continuing without it",
+            path=str(path),
+        )
+        return None
+    return st
+
+
+def load_persona_reference_image(reference_image: str | Path | None = None) -> LoadedMedia | None:
+    """Loads the configured local character reference image, cached by `(path, mtime_ns, size)`.
+
+    Returns `None` silently when the configured path is blank. When a non-blank path is missing,
+    not a regular file, unreadable, or not JPEG/PNG/WebP, logs a warning and degrades to `None`
+    without creating any directory or failing the caller.
+
+    Args:
+        reference_image (str | Path | None): Optional explicit path override; defaults to
+            `load_bot_config().global_config.persona.reference_image`.
+    """
+    global _cached_persona_reference, _cached_persona_reference_signature  # noqa: PLW0603 -- process-wide asset cache
+    raw_path = (
+        load_bot_config().global_config.persona.reference_image
+        if reference_image is None
+        else str(reference_image)
+    ).strip()
+    if not raw_path:
+        return None
+    resolved = Path(raw_path).expanduser().resolve()
+    st = _stat_persona_file(path=resolved)
+    if st is None:
+        return None
+    signature: PersonaReferenceSignature = (str(resolved), st.st_mtime_ns, st.st_size)
+    if _cached_persona_reference is not None and _cached_persona_reference_signature == signature:
+        return _cached_persona_reference
+    try:
+        data = resolved.read_bytes()
+    except OSError as exc:
+        logfire.warn(
+            "Failed to read persona reference image; continuing without it",
+            path=str(resolved),
+            error_type=type(exc).__name__,
+            _exc_info=exc,
+        )
+        return None
+    mime_type = _detect_persona_image_mime(data=data)
+    if mime_type is None:
+        logfire.warn(
+            "Persona reference image has an unsupported format; expected JPEG, PNG, or WebP",
+            path=str(resolved),
+            size_bytes=len(data),
+        )
+        return None
+    loaded = LoadedMedia(data=data, mime_type=mime_type)
+    _cached_persona_reference = loaded
+    _cached_persona_reference_signature = signature
+    return loaded
