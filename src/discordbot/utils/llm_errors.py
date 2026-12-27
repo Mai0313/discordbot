@@ -33,6 +33,7 @@ _RETRYABLE_CLIENT_STATUSES = frozenset({408, 409, 429})
 # Discord users; callers log the full exception before calling `extract_friendly_error`.
 HIGH_DEMAND_ERROR_NOTICE = "目前上游 AI 模型伺服器尖峰負載過高或暫時異常，請稍後再試一次。"
 CONTEXT_WINDOW_ERROR_NOTICE = "這次對話加上附件或影片的內容超過模型單次處理上限，請精簡檔案、換一支較短的影片，或開新話題再試一次。"
+SAFETY_REFUSAL_ERROR_NOTICE = "生成請求遭到模型安全過濾攔截，請調整內容後再試一次。"
 _MASKED_CLIENT_STATUSES = frozenset({401, 402, 403, 404, 429})
 _MASKED_OVERLOAD_CODES = frozenset({
     "authentication_error",
@@ -48,6 +49,36 @@ _CONTEXT_WINDOW_PHRASES = (
     "context_length_exceeded",
     "exceeds the maximum number of tokens allowed",
     "input token count exceeds",
+)
+_SAFETY_REFUSAL_CODES = frozenset({
+    "content_policy_violation",
+    "content_filter",
+    "safety",
+    "image_safety",
+    "prohibited_content",
+    "image_prohibited_content",
+})
+_SAFETY_REFUSAL_PAYLOAD_KEYS = (
+    "code",
+    "type",
+    "status",
+    "finishReason",
+    "finish_reason",
+    "blockReason",
+    "block_reason",
+)
+_SAFETY_REFUSAL_TEXT_RE = re.compile(
+    pattern=(
+        r"(?:"
+        r"ContentPolicyViolationError"
+        r"|\bcontent_policy_violation\b"
+        r"|\b(?:IMAGE_SAFETY|IMAGE_PROHIBITED_CONTENT|PROHIBITED_CONTENT)\b"
+        r"|\b(?:finish_?[Rr]eason|block_?[Rr]eason)\s*[:=]\s*['\"]?"
+        r"(?:SAFETY|IMAGE_SAFETY|PROHIBITED_CONTENT|IMAGE_PROHIBITED_CONTENT|BLOCKLIST|CONTENT_FILTER)\b"
+        r"|\bnote=['\"](?:SAFETY|IMAGE_SAFETY|PROHIBITED_CONTENT|IMAGE_PROHIBITED_CONTENT)['\"]"
+        r")"
+    ),
+    flags=re.IGNORECASE,
 )
 
 
@@ -141,8 +172,35 @@ def _is_context_window_payload(payload: object) -> bool:
     return message is not None and _has_context_window_phrase(text=message)
 
 
+def _is_safety_refusal_code(value: object) -> bool:
+    """Returns whether `value` is a provider error code or finish reason denoting a safety refusal."""
+    return isinstance(value, str) and value.lower() in _SAFETY_REFUSAL_CODES
+
+
+def _has_safety_refusal_marker(text: str) -> bool:
+    """Returns whether `text` carries a structural safety or content-policy refusal marker."""
+    return _SAFETY_REFUSAL_TEXT_RE.search(string=text) is not None
+
+
+def _is_safety_refusal_payload(payload: object) -> bool:
+    """Returns whether a decoded error payload denotes a safety or content-policy refusal."""
+    if not isinstance(payload, dict):
+        return False
+    if any(
+        _is_safety_refusal_code(value=payload.get(key)) for key in _SAFETY_REFUSAL_PAYLOAD_KEYS
+    ):
+        return True
+    error = payload.get("error")
+    if isinstance(error, dict) and any(
+        _is_safety_refusal_code(value=error.get(key)) for key in _SAFETY_REFUSAL_PAYLOAD_KEYS
+    ):
+        return True
+    message = _provider_message(payload=payload)
+    return message is not None and _has_safety_refusal_marker(text=message)
+
+
 def _extract_bytes_literal_error(raw: str) -> str | None:
-    """Returns a masked notice, context-window notice, or provider message from an embedded `b'...'` JSON literal."""
+    """Returns a notice or provider message from an embedded `b'...'` JSON literal."""
     for match in _BYTES_LITERAL_RE.finditer(string=raw):
         try:
             decoded = ast.literal_eval(node_or_string=match.group(0)).decode(
@@ -155,6 +213,8 @@ def _extract_bytes_literal_error(raw: str) -> str | None:
             return HIGH_DEMAND_ERROR_NOTICE
         if _is_context_window_payload(payload=data):
             return CONTEXT_WINDOW_ERROR_NOTICE
+        if _is_safety_refusal_payload(payload=data):
+            return SAFETY_REFUSAL_ERROR_NOTICE
         if (message := _provider_message(payload=data)) is not None:
             return message
     return None
@@ -177,13 +237,52 @@ def _is_masked_exception(exc: BaseException) -> bool:
     )
 
 
+def is_safety_refusal_error(exc: BaseException) -> bool:
+    """Returns whether `exc` represents a provider safety or content-policy refusal.
+
+    Matches structured safety error codes, finish/block reasons, and LiteLLM/OpenAI policy
+    violation wrappers while excluding masked operator/backend failures (`401`/`402`/`403`/`404`/
+    `429`/`5xx`, non-timeout connection errors) and generic 400 validation errors.
+
+    Args:
+        exc (BaseException): Exception raised by a failed LLM or media-generation call.
+    """
+    if _is_masked_exception(exc=exc):
+        return False
+    raw = str(exc)
+    matched = (
+        _is_safety_refusal_code(value=getattr(exc, "code", None))
+        or _is_safety_refusal_code(value=getattr(exc, "type", None))
+        or _has_safety_refusal_marker(text=type(exc).__name__)
+        or _has_safety_refusal_marker(text=raw)
+    )
+    for attribute in _DECODED_BODY_ATTRIBUTES:
+        payload = getattr(exc, attribute, None)
+        if _is_masked_payload(payload=payload):
+            return False
+        if _is_safety_refusal_payload(payload=payload):
+            matched = True
+        if (message := _provider_message(payload=payload)) is not None:
+            raw = message
+            break
+    resolved = _extract_bytes_literal_error(raw=raw)
+    if resolved == HIGH_DEMAND_ERROR_NOTICE:
+        return False
+    if resolved == SAFETY_REFUSAL_ERROR_NOTICE:
+        return True
+    if resolved is not None and _has_safety_refusal_marker(text=resolved):
+        return True
+    return matched
+
+
 def extract_friendly_error(exc: BaseException) -> str:
     """Returns the user-facing provider error message for `exc`, masking operator/backend errors.
 
     Masks `401`/`402`/`403`/`404`/`429`/`5xx` statuses, matching error codes, and non-timeout
     connection errors behind `HIGH_DEMAND_ERROR_NOTICE` so auth, billing, or backend details never
     reach Discord. Maps context-window and token-limit overflow errors to
-    `CONTEXT_WINDOW_ERROR_NOTICE`. Otherwise reads the decoded body off the exception, peels any
+    `CONTEXT_WINDOW_ERROR_NOTICE`, and structured safety/content-policy refusals to
+    `SAFETY_REFUSAL_ERROR_NOTICE`. Otherwise reads the decoded body off the exception, peels any
     LiteLLM wrapper prefix chain, and parses any embedded `b'...'` JSON bytes literal, falling back
     to `str(exc)`.
 
@@ -216,8 +315,14 @@ def extract_friendly_error(exc: BaseException) -> str:
     if resolved == HIGH_DEMAND_ERROR_NOTICE:
         return HIGH_DEMAND_ERROR_NOTICE
     message = resolved if resolved is not None else raw
-    if is_context_overflow or _has_context_window_phrase(text=message):
+    if (
+        resolved == CONTEXT_WINDOW_ERROR_NOTICE
+        or is_context_overflow
+        or _has_context_window_phrase(text=message)
+    ):
         return CONTEXT_WINDOW_ERROR_NOTICE
+    if resolved == SAFETY_REFUSAL_ERROR_NOTICE or is_safety_refusal_error(exc=exc):
+        return SAFETY_REFUSAL_ERROR_NOTICE
     return message
 
 

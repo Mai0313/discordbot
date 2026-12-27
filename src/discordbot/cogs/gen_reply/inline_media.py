@@ -46,8 +46,10 @@ from discordbot.cogs.gen_reply.status_marks import (
 VOICE_TIMEOUT_NOTICE: Final[str] = "語音生成逾時"
 VOICE_FAILURE_NOTICE: Final[str] = "語音生成失敗"
 IMAGE_FAILURE_NOTICE: Final[str] = "圖片生成失敗"
+IMAGE_SAFETY_NOTICE: Final[str] = "圖片生成遭安全過濾攔截"
 MUSIC_FAILURE_NOTICE: Final[str] = "音樂生成失敗"
 VIDEO_FAILURE_NOTICE: Final[str] = "影片生成失敗"
+VIDEO_SAFETY_NOTICE: Final[str] = "影片生成遭安全過濾攔截"
 MEDIA_ATTACH_FAILURE_NOTICE: Final[str] = "媒體附加失敗"
 MEDIA_OVERSIZE_FAILURE_NOTICE: Final[str] = "媒體過大無法傳送"
 
@@ -228,29 +230,30 @@ class InlineMediaAttacher(BaseModel):
             if item.use_self_reference and persona_ref is not None:
                 prompt_images.append(persona_ref.data)
             tasks.append(
-                self.image_generator.generate_with_telemetry(
+                self.image_generator.generate_result(
                     user_prompt=item.prompt,
                     end_user_id=self.message.author.name,
                     image_bytes_list=prompt_images or None,
                 )
             )
-        rendered_images = await asyncio.gather(*tasks)
+        results = await asyncio.gather(*tasks)
         candidates: list[MediaItem] = []
-        dropped = False
-        for index, rendered in enumerate(rendered_images, start=1):
-            if rendered is None:
-                dropped = True
+        for index, result in enumerate(results, start=1):
+            if result.media is None:
+                self._record_failure(
+                    notice=(
+                        IMAGE_SAFETY_NOTICE if result.outcome == "safety" else IMAGE_FAILURE_NOTICE
+                    )
+                )
                 continue
-            self._media_telemetry.append(rendered.telemetry)
+            self._media_telemetry.append(result.media.telemetry)
             # Use distinct names for multiple images; Discord collides on duplicate filenames.
             filename = (
                 INLINE_IMAGE_FILENAME
                 if len(self.markers.image_prompts) == 1
                 else f"generated_{index}.png"
             )
-            candidates.append(MediaItem(source=rendered.data, filename=filename))
-        if dropped:
-            self._record_failure(notice=IMAGE_FAILURE_NOTICE)
+            candidates.append(MediaItem(source=result.media.data, filename=filename))
         return candidates
 
     async def _build_music_candidate(self) -> MediaItem | None:
@@ -296,15 +299,19 @@ class InlineMediaAttacher(BaseModel):
                 video_sources = append_video_reference(
                     sources=source_images, reference=persona_ref
                 )
-        rendered = await self.video_generator.generate_with_telemetry(
+        result = await self.video_generator.generate_result(
             user_prompt=self.markers.video_prompt.prompt,
             reference_image_sources=video_sources or None,
         )
-        if rendered is None:
-            self._record_failure(notice=VIDEO_FAILURE_NOTICE)
+        if result.media is None:
+            self._record_failure(
+                notice=(
+                    VIDEO_SAFETY_NOTICE if result.outcome == "safety" else VIDEO_FAILURE_NOTICE
+                )
+            )
             return None
-        self._media_telemetry.append(rendered.telemetry)
-        return MediaItem(source=rendered.data, filename=INLINE_VIDEO_FILENAME)
+        self._media_telemetry.append(result.media.telemetry)
+        return MediaItem(source=result.media.data, filename=INLINE_VIDEO_FILENAME)
 
     def _take_media_result[ResultT](
         self,

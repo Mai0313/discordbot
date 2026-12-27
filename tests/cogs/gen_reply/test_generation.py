@@ -8,6 +8,8 @@ import base64
 from typing import TYPE_CHECKING, Any, cast
 import asyncio
 
+import httpx2
+from openai import BadRequestError
 import pytest
 from google.genai.types import FileState
 
@@ -23,6 +25,7 @@ from discordbot.cogs.gen_reply.generation import (
     VoiceGenerator,
     PromptGenerator,
     MediaRenderTelemetry,
+    MediaGenerationResult,
     parse_refined_prompt,
     speechify_discord_markup,
 )
@@ -794,6 +797,80 @@ async def test_image_and_video_generate_with_telemetry_returns_rendered_media_an
         video_model=ModelSettings(name="gemini-omni-1.2-flash"),
     )
     assert await failing_vid_gen.generate_with_telemetry(user_prompt="wave") is None
+
+
+async def test_image_and_video_generate_result_distinguishes_safety_from_generic_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`generate_result` returns `outcome='safety'` on safety refusals and `'error'` otherwise."""
+    request = httpx2.Request(method="POST", url="http://proxy/v1/images/generations")
+    response_400 = httpx2.Response(status_code=400, request=request, json={})
+    safety_exc = BadRequestError(
+        "Error code: 400",
+        response=response_400,
+        body={
+            "message": (
+                "litellm.BadRequestError: litellm.ContentPolicyViolationError: "
+                "Gemini refused to return an image, finishReason=IMAGE_SAFETY"
+            ),
+            "code": "400",
+        },
+    )
+
+    img_client = FakeClient()
+    img_gen = ImageGenerator(
+        client=img_client, image_model=ModelSettings(name="gemini-nano-banana-2.1")
+    )
+    ok_img = await img_gen.generate_result(user_prompt="cat", end_user_id="alice")
+    assert ok_img.outcome == "ok"
+    assert ok_img.media is not None
+    assert ok_img.media.data == _png_bytes()
+
+    async def _safety_image(**kwargs: object) -> SimpleNamespace:
+        del kwargs
+        raise safety_exc
+
+    monkeypatch.setattr(img_client.images, "generate", _safety_image)
+    assert await img_gen.generate_result(user_prompt="cat", end_user_id="alice") == (
+        MediaGenerationResult(media=None, outcome="safety")
+    )
+
+    async def _generic_image(**kwargs: object) -> SimpleNamespace:
+        del kwargs
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(img_client.images, "generate", _generic_image)
+    assert await img_gen.generate_result(user_prompt="cat", end_user_id="alice") == (
+        MediaGenerationResult(media=None, outcome="error")
+    )
+
+    async def _safety_video(**kwargs: object) -> SimpleNamespace:
+        del kwargs
+        return SimpleNamespace(
+            status="failed", output_text="PROHIBITED_CONTENT", output_video=None, usage=None
+        )
+
+    safety_vid_gen = VideoGenerator(
+        client=FakeGeminiClient(interactions=SimpleNamespace(create=_safety_video)),
+        video_model=ModelSettings(name="gemini-omni-1.2-flash"),
+    )
+    assert await safety_vid_gen.generate_result(user_prompt="wave") == MediaGenerationResult(
+        media=None, outcome="safety"
+    )
+
+    async def _generic_video(**kwargs: object) -> SimpleNamespace:
+        del kwargs
+        return SimpleNamespace(
+            status="failed", output_text="transient render failure", output_video=None, usage=None
+        )
+
+    generic_vid_gen = VideoGenerator(
+        client=FakeGeminiClient(interactions=SimpleNamespace(create=_generic_video)),
+        video_model=ModelSettings(name="gemini-omni-1.2-flash"),
+    )
+    assert await generic_vid_gen.generate_result(user_prompt="wave") == MediaGenerationResult(
+        media=None, outcome="error"
+    )
 
 
 def test_media_render_telemetry_combine() -> None:

@@ -36,6 +36,7 @@ from discordbot.typings.timeouts import (
     MUSIC_RENDER_TIMEOUT_SECONDS,
     VIDEO_RENDER_TIMEOUT_SECONDS,
 )
+from discordbot.utils.llm_errors import is_safety_refusal_error
 from discordbot.utils.model_pricing import (
     MediaUsage,
     estimate_image_cost_usd,
@@ -102,6 +103,7 @@ def speechify_discord_markup(text: str, resolve_name: MentionNameResolver) -> st
 
 
 VoiceOutcome = Literal["ok", "empty", "timeout", "error"]
+MediaOutcome = Literal["ok", "safety", "error"]
 
 
 class MediaRenderTelemetry(BaseModel):
@@ -165,6 +167,21 @@ class RenderedMedia(BaseModel):
     telemetry: MediaRenderTelemetry = Field(
         default_factory=MediaRenderTelemetry,
         description="Optional token usage and USD cost recorded for this render.",
+    )
+
+
+class MediaGenerationResult(BaseModel):
+    """Best-effort inline media generation outcome carrying rendered bytes or failure reason."""
+
+    model_config = ConfigDict(frozen=True)
+
+    media: RenderedMedia | None = Field(
+        default=None,
+        description="Rendered media bytes and telemetry, or None when generation failed.",
+    )
+    outcome: MediaOutcome = Field(
+        default="ok",
+        description="Whether generation succeeded, was blocked by safety filtering, or failed otherwise.",
     )
 
 
@@ -354,10 +371,10 @@ class ImageGenerator(BaseModel):
                 )
         raise ValueError("Image operation returned no image data after one retry")
 
-    async def generate_with_telemetry(
+    async def generate_result(
         self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
-    ) -> RenderedMedia | None:
-        """Returns rendered PNG bytes and telemetry from `user_prompt`, or None on failure/timeout.
+    ) -> MediaGenerationResult:
+        """Returns a `MediaGenerationResult` distinguishing safety refusals from other failures.
 
         Args:
             user_prompt (str): Image description or edit instructions.
@@ -372,15 +389,17 @@ class ImageGenerator(BaseModel):
                 )
         except Exception as exc:
             # Broad: inline-marker boundary degrades to no image on timeout, empty data, or error.
+            safety_refusal = is_safety_refusal_error(exc=exc)
             logfire.warn(
                 "Inline image generation failed; replying without an image",
                 model=self.image_model.name,
                 error_type=type(exc).__name__,
+                safety_refusal=safety_refusal,
                 end_user_id=end_user_id,
                 edit=bool(image_bytes_list),
                 _exc_info=exc,
             )
-            return None
+            return MediaGenerationResult(outcome="safety" if safety_refusal else "error")
         logfire.info(
             "gen_reply inline image generated",
             elapsed_seconds=time.monotonic() - started,
@@ -388,7 +407,22 @@ class ImageGenerator(BaseModel):
             image_bytes=len(rendered.data),
             cost=rendered.telemetry.cost_usd,
         )
-        return rendered
+        return MediaGenerationResult(media=rendered, outcome="ok")
+
+    async def generate_with_telemetry(
+        self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
+    ) -> RenderedMedia | None:
+        """Returns rendered PNG bytes and telemetry from `user_prompt`, or None on failure/timeout.
+
+        Args:
+            user_prompt (str): Image description or edit instructions.
+            end_user_id (str): Discord username sent as the LiteLLM end-user header.
+            image_bytes_list (list[bytes] | None): Optional source image bytes to edit in place.
+        """
+        result = await self.generate_result(
+            user_prompt=user_prompt, end_user_id=end_user_id, image_bytes_list=image_bytes_list
+        )
+        return result.media
 
     async def generate(
         self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
@@ -775,10 +809,10 @@ class VideoGenerator(BaseModel):
         video_bytes = await self._download_output_video(uri=video.uri)
         return RenderedMedia(data=video_bytes, telemetry=telemetry)
 
-    async def generate_with_telemetry(
+    async def generate_result(
         self, user_prompt: str, reference_image_sources: list[LoadedMedia] | None = None
-    ) -> RenderedMedia | None:
-        """Returns rendered MP4 bytes and telemetry from `user_prompt`, or None on failure/timeout.
+    ) -> MediaGenerationResult:
+        """Returns a `MediaGenerationResult` distinguishing safety refusals from other failures.
 
         Args:
             user_prompt (str): Video description.
@@ -791,13 +825,15 @@ class VideoGenerator(BaseModel):
             )
         except Exception as exc:
             # Broad: inline-marker boundary degrades to no video on timeout, refusal, or error.
+            safety_refusal = is_safety_refusal_error(exc=exc)
             logfire.warn(
                 "Inline video generation failed; replying without video",
                 model=self.video_model.name,
                 error_type=type(exc).__name__,
+                safety_refusal=safety_refusal,
                 _exc_info=exc,
             )
-            return None
+            return MediaGenerationResult(outcome="safety" if safety_refusal else "error")
         logfire.info(
             "gen_reply inline video generated",
             elapsed_seconds=time.monotonic() - started,
@@ -805,7 +841,21 @@ class VideoGenerator(BaseModel):
             video_bytes=len(rendered.data),
             cost=rendered.telemetry.cost_usd,
         )
-        return rendered
+        return MediaGenerationResult(media=rendered, outcome="ok")
+
+    async def generate_with_telemetry(
+        self, user_prompt: str, reference_image_sources: list[LoadedMedia] | None = None
+    ) -> RenderedMedia | None:
+        """Returns rendered MP4 bytes and telemetry from `user_prompt`, or None on failure/timeout.
+
+        Args:
+            user_prompt (str): Video description.
+            reference_image_sources (list[LoadedMedia] | None): Optional reference images.
+        """
+        result = await self.generate_result(
+            user_prompt=user_prompt, reference_image_sources=reference_image_sources
+        )
+        return result.media
 
     async def generate(
         self, user_prompt: str, reference_image_sources: list[LoadedMedia] | None = None

@@ -56,6 +56,7 @@ from discordbot.cogs.gen_reply.generation import (
     MusicGenerator,
     VoiceGenerator,
     MediaRenderTelemetry,
+    MediaGenerationResult,
 )
 from discordbot.cogs.gen_reply.status_marks import ANSWER_EMOJI, YOUTUBE_EMOJI
 from discordbot.cogs.gen_reply.feedback_store import load_reply_turn
@@ -1816,13 +1817,16 @@ async def test_qa_with_inline_media_persists_combined_cost_onto_reply_turn(
     )
 
     class _PricedImageGen:
-        async def generate_with_telemetry(
+        async def generate_result(
             self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
-        ) -> RenderedMedia:
+        ) -> MediaGenerationResult:
             del user_prompt, end_user_id, image_bytes_list
-            return RenderedMedia(
-                data=b"\x89PNG-fake",
-                telemetry=MediaRenderTelemetry(input_tokens=100, cost_usd=0.04),
+            return MediaGenerationResult(
+                media=RenderedMedia(
+                    data=b"\x89PNG-fake",
+                    telemetry=MediaRenderTelemetry(input_tokens=100, cost_usd=0.04),
+                ),
+                outcome="ok",
             )
 
     class _PricedMusicGen:
