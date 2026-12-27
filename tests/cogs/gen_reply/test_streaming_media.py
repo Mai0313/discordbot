@@ -24,8 +24,9 @@ from discordbot.utils.media_delivery import (
     MediaPlan,
     MediaDeliveryPlanner,
 )
-from discordbot.cogs.gen_reply.markers import MAX_INLINE_IMAGES, InlineMarkers
+from discordbot.cogs.gen_reply.markers import MAX_INLINE_IMAGES, InlineMarkers, InlineMediaPrompt
 from discordbot.cogs.gen_reply.surface import TurnSurface, ScheduledTurnTrigger
+from discordbot.typings.context_budgets import MAX_VIDEO_REFERENCE_IMAGES
 from discordbot.cogs.gen_reply.streaming import ResponseStreamer
 from discordbot.cogs.gen_reply.generation import (
     MusicClip,
@@ -98,9 +99,9 @@ async def test_deleted_reply_skips_media_attach_without_hint() -> None:
     argnames=("markers", "warned"),
     argvalues=[
         (InlineMarkers(cleaned_text="", voice_requested=True), True),
-        (InlineMarkers(cleaned_text="", image_prompts=["a cat"]), True),
+        (InlineMarkers(cleaned_text="", image_prompts=[InlineMediaPrompt(prompt="a cat")]), True),
         (InlineMarkers(cleaned_text="", music_prompt="a song"), True),
-        (InlineMarkers(cleaned_text="", video_prompt="a clip"), True),
+        (InlineMarkers(cleaned_text="", video_prompt=InlineMediaPrompt(prompt="a clip")), True),
         (InlineMarkers(cleaned_text=""), False),
     ],
     ids=["voice", "image", "music", "video", "none"],
@@ -1099,7 +1100,9 @@ async def test_attach_generated_media_cancels_and_drains_source_images_task_on_c
         message=message,
         reply=as_message(fake=reply),
         image_generator=cast("ImageGenerator", _FakeImageGenerator()),
-        markers=InlineMarkers(cleaned_text="hi", image_prompts=["cat"], image_requests=1),
+        markers=InlineMarkers(
+            cleaned_text="hi", image_prompts=[InlineMediaPrompt(prompt="cat")], image_requests=1
+        ),
     )
     source_started = asyncio.Event()
     source_drained = asyncio.Event()
@@ -1426,3 +1429,130 @@ async def test_inline_media_retains_incurred_cost_when_attach_fails(
 
     assert streamer.inline_media_telemetry.cost_usd == pytest.approx(0.04)
     assert streamer.inline_media_telemetry.input_tokens == 100
+
+
+def _configure_persona_sheet(
+    config_path: Path, asset_path: Path | None = None, payload: bytes = b""
+) -> None:
+    """Writes an optional persona asset and `[global.persona]` TOML entry synchronously."""
+    if asset_path is not None:
+        asset_path.write_bytes(data=payload)
+    value = str(asset_path) if asset_path is not None else ""
+    config_path.write_text(
+        data=f'[global.persona]\nreference_image = "{value}"\n', encoding="utf-8"
+    )
+
+
+async def test_inline_image_self_reference_appends_persona_sheet_only_where_requested(
+    bot_config_isolated: Path, tmp_path: Path
+) -> None:
+    """`<generate-image self="true">` appends the persona sheet as the final reference image."""
+    persona_bytes = b"\xff\xd8\xff\xe0" + b"pocat-turnaround"
+    _configure_persona_sheet(
+        config_path=bot_config_isolated, asset_path=tmp_path / "pocat.jpg", payload=persona_bytes
+    )
+
+    message = FakeMessage()
+    generator = _FakeImageGenerator()
+
+    async def _load(
+        message: object, replied_to: object, guild_id: int | None = None
+    ) -> list[LoadedMedia]:
+        del message, replied_to, guild_id
+        return [LoadedMedia(data=b"user-photo", mime_type="image/png")]
+
+    builder = SimpleNamespace(get_turn_image_sources=_load)
+
+    await _stream(
+        streamer=_streamer(
+            message=message,
+            image_generator=cast("ImageGenerator", generator),
+            input_builder=cast("MessageInputBuilder", builder),
+        ),
+        responses=_stream_events_from(
+            events=[
+                _text_event(delta="給你兩張 "),
+                _text_event(
+                    delta='<generate-image self="true">pocat holding coffee</generate-image>'
+                ),
+                _text_event(delta="<generate-image>just an apple</generate-image>"),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+
+    assert [call["user_prompt"] for call in generator.calls] == [
+        "pocat holding coffee",
+        "just an apple",
+    ]
+    assert generator.image_bytes_lists == [[b"user-photo", persona_bytes], [b"user-photo"]]
+
+    # Without configured persona reference image, `self="true"` degrades cleanly to prompt-only.
+    _configure_persona_sheet(config_path=bot_config_isolated)
+    degraded_gen = _FakeImageGenerator()
+    await _stream(
+        streamer=_streamer(
+            message=FakeMessage(), image_generator=cast("ImageGenerator", degraded_gen)
+        ),
+        responses=_stream_events_from(
+            events=[
+                _text_event(delta='<generate-image self="true">pocat smiling</generate-image>'),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+    assert degraded_gen.image_bytes_lists == [None]
+
+
+async def test_inline_video_self_reference_reserves_final_slot_within_video_cap(
+    bot_config_isolated: Path, tmp_path: Path
+) -> None:
+    """`<generate-video self="true">` keeps the character sheet in the final slot even at the cap."""
+    persona_bytes = b"\xff\xd8\xff\xe0" + b"pocat-turnaround"
+    _configure_persona_sheet(
+        config_path=bot_config_isolated, asset_path=tmp_path / "pocat.jpg", payload=persona_bytes
+    )
+
+    recorded_sources: list[list[LoadedMedia] | None] = []
+
+    class _RecordingVideoGenerator:
+        async def generate_with_telemetry(
+            self, user_prompt: str, reference_image_sources: list[LoadedMedia] | None = None
+        ) -> RenderedMedia:
+            del user_prompt
+            recorded_sources.append(reference_image_sources)
+            return RenderedMedia(data=b"mp4-fake")
+
+    async def _load_capped(
+        message: object, replied_to: object, guild_id: int | None = None
+    ) -> list[LoadedMedia]:
+        del message, replied_to, guild_id
+        return [
+            LoadedMedia(data=f"user-{idx}".encode(), mime_type="image/png")
+            for idx in range(MAX_VIDEO_REFERENCE_IMAGES)
+        ]
+
+    await _stream(
+        streamer=_streamer(
+            message=FakeMessage(),
+            video_generator=cast("VideoGenerator", _RecordingVideoGenerator()),
+            input_builder=cast(
+                "MessageInputBuilder", SimpleNamespace(get_turn_image_sources=_load_capped)
+            ),
+        ),
+        responses=_stream_events_from(
+            events=[
+                _text_event(delta='<generate-video self="true">pocat waving</generate-video>'),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+
+    assert len(recorded_sources) == 1
+    sources = recorded_sources[0]
+    assert sources is not None
+    assert len(sources) == MAX_VIDEO_REFERENCE_IMAGES
+    assert sources[-1] == LoadedMedia(data=persona_bytes, mime_type="image/jpeg")
+    assert [item.data for item in sources[:-1]] == [
+        f"user-{idx}".encode() for idx in range(MAX_VIDEO_REFERENCE_IMAGES - 1)
+    ]
