@@ -31,6 +31,7 @@ from discordbot.cogs.gen_reply.streaming import ResponseStreamer
 from discordbot.cogs.gen_reply.generation import (
     MusicClip,
     VoiceClip,
+    MediaOutcome,
     VoiceOutcome,
     RenderedMedia,
     ImageGenerator,
@@ -38,8 +39,11 @@ from discordbot.cogs.gen_reply.generation import (
     VideoGenerator,
     VoiceGenerator,
     MediaRenderTelemetry,
+    MediaGenerationResult,
 )
 from discordbot.cogs.gen_reply.inline_media import (
+    IMAGE_SAFETY_NOTICE,
+    VIDEO_SAFETY_NOTICE,
     IMAGE_FAILURE_NOTICE,
     MUSIC_FAILURE_NOTICE,
     VIDEO_FAILURE_NOTICE,
@@ -560,26 +564,32 @@ async def test_voice_text_strips_discord_markup() -> None:
 
 
 class _FakeImageGenerator:
-    """Records generate calls and returns configurable RenderedMedia for streamer image tests."""
+    """Records generate calls and returns configurable MediaGenerationResult for streamer tests."""
 
     def __init__(
-        self, image: bytes | None = b"\x89PNG-fake", telemetry: MediaRenderTelemetry | None = None
+        self,
+        image: bytes | None = b"\x89PNG-fake",
+        telemetry: MediaRenderTelemetry | None = None,
+        outcome: MediaOutcome | None = None,
     ) -> None:
-        """Stores the PNG bytes (None to simulate a failed render) and telemetry."""
+        """Stores the PNG bytes (None to simulate a failed render), outcome, and telemetry."""
         self.image = image
         self.telemetry = telemetry or MediaRenderTelemetry()
+        self.outcome: MediaOutcome = outcome or ("ok" if image is not None else "error")
         self.calls: list[dict[str, str]] = []
         self.image_bytes_lists: list[list[bytes] | None] = []
 
-    async def generate_with_telemetry(
+    async def generate_result(
         self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
-    ) -> RenderedMedia | None:
-        """Records the description request (and any edit source bytes) and returns the image."""
+    ) -> MediaGenerationResult:
+        """Records the description request (and any edit source bytes) and returns the result."""
         self.calls.append({"user_prompt": user_prompt, "end_user_id": end_user_id})
         self.image_bytes_lists.append(image_bytes_list)
         if self.image is None:
-            return None
-        return RenderedMedia(data=self.image, telemetry=self.telemetry)
+            return MediaGenerationResult(media=None, outcome=self.outcome)
+        return MediaGenerationResult(
+            media=RenderedMedia(data=self.image, telemetry=self.telemetry), outcome="ok"
+        )
 
 
 def _image_marker_events() -> list[SimpleNamespace]:
@@ -686,17 +696,20 @@ async def test_image_generation_failure_writes_plain_subtext_without_warning_rea
 async def test_partial_image_success_attaches_image_and_writes_failure_subtext() -> None:
     """When one inline image succeeds and another fails, the attachment stays and -# notice lands."""
     message = FakeMessage()
-    outcomes: list[RenderedMedia | None] = [
-        RenderedMedia(
-            data=b"\x89PNG-ok", telemetry=MediaRenderTelemetry(input_tokens=50, cost_usd=0.04)
+    outcomes: list[MediaGenerationResult] = [
+        MediaGenerationResult(
+            media=RenderedMedia(
+                data=b"\x89PNG-ok", telemetry=MediaRenderTelemetry(input_tokens=50, cost_usd=0.04)
+            ),
+            outcome="ok",
         ),
-        None,
+        MediaGenerationResult(media=None, outcome="error"),
     ]
 
     class _PartialImageGenerator:
-        async def generate_with_telemetry(
+        async def generate_result(
             self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
-        ) -> RenderedMedia | None:
+        ) -> MediaGenerationResult:
             del user_prompt, end_user_id, image_bytes_list
             return outcomes.pop(0)
 
@@ -752,6 +765,62 @@ async def test_multiple_failed_images_deduplicate_to_one_notice_line() -> None:
     reply_content = message.replies[0].content or ""
     assert reply_content.count(f"-# {IMAGE_FAILURE_NOTICE}") == 1
     assert message.added_reactions == [IMAGE_EMOJI]
+
+
+async def test_image_safety_refusal_writes_safety_subtext_instead_of_generic_failure() -> None:
+    """A safety-blocked inline image writes `IMAGE_SAFETY_NOTICE` instead of generic failure."""
+    message = FakeMessage()
+    generator = _FakeImageGenerator(image=None, outcome="safety")
+
+    result = await _stream(
+        streamer=_streamer(message=message, image_generator=cast("ImageGenerator", generator)),
+        responses=_stream_events_from(events=_image_marker_events()),
+    )
+
+    reply_content = message.replies[0].content or ""
+    assert message.replies[0].file is None
+    assert message.added_reactions == [IMAGE_EMOJI]
+    assert f"-# {IMAGE_SAFETY_NOTICE}" in reply_content
+    assert IMAGE_FAILURE_NOTICE not in reply_content
+    assert IMAGE_SAFETY_NOTICE not in result
+
+
+async def test_mixed_image_safety_and_generic_failures_record_both_notices() -> None:
+    """When one inline image hits safety refusal and another fails generically, both notices land."""
+    message = FakeMessage()
+    outcomes = [
+        MediaGenerationResult(media=None, outcome="safety"),
+        MediaGenerationResult(media=None, outcome="error"),
+    ]
+
+    class _MixedImageGenerator:
+        async def generate_result(
+            self, user_prompt: str, end_user_id: str, image_bytes_list: list[bytes] | None = None
+        ) -> MediaGenerationResult:
+            del user_prompt, end_user_id, image_bytes_list
+            return outcomes.pop(0)
+
+    await _stream(
+        streamer=_streamer(
+            message=message, image_generator=cast("ImageGenerator", _MixedImageGenerator())
+        ),
+        responses=_stream_events_from(
+            events=[
+                _text_event(delta="兩張圖 "),
+                _text_event(
+                    delta=(
+                        "<generate-image>first</generate-image>"
+                        "<generate-image>second</generate-image>"
+                    )
+                ),
+                _completed_event(input_tokens=3, output_tokens=4),
+            ]
+        ),
+    )
+
+    reply_content = message.replies[0].content or ""
+    assert f"-# {IMAGE_SAFETY_NOTICE}" in reply_content
+    assert f"-# {IMAGE_FAILURE_NOTICE}" in reply_content
 
 
 async def test_multiple_image_markers_attach_distinct_files() -> None:
@@ -903,28 +972,32 @@ async def test_music_generation_failure_writes_plain_subtext() -> None:
 
 
 class _FakeVideoGenerator:
-    """Records generate calls and returns configurable RenderedMedia (or None) for streamer tests."""
+    """Records generate calls and returns configurable MediaGenerationResult for streamer tests."""
 
     def __init__(
         self,
         video: bytes | None = b"\x00\x00\x00\x18ftypmp4",
         telemetry: MediaRenderTelemetry | None = None,
+        outcome: MediaOutcome | None = None,
     ) -> None:
-        """Stores the MP4 bytes (None simulates a failed render) and telemetry."""
+        """Stores the MP4 bytes (None simulates a failed render), outcome, and telemetry."""
         self.video = video
         self.telemetry = telemetry or MediaRenderTelemetry()
+        self.outcome: MediaOutcome = outcome or ("ok" if video is not None else "error")
         self.calls: list[str] = []
         self.reference_sources: list[list[tuple[bytes, str]] | None] = []
 
-    async def generate_with_telemetry(
+    async def generate_result(
         self, user_prompt: str, reference_image_sources: list[tuple[bytes, str]] | None = None
-    ) -> RenderedMedia | None:
-        """Records the description request (and any reference source images) and returns the clip."""
+    ) -> MediaGenerationResult:
+        """Records the description request (and any reference source images) and returns the result."""
         self.calls.append(user_prompt)
         self.reference_sources.append(reference_image_sources)
         if self.video is None:
-            return None
-        return RenderedMedia(data=self.video, telemetry=self.telemetry)
+            return MediaGenerationResult(media=None, outcome=self.outcome)
+        return MediaGenerationResult(
+            media=RenderedMedia(data=self.video, telemetry=self.telemetry), outcome="ok"
+        )
 
 
 def _video_marker_events() -> list[SimpleNamespace]:
@@ -1024,6 +1097,24 @@ async def test_video_generation_failure_writes_plain_subtext() -> None:
     assert f"-# {VIDEO_FAILURE_NOTICE}" in reply_content
     assert "⚠️" not in reply_content
     assert VIDEO_FAILURE_NOTICE not in result
+
+
+async def test_video_safety_refusal_writes_safety_subtext_instead_of_generic_failure() -> None:
+    """A safety-blocked inline video writes `VIDEO_SAFETY_NOTICE` instead of generic failure."""
+    message = FakeMessage()
+    generator = _FakeVideoGenerator(video=None, outcome="safety")
+
+    result = await _stream(
+        streamer=_streamer(message=message, video_generator=cast("VideoGenerator", generator)),
+        responses=_stream_events_from(events=_video_marker_events()),
+    )
+
+    reply_content = message.replies[0].content or ""
+    assert message.replies[0].file is None
+    assert message.added_reactions == [VIDEO_EMOJI]
+    assert f"-# {VIDEO_SAFETY_NOTICE}" in reply_content
+    assert VIDEO_FAILURE_NOTICE not in reply_content
+    assert VIDEO_SAFETY_NOTICE not in result
 
 
 async def test_voice_music_video_image_attach_in_one_edit() -> None:
@@ -1516,12 +1607,12 @@ async def test_inline_video_self_reference_reserves_final_slot_within_video_cap(
     recorded_sources: list[list[LoadedMedia] | None] = []
 
     class _RecordingVideoGenerator:
-        async def generate_with_telemetry(
+        async def generate_result(
             self, user_prompt: str, reference_image_sources: list[LoadedMedia] | None = None
-        ) -> RenderedMedia:
+        ) -> MediaGenerationResult:
             del user_prompt
             recorded_sources.append(reference_image_sources)
-            return RenderedMedia(data=b"mp4-fake")
+            return MediaGenerationResult(media=RenderedMedia(data=b"mp4-fake"), outcome="ok")
 
     async def _load_capped(
         message: object, replied_to: object, guild_id: int | None = None

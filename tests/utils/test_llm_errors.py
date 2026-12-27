@@ -26,9 +26,11 @@ from google.genai._gaos.lib.compat_errors import APIConnectionError as Interacti
 from discordbot.utils.llm_errors import (
     HIGH_DEMAND_ERROR_NOTICE,
     CONTEXT_WINDOW_ERROR_NOTICE,
+    SAFETY_REFUSAL_ERROR_NOTICE,
     llm_status_code,
     extract_friendly_error,
     is_retryable_llm_error,
+    is_safety_refusal_error,
 )
 from discordbot.cogs.gen_reply.interactions import interactions_api_error
 
@@ -401,3 +403,109 @@ def test_extract_friendly_error_maps_context_window_overflow_to_friendly_notice(
         fallback_message="Interactions stream failed.",
     )
     assert extract_friendly_error(exc=other_ix_400) == "Unsupported video URL"
+
+
+def test_safety_refusal_detection_and_friendly_notice_mapping() -> None:
+    """Structured safety refusals map to `SAFETY_REFUSAL_ERROR_NOTICE` without false positives."""
+    request = httpx2.Request(method="POST", url="http://proxy/v1/images/generations")
+    response_400 = httpx2.Response(status_code=400, request=request, json={})
+
+    # Real LiteLLM image safety refusal shape.
+    litellm_image_msg = (
+        "litellm.BadRequestError: litellm.ContentPolicyViolationError: "
+        "Gemini refused to return an image, finishReason=IMAGE_SAFETY"
+    )
+    litellm_image_err = BadRequestError(
+        f"Error code: 400 - {{'error': {{'message': {litellm_image_msg!r}, 'code': '400'}}}}",
+        response=response_400,
+        body={"message": litellm_image_msg, "code": "400"},
+    )
+    assert is_safety_refusal_error(exc=litellm_image_err) is True
+    assert extract_friendly_error(exc=litellm_image_err) == SAFETY_REFUSAL_ERROR_NOTICE
+    assert is_retryable_llm_error(exc=litellm_image_err) is False
+
+    # OpenAI content_policy_violation code in decoded body.
+    openai_policy_err = BadRequestError(
+        "Error code: 400 - policy",
+        response=response_400,
+        body={
+            "message": "Your request was rejected as a result of our policy.",
+            "code": "content_policy_violation",
+        },
+    )
+    assert is_safety_refusal_error(exc=openai_policy_err) is True
+    assert extract_friendly_error(exc=openai_policy_err) == SAFETY_REFUSAL_ERROR_NOTICE
+    assert is_retryable_llm_error(exc=openai_policy_err) is False
+
+    # Gemini / Interactions safety payloads and embedded bytes-literal JSON.
+    for exc in (
+        ClientError(400, {"error": {"code": "SAFETY", "message": "Candidate blocked"}}, None),
+        ClientError(
+            400,
+            {"error": {"finishReason": "IMAGE_PROHIBITED_CONTENT", "message": "Blocked"}},
+            None,
+        ),
+        InteractionsAPIError.generate(
+            status_code=400,
+            body={"error": {"code": "PROHIBITED_CONTENT", "message": "Blocked"}},
+            message="Blocked",
+            response=response_400,
+        ),
+        RuntimeError("Video generation failed: status=failed note='PROHIBITED_CONTENT'"),
+        RuntimeError("Video generation failed: status=failed note='SAFETY'"),
+        RuntimeError("Video generation failed: status=failed note='finishReason=SAFETY'"),
+        RuntimeError(
+            f"litellm.BadRequestError: {json.dumps(obj={'error': {'code': 'content_policy_violation', 'message': 'Blocked'}}).encode()!r}"
+        ),
+        RuntimeError(
+            f"litellm.BadRequestError: {json.dumps(obj={'error': {'code': 400, 'message': 'Blocked: blockReason=PROHIBITED_CONTENT'}}).encode()!r}"
+        ),
+    ):
+        assert is_safety_refusal_error(exc=exc) is True
+        assert extract_friendly_error(exc=exc) == SAFETY_REFUSAL_ERROR_NOTICE
+        assert is_retryable_llm_error(exc=exc) is False
+
+    # Negative cases: generic 400s and unrelated mentions of "safety" must not trigger it.
+    for non_safety_msg in (
+        "Bad input",
+        "Invalid parameter: safety_settings must be a list",
+        "Please verify your safety threshold configuration",
+    ):
+        err = BadRequestError(
+            f"Error code: 400 - {non_safety_msg}",
+            response=response_400,
+            body={"message": non_safety_msg, "code": "invalid_request"},
+        )
+        assert is_safety_refusal_error(exc=err) is False
+        assert extract_friendly_error(exc=err) == non_safety_msg
+
+    # Masked operator/backend errors (429/5xx) still win over safety markers.
+    masked_429 = RateLimitError(
+        "Error code: 429 - IMAGE_SAFETY",
+        response=httpx2.Response(status_code=429, request=request, json={}),
+        body={"error": {"code": 429, "message": "finishReason=IMAGE_SAFETY"}},
+    )
+    assert is_safety_refusal_error(exc=masked_429) is False
+    assert extract_friendly_error(exc=masked_429) == HIGH_DEMAND_ERROR_NOTICE
+
+    # Context-window overflow does not classify as safety refusal and wins over safety markers.
+    overflow = BadRequestError(
+        "Error code: 400",
+        response=response_400,
+        body={
+            "code": "context_length_exceeded",
+            "message": "Your input exceeds the context window of this model.",
+        },
+    )
+    assert is_safety_refusal_error(exc=overflow) is False
+    assert extract_friendly_error(exc=overflow) == CONTEXT_WINDOW_ERROR_NOTICE
+
+    overflow_with_safety_marker = BadRequestError(
+        "Error code: 400",
+        response=response_400,
+        body={
+            "code": "context_length_exceeded",
+            "message": "Your input exceeds the context window (finishReason=IMAGE_SAFETY).",
+        },
+    )
+    assert extract_friendly_error(exc=overflow_with_safety_marker) == CONTEXT_WINDOW_ERROR_NOTICE
