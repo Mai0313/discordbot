@@ -18,9 +18,10 @@ Create Discord avatar (`1024x1024`) and profile banner (`1024x576`) sets for `ча
 
 - **Sizes**: each style produces a paired `1024x1024` avatar (`icon`) and `1024x576` 16:9 profile banner (`banner`) unless the request asks for only one size. Normalize every saved file to those exact pixel dimensions with aspect-preserving resampling (never stretching) and verify pixel sizes after writing.
 - **No text**: images must contain no text, letters, numbers, words, festive calligraphy (such as Lunar New Year couplets, red-envelope characters, or lantern writing), signage, artist seals, or watermarks. Visually inspect every generated image before accepting it and regenerate any image with stray text, anatomy defects, or off-model likeness.
+- **Pose, expression, and scene interaction**: vary posture, camera angle, facial expression, and physical interaction with the scene across styles instead of repeating front-facing mugshots or stiff upright sitting poses from the reference photo. Draw from natural cat behavior: batting at a hanging tassel or blossom, peeking out of a basket or over a ledge, curling up asleep with paws tucked, stretching, sniffing a prop, tilting her head curiously, squinting happily in warm light, glancing back over her shoulder, or gazing upward in three-quarter profile.
 - **Discord framing**:
-    - `icon` (`1024x1024`): centered bust portrait with generous margin above the hood star so Discord's circular avatar crop does not clip her ears or star.
-    - `banner` (`1024x576`): 16:9 composition keeping the cat clear of the lower-left (typically right-of-center) and leaving the lower-left foreground calm so Discord's bottom-left circular avatar overlay does not cover her face.
+    - `icon` (`1024x1024`): keep the main focal subject (her face, ears, hood star, and key action) inside the circular safe area so Discord's circular avatar crop does not clip them, without forcing a stiff front-facing passport-photo framing.
+    - `banner` (`1024x576`): compose freely in 16:9 while keeping her face and primary action clear of the lower-left corner so Discord's bottom-left circular avatar overlay does not cover her.
 - **Pacing**: generations may run in parallel where supported, keeping concurrency modest and backing off on capacity or rate-limit errors (`429` / `503`).
 
 ## Storage, Review, and Git Boundaries
