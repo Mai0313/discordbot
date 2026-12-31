@@ -6,7 +6,7 @@
 activity = "Discord"
 
 [global.persona]
-# Optional path to a local character reference image (e.g. "./data/assets/pocat_turnaround.jpg")
+# Optional path to a local character reference image (e.g. "./assets/pocat_turnaround.jpg")
 # appended when generating self-depicting images or videos; leave empty to disable (the bot never creates it).
 reference_image = ""
 
