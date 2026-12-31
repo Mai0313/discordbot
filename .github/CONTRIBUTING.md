@@ -98,7 +98,7 @@ def setup(bot: commands.Bot) -> None:
 - Keyword arguments are required for normal function calls, including single argument calls such as `create_engine(url=...)` and `re.compile(pattern=...)`.
 - No bare `*` in a function signature unless an external API needs it; `tests/guards/test_no_bare_star.py` enforces this and lists each exception with its reason.
 - Accept normal positional-only idioms such as `len(value)`, `str(value)`, `Path("file")`, `text.split(",")`, exception constructors, variadic collectors, and `logfire.info("message")`.
-- Whichever of `service_tier`, `extra_headers` and `extra_body` a `responses.create` / `.parse` or `interactions.create` call passes goes as an explicit keyword, never through a `**dict` spread, which costs the result its types.
+- Whichever of `extra_headers` and `extra_body` a `responses.create` / `.parse` or `interactions.create` call passes goes as an explicit keyword, never through a `**dict` spread, which costs the result its types.
 - Build the `tasks` list for a `gather` over a variable number of awaitables with a `for` loop on its own lines, never a comprehension or generator expression (existing ones are not a sweep target).
 - Avoid intermediate one-level aliases when directly using the original object is clearer (such as `usage = responses.usage`).
 - Prefer a constant with one caller inside that function rather than a module-level `_NAME`, unless anything else (a test included) references it, it is user-visible config, or it belongs in `typings/timeouts.py` or `typings/context_budgets.py` (a preference for new code, not a sweep).

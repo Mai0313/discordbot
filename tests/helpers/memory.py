@@ -183,7 +183,6 @@ class FakeMemoryResponses:
         input: list[dict[str, str]],  # noqa: A002 -- SDK parameter
         text_format: type[BaseModel],
         reasoning: dict[str, str],
-        service_tier: str,
         extra_headers: dict[str, str],
         **unexpected: object,
     ) -> SimpleNamespace:
@@ -193,7 +192,7 @@ class FakeMemoryResponses:
         pass (e.g. a reintroduced `max_output_tokens`) so a test can assert the
         memory path leaves the output budget to the backend.
         """
-        del reasoning, service_tier, extra_headers
+        del reasoning, extra_headers
         body = input[0]["content"]
         self.parse_models.append(model)
         self.parse_instructions.append(instructions)

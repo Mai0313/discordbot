@@ -48,7 +48,6 @@ def _response_body(user_prompt: str, file_id: str | None = None) -> dict[str, ob
         "input": _response_input(user_prompt=user_prompt, file_id=file_id),
         "reasoning": SLOW_MODEL.reasoning,
         "tools": SLOW_MODEL.tools,
-        "service_tier": "auto",
         "cache": {"no-cache": True},
     }
 

@@ -31,7 +31,6 @@ def use_oai_responses_parse(user_prompt: str) -> None:
         input=[{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
         text_format=RouteClassification,
         reasoning=TRIAGE_MODEL.reasoning,
-        service_tier="auto",
         extra_headers={"x-litellm-end-user-id": "route_dev"},
     )
     console.print(f"{responses.output_parsed}")
