@@ -371,7 +371,8 @@ class ReplyGeneratorCogs(commands.Cog):
         async for sent in channel.history(
             limit=100, after=Object(id=source_message_id), oldest_first=True
         ):
-            if sent.author != self.bot.user or sent.reference is None:
+            # An unfinished reply is always plain text, so a component card is never one to delete.
+            if sent.author != self.bot.user or sent.reference is None or not sent.content:
                 continue
             parent_id = sent.reference.message_id
             if parent_id == source_message_id:
