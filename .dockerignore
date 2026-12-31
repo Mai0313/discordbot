@@ -215,7 +215,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-/assets/
+/assets/*
+!/assets/pocat_turnaround.jpg
 /data/
 /docs/
 /tmp/

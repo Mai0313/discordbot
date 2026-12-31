@@ -279,7 +279,7 @@ class PersonaConfig(BaseModel):
             "Optional path to a local character reference image appended when generating media "
             "depicting the bot itself; blank disables reference-image injection."
         ),
-        examples=["", "./data/assets/pocat_turnaround.jpg"],
+        examples=["", "./assets/pocat_turnaround.jpg"],
     )
 
     @field_validator("reference_image")
