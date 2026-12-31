@@ -649,6 +649,11 @@ footer.end{
       <span class="tag">轉發訊息</span>
       <p>Discord 的轉發會把 <code>content</code>、<code>embeds</code>、<code>attachments</code> 全部清空，真正的內容躺在快照裡。所以轉發不會被當成空訊息擋掉，而且快照裡的文字會<strong>併進</strong>使用者提示詞（接在轉發者自己的留言後面）——這樣「@bot 幫我」轉發一張「畫隻貓」才有辦法真的走到 IMAGE 路線。</p>
     </div>
+
+    <div class="note">
+      <span class="tag">重啟時被切斷的回覆</span>
+      <p>關機會取消所有進行中的回合。答案還沒上畫面的 gateway 文字回合會先寫進 <code>reply.db</code> 的 <code>interrupted_turn</code>，下次啟動時到頻道裡找出它留下的半成品並刪掉，再對原訊息整輪重跑<strong>一次</strong>：再被切斷，或停機超過 10 分鐘，就只清畫面、不再補答。答案其實已經完整送出的回合、IMAGE / VIDEO 與 🔄 重新生成都不重跑，排程回合由排程器自己重來；程序被強制終止時來不及寫，也就補不回來。</p>
+    </div>
   </section>
 
   <!-- ══════════════════════════════════════════════ 02 -->

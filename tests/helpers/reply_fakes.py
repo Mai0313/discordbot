@@ -705,6 +705,7 @@ def _cog(bot_user_id: int = 999, file_api_enabled: bool = True) -> ReplyGenerato
                 user=SimpleNamespace(id=bot_user_id, name="bot"),
                 get_cog=lambda name: None,
                 get_channel=lambda channel_id: None,
+                is_closed=lambda: False,
                 is_owner=_is_owner,
                 add_view=added_views.append,
                 added_views=added_views,

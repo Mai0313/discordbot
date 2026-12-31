@@ -177,6 +177,17 @@ class ReplyFailureRow(Base):
     )
 
 
+class InterruptedTurnRow(Base):
+    """One text turn a shutdown cut off before its answer landed, held until the next start."""
+
+    __tablename__ = "interrupted_turn"
+
+    source_message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    channel_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    is_rerun: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_database_now)
+
+
 class FeedbackVoteLookup(BaseModel):
     """Read-only lookup of a reply turn's author and one voter's current vote before acking."""
 
@@ -635,6 +646,31 @@ async def record_reply_failure(  # noqa: PLR0913 -- failure row captures full tu
             avatar_url=author_avatar_url,
             seen_at=now,
         )
+
+
+async def save_interrupted_turn(source_message_id: int, channel_id: int, is_rerun: bool) -> None:
+    """Persists one turn a shutdown cut off, for `claim_interrupted_turns` at the next start.
+
+    Args:
+        source_message_id (int): Discord message id still waiting for its answer.
+        channel_id (int): Channel id where the turn ran.
+        is_rerun (bool): Whether the turn was already answering an interrupted turn again.
+    """
+    async with open_session() as session, session.begin():
+        await session.merge(
+            instance=InterruptedTurnRow(
+                source_message_id=source_message_id, channel_id=channel_id, is_rerun=is_rerun
+            )
+        )
+
+
+async def claim_interrupted_turns() -> list[InterruptedTurnRow]:
+    """Removes and returns every turn the previous shutdown cut off, so each is handed out once."""
+    async with open_session() as session, session.begin():
+        rows = list(await session.scalars(statement=select(InterruptedTurnRow)))
+        for row in rows:
+            await session.delete(instance=row)
+    return rows
 
 
 async def update_reply_message_ids(

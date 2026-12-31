@@ -57,7 +57,7 @@ from discordbot.cogs.gen_reply.generation import (
     MediaRenderTelemetry,
     speechify_discord_markup,
 )
-from discordbot.cogs.gen_reply.turn_state import current_answer_streamer
+from discordbot.cogs.gen_reply.turn_state import set_turn_diagnostics, current_answer_streamer
 from discordbot.cogs.gen_reply.inline_media import InlineMediaAttacher
 from discordbot.cogs.gen_reply.status_marks import (
     ANSWER_EMOJI,
@@ -886,6 +886,8 @@ class ResponseStreamer(BaseModel):
                 f"\n{self._memory_note}{usage_footer}" if self._memory_note else usage_footer
             )
             await self._write_final_message(content=self._body_text, footer=final_footer)
+        # Past this point a re-run would post the answer, and run its side effects, twice.
+        set_turn_diagnostics(answered=True)
         chunked = len(self.reply_messages) > 1
         self.stored_content = self._render_reply_content()
         # Persist feedback turn rows before slow inline media / research runs so live buttons

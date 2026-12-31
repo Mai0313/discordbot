@@ -39,7 +39,7 @@ from discordbot.cogs.gen_reply.turn_state import (
     current_answer_streamer,
 )
 from discordbot.cogs.gen_reply.status_marks import IMAGE_EMOJI
-from discordbot.cogs.gen_reply.feedback_store import ReplyFailureRow
+from discordbot.cogs.gen_reply.feedback_store import ReplyFailureRow, InterruptedTurnRow
 
 from tests.helpers.casting import (
     as_bot,
@@ -184,7 +184,9 @@ async def test_a_turn_without_a_proxy_key_still_reports_its_failure() -> None:
     cog = ReplyGeneratorCogs(
         bot=as_bot(
             fake=SimpleNamespace(
-                user=SimpleNamespace(id=999, name="bot"), get_cog=lambda name: None
+                user=SimpleNamespace(id=999, name="bot"),
+                get_cog=lambda name: None,
+                is_closed=lambda: False,
             )
         )
     )
@@ -315,6 +317,14 @@ async def test_on_ready_resume_runs_once(monkeypatch: pytest.MonkeyPatch) -> Non
         calls += 1
 
     monkeypatch.setattr(gen_reply_cog, "resume_after_restart", fake_resume_after_restart)
+    claims = 0
+
+    async def fake_claim_interrupted_turns() -> list[InterruptedTurnRow]:
+        nonlocal claims
+        claims += 1
+        return []
+
+    monkeypatch.setattr(gen_reply_cog, "claim_interrupted_turns", fake_claim_interrupted_turns)
     starts = 0
     real_start = cog.price_table_task.start
 
@@ -330,6 +340,7 @@ async def test_on_ready_resume_runs_once(monkeypatch: pytest.MonkeyPatch) -> Non
         while cog._tasks:
             await asyncio.gather(*list(cog._tasks))
         assert calls == 1
+        assert claims == 1
         assert starts == 1
         assert cog.price_table_task.is_running()
         assert cog.scheduler.is_running
@@ -578,6 +589,7 @@ async def test_run_turn_records_pre_route_failure_on_gateway() -> None:
             fake=SimpleNamespace(
                 user=FakeUser(user_id=BOT_USER_ID, name="pocat", bot=True),
                 get_cog=lambda name: None,
+                is_closed=lambda: False,
             )
         )
     )

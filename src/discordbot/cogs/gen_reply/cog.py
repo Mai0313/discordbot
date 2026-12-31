@@ -6,13 +6,15 @@ and last-resort failure reporting), while per-turn execution lives in `pipeline.
 
 import math
 import time
-from typing import TypedDict
+from typing import TypedDict, cast
 import asyncio
+from datetime import timedelta
 from functools import cached_property
 
 from openai import AsyncOpenAI
 import logfire
-from nextcord import Message, NotFound, Forbidden, HTTPException, AllowedMentions
+from nextcord import Object, Message, NotFound, Forbidden, HTTPException, AllowedMentions
+from nextcord.abc import Messageable
 from nextcord.ext import tasks, commands
 
 from discordbot.typings.llm import LLMConfig
@@ -24,7 +26,7 @@ from discordbot.utils.ai_ban import (
 )
 from discordbot.utils.ai_quota import check_ai_quota_denial, allow_public_quota_notice
 from discordbot.utils.mentions import is_addressed_to_bot
-from discordbot.utils.timezone import database_now
+from discordbot.utils.timezone import as_taipei, database_now
 from discordbot.utils.usage_log import UsageRecorder
 from discordbot.utils.llm_errors import llm_status_code, extract_friendly_error
 from discordbot.utils.reply_users import extract_reply_user_identity
@@ -44,6 +46,7 @@ from discordbot.utils.discord_errors import (
     is_reply_target_gone,
     report_discord_failure,
 )
+from discordbot.utils.llm_transcript import USAGE_FOOTER_RE
 from discordbot.utils.media_delivery import MediaDeliveryPlanner, build_media_delivery_planner
 from discordbot.cogs.gen_reply.answer import RegenOptions
 from discordbot.cogs.gen_reply.context import current_turn_text_file_bytes
@@ -60,7 +63,12 @@ from discordbot.cogs.gen_reply.turn_state import (
     current_answer_streamer,
 )
 from discordbot.services.memory.git_history import memory_git
-from discordbot.cogs.gen_reply.feedback_store import record_reply_failure
+from discordbot.cogs.gen_reply.feedback_store import (
+    InterruptedTurnRow,
+    record_reply_failure,
+    save_interrupted_turn,
+    claim_interrupted_turns,
+)
 from discordbot.cogs.gen_reply.feedback_views import ReplyFeedbackView, PersonalRecapButton
 from discordbot.cogs.gen_reply.schedule_store import stop_schedule_by_system
 from discordbot.cogs.gen_reply.research_bridge import in_active_research_thread
@@ -164,7 +172,7 @@ class ReplyGeneratorCogs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        """Registers persistent feedback views, starts background loops, and resumes memory."""
+        """Registers persistent feedback views, starts background loops, and resumes cut-off work."""
         if self._resume_started:
             return
         # Register once regardless of `feedback_enabled` so buttons on earlier replies keep working.
@@ -187,6 +195,9 @@ class ReplyGeneratorCogs(commands.Cog):
             ),
             tasks=self._tasks,
             name="memory-resume",
+        )
+        spawn_tracked(
+            coro=self._answer_interrupted_turns(), tasks=self._tasks, name="interrupted-turns"
         )
 
     def cog_unload(self) -> None:
@@ -320,8 +331,106 @@ class ReplyGeneratorCogs(commands.Cog):
                 _exc_info=record_error,
             )
 
-    async def _run_turn(self, surface: TurnSurface, content: str) -> None:
-        """Runs one turn and delivers a last-resort failure notice if an unhandled error escapes."""
+    async def _save_interrupted_turn(self, surface: TurnSurface, is_rerun: bool) -> None:
+        """Keeps a text turn the shutdown is cutting off, unless its answer is already on screen."""
+        diagnostics = turn_diagnostics.get()
+        if diagnostics is None or diagnostics.answered or diagnostics.route in ("IMAGE", "VIDEO"):
+            return
+        await save_interrupted_turn(
+            source_message_id=surface.message.id,
+            channel_id=surface.message.channel.id,
+            is_rerun=is_rerun,
+        )
+        logfire.info("gen_reply turn cut off by shutdown", **_message_log_fields(surface=surface))
+
+    async def _answer_interrupted_turns(self) -> None:
+        """Answers again every text turn the previous shutdown cut off."""
+        for turn in await claim_interrupted_turns():
+            spawn_tracked(
+                coro=self._answer_interrupted_turn(turn=turn),
+                tasks=self._tasks,
+                name="interrupted-turn",
+            )
+
+    async def _clear_unfinished_reply(self, channel: Messageable, source_message_id: int) -> bool:
+        """Deletes every unfinished reply a cut-off turn left under its message.
+
+        Read off the channel instead of kept at shutdown, since a send the shutdown overtakes
+        reaches Discord without its message id ever coming back.
+
+        Args:
+            channel (Messageable): Channel the turn ran in.
+            source_message_id (int): Message the turn was answering.
+
+        Returns:
+            bool: Whether the whole answer landed after all, which stays.
+        """
+        # Each reply's chunks, keyed by its latest one, since a buried preview is reposted whole.
+        replies: dict[int, list[Message]] = {}
+        # order-contract: a long answer's chunk replies to the chunk before it.
+        async for sent in channel.history(
+            limit=100, after=Object(id=source_message_id), oldest_first=True
+        ):
+            if sent.author != self.bot.user or sent.reference is None:
+                continue
+            parent_id = sent.reference.message_id
+            if parent_id == source_message_id:
+                replies[sent.id] = [sent]
+            elif parent_id is not None and parent_id in replies:
+                replies[sent.id] = [*replies.pop(parent_id), sent]
+        answered = False
+        for chunks in replies.values():
+            if any(USAGE_FOOTER_RE.search(string=f"\n\n{chunk.content}") for chunk in chunks):
+                answered = True
+                continue
+            for chunk in chunks:
+                await chunk.delete()
+        return answered
+
+    async def _answer_interrupted_turn(self, turn: InterruptedTurnRow) -> None:
+        """Clears what `turn` left on screen and answers its message again.
+
+        A turn cut off too long ago, or already on its second try, is only cleared.
+        """
+        max_downtime = timedelta(minutes=10)
+        try:
+            channel = cast(
+                "Messageable",
+                self.bot.get_channel(turn.channel_id)
+                or await self.bot.fetch_channel(turn.channel_id),
+            )
+            answered = await self._clear_unfinished_reply(
+                channel=channel, source_message_id=turn.source_message_id
+            )
+            downtime = database_now() - as_taipei(dt=turn.created_at)
+            if answered or turn.is_rerun or downtime > max_downtime:
+                return
+            message = await channel.fetch_message(turn.source_message_id)
+        except HTTPException as exc:
+            report_discord_failure(
+                error=exc,
+                not_found_message="Interrupted turn's message is gone; not answering it",
+                forbidden_message="Channel refused access to an interrupted turn",
+                other_message="Failed to reach an interrupted turn's message",
+                message_id=turn.source_message_id,
+                channel_id=turn.channel_id,
+            )
+            return
+        surface = TurnSurface.for_message(message=message)
+        logfire.info(
+            "gen_reply answering an interrupted turn again", **_message_log_fields(surface=surface)
+        )
+        await self._run_turn(surface=surface, content=message.content, is_rerun=True)
+
+    async def _run_turn(self, surface: TurnSurface, content: str, is_rerun: bool = False) -> None:
+        """Runs one turn and delivers a last-resort failure notice if an unhandled error escapes.
+
+        Args:
+            surface (TurnSurface): Where the turn runs.
+            content (str): Raw message text of the turn.
+            is_rerun (bool): Whether this answers an interrupted turn again. A second shutdown
+                gives up on it, so a restart loop cannot keep paying for one message.
+        """
         started_at = time.monotonic()
         message = surface.message
         dispatched_model.set(None)
@@ -329,7 +438,22 @@ class ReplyGeneratorCogs(commands.Cog):
         turn_diagnostics.set(TurnDiagnostics())
         try:
             await self._start_turn(surface=surface, content=content)
+        except asyncio.CancelledError:
+            # Only a shutdown cancels a turn: `Client.run` cancels every task and waits for them.
+            await self._save_interrupted_turn(surface=surface, is_rerun=is_rerun)
+            raise
         except Exception as e:
+            # `Client.close` can drop its HTTP session before the cancel arrives, and a turn waiting
+            # on Discord then fails instead.
+            if self.bot.is_closed():
+                logfire.warn(
+                    "gen_reply turn failed during shutdown",
+                    **_message_log_fields(surface=surface),
+                    error_type=type(e).__name__,
+                    _exc_info=e,
+                )
+                await self._save_interrupted_turn(surface=surface, is_rerun=is_rerun)
+                return
             elapsed_seconds = time.monotonic() - started_at
             status_code = llm_status_code(exc=e)
             model = dispatched_model.get()
