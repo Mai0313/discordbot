@@ -93,9 +93,9 @@ def _on_screen(message: FakeMessage, author: object) -> list[SimpleNamespace]:
     return shown
 
 
-def _reachable(cog: ReplyGeneratorCogs, message: FakeMessage) -> FakeReply:
-    """Lets `cog` read `message` and what is under it, returning someone else's reply to it."""
-    stranger = FakeReply()
+def _reachable(cog: ReplyGeneratorCogs, message: FakeMessage) -> list[FakeReply]:
+    """Lets `cog` read `message` and what is under it, returning replies it must leave alone."""
+    card, stranger = FakeReply(), FakeReply()
 
     async def history(
         limit: int, before: object = None, after: object = None, oldest_first: bool | None = None
@@ -105,11 +105,15 @@ def _reachable(cog: ReplyGeneratorCogs, message: FakeMessage) -> FakeReply:
             return
         for reply in _on_screen(message=message, author=cog.bot.user):
             yield reply
+        reference = SimpleNamespace(message_id=message.id)
+        yield SimpleNamespace(
+            id=card.id, author=cog.bot.user, content="", reference=reference, delete=card.delete
+        )
         yield SimpleNamespace(
             id=stranger.id,
             author=FakeAuthor(user_id=8),
             content="真的",
-            reference=SimpleNamespace(message_id=message.id),
+            reference=reference,
             delete=stranger.delete,
         )
 
@@ -121,7 +125,7 @@ def _reachable(cog: ReplyGeneratorCogs, message: FakeMessage) -> FakeReply:
     message.channel.history = history
     message.channel.fetch_message = fetch_message
     cast("Any", cog.bot).get_channel = lambda _channel_id: message.channel
-    return stranger
+    return [card, stranger]
 
 
 def _cog_reaching(message: FakeMessage) -> ReplyGeneratorCogs:
@@ -150,11 +154,11 @@ async def test_a_turn_cut_off_mid_answer_is_answered_once_at_the_next_start(
     [preview] = message.replies
 
     new = _cog()
-    stranger = _reachable(cog=new, message=message)
+    untouched = _reachable(cog=new, message=message)
     await _next_start(cog=new)
 
     assert preview.deleted
-    assert not stranger.deleted
+    assert not any(reply.deleted for reply in untouched)
     assert len(message.replies) == 2
     assert (message.replies[1].content or "").startswith("done")
 
