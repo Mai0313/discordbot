@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 class TurnDiagnostics(BaseModel):
-    """Per-turn routing and dispatch context recorded onto `reply_failure` on unhandled errors."""
+    """Per-turn progress read by the cog when a turn fails or a shutdown cuts it off."""
 
     route: Literal["QA", "IMAGE", "VIDEO"] | None = Field(
         default=None, description="Resolved pipeline route when routing completed before failure."
@@ -31,6 +31,10 @@ class TurnDiagnostics(BaseModel):
     selected_tools: tuple[str, ...] | None = Field(
         default=None,
         description="Normalized QA answer tools offered on this turn, or None when unresolved or non-QA.",
+    )
+    answered: bool = Field(
+        default=False,
+        description="Whether the finished answer is already on screen, side effects still pending.",
     )
 
 
@@ -63,8 +67,9 @@ def set_turn_diagnostics(
     effort: str | None = None,
     backend: Literal["responses", "interactions"] | None = None,
     selected_tools: tuple[str, ...] | None = None,
+    answered: bool = False,
 ) -> None:
-    """Updates non-None fields on the active turn's `TurnDiagnostics`, if one is bound."""
+    """Updates the given fields on the active turn's `TurnDiagnostics`, if one is bound."""
     active = turn_diagnostics.get()
     if active is None:
         return
@@ -76,3 +81,5 @@ def set_turn_diagnostics(
         active.backend = backend
     if selected_tools is not None:
         active.selected_tools = selected_tools
+    if answered:
+        active.answered = True

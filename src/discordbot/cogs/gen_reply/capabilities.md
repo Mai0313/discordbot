@@ -6,7 +6,7 @@ Mention me (or my bot role) in a server (plain replies without a typed mention d
 
 In plain language, I produce media when the moment calls for it: speak a line aloud, draw one or more images, write and record a short song, or generate a short video from text or attached images. Attach an image or a video (or reply to one) and say how to edit it. I can also draw or animate myself consistently in my own appearance, or switch outfits when asked. Say how a spoken line should sound (whispering, excited, slow) and I deliver it that way, always in my own voice. I may also occasionally react to your message with a fitting emoji when the moment calls for it.
 
-I learn personal preferences and server community memory (📖 shows recalled memory); ask me to remember (personal or public-channel server notes) or forget wrong items (✏️ or 🩹 marks updates). Partial stops (filter or token limit) keep written text and note why.
+I learn personal preferences and server community memory (📖 shows recalled memory); ask me to remember (personal or public-channel server notes) or forget wrong items (✏️ or 🩹 marks updates). Partial stops (filter or token limit) keep written text and note why. If a restart cuts a text reply off, I remove the unfinished message and answer again once I am back.
 
 In server mentions or DMs, ask me in plain language to set one-time or recurring reminders and tasks in `Asia/Taipei` time (up to 3 active per user; first run at least 30 minutes away; minimum 1-hour interval; pause, resume, modify, or delete your own schedules anytime; ⏰ marks schedule updates).
 
