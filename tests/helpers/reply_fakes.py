@@ -424,7 +424,6 @@ class FakeResponses:
         instructions: str,
         input: ResponseInputParam | str,  # noqa: A002 -- SDK parameter
         reasoning: dict[str, str],
-        service_tier: str,
         extra_headers: dict[str, str],
         stream: bool = False,
         tools: list[object] | Omit | None = None,
@@ -432,7 +431,7 @@ class FakeResponses:
         prompt_cache_key: str | None = None,
     ) -> object:
         """Records the call; returns a streamed event iterator or non-stream output."""
-        del service_tier, extra_headers
+        del extra_headers
         self.create_reasonings.append(reasoning)
         self.create_models.append(model)
         self.create_instructions.append(instructions)
@@ -468,7 +467,6 @@ class FakeResponses:
         input: ResponseInputParam,  # noqa: A002 -- SDK parameter
         text_format: type[RouteClassification],
         reasoning: dict[str, str],
-        service_tier: str,
         extra_headers: dict[str, str],
     ) -> SimpleNamespace:
         """Records the call and returns the staged output parsed into the requested schema.

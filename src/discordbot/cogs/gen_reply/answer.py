@@ -852,7 +852,6 @@ class AnswerTurn(BaseModel):
                 input=response_input,
                 reasoning=model.reasoning,
                 stream=True,
-                service_tier="auto",
                 extra_headers=headers,
                 extra_body={"cache_control": {"type": "ephemeral"}},
             )
@@ -863,7 +862,6 @@ class AnswerTurn(BaseModel):
                 input=response_input,
                 reasoning=model.reasoning,
                 stream=True,
-                service_tier="auto",
                 extra_headers=headers,
                 prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
             )
@@ -873,7 +871,6 @@ class AnswerTurn(BaseModel):
             input=response_input,
             reasoning=model.reasoning,
             stream=True,
-            service_tier="auto",
             extra_headers=headers,
         )
 
@@ -898,7 +895,6 @@ class AnswerTurn(BaseModel):
                 reasoning=model.reasoning,
                 tools=tools,
                 stream=True,
-                service_tier="auto",
                 extra_headers=headers,
                 extra_body={"cache_control": {"type": "ephemeral"}},
             )
@@ -910,7 +906,6 @@ class AnswerTurn(BaseModel):
                 reasoning=model.reasoning,
                 tools=tools,
                 stream=True,
-                service_tier="auto",
                 extra_headers=headers,
                 prompt_cache_key=f"discordbot:ch:{self.message.channel.id}",
             )
@@ -921,7 +916,6 @@ class AnswerTurn(BaseModel):
             reasoning=model.reasoning,
             tools=tools,
             stream=True,
-            service_tier="auto",
             extra_headers=headers,
         )
 

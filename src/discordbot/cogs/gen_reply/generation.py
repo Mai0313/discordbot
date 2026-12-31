@@ -525,7 +525,6 @@ class PromptGenerator(BaseModel):
                 input=cast("ResponseInputParam", director_input),
                 reasoning=self.prompt_model.reasoning,
                 tools=list(self.prompt_model.tools),
-                service_tier="auto",
                 extra_headers={"x-litellm-end-user-id": end_user_id},
             )
         raw_output = output_text_or_empty(responses=responses).strip()

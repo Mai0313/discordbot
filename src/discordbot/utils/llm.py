@@ -60,7 +60,6 @@ async def parse_responses_or_none[StructuredT: BaseModel](  # noqa: PLR0913 -- s
             input=[EasyInputMessageParam(role="user", content=user_text)],
             text_format=text_format,
             reasoning=model.reasoning,
-            service_tier="auto",
             extra_headers={"x-litellm-end-user-id": end_user_id},
         )
     except ValidationError as exc:
@@ -118,7 +117,6 @@ async def create_text_or_none(  # noqa: PLR0913 -- shared best-effort call surfa
                 instructions=instructions,
                 input=[EasyInputMessageParam(role="user", content=user_text)],
                 reasoning=model.reasoning,
-                service_tier="auto",
                 extra_headers={"x-litellm-end-user-id": end_user_id},
             )
     except TimeoutError as exc:

@@ -152,7 +152,6 @@ class RouteClassifier(BaseModel):
                         input=cast("ResponseInputParam", message_list),
                         text_format=text_format,
                         reasoning=triage_model.reasoning,
-                        service_tier="auto",
                         extra_headers={"x-litellm-end-user-id": self.message.author.name},
                     )
             route = responses.output_parsed

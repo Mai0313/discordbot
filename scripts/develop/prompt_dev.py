@@ -67,7 +67,6 @@ def gen_reply(user_prompt: str) -> None:
         reasoning=SLOW_MODEL.reasoning,
         tools=SLOW_MODEL.tools,
         stream=True,
-        service_tier="auto",
         extra_headers={"x-litellm-end-user-id": "prompt_dev"},
         extra_body={
             "cache": {
@@ -111,7 +110,6 @@ def gen_reply_chat(user_prompt: str) -> None:
         # Responses-API tool shape (SLOW_MODEL.tools) sent through the Chat Completions
         # endpoint; LiteLLM translates it, but the two SDKs' tool TypedDicts differ statically.
         tools=cast("list[ChatCompletionToolUnionParam]", tools),
-        service_tier="auto",
         extra_headers={"x-litellm-end-user-id": "prompt_dev"},
         extra_body={
             "cache": {
@@ -159,9 +157,6 @@ def gen_reply_gemini(user_prompt: str) -> None:
     responses = client.interactions.create(
         model=SLOW_MODEL.name,
         system_instruction=FORMATTED_REPLY_PROMPT,
-        # If calling the Gemini API Endpoint directly, `service_tier` should be `standard`, not `auto`.
-        # For the example here, we call it through Litellm Proxy, so `auto` is acceptable.
-        service_tier="auto",
         input=[
             TextContentParam(text=user_prompt, type="text")
             # Check this docs for more info: https://ai.google.dev/gemini-api/docs/video-understanding.md.txt
@@ -217,7 +212,6 @@ def gen_reply_anthropic(user_prompt: str) -> None:
     with client.messages.stream(
         model=SLOW_MODEL.name,
         system=FORMATTED_REPLY_PROMPT,
-        service_tier="auto",
         max_tokens=16000,
         thinking={"type": "adaptive"},
         messages=[{"role": "user", "content": user_prompt}],
