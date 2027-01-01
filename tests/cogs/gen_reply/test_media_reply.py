@@ -24,13 +24,19 @@ from discordbot.typings.context_budgets import (
     MEDIA_REFINE_HISTORY_LIMIT,
     MEDIA_REFINE_CONTEXT_MAX_CHARS,
 )
-from discordbot.cogs.gen_reply.generation import SELF_REFERENCE_TAG
+from discordbot.cogs.gen_reply.generation import (
+    SELF_REFERENCE_TAG,
+    MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS,
+)
 from discordbot.cogs.gen_reply.turn_state import (
     TurnDiagnostics,
     dispatched_model,
     turn_diagnostics,
 )
-from discordbot.cogs.gen_reply.media_reply import MISSING_ATTACH_FILES_NOTICE
+from discordbot.cogs.gen_reply.media_reply import (
+    MISSING_ATTACH_FILES_NOTICE,
+    probe_video_duration_seconds,
+)
 from discordbot.cogs.gen_reply.feedback_store import ReplyTurnRow, open_session
 
 from tests.helpers.casting import (
@@ -1291,3 +1297,232 @@ async def test_handle_video_self_reference_reserves_final_slot_and_skips_video_e
     create_input3 = _recorded_video(cog3).create_inputs[0]
     assert any(part["type"] == "video" for part in create_input3)
     assert not any(part["type"] == "image" for part in create_input3)
+
+
+async def test_handle_video_skips_edit_when_source_video_exceeds_max_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source video over `MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS` is refused before upload."""
+    cog = _cog()
+    infos = capture_logs(monkeypatch=monkeypatch, level="info")
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.MessageInputBuilder.get_turn_video_source",
+        _one_source_clip,
+    )
+
+    async def _over_limit(data: bytes, suffix: str = ".mp4") -> float | None:
+        del data, suffix
+        return 19.542
+
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.media_reply.probe_video_duration_seconds", _over_limit
+    )
+
+    async def _forbid_render(self: object, **kwargs: object) -> object:
+        del self, kwargs
+        raise AssertionError("video_generator.render must not run when source video exceeds limit")
+
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.generation.VideoGenerator.render", _forbid_render
+    )
+
+    release = asyncio.Event()
+
+    async def _pending_context() -> ReplyContext:
+        await release.wait()
+        return ReplyContext()
+
+    context_task = asyncio.create_task(coro=_pending_context())
+    message = FakeMessage(content="把這部影片改成動畫風", author=FakeAuthor(user_id=1))
+    assert message.guild is not None
+
+    await _media_routes(cog=cog, message=as_message(fake=message)).handle_video(
+        user_prompt="make it anime", context_task=context_task
+    )
+
+    assert context_task.cancelled()
+    assert _recorded_video(cog).aio.files.upload_calls == []
+    assert _recorded_video(cog).create_inputs == []
+    assert _recorded(cog).responses.create_streams == []
+    assert len(message.replies) == 1
+    notice = message.replies[0].content or ""
+    assert "19.5 秒" in notice
+    assert f"{int(MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS)} 秒" in notice
+    assert message.replies[0].file is None
+    assert any(
+        msg == "gen_reply video edit skipped: source video exceeds max duration"
+        and fields["message_id"] == message.id
+        and fields["channel_id"] == message.channel.id
+        and fields["guild_id"] == message.guild.id
+        and fields["duration_seconds"] == pytest.approx(19.542)
+        and fields["max_duration_seconds"] == MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS
+        for msg, fields in infos
+    )
+
+
+@pytest.mark.parametrize(
+    "probed_duration",
+    [14.9, MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS, None],
+    ids=["under", "exact", "unknown"],
+)
+async def test_handle_video_proceeds_when_source_duration_is_within_limit_or_unknown(
+    monkeypatch: pytest.MonkeyPatch, probed_duration: float | None
+) -> None:
+    """Source clips at or under the limit, or with an unknown duration, proceed to edit."""
+    cog = _cog()
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.MessageInputBuilder.get_turn_video_source",
+        _one_source_clip,
+    )
+
+    async def _probe(data: bytes, suffix: str = ".mp4") -> float | None:
+        del data, suffix
+        return probed_duration
+
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.media_reply.probe_video_duration_seconds", _probe
+    )
+    message = FakeMessage(content="編輯這部影片", author=FakeAuthor(user_id=1))
+
+    await _media_routes(cog=cog, message=as_message(fake=message)).handle_video(
+        user_prompt="make it snowy", context_task=_ready_context_task()
+    )
+
+    assert len(_recorded_video(cog).create_inputs) == 1
+    assert _recorded_video(cog).create_configs[0]["video_config"]["task"] == "edit"
+
+
+async def test_handle_video_duration_notice_reports_forbidden_without_crashing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 403 while sending the duration-limit notice is logged at warn without traceback."""
+    cog = _cog()
+    warned = capture_logs(monkeypatch=monkeypatch, level="warn")
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.input.MessageInputBuilder.get_turn_video_source",
+        _one_source_clip,
+    )
+
+    async def _over_limit(data: bytes, suffix: str = ".mp4") -> float | None:
+        del data, suffix
+        return 16.2
+
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.media_reply.probe_video_duration_seconds", _over_limit
+    )
+    message = FakeMessage(content="編輯這部影片", author=FakeAuthor(user_id=1))
+    message.reply_error = make_forbidden()
+
+    await _media_routes(cog=cog, message=as_message(fake=message)).handle_video(
+        user_prompt="edit it", context_task=_ready_context_task()
+    )
+
+    assert message.replies == []
+    assert _recorded_video(cog).create_inputs == []
+    forbidden_logs = [fields for msg, fields in warned if "video duration limit notice" in msg]
+    assert len(forbidden_logs) == 1
+    assert forbidden_logs[0]["message_id"] == message.id
+    assert forbidden_logs[0]["channel_id"] == message.channel.id
+    assert "_exc_info" not in forbidden_logs[0]
+
+
+@pytest.mark.parametrize(
+    ("stdout_payload", "returncode", "expected"),
+    [
+        (
+            b'{"streams":[{"duration":"12.0"},{"duration":"14.0"}],"format":{"duration":"15.083"}}',
+            0,
+            15.083,
+        ),
+        (
+            b'{"streams":[{"duration":"9.5"},{"duration":"16.25"}],"format":{"duration":"N/A"}}',
+            0,
+            16.25,
+        ),
+        (b'{"streams":[{"duration":"N/A"}],"format":{"duration":"N/A"}}', 0, None),
+        (b'{"format":{"duration":"0"}}', 0, None),
+        (b'{"format":{"duration":"-3.0"}}', 0, None),
+        (b'{"format":{"duration":"nan"}}', 0, None),
+        (b'{"format":{"duration":"inf"}}', 0, None),
+        (b"not-json", 0, None),
+        (b'{"format":{"duration":"10.0"}}', 1, None),
+    ],
+    ids=[
+        "format-preferred",
+        "stream-max-fallback",
+        "all-na",
+        "zero",
+        "negative",
+        "nan",
+        "inf",
+        "bad-json",
+        "nonzero-exit",
+    ],
+)
+async def test_probe_video_duration_seconds_parses_ffprobe_output(
+    monkeypatch: pytest.MonkeyPatch, stdout_payload: bytes, returncode: int, expected: float | None
+) -> None:
+    """`probe_video_duration_seconds` parses container/stream durations and rejects invalid values."""
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.returncode = returncode
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return stdout_payload, b""
+
+    async def _fake_exec(*args: object, **kwargs: object) -> _FakeProc:
+        del args, kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    result = await probe_video_duration_seconds(data=b"video-bytes")
+    if expected is None:
+        assert result is None
+    else:
+        assert result == pytest.approx(expected)
+
+
+async def test_probe_video_duration_seconds_degrades_on_empty_missing_binary_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty bytes, missing `ffprobe`, and probe timeout all return None cleanly."""
+    assert await probe_video_duration_seconds(data=b"") is None
+
+    async def _missing(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise FileNotFoundError("ffprobe")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _missing)
+    assert await probe_video_duration_seconds(data=b"video-bytes") is None
+
+    killed = False
+    waited = False
+
+    class _SlowProc:
+        returncode: int | None = None
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.sleep(10.0)
+            return b"", b""
+
+        def kill(self) -> None:
+            nonlocal killed
+            killed = True
+
+        async def wait(self) -> int:
+            nonlocal waited
+            waited = True
+            return -9
+
+    async def _spawn_slow(*args: object, **kwargs: object) -> _SlowProc:
+        del args, kwargs
+        return _SlowProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_slow)
+    monkeypatch.setattr(
+        "discordbot.cogs.gen_reply.media_reply.VIDEO_DURATION_PROBE_TIMEOUT_SECONDS", 0.01
+    )
+    assert await probe_video_duration_seconds(data=b"video-bytes") is None
+    assert killed is True
+    assert waited is True

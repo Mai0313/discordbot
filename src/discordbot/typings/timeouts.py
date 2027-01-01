@@ -78,6 +78,10 @@ YOUTUBE_ANSWER_MAX_REATTACHES: Final[int] = 3
 # fails the video render.
 FILES_READY_TIMEOUT_SECONDS: Final[float] = 180.0
 
+# Bound on local `ffprobe` duration check before uploading a VIDEO edit clip; expiry degrades
+# by skipping the pre-upload guard and letting the provider validate.
+VIDEO_DURATION_PROBE_TIMEOUT_SECONDS: Final[float] = 5.0
+
 # Hard bound on direct-to-Google omni `interactions.create` (`google-genai` has no default).
 VIDEO_RENDER_TIMEOUT_SECONDS: Final[float] = 600.0
 
