@@ -13,6 +13,7 @@ from discordbot.utils.media_delivery import (
     _TEMP_PREFIX,
     _HASH_CHUNK_BYTES,
     MEDIA_ENVELOPE_MARGIN,
+    DEFAULT_NON_NITRO_UPLOAD_LIMIT,
     MediaItem,
     MediaHostingService,
     AttachmentLimitInteraction,
@@ -53,9 +54,81 @@ def test_upload_limit_falls_back_to_the_guild_tier_without_an_interaction_limit(
         ),
         state=cast("Any", SimpleNamespace(http=SimpleNamespace(_HTTPClient__session=None))),
     )
-    guild = as_guild(fake=FakeGuild(filesize_limit=100 * 1024 * 1024))
+    guild = as_guild(fake=FakeGuild(filesize_limit=100 * 1024 * 1024, premium_tier=3))
 
     assert upload_limit_for(guild=guild, interaction=interaction) == 100 * 1024 * 1024
+
+
+@pytest.mark.parametrize("premium_tier", [0, 1])
+def test_upload_limit_clamps_nextcord_stale_tier01_limit_to_20_mib(premium_tier: int) -> None:
+    """Tier 0/1 guilds reporting nextcord's stale 25 MiB ceiling clamp to Discord's 20 MiB limit."""
+    guild = as_guild(fake=FakeGuild(filesize_limit=25 * 1024 * 1024, premium_tier=premium_tier))
+
+    assert upload_limit_for(guild=guild) == DEFAULT_NON_NITRO_UPLOAD_LIMIT
+
+
+@pytest.mark.parametrize(
+    ("premium_tier", "expected_limit"), [(2, 50 * 1024 * 1024), (3, 100 * 1024 * 1024)]
+)
+def test_upload_limit_preserves_boosted_tier2_and_tier3_limits(
+    premium_tier: int, expected_limit: int
+) -> None:
+    """Tier 2 (50 MiB) and Tier 3 (100 MiB) guilds keep their boosted upload limits."""
+    guild = as_guild(fake=FakeGuild(filesize_limit=expected_limit, premium_tier=premium_tier))
+
+    assert upload_limit_for(guild=guild) == expected_limit
+
+
+@pytest.mark.parametrize("filesize_limit", [10 * 1024 * 1024, 30 * 1024 * 1024])
+def test_upload_limit_preserves_non_stale_guild_filesize_limit(filesize_limit: int) -> None:
+    """A guild limit other than nextcord's stale 25 MiB value is returned unchanged."""
+    guild = as_guild(fake=FakeGuild(filesize_limit=filesize_limit, premium_tier=0))
+
+    assert upload_limit_for(guild=guild) == filesize_limit
+
+
+def test_upload_limit_uses_default_non_nitro_limit_in_dm() -> None:
+    """A DM (`guild=None`) uses Discord's 20 MiB non-Nitro upload limit."""
+    assert upload_limit_for(guild=None) == DEFAULT_NON_NITRO_UPLOAD_LIMIT
+
+
+def test_upload_limit_prefers_interaction_attachment_size_limit_over_guild_tier() -> None:
+    """An interaction's `attachment_size_limit` overrides a Tier 0/1 guild's clamped ceiling."""
+    interaction = AttachmentLimitInteraction(
+        data=cast(
+            "Any",
+            {
+                "id": "1",
+                "type": 2,
+                "token": "t",
+                "version": 1,
+                "application_id": "2",
+                "attachment_size_limit": 50 * 1024 * 1024,
+            },
+        ),
+        state=cast("Any", SimpleNamespace(http=SimpleNamespace(_HTTPClient__session=None))),
+    )
+    guild = as_guild(fake=FakeGuild(filesize_limit=25 * 1024 * 1024, premium_tier=0))
+
+    assert upload_limit_for(guild=guild, interaction=interaction) == 50 * 1024 * 1024
+
+
+async def test_plan_routes_21_mib_item_in_stale_tier1_guild_to_hosted_urls(tmp_path: Path) -> None:
+    """A 21.39 MiB clip in a Tier 1 guild with stale 25 MiB limit routes to hosted URLs."""
+    guild = as_guild(fake=FakeGuild(filesize_limit=25 * 1024 * 1024, premium_tier=1))
+    planner = hosting_planner(serve_dir=tmp_path)
+    clip = MediaItem(source=b"\x00" * int(21.39 * 1024 * 1024), filename="clip.mp4")
+
+    plan = await planner.plan(
+        items=[clip],
+        upload_limit=upload_limit_for(guild=guild),
+        envelope_margin=MEDIA_ENVELOPE_MARGIN,
+    )
+
+    assert plan.native == []
+    assert len(plan.hosted_urls) == 1
+    assert plan.hosted_urls[0].endswith(".mp4")
+    assert plan.dropped_items == []
 
 
 # --- host writer (publish_bytes / publish_path) ---------------------------------------------

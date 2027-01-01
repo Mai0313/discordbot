@@ -21,7 +21,7 @@ from discordbot.utils.expansion_cog import (
     v2_component_count,
 )
 from discordbot.utils.file_downloads import DownloadTooLargeError
-from discordbot.utils.media_delivery import MEDIA_ENVELOPE_MARGIN
+from discordbot.utils.media_delivery import MEDIA_ENVELOPE_MARGIN, DEFAULT_NON_NITRO_UPLOAD_LIMIT
 from discordbot.cogs.parse_tiktok.cog import TikTokCogs, setup
 from discordbot.services.platforms.ytdlp import VideoMetadata
 
@@ -87,7 +87,9 @@ async def test_a_pasted_video_link_is_expanded_with_clean_button_url() -> None:
     assert message.reactions == [TIKTOK_EMOJI]
     assert made[0].download_calls[0]["quality"] == "best"
     assert made[0].download_calls[0]["max_items"] == 1
-    assert made[0].download_calls[0]["max_bytes"] == 25 * 1024 * 1024 - MEDIA_ENVELOPE_MARGIN
+    assert made[0].download_calls[0]["max_bytes"] == (
+        DEFAULT_NON_NITRO_UPLOAD_LIMIT - MEDIA_ENVELOPE_MARGIN
+    )
     assert not await asyncio.to_thread(Path(made[0].output_folder).exists)
 
 
