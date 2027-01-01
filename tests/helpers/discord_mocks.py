@@ -282,16 +282,18 @@ class FakeGuild:
     fetch. `fetch_count` counts the fetches.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 -- optional knobs for the strictest consumer
         self,
         filesize_limit: int = 25 * 1024 * 1024,
         guild_id: int = 100,
         guild_name: str = "test guild",
         members: list[FakeUser] | None = None,
         cached: bool = False,
+        premium_tier: int = 0,
     ) -> None:
         """Initializes the upload limit, the identity a guild is read for, and its members."""
         self.filesize_limit = filesize_limit
+        self.premium_tier = premium_tier
         self.id = guild_id
         self.name = guild_name
         self._members = {member.id: member for member in members or []}

@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 # Discord's non-Nitro base upload limit (20 MiB as of 2026-08-13); fallback for guild-less DMs.
 DEFAULT_NON_NITRO_UPLOAD_LIMIT = 20 * 1024 * 1024
+# Stale Tier 0/1 ceiling nextcord's static `_PREMIUM_GUILD_LIMITS` still reports (25 MiB vs 20 MiB).
+_NEXTCORD_STALE_TIER01_LIMIT = 25 * 1024 * 1024
 
 # Multipart/embed body headroom subtracted from the upload limit on combined sends.
 MEDIA_ENVELOPE_MARGIN = 1024 * 1024
@@ -123,7 +125,8 @@ def upload_limit_for(guild: "Guild | None", interaction: Interaction[Any] | None
     """Returns the destination's attachment upload ceiling in bytes.
 
     Uses `interaction.attachment_size_limit` when available (reflects Nitro allowance), else
-    `guild.filesize_limit`, else `DEFAULT_NON_NITRO_UPLOAD_LIMIT` for DMs.
+    `guild.filesize_limit` (clamping nextcord's stale 25 MiB Tier 0/1 table entry down to
+    `DEFAULT_NON_NITRO_UPLOAD_LIMIT`), else `DEFAULT_NON_NITRO_UPLOAD_LIMIT` for DMs.
 
     Args:
         guild (Guild | None): Destination guild, or None for a DM.
@@ -135,8 +138,14 @@ def upload_limit_for(guild: "Guild | None", interaction: Interaction[Any] | None
         and interaction.attachment_size_limit is not None
     ):
         return interaction.attachment_size_limit
-    # Trust nextcord's static table (even where tier 0/1 reports 25 MiB vs 20 MiB) so upgrades win.
-    return guild.filesize_limit if guild is not None else DEFAULT_NON_NITRO_UPLOAD_LIMIT
+    if guild is None:
+        return DEFAULT_NON_NITRO_UPLOAD_LIMIT
+    if (
+        guild.filesize_limit == _NEXTCORD_STALE_TIER01_LIMIT
+        and (getattr(guild, "premium_tier", 0) or 0) < 2
+    ):
+        return DEFAULT_NON_NITRO_UPLOAD_LIMIT
+    return guild.filesize_limit
 
 
 def _normalize_suffix(suffix: str) -> str | None:
