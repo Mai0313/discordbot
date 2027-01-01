@@ -4,9 +4,12 @@ Media generation runs on the hard error path; once delivered, the persona reply 
 best-effort and leaves the media on screen.
 """
 
+import json
+import math
 import time
 from typing import Final, Literal
 import asyncio
+from pathlib import Path
 import contextlib
 from collections.abc import AsyncGenerator
 
@@ -17,7 +20,11 @@ from openai.types.responses.response_input_image_param import ResponseInputImage
 
 from discordbot.typings.media import INLINE_IMAGE_FILENAME, INLINE_VIDEO_FILENAME
 from discordbot.typings.config import load_persona_reference_image
-from discordbot.typings.timeouts import GENERATED_VIDEO_ACTIVATION_TIMEOUT_SECONDS
+from discordbot.typings.timeouts import (
+    VIDEO_DURATION_PROBE_TIMEOUT_SECONDS,
+    GENERATED_VIDEO_ACTIVATION_TIMEOUT_SECONDS,
+)
+from discordbot.utils.scratch_dir import scratch_directory
 from discordbot.cogs.gen_reply.input import MessageInputBuilder
 from discordbot.utils.discord_errors import report_discord_failure
 from discordbot.utils.llm_transcript import without_usage_footer, defuse_separator_fences
@@ -37,7 +44,10 @@ from discordbot.typings.context_budgets import (
     MEDIA_REFINE_CONTEXT_MAX_CHARS,
 )
 from discordbot.cogs.gen_reply.files_api import upload_as_input_file
-from discordbot.cogs.gen_reply.generation import MediaRenderTelemetry
+from discordbot.cogs.gen_reply.generation import (
+    MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS,
+    MediaRenderTelemetry,
+)
 from discordbot.cogs.gen_reply.references import replied_to_message
 from discordbot.cogs.gen_reply.turn_state import dispatched_model, set_turn_diagnostics
 from discordbot.cogs.gen_reply.speculation import discard_task
@@ -45,6 +55,102 @@ from discordbot.cogs.gen_reply.speculation import discard_task
 MISSING_ATTACH_FILES_NOTICE: Final[str] = (
     "我在這個頻道沒有「附加檔案」權限，沒辦法傳送生成的圖片或影片，請管理員開啟後再試一次。"
 )
+
+
+def _video_too_long_notice(duration_seconds: float) -> str:
+    """Returns the user-facing notice when a source video exceeds the edit duration limit."""
+    limit_seconds = int(MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS)
+    return (
+        f"這部影片長度約 {duration_seconds:.1f} 秒，超過影片編輯上限（{limit_seconds} 秒），沒辦法直接編輯。"
+        f"請先剪輯到 {limit_seconds} 秒以內再試，或不要回覆影片、直接用文字重新傳訊息讓我從頭生成。"
+    )
+
+
+def _parse_positive_finite_float(value: object) -> float | None:
+    """Returns `value` as a positive finite float, or None when absent, non-numeric, or <= 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0.0 else None
+
+
+def _parse_ffprobe_duration(raw_json: bytes) -> float | None:
+    """Extracts container duration (or max valid stream duration) from `ffprobe -of json` output."""
+    try:
+        payload = json.loads(raw_json.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    fmt = payload.get("format")
+    if isinstance(fmt, dict):
+        format_duration = _parse_positive_finite_float(value=fmt.get("duration"))
+        if format_duration is not None:
+            return format_duration
+    streams = payload.get("streams")
+    if not isinstance(streams, list):
+        return None
+    stream_durations = [
+        duration
+        for stream in streams
+        if isinstance(stream, dict)
+        and (duration := _parse_positive_finite_float(value=stream.get("duration"))) is not None
+    ]
+    return max(stream_durations) if stream_durations else None
+
+
+async def probe_video_duration_seconds(data: bytes, suffix: str = ".mp4") -> float | None:
+    """Returns `data`'s duration in seconds via `ffprobe`, or None when probing is unavailable.
+
+    Prefers the container's `format.duration` and falls back to the longest positive finite
+    stream duration. Returns None if `ffprobe` is missing, exits non-zero, times out, or
+    reports no positive finite duration.
+
+    Args:
+        data (bytes): Raw encoded video bytes.
+        suffix (str): Temporary filename suffix (defaults to `.mp4`).
+    """
+    if not data:
+        return None
+    with scratch_directory(prefix="video-probe-") as probe_dir:
+        clip_path = Path(probe_dir) / f"clip{suffix}"
+        await asyncio.to_thread(clip_path.write_bytes, data)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=duration",
+                "-of",
+                "json",
+                str(clip_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError:
+            return None
+        try:
+            async with asyncio.timeout(delay=VIDEO_DURATION_PROBE_TIMEOUT_SECONDS):
+                stdout, _stderr = await proc.communicate()
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                await proc.wait()
+            return None
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                await proc.wait()
+            raise
+    if proc.returncode != 0:
+        return None
+    return _parse_ffprobe_duration(raw_json=stdout)
 
 
 class _DeliveryOutcome(BaseModel):
@@ -152,6 +258,22 @@ class MediaReplyRoutes(BaseModel):
                 error=exc,
                 forbidden_message="Cannot send missing attach_files notice in this channel",
                 other_message="Failed to send missing attach_files notice",
+                message_id=self.message.id,
+                channel_id=self.message.channel.id,
+                guild_id=self.answer.surface.guild_id,
+            )
+
+    async def _send_video_too_long_notice(self, duration_seconds: float) -> None:
+        """Replies with the plain-text duration-limit notice, reporting `Forbidden` without traceback."""
+        try:
+            await self.answer.reply_or_send(
+                content=_video_too_long_notice(duration_seconds=duration_seconds)
+            )
+        except Forbidden as exc:
+            report_discord_failure(
+                error=exc,
+                forbidden_message="Cannot send video duration limit notice in this channel",
+                other_message="Failed to send video duration limit notice",
                 message_id=self.message.id,
                 channel_id=self.message.channel.id,
                 guild_id=self.answer.surface.guild_id,
@@ -387,6 +509,20 @@ class MediaReplyRoutes(BaseModel):
             source_video = await toolkit.input_builder.get_turn_video_source(
                 message=message, replied_to=replied_to, guild_id=self.answer.surface.guild_id
             )
+            if source_video is not None:
+                duration = await probe_video_duration_seconds(data=source_video.data)
+                if duration is not None and duration > MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS:
+                    await discard_task(task=context_task, label="prep", message_id=message.id)
+                    logfire.info(
+                        "gen_reply video edit skipped: source video exceeds max duration",
+                        message_id=message.id,
+                        channel_id=message.channel.id,
+                        guild_id=self.answer.surface.guild_id,
+                        duration_seconds=duration,
+                        max_duration_seconds=MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS,
+                    )
+                    await self._send_video_too_long_notice(duration_seconds=duration)
+                    return
             dispatched_model.set(toolkit.runtime_models.video_model.name)
             set_turn_diagnostics(backend="interactions")
             if source_video is not None:

@@ -702,6 +702,10 @@ class _InteractionResult(Protocol):
     def usage(self) -> _InteractionUsage | None: ...
 
 
+# Gemini Interactions API hard limit on `task="edit"` source video duration.
+MAX_VIDEO_EDIT_SOURCE_DURATION_SECONDS: Final[float] = 15.0
+
+
 class VideoGenerator(BaseModel):
     """Native Gemini (omni) video renderer on the Interactions API, in raising and best-effort forms."""
 
